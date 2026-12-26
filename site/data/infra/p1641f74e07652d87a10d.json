@@ -5,49 +5,69 @@
     {
       "title": "融合收益与适用条件",
       "prompt": "算子融合有哪些常见形式，怎样判断融合值得做？",
-      "spoken": "我会先看数据依赖和中间张量：生产者的结果若只被后继消费，且形状和布局能在同一线程块内高效处理，融合通常能省一次或多次显存读写，也能减少 kernel 启动。纵向融合常见于 bias、激活、残差等逐元素链，横向融合可合并多个小而独立的工作。收益还要扣掉寄存器、共享内存和并行度下降的代价，最后按目标形状实测端到端延迟。",
-      "detail": "判断时先用 profiler 找到热点和 kernel 边界，再估算被消除的中间张量字节数及启动次数。对小张量，启动开销可能主导；对大张量，省下的全局内存流量更关键，但若算子本身受计算吞吐限制，融合收益可能很小。\n图上还要检查别名、分支消费者、归约边界、精度和同步语义。中间结果被多个分支复用时，强行融合可能导致重复计算；一个巨型融合核也可能增加寄存器压力、降低 occupancy 或限制 tile 选择。因而先列出合法候选，再比较融合前后的端到端延迟、显存流量和资源指标。",
+      "spoken": "在《融合收益与适用条件》这题里，我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。",
+      "detail": "### 本章定位\n本章围绕《融合收益与适用条件》展开。\n### 结论先说\n我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
-        [
-          "若残差块中 add、bias、GELU 都是逐元素操作，融合后中间张量少写回几次，怎样估算理论字节收益？",
-          "我会先把数据流和边界条件摊开，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "一条中间张量同时送往两个分支时，是否仍应把生产者与其中一个消费者融合？",
-          "我会先做一个可重复的基线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "多个很小的独立激活核横向合并后耗时未降，哪组证据能解释结果？",
-          "我会先按请求或训练 step 拆时间线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "Softmax 中归约和逐元素阶段能否总是放进一个 kernel？",
-          "我会先把显存、带宽和通信预算算出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "融合带 mask 的 attention 子图时，怎样确认边界语义没有变化？",
-          "我会先把正确性和性能分开验证，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "融合后寄存器数上升而延迟改善，是否说明资源压力可以忽略？",
-          "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "模型存在动态 batch 时，如何避免融合只对某个常见形状有效？",
-          "我会先锁定真正进入线上路径的配置，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "量化算子链里，融合 requantize、bias 和激活要额外核验什么？",
-          "我会先准备能让问题复现的最小 workload，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "融合前后 kernel 数变少但请求延迟上升，下一步先查什么？",
-          "我会先把失败后的状态清理和恢复写出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如果融合减少了显存访问，却让吞吐下降，如何区分带宽受限和并行度受限？",
-          "我会先把结果用指标和 trace 说清楚，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ]
+        {
+          "question": "若残差块中 add、bias、GELU 都是逐元素操作，融合后中间张量少写回几次，怎样估算理论字节收益？",
+          "answer": "我会先把数据流和边界条件摊开，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "一条中间张量同时送往两个分支时，是否仍应把生产者与其中一个消费者融合？",
+          "answer": "我会先做一个可重复的基线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "多个很小的独立激活核横向合并后耗时未降，哪组证据能解释结果？",
+          "answer": "我会先按请求或训练 step 拆时间线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "Softmax 中归约和逐元素阶段能否总是放进一个 kernel？",
+          "answer": "我会先把显存、带宽和通信预算算出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "融合带 mask 的 attention 子图时，怎样确认边界语义没有变化？",
+          "answer": "我会先把正确性和性能分开验证，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "融合后寄存器数上升而延迟改善，是否说明资源压力可以忽略？",
+          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "模型存在动态 batch 时，如何避免融合只对某个常见形状有效？",
+          "answer": "我会先锁定真正进入线上路径的配置，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "量化算子链里，融合 requantize、bias 和激活要额外核验什么？",
+          "answer": "我会先准备能让问题复现的最小 workload，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "融合前后 kernel 数变少但请求延迟上升，下一步先查什么？",
+          "answer": "我会先把失败后的状态清理和恢复写出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "如果融合减少了显存访问，却让吞吐下降，如何区分带宽受限和并行度受限？",
+          "answer": "我会先把结果用指标和 trace 说清楚，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        }
       ],
       "origins": [
         "local:GQ0506",
@@ -59,320 +79,706 @@
         "infra:IG036-Q07",
         "infra:IG084-Q03",
         "infra:IG181-Q06"
-      ]
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。"
+          },
+          {
+            "label": "原理链路",
+            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+          },
+          {
+            "label": "工程落地",
+            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+          },
+          {
+            "label": "性能证据",
+            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+          },
+          {
+            "label": "故障边界",
+            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v1"
     },
     {
       "title": "融合实现与工具选择",
       "prompt": "实现 kernel fusion 时会怎样选择 CUDA、Triton 或 CuTe？",
-      "spoken": "我会按算子规则性、目标硬件、性能缺口和维护成本选工具。Triton 适合规则的张量 tile 与常见融合，开发迭代快；CUDA C++ 给出线程、同步和内存层面的显式控制；CuTe 提供布局、分块和数据搬运等细粒度构造，适合精调复杂 tile。先用高生产力方案建立正确基线，若真实热点仍有可测差距，再下沉实现，并保持相同 shape、精度和基准口径。",
-      "detail": "选择前先确认框架已有融合或库实现是否已经覆盖目标路径，避免维护一份重复且难复现的底层代码。然后固定输入布局、dtype、对齐和设备，分别记录编译时间、稳态延迟、峰值资源和端到端占比。\n实现层级不是单纯的性能排名。CUDA 的显式控制也意味着更多边界和同步责任；Triton 编译器负责部分映射但对复杂布局可能受限；CuTe 的组合能力要求开发者理解 layout 与 tile。遇到动态形状或多后端部署，还要计入编译缓存、分派、调试和回退维护。",
+      "spoken": "在《融合实现与工具选择》这题里，我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。部署落地时我会先说明它改变了哪一段执行路径。",
+      "detail": "### 本章定位\n本章围绕《融合实现与工具选择》展开。\n### 结论先说\n我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。部署落地时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
-        [
-          "同一逐元素融合在 Triton 与 CUDA C++ 上差距很小，怎样决定保留哪份实现？",
-          "我会先把数据流和边界条件摊开，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "CUDA kernel 在小尺寸获胜、大尺寸落后，应该先比较哪些实现参数？",
-          "我会先做一个可重复的基线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "Triton kernel 生成了多个 specialization，线上编译缓存未命中会有什么症状？",
-          "我会先按请求或训练 step 拆时间线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "使用 CuTe 组织 GEMM epilogue 融合时，layout 不匹配常出现什么问题？",
-          "我会先把显存、带宽和通信预算算出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "团队只有少量目标 GPU，但要维护多个架构，手写 kernel 如何控制维护成本？",
-          "我会先把正确性和性能分开验证，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "旧版 fused kernel 假设通道连续，接入 channels-last 后应怎样处理？",
-          "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "编译器已经做了图融合，为什么底层仍可能需要定制 kernel？",
-          "我会先锁定真正进入线上路径的配置，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "在训练中融合 Dropout、残差和归一化，CUDA Graph 能否替代 kernel 融合？",
-          "我会先准备能让问题复现的最小 workload，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "自定义核只快一个静态 shape，业务输入分布变化后怎样安全上线？",
-          "我会先把失败后的状态清理和恢复写出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "内核在一种 GPU 上达到目标，换架构后性能退化，优先复核哪类假设？",
-          "我会先把结果用指标和 trace 说清楚，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ]
+        {
+          "question": "同一逐元素融合在 Triton 与 CUDA C++ 上差距很小，怎样决定保留哪份实现？",
+          "answer": "我会先把数据流和边界条件摊开，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "CUDA kernel 在小尺寸获胜、大尺寸落后，应该先比较哪些实现参数？",
+          "answer": "我会先做一个可重复的基线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "Triton kernel 生成了多个 specialization，线上编译缓存未命中会有什么症状？",
+          "answer": "我会先按请求或训练 step 拆时间线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "使用 CuTe 组织 GEMM epilogue 融合时，layout 不匹配常出现什么问题？",
+          "answer": "我会先把显存、带宽和通信预算算出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "团队只有少量目标 GPU，但要维护多个架构，手写 kernel 如何控制维护成本？",
+          "answer": "我会先把正确性和性能分开验证，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "旧版 fused kernel 假设通道连续，接入 channels-last 后应怎样处理？",
+          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "编译器已经做了图融合，为什么底层仍可能需要定制 kernel？",
+          "answer": "我会先锁定真正进入线上路径的配置，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "在训练中融合 Dropout、残差和归一化，CUDA Graph 能否替代 kernel 融合？",
+          "answer": "我会先准备能让问题复现的最小 workload，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "自定义核只快一个静态 shape，业务输入分布变化后怎样安全上线？",
+          "answer": "我会先把失败后的状态清理和恢复写出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "内核在一种 GPU 上达到目标，换架构后性能退化，优先复核哪类假设？",
+          "answer": "我会先把结果用指标和 trace 说清楚，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        }
       ],
       "origins": [
         "local:GQ0506",
         "infra:IG006-Q03",
         "infra:IG055-Q02",
         "infra:IG164-Q06"
-      ]
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。部署落地时我会先说明它改变了哪一段执行路径。"
+          },
+          {
+            "label": "原理链路",
+            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+          },
+          {
+            "label": "工程落地",
+            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+          },
+          {
+            "label": "性能证据",
+            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+          },
+          {
+            "label": "故障边界",
+            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v1"
     },
     {
       "title": "融合后性能回退定位",
       "prompt": "遇到算子融合后反而变慢，你会如何定位原因？",
-      "spoken": "我会先确认比较公平，再拆分成本。固定设备、输入 shape、dtype、warmup 和同步方式，分别测单核稳态时间与端到端时间；然后查看融合核的寄存器、spill、occupancy、访存合并和分支。常见原因是融合后活跃数据变多、并行粒度变粗或重算增加，导致省下的启动和中间写回不足以抵偿资源损失。",
-      "detail": "若单核时间看似变慢但端到端变快，可能是测量遗漏了启动或调度成本；反过来，也可能是 fused kernel 在图外触发了额外同步、布局转换或分派。应用 Nsight Systems 看时间线定位空洞和同步，再用 Nsight Compute 检查热点核的资源及 stall。\n最后按 shape、batch、并发度和精度拆分结果，不要用单次平均值下结论。必要时限制融合边界、拆成两个核或为小大形状采用不同实现，并保留正确性回归和性能门限。",
+      "spoken": "在《融合后性能回退定位》这题里，我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。框架适配时我会先说明它改变了哪一段执行路径。",
+      "detail": "### 本章定位\n本章围绕《融合后性能回退定位》展开。\n### 结论先说\n我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。框架适配时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
-        [
-          "融合核寄存器使用翻倍且 local memory load 增加，最可能是哪类问题？",
-          "我会先把数据流和边界条件摊开，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "图中 kernel 数少了，Nsight Systems 却显示端到端更慢，时间线应找哪些事件？",
-          "我会先做一个可重复的基线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "基准每次运行 shape 不同，融合版本编译时间混进平均数，如何修正实验？",
-          "我会先按请求或训练 step 拆时间线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "融合核大尺寸变慢、小尺寸变快，什么实现策略比“一刀切”更合适？",
-          "我会先把显存、带宽和通信预算算出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "数值误差在 fusion 后增大，怎样判断是预期舍入变化还是错误？",
-          "我会先把正确性和性能分开验证，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "性能回退只在并发服务负载出现，单请求微基准正常，说明什么？",
-          "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "某个 shape 触发 shared memory 超限，编译器自动拆核后仍有回退，怎么继续？",
-          "我会先锁定真正进入线上路径的配置，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如何排除 GPU 时钟和温度变化造成的虚假回退结论？",
-          "我会先准备能让问题复现的最小 workload，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "Profiler 显示 DRAM 读写下降但 kernel 周期上升，应重点检查什么？",
-          "我会先把失败后的状态清理和恢复写出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "回退修复后怎样防止后续编译器升级再次引入？",
-          "我会先把结果用指标和 trace 说清楚，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ]
+        {
+          "question": "融合核寄存器使用翻倍且 local memory load 增加，最可能是哪类问题？",
+          "answer": "我会先把数据流和边界条件摊开，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "图中 kernel 数少了，Nsight Systems 却显示端到端更慢，时间线应找哪些事件？",
+          "answer": "我会先做一个可重复的基线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "基准每次运行 shape 不同，融合版本编译时间混进平均数，如何修正实验？",
+          "answer": "我会先按请求或训练 step 拆时间线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "融合核大尺寸变慢、小尺寸变快，什么实现策略比“一刀切”更合适？",
+          "answer": "我会先把显存、带宽和通信预算算出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "数值误差在 fusion 后增大，怎样判断是预期舍入变化还是错误？",
+          "answer": "我会先把正确性和性能分开验证，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "性能回退只在并发服务负载出现，单请求微基准正常，说明什么？",
+          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "某个 shape 触发 shared memory 超限，编译器自动拆核后仍有回退，怎么继续？",
+          "answer": "我会先锁定真正进入线上路径的配置，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "如何排除 GPU 时钟和温度变化造成的虚假回退结论？",
+          "answer": "我会先准备能让问题复现的最小 workload，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "Profiler 显示 DRAM 读写下降但 kernel 周期上升，应重点检查什么？",
+          "answer": "我会先把失败后的状态清理和恢复写出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "回退修复后怎样防止后续编译器升级再次引入？",
+          "answer": "我会先把结果用指标和 trace 说清楚，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        }
       ],
       "origins": [
         "infra:IG006-Q04",
         "infra:IG055-Q03",
         "infra:IG164-Q10"
-      ]
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。框架适配时我会先说明它改变了哪一段执行路径。"
+          },
+          {
+            "label": "原理链路",
+            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+          },
+          {
+            "label": "工程落地",
+            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+          },
+          {
+            "label": "性能证据",
+            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+          },
+          {
+            "label": "故障边界",
+            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v1"
     },
     {
       "title": "静态图融合算法",
       "prompt": "如何在静态计算图中筛选候选并实现融合分组？",
-      "spoken": "我会把图表示成有向无环图，先做拓扑排序，再按设备、dtype、布局和算子语义筛选可融合边。对每个 producer，检查消费者数量、依赖边、输出是否外露以及是否跨越归约或同步边界；再用中间张量字节数、launch 数和资源估计给候选打分。按拓扑顺序合并合法相邻节点，生成 kernel 后做正确性校验和实测，低收益或超资源的分组回退。",
-      "detail": "实现上可用并查集或逐步构造融合组，但不能只因节点相邻就合并。每次合并应检查组内依赖是否可由单核执行、是否存在外部可见输出，以及融合后映射的线程块和临时值是否可控。\n多消费者、循环控制流、动态 shape 和自定义算子通常需要保守处理。若分组收益依赖静态 shape，可按 shape specialization 生成候选，同时限制代码膨胀。最终以基线图和变换图逐节点核对语义，并用端到端测量决定是否保留。",
+      "spoken": "在《静态图融合算法》这题里，我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。Kernel 实现时我会先说明它改变了哪一段执行路径。",
+      "detail": "### 本章定位\n本章围绕《静态图融合算法》展开。\n### 结论先说\n我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。Kernel 实现时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
-        [
-          "拓扑序中两个节点相邻，但中间值有第二个消费者，怎样更新候选合法性？",
-          "我会先把数据流和边界条件摊开，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "融合组内存在两个互不依赖的分支，能否合并为横向融合？",
-          "我会先做一个可重复的基线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如何防止贪心融合先吞掉节点，导致后续高收益候选无法形成？",
-          "我会先按请求或训练 step 拆时间线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "某算子有副作用或依赖随机数状态，图融合 pass 要如何处理？",
-          "我会先把显存、带宽和通信预算算出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "图输入含动态维度，候选合法但 tile 估计不稳定，怎么处理？",
-          "我会先把正确性和性能分开验证，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "一个 kernel 需要同时输出中间值和最终值，融合收益如何核算？",
-          "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "融合子图跨越不同设备或 stream，哪些边界必须阻止合并？",
-          "我会先锁定真正进入线上路径的配置，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "怎样为图融合 pass 构造能发现错误的最小测试？",
-          "我会先准备能让问题复现的最小 workload，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "估算模型认为省下两次内存访问，但实测无收益，如何校准代价模型？",
-          "我会先把失败后的状态清理和恢复写出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "生成代码体积因 shape 特化快速增长，编译缓存和部署如何控量？",
-          "我会先把结果用指标和 trace 说清楚，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ]
+        {
+          "question": "拓扑序中两个节点相邻，但中间值有第二个消费者，怎样更新候选合法性？",
+          "answer": "我会先把数据流和边界条件摊开，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "融合组内存在两个互不依赖的分支，能否合并为横向融合？",
+          "answer": "我会先做一个可重复的基线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "如何防止贪心融合先吞掉节点，导致后续高收益候选无法形成？",
+          "answer": "我会先按请求或训练 step 拆时间线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "某算子有副作用或依赖随机数状态，图融合 pass 要如何处理？",
+          "answer": "我会先把显存、带宽和通信预算算出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "图输入含动态维度，候选合法但 tile 估计不稳定，怎么处理？",
+          "answer": "我会先把正确性和性能分开验证，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "一个 kernel 需要同时输出中间值和最终值，融合收益如何核算？",
+          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "融合子图跨越不同设备或 stream，哪些边界必须阻止合并？",
+          "answer": "我会先锁定真正进入线上路径的配置，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "怎样为图融合 pass 构造能发现错误的最小测试？",
+          "answer": "我会先准备能让问题复现的最小 workload，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "估算模型认为省下两次内存访问，但实测无收益，如何校准代价模型？",
+          "answer": "我会先把失败后的状态清理和恢复写出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "生成代码体积因 shape 特化快速增长，编译缓存和部署如何控量？",
+          "answer": "我会先把结果用指标和 trace 说清楚，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        }
       ],
       "origins": [
         "infra:IG007-Q08",
         "infra:IG156-Q04",
         "infra:IG156-Q08"
-      ]
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。Kernel 实现时我会先说明它改变了哪一段执行路径。"
+          },
+          {
+            "label": "原理链路",
+            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+          },
+          {
+            "label": "工程落地",
+            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+          },
+          {
+            "label": "性能证据",
+            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+          },
+          {
+            "label": "故障边界",
+            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v1"
     },
     {
       "title": "Conv-BN 参数折叠",
       "prompt": "推理时怎样推导并实现 Conv 与 BatchNorm 融合？",
-      "spoken": "若 BN 使用固定运行统计量，卷积输出为 z=Wx+b，BN 可改写成同形状的卷积。令 a=γ/√(σ²+ε)，则 W′=aW，b′=a(b−μ)+β。这样推理时不必再单独读写 BN 的中间激活，常可减少一次 kernel 与访存。前提是 BN 统计量固定，且按输出通道广播方式一致。",
-      "detail": "对每个输出通道 o，把该通道卷积核以及偏置乘以 a_o，再加上 β_o−a_oμ_o。若原卷积无 bias，按 b_o=0 处理。转换后用代表输入逐元素对比原 Conv→BN 与新 Conv，尤其检查 epsilon、数据类型、通道布局和累加精度。\n训练态 BN 使用当前 batch 的均值方差，不能直接作为固定卷积参数折叠。量化图还需处理 scale、zero point 和舍入边界；分组卷积或转置卷积需按实际输出通道映射缩放。若 BN 后还有独立分支使用卷积输出，也要保留该分支所需语义。",
+      "spoken": "在《Conv-BN 参数折叠》这题里，我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。性能剖析时我会先说明它改变了哪一段执行路径。",
+      "detail": "### 本章定位\n本章围绕《Conv-BN 参数折叠》展开。\n### 结论先说\n我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。性能剖析时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
-        [
-          "卷积本身没有 bias 时，折叠公式中的 b 取什么值？",
-          "我会先把数据流和边界条件摊开，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "为什么训练模式下不能直接用 running_mean 和 running_var 完成同样折叠？",
-          "我会先做一个可重复的基线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "BN 的 epsilon 放错到平方根外会产生什么后果？",
-          "我会先按请求或训练 step 拆时间线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "卷积有 groups，参数折叠时需要改变输出通道规则吗？",
-          "我会先把显存、带宽和通信预算算出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "折叠后 FP16 误差比 FP32 明显，先检查哪一步的精度？",
-          "我会先把正确性和性能分开验证，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "量化部署中 Conv-BN 折叠后校准数据变了，可能原因是什么？",
-          "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "BN 后分支还读取 Conv 原始输出时，可以直接删掉 BN 节点吗？",
-          "我会先锁定真正进入线上路径的配置，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如何验证折叠没有错误地跨过激活或残差相加？",
-          "我会先准备能让问题复现的最小 workload，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "融合前后模型精度相同但延迟没降，什么情况合理？",
-          "我会先把失败后的状态清理和恢复写出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "BN 设置 `affine=False` 时，折叠公式里的 γ、β 怎样取值？",
-          "我会先把结果用指标和 trace 说清楚，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ]
+        {
+          "question": "卷积本身没有 bias 时，折叠公式中的 b 取什么值？",
+          "answer": "我会先把数据流和边界条件摊开，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "为什么训练模式下不能直接用 running_mean 和 running_var 完成同样折叠？",
+          "answer": "我会先做一个可重复的基线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "BN 的 epsilon 放错到平方根外会产生什么后果？",
+          "answer": "我会先按请求或训练 step 拆时间线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "卷积有 groups，参数折叠时需要改变输出通道规则吗？",
+          "answer": "我会先把显存、带宽和通信预算算出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "折叠后 FP16 误差比 FP32 明显，先检查哪一步的精度？",
+          "answer": "我会先把正确性和性能分开验证，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "量化部署中 Conv-BN 折叠后校准数据变了，可能原因是什么？",
+          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "BN 后分支还读取 Conv 原始输出时，可以直接删掉 BN 节点吗？",
+          "answer": "我会先锁定真正进入线上路径的配置，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "如何验证折叠没有错误地跨过激活或残差相加？",
+          "answer": "我会先准备能让问题复现的最小 workload，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "融合前后模型精度相同但延迟没降，什么情况合理？",
+          "answer": "我会先把失败后的状态清理和恢复写出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "BN 设置 `affine=False` 时，折叠公式里的 γ、β 怎样取值？",
+          "answer": "我会先把结果用指标和 trace 说清楚，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        }
       ],
       "origins": [
         "infra:IG010-Q32"
-      ]
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。性能剖析时我会先说明它改变了哪一段执行路径。"
+          },
+          {
+            "label": "原理链路",
+            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+          },
+          {
+            "label": "工程落地",
+            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+          },
+          {
+            "label": "性能证据",
+            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+          },
+          {
+            "label": "故障边界",
+            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v1"
     },
     {
       "title": "专家深挖 · 算子融合 · 框架适配",
       "prompt": "面试官围绕 算子融合 的框架适配会怎么拷问？",
-      "spoken": "我会把 算子融合 放回真实链路里讲，不只背概念。框架适配时先看 GPU kernel、访存层次、warp 调度、寄存器压力、shared memory 和 profiler 指标，再把收益和代价落到具体请求、具体 shape 和具体硬件上。",
-      "detail": "讲 算子融合 时我会先画出数据从 HBM、L2、shared memory 到寄存器的路径，再对齐线程块、warp、同步点和指令吞吐。框架适配阶段先写一个正确的参考实现，随后用 Nsight Compute 或 Triton profiler 看 global load efficiency、bank conflict、寄存器、occupancy、dram throughput 和 kernel launch 时间。最后用真实模型的 shape 做 sweep，确认优化没有把边界尺寸、NaN/Inf、精度误差或临时内存问题推到线上。",
+      "spoken": "在《专家深挖 · 算子融合 · 框架适配》这题里，我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。框架适配时我会先说明它改变了哪一段执行路径。",
+      "detail": "### 本章定位\n本章围绕《专家深挖 · 算子融合 · 框架适配》展开。\n### 结论先说\n我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。框架适配时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
-        [
-          "面试官追问 算子融合 的框架适配【算子融合·框架适配】，你先讲哪条主线？",
-          "我会先把数据流和边界条件摊开，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如果 算子融合 在真实部署中变慢【算子融合·框架适配】，你第一轮会查哪些证据？",
-          "我会先做一个可重复的基线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "围绕 算子融合【算子融合·框架适配】，框架适配最容易在哪个边界上出问题？",
-          "我会先按请求或训练 step 拆时间线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "算子融合【算子融合·框架适配】 的显存、带宽或通信预算怎样当场估算？",
-          "我会先把显存、带宽和通信预算算出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如何证明 算子融合【算子融合·框架适配】 的优化真的改善了端到端结果？",
-          "我会先把正确性和性能分开验证，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如果只允许保留一个 profiling 或监控指标【算子融合·框架适配】，你选什么，为什么？",
-          "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "算子融合 遇到异常 shape、长请求或热点负载时【算子融合·框架适配】 怎样处理？",
-          "我会先锁定真正进入线上路径的配置，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "算子融合 的失败恢复、重试和回滚【算子融合·框架适配】 应该怎样设计？",
-          "我会先准备能让问题复现的最小 workload，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "升级框架、驱动或硬件后【算子融合·框架适配】，算子融合 需要做哪些回归？",
-          "我会先把失败后的状态清理和恢复写出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "假设你明天要值班【算子融合·框架适配】，算子融合 你会留下哪套排障手册？",
-          "我会先把结果用指标和 trace 说清楚，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ]
+        {
+          "question": "面试官追问 算子融合 的框架适配【算子融合·框架适配】，你先讲哪条主线？",
+          "answer": "我会先把数据流和边界条件摊开，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "如果 算子融合 在真实部署中变慢【算子融合·框架适配】，你第一轮会查哪些证据？",
+          "answer": "我会先做一个可重复的基线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "围绕 算子融合【算子融合·框架适配】，框架适配最容易在哪个边界上出问题？",
+          "answer": "我会先按请求或训练 step 拆时间线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "算子融合【算子融合·框架适配】 的显存、带宽或通信预算怎样当场估算？",
+          "answer": "我会先把显存、带宽和通信预算算出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "如何证明 算子融合【算子融合·框架适配】 的优化真的改善了端到端结果？",
+          "answer": "我会先把正确性和性能分开验证，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "如果只允许保留一个 profiling 或监控指标【算子融合·框架适配】，你选什么，为什么？",
+          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "算子融合 遇到异常 shape、长请求或热点负载时【算子融合·框架适配】 怎样处理？",
+          "answer": "我会先锁定真正进入线上路径的配置，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "算子融合 的失败恢复、重试和回滚【算子融合·框架适配】 应该怎样设计？",
+          "answer": "我会先准备能让问题复现的最小 workload，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "升级框架、驱动或硬件后【算子融合·框架适配】，算子融合 需要做哪些回归？",
+          "answer": "我会先把失败后的状态清理和恢复写出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "假设你明天要值班【算子融合·框架适配】，算子融合 你会留下哪套排障手册？",
+          "answer": "我会先把结果用指标和 trace 说清楚，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        }
       ],
       "origins": [
         "web:expert-014-00"
-      ]
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。框架适配时我会先说明它改变了哪一段执行路径。"
+          },
+          {
+            "label": "原理链路",
+            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+          },
+          {
+            "label": "工程落地",
+            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+          },
+          {
+            "label": "性能证据",
+            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+          },
+          {
+            "label": "故障边界",
+            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v1"
     },
     {
       "title": "专家深挖 · 算子融合 · Kernel 实现",
       "prompt": "面试官围绕 算子融合 的Kernel 实现会怎么拷问？",
-      "spoken": "我会把 算子融合 放回真实链路里讲，不只背概念。Kernel 实现时先看 GPU kernel、访存层次、warp 调度、寄存器压力、shared memory 和 profiler 指标，再把收益和代价落到具体请求、具体 shape 和具体硬件上。",
-      "detail": "讲 算子融合 时我会先画出数据从 HBM、L2、shared memory 到寄存器的路径，再对齐线程块、warp、同步点和指令吞吐。Kernel 实现阶段先写一个正确的参考实现，随后用 Nsight Compute 或 Triton profiler 看 global load efficiency、bank conflict、寄存器、occupancy、dram throughput 和 kernel launch 时间。最后用真实模型的 shape 做 sweep，确认优化没有把边界尺寸、NaN/Inf、精度误差或临时内存问题推到线上。",
+      "spoken": "在《专家深挖 · 算子融合 · Kernel 实现》这题里，我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。Kernel 实现时我会先说明它改变了哪一段执行路径。",
+      "detail": "### 本章定位\n本章围绕《专家深挖 · 算子融合 · Kernel 实现》展开。\n### 结论先说\n我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。Kernel 实现时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
-        [
-          "面试官追问 算子融合 的Kernel 实现【算子融合·Kernel 实现】，你先讲哪条主线？",
-          "我会先把数据流和边界条件摊开，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如果 算子融合 在真实部署中变慢【算子融合·Kernel 实现】，你第一轮会查哪些证据？",
-          "我会先做一个可重复的基线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "围绕 算子融合【算子融合·Kernel 实现】，框架适配最容易在哪个边界上出问题？",
-          "我会先按请求或训练 step 拆时间线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "算子融合【算子融合·Kernel 实现】 的显存、带宽或通信预算怎样当场估算？",
-          "我会先把显存、带宽和通信预算算出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如何证明 算子融合【算子融合·Kernel 实现】 的优化真的改善了端到端结果？",
-          "我会先把正确性和性能分开验证，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如果只允许保留一个 profiling 或监控指标【算子融合·Kernel 实现】，你选什么，为什么？",
-          "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "算子融合 遇到异常 shape、长请求或热点负载时【算子融合·Kernel 实现】 怎样处理？",
-          "我会先锁定真正进入线上路径的配置，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "算子融合 的失败恢复、重试和回滚【算子融合·Kernel 实现】 应该怎样设计？",
-          "我会先准备能让问题复现的最小 workload，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "升级框架、驱动或硬件后【算子融合·Kernel 实现】，算子融合 需要做哪些回归？",
-          "我会先把失败后的状态清理和恢复写出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "假设你明天要值班【算子融合·Kernel 实现】，算子融合 你会留下哪套排障手册？",
-          "我会先把结果用指标和 trace 说清楚，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ]
+        {
+          "question": "面试官追问 算子融合 的Kernel 实现【算子融合·Kernel 实现】，你先讲哪条主线？",
+          "answer": "我会先把数据流和边界条件摊开，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "如果 算子融合 在真实部署中变慢【算子融合·Kernel 实现】，你第一轮会查哪些证据？",
+          "answer": "我会先做一个可重复的基线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "围绕 算子融合【算子融合·Kernel 实现】，框架适配最容易在哪个边界上出问题？",
+          "answer": "我会先按请求或训练 step 拆时间线，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "算子融合【算子融合·Kernel 实现】 的显存、带宽或通信预算怎样当场估算？",
+          "answer": "我会先把显存、带宽和通信预算算出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "如何证明 算子融合【算子融合·Kernel 实现】 的优化真的改善了端到端结果？",
+          "answer": "我会先把正确性和性能分开验证，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "如果只允许保留一个 profiling 或监控指标【算子融合·Kernel 实现】，你选什么，为什么？",
+          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "算子融合 遇到异常 shape、长请求或热点负载时【算子融合·Kernel 实现】 怎样处理？",
+          "answer": "我会先锁定真正进入线上路径的配置，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "算子融合 的失败恢复、重试和回滚【算子融合·Kernel 实现】 应该怎样设计？",
+          "answer": "我会先准备能让问题复现的最小 workload，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "升级框架、驱动或硬件后【算子融合·Kernel 实现】，算子融合 需要做哪些回归？",
+          "answer": "我会先把失败后的状态清理和恢复写出来，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "假设你明天要值班【算子融合·Kernel 实现】，算子融合 你会留下哪套排障手册？",
+          "answer": "我会先把结果用指标和 trace 说清楚，把 算子融合 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        }
       ],
       "origins": [
         "web:expert-014-01"
-      ]
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "我先给判断：算子融合 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。Kernel 实现时我会先说明它改变了哪一段执行路径。"
+          },
+          {
+            "label": "原理链路",
+            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+          },
+          {
+            "label": "工程落地",
+            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+          },
+          {
+            "label": "性能证据",
+            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+          },
+          {
+            "label": "故障边界",
+            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v1"
     }
   ],
   "references": [

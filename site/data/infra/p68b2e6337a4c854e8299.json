@@ -5,49 +5,69 @@
     {
       "title": "Prefill 与 Decode 差异",
       "prompt": "Prefill 和 Decode 的计算形态及瓶颈有什么不同？",
-      "spoken": "Prefill 一次处理整段 prompt，各 token 的投影和前馈层可批量并行，矩阵通常较大，比较容易利用 GPU 矩阵计算单元。对宽度 d 固定的标准稠密全注意力，长度 N 的注意力点积约为 O(N²d)，投影与前馈层约为 O(Nd²)。FlashAttention 减少完整 N×N 分数矩阵的物化和读写，不消除注意力点积。Decode 每步通常为每个活动序列生成一个 token，读取模型权重并访问不断增长的 KV Cache，常表现为小矩阵或向量运算。",
-      "detail": "这会让 prefill 更容易呈现计算受限，decode 更容易受内存带宽、KV 读取和调度影响，但这是形状相关的经验，不是定律。足够大的 decode batch、特定模型结构或低效 kernel 都可能改变瓶颈。用 Roofline、kernel 时间、DRAM/L2 指标和 batch shape 佐证，不凭“阶段名称”下判断。\n性能观测上分别看 TTFT、TPOT、输入与输出 token/s。Prefill 可尝试 FlashAttention、分块、合并合适的批次和长输入准入；decode 可关注连续批处理、KV 布局与量化、算子融合和投机解码。每种优化都要看精度、显存、kernel 支持及端到端效果。\n如果流量包含长短 prompt 和不同输出长度，应分桶压测。长 prefill 可能拖慢同 batch decode，短 prompt 的排队时间也会成为 TTFT 主因。通过 trace 对齐排队、prefill、decode 与网络写出，才能确认最值得优化的阶段。",
+      "spoken": "在《Prefill 与 Decode 差异》这题里，我先给判断：Prefill 与 Decode 不能脱离请求生命周期单独回答。机制拆解时我会先说它影响 admission、排队、prefill、decode、KV 分配、网络还是客户端消费，再给出指标。",
+      "detail": "### 本章定位\n本章围绕《Prefill 与 Decode 差异》展开。\n### 结论先说\n我先给判断：Prefill 与 Decode 不能脱离请求生命周期单独回答。机制拆解时我会先说它影响 admission、排队、prefill、decode、KV 分配、网络还是客户端消费，再给出指标。\n### 原理链路\n把请求从进入网关到最后一个 token 的时间线拆开，明确 scheduler 的 token budget、batch 组成、KV block、抢占和重算关系。短请求、长上下文、流式取消和突发流量必须落到同一套状态机里解释。\n### 工程落地\n先用固定模型和流量跑出基线，再逐项调整并发、max_num_batched_tokens、cache 水位、量化、并行度或路由策略。配置要有版本号、灰度范围、超时、降级和回滚开关，模型加载和缓存预热也要单独计时。\n### 性能证据\n我会记录 TTFT、TPOT、P50/P95/P99、waiting/running 请求数、KV 命中率、分配等待、抢占重算、GPU 利用率、网络流量和单位 token 成本。优化只有在端到端 trace 里缩短关键路径，才算真正生效。\n### 故障边界\n线上最容易出问题的是 cache 版本不一致、长请求饿死短请求、取消后 block 没释放、流式连接断开后重试放大流量，以及高水位触发连锁 OOM。处理时先保留旧路径，再按请求 ID 追踪状态和资源归属。\n### 取舍判断\n我会用 SLO 约束优化方向。吞吐、TTFT、TPOT、质量、显存余量和成本一起看，任何一个指标的改善都要标出额外代价，避免把排队时间或失败重试藏到系统外面。",
       "probes": [
-        [
-          "GPU profiler 显示 decode 的 SM 利用率低，能直接断定它是 memory-bound 吗？",
-          "我会先把数据流和边界条件摊开，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "Prefill 的 token 可以完全独立并行吗？",
-          "我会先做一个可重复的基线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "Prompt 长度增加两倍，Prefill 时间是否必然翻倍？",
-          "我会先按请求或训练 step 拆时间线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "为什么 FlashAttention 没有消除长上下文的计算成本？",
-          "我会先把显存、带宽和通信预算算出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "Decode 每步都要重新读取整个模型权重吗？",
-          "我会先把正确性和性能分开验证，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "KV Cache 量化主要改善 Decode 的哪个环节？",
-          "我会先看最慢的 rank、最慢的请求或最慢的 kernel，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "Prefill 算力占用高时，可以简单降低 batch 吗？",
-          "我会先锁定真正进入线上路径的配置，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "Decode batch 增大后为什么单请求 TPOT 可能恶化？",
-          "我会先准备能让问题复现的最小 workload，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "怎样用 Nsight Compute 判断注意力 kernel 瓶颈？",
-          "我会先把失败后的状态清理和恢复写出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "看到 DRAM 带宽利用率不高，是否排除访存瓶颈？",
-          "我会先把结果用指标和 trace 说清楚，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ]
+        {
+          "question": "GPU profiler 显示 decode 的 SM 利用率低，能直接断定它是 memory-bound 吗？",
+          "answer": "我会先把数据流和边界条件摊开，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "Prefill 的 token 可以完全独立并行吗？",
+          "answer": "我会先做一个可重复的基线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "Prompt 长度增加两倍，Prefill 时间是否必然翻倍？",
+          "answer": "我会先按请求或训练 step 拆时间线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "为什么 FlashAttention 没有消除长上下文的计算成本？",
+          "answer": "我会先把显存、带宽和通信预算算出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "Decode 每步都要重新读取整个模型权重吗？",
+          "answer": "我会先把正确性和性能分开验证，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "KV Cache 量化主要改善 Decode 的哪个环节？",
+          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "Prefill 算力占用高时，可以简单降低 batch 吗？",
+          "answer": "我会先锁定真正进入线上路径的配置，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "Decode batch 增大后为什么单请求 TPOT 可能恶化？",
+          "answer": "我会先准备能让问题复现的最小 workload，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "怎样用 Nsight Compute 判断注意力 kernel 瓶颈？",
+          "answer": "我会先把失败后的状态清理和恢复写出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "看到 DRAM 带宽利用率不高，是否排除访存瓶颈？",
+          "answer": "我会先把结果用指标和 trace 说清楚，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        }
       ],
       "origins": [
         "local:GQ0842",
@@ -55,263 +75,591 @@
         "infra:IG034-Q02",
         "infra:IG035-Q01",
         "infra:IG120-Q13"
-      ]
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "我先给判断：Prefill 与 Decode 不能脱离请求生命周期单独回答。机制拆解时我会先说它影响 admission、排队、prefill、decode、KV 分配、网络还是客户端消费，再给出指标。"
+          },
+          {
+            "label": "原理链路",
+            "body": "把请求从进入网关到最后一个 token 的时间线拆开，明确 scheduler 的 token budget、batch 组成、KV block、抢占和重算关系。短请求、长上下文、流式取消和突发流量必须落到同一套状态机里解释。"
+          },
+          {
+            "label": "工程落地",
+            "body": "先用固定模型和流量跑出基线，再逐项调整并发、max_num_batched_tokens、cache 水位、量化、并行度或路由策略。配置要有版本号、灰度范围、超时、降级和回滚开关，模型加载和缓存预热也要单独计时。"
+          },
+          {
+            "label": "性能证据",
+            "body": "我会记录 TTFT、TPOT、P50/P95/P99、waiting/running 请求数、KV 命中率、分配等待、抢占重算、GPU 利用率、网络流量和单位 token 成本。优化只有在端到端 trace 里缩短关键路径，才算真正生效。"
+          },
+          {
+            "label": "故障边界",
+            "body": "线上最容易出问题的是 cache 版本不一致、长请求饿死短请求、取消后 block 没释放、流式连接断开后重试放大流量，以及高水位触发连锁 OOM。处理时先保留旧路径，再按请求 ID 追踪状态和资源归属。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "我会用 SLO 约束优化方向。吞吐、TTFT、TPOT、质量、显存余量和成本一起看，任何一个指标的改善都要标出额外代价，避免把排队时间或失败重试藏到系统外面。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v1"
     },
     {
       "title": "上下文长度影响",
       "prompt": "Prompt 长度会怎样影响 Prefill、Decode 速度和上下文容量？",
-      "spoken": "长 prompt 会增加 prefill 的输入计算，同时占用更多 KV Cache。生成阶段每步需要对可见历史进行注意力计算，因此上下文变长通常增加 decode 工作量或 KV 访问量；而并发能力也可能因缓存容量下降而受限。实际比例受 GQA、滑动窗口、稀疏注意力、前缀缓存和 kernel 影响。",
-      "detail": "Prefill 中的“加速 KV 生成”通常不是单独生成缓存的捷径，而是提高处理 prompt 的效率或跳过重复前缀计算。可考虑支持的注意力 kernel、Chunked Prefill、前缀缓存以及更适合的输入批次。每项需分别验证 TTFT、KV 分配和输出质量。\n工程上使用 tokenizer 的真实 token 数做长度分层，保持模型、并发、输出长度和缓存命中状态一致。记录 TTFT、TPOT、每阶段吞吐、KV blocks 与排队时长。长请求对短请求的干扰应单独测，因为单请求延迟不等于在线拥塞表现。\n面对超长上下文，优化也包括减少无关输入，如检索、摘要和上下文裁剪，但要评估召回与答案正确性。提升 max context 配置并不会凭空提供显存；需要按 KV 公式和实际并发重新核算容量。",
+      "spoken": "在《上下文长度影响》这题里，我先给判断：Prefill 与 Decode 不能脱离请求生命周期单独回答。部署落地时我会先说它影响 admission、排队、prefill、decode、KV 分配、网络还是客户端消费，再给出指标。",
+      "detail": "### 本章定位\n本章围绕《上下文长度影响》展开。\n### 结论先说\n我先给判断：Prefill 与 Decode 不能脱离请求生命周期单独回答。部署落地时我会先说它影响 admission、排队、prefill、decode、KV 分配、网络还是客户端消费，再给出指标。\n### 原理链路\n把请求从进入网关到最后一个 token 的时间线拆开，明确 scheduler 的 token budget、batch 组成、KV block、抢占和重算关系。短请求、长上下文、流式取消和突发流量必须落到同一套状态机里解释。\n### 工程落地\n先用固定模型和流量跑出基线，再逐项调整并发、max_num_batched_tokens、cache 水位、量化、并行度或路由策略。配置要有版本号、灰度范围、超时、降级和回滚开关，模型加载和缓存预热也要单独计时。\n### 性能证据\n我会记录 TTFT、TPOT、P50/P95/P99、waiting/running 请求数、KV 命中率、分配等待、抢占重算、GPU 利用率、网络流量和单位 token 成本。优化只有在端到端 trace 里缩短关键路径，才算真正生效。\n### 故障边界\n线上最容易出问题的是 cache 版本不一致、长请求饿死短请求、取消后 block 没释放、流式连接断开后重试放大流量，以及高水位触发连锁 OOM。处理时先保留旧路径，再按请求 ID 追踪状态和资源归属。\n### 取舍判断\n我会用 SLO 约束优化方向。吞吐、TTFT、TPOT、质量、显存余量和成本一起看，任何一个指标的改善都要标出额外代价，避免把排队时间或失败重试藏到系统外面。",
       "probes": [
-        [
-          "短 prompt 下 TTFT 很稳，长 prompt p99 急剧上升，如何找到拐点？",
-          "我会先把数据流和边界条件摊开，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "长 prompt 的 Prefill 已完成，为什么 Decode 仍比短 prompt 慢？",
-          "我会先做一个可重复的基线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "前缀缓存命中后，是否仍需为整段 prompt 分配 KV？",
-          "我会先按请求或训练 step 拆时间线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "通过 RAG 把 prompt 缩短，怎样确定速度收益没有换来质量损失？",
-          "我会先把显存、带宽和通信预算算出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "设置更大的最大上下文后并发下降，如何做容量解释？",
-          "我会先把正确性和性能分开验证，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "不同 prompt 字符数相同但耗时差很多，检查什么？",
-          "我会先看最慢的 rank、最慢的请求或最慢的 kernel，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "prefill tokens/s 随输入变长反而提高，这是否可能？",
-          "我会先锁定真正进入线上路径的配置，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如果模型使用滑动窗口，超出窗口部分还影响 Decode 吗？",
-          "我会先准备能让问题复现的最小 workload，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "长输入降低吞吐，怎样判断是 prefill 持续占用还是 KV 容量不足？",
-          "我会先把失败后的状态清理和恢复写出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "在线如何为超长上下文请求做准入？",
-          "我会先把结果用指标和 trace 说清楚，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ]
+        {
+          "question": "短 prompt 下 TTFT 很稳，长 prompt p99 急剧上升，如何找到拐点？",
+          "answer": "我会先把数据流和边界条件摊开，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "长 prompt 的 Prefill 已完成，为什么 Decode 仍比短 prompt 慢？",
+          "answer": "我会先做一个可重复的基线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "前缀缓存命中后，是否仍需为整段 prompt 分配 KV？",
+          "answer": "我会先按请求或训练 step 拆时间线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "通过 RAG 把 prompt 缩短，怎样确定速度收益没有换来质量损失？",
+          "answer": "我会先把显存、带宽和通信预算算出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "设置更大的最大上下文后并发下降，如何做容量解释？",
+          "answer": "我会先把正确性和性能分开验证，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "不同 prompt 字符数相同但耗时差很多，检查什么？",
+          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "prefill tokens/s 随输入变长反而提高，这是否可能？",
+          "answer": "我会先锁定真正进入线上路径的配置，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "如果模型使用滑动窗口，超出窗口部分还影响 Decode 吗？",
+          "answer": "我会先准备能让问题复现的最小 workload，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "长输入降低吞吐，怎样判断是 prefill 持续占用还是 KV 容量不足？",
+          "answer": "我会先把失败后的状态清理和恢复写出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "在线如何为超长上下文请求做准入？",
+          "answer": "我会先把结果用指标和 trace 说清楚，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        }
       ],
       "origins": [
         "infra:IG035-Q07",
         "infra:IG035-Q09"
-      ]
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "我先给判断：Prefill 与 Decode 不能脱离请求生命周期单独回答。部署落地时我会先说它影响 admission、排队、prefill、decode、KV 分配、网络还是客户端消费，再给出指标。"
+          },
+          {
+            "label": "原理链路",
+            "body": "把请求从进入网关到最后一个 token 的时间线拆开，明确 scheduler 的 token budget、batch 组成、KV block、抢占和重算关系。短请求、长上下文、流式取消和突发流量必须落到同一套状态机里解释。"
+          },
+          {
+            "label": "工程落地",
+            "body": "先用固定模型和流量跑出基线，再逐项调整并发、max_num_batched_tokens、cache 水位、量化、并行度或路由策略。配置要有版本号、灰度范围、超时、降级和回滚开关，模型加载和缓存预热也要单独计时。"
+          },
+          {
+            "label": "性能证据",
+            "body": "我会记录 TTFT、TPOT、P50/P95/P99、waiting/running 请求数、KV 命中率、分配等待、抢占重算、GPU 利用率、网络流量和单位 token 成本。优化只有在端到端 trace 里缩短关键路径，才算真正生效。"
+          },
+          {
+            "label": "故障边界",
+            "body": "线上最容易出问题的是 cache 版本不一致、长请求饿死短请求、取消后 block 没释放、流式连接断开后重试放大流量，以及高水位触发连锁 OOM。处理时先保留旧路径，再按请求 ID 追踪状态和资源归属。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "我会用 SLO 约束优化方向。吞吐、TTFT、TPOT、质量、显存余量和成本一起看，任何一个指标的改善都要标出额外代价，避免把排队时间或失败重试藏到系统外面。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v1"
     },
     {
       "title": "Prefill 并行计算",
       "prompt": "Prefill 阶段不同 Token 之间有依赖吗，能否并行处理？",
-      "spoken": "对标准 Transformer 的一次 prompt 前向计算，所有位置可以作为序列维度批量计算，矩阵乘法并行执行；因果注意力 mask 使位置 i 只能关注当前位置及之前的 token。因此后续 token 的 hidden state 不需要等前一个 token 自回归采样。这个并行与生成阶段逐 token 依赖是不同的。",
-      "detail": "“可并行”不代表注意力位置相互独立，也不代表任意切块都能丢弃跨块信息。实现需正确使用 causal mask、位置编码和 KV 写入布局。FlashAttention 等算法按 tile 执行并维护在线 softmax，避免显式物化完整注意力矩阵，但逻辑上仍遵守同样的注意力依赖。\n分块 Prefill 可将长输入分多个 chunk 调度，但每个后续 chunk 需要保留前文 KV 作为注意力上下文。正确实现还要让 chunk 边界的位置偏移和因果关系一致，并在执行顺序上处理前面的 KV。数值对照参考全序列前向有助于发现边界 bug。\n并行程度还受批次、隐藏维度、序列长度和硬件影响。模型含状态空间层、滑动窗口或混合注意力时，细节会不同，应按模型结构讨论。实测应查看 kernel shape 和 prefill time，而不是把“Transformer 可并行”推成固定时延结论。",
+      "spoken": "在《Prefill 并行计算》这题里，我先给判断：Prefill 与 Decode 不能脱离请求生命周期单独回答。框架适配时我会先说它影响 admission、排队、prefill、decode、KV 分配、网络还是客户端消费，再给出指标。",
+      "detail": "### 本章定位\n本章围绕《Prefill 并行计算》展开。\n### 结论先说\n我先给判断：Prefill 与 Decode 不能脱离请求生命周期单独回答。框架适配时我会先说它影响 admission、排队、prefill、decode、KV 分配、网络还是客户端消费，再给出指标。\n### 原理链路\n把请求从进入网关到最后一个 token 的时间线拆开，明确 scheduler 的 token budget、batch 组成、KV block、抢占和重算关系。短请求、长上下文、流式取消和突发流量必须落到同一套状态机里解释。\n### 工程落地\n先用固定模型和流量跑出基线，再逐项调整并发、max_num_batched_tokens、cache 水位、量化、并行度或路由策略。配置要有版本号、灰度范围、超时、降级和回滚开关，模型加载和缓存预热也要单独计时。\n### 性能证据\n我会记录 TTFT、TPOT、P50/P95/P99、waiting/running 请求数、KV 命中率、分配等待、抢占重算、GPU 利用率、网络流量和单位 token 成本。优化只有在端到端 trace 里缩短关键路径，才算真正生效。\n### 故障边界\n线上最容易出问题的是 cache 版本不一致、长请求饿死短请求、取消后 block 没释放、流式连接断开后重试放大流量，以及高水位触发连锁 OOM。处理时先保留旧路径，再按请求 ID 追踪状态和资源归属。\n### 取舍判断\n我会用 SLO 约束优化方向。吞吐、TTFT、TPOT、质量、显存余量和成本一起看，任何一个指标的改善都要标出额外代价，避免把排队时间或失败重试藏到系统外面。",
       "probes": [
-        [
-          "Prefill 不需要逐 token 等待采样，为什么仍需要 causal mask？",
-          "我会先把数据流和边界条件摊开，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "Chunked Prefill 的第二个 chunk 如何看到第一个 chunk 的内容？",
-          "我会先做一个可重复的基线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "若去掉 causal mask，训练和推理结果会有什么风险？",
-          "我会先按请求或训练 step 拆时间线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "FlashAttention 分块执行是否意味着只计算相邻 token？",
-          "我会先把显存、带宽和通信预算算出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "不同 chunk 边界的输出与一次性 Prefill 不一致，排查次序是什么？",
-          "我会先把正确性和性能分开验证，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "Prefill 与 Decode 共用一个 batch 时会产生何种调度挑战？",
-          "我会先看最慢的 rank、最慢的请求或最慢的 kernel，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "GQA 模型的 Prefill 是否仍可沿序列维并行？",
-          "我会先锁定真正进入线上路径的配置，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "有些架构在 Prefill 使用卷积或状态更新层，还能说 token 全并行吗？",
-          "我会先准备能让问题复现的最小 workload，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如何验证一个 Prefill kernel 没有意外读取未来位置？",
-          "我会先把失败后的状态清理和恢复写出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "batch 内序列长度不同会影响 Prefill 并行效率吗？",
-          "我会先把结果用指标和 trace 说清楚，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ]
+        {
+          "question": "Prefill 不需要逐 token 等待采样，为什么仍需要 causal mask？",
+          "answer": "我会先把数据流和边界条件摊开，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "Chunked Prefill 的第二个 chunk 如何看到第一个 chunk 的内容？",
+          "answer": "我会先做一个可重复的基线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "若去掉 causal mask，训练和推理结果会有什么风险？",
+          "answer": "我会先按请求或训练 step 拆时间线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "FlashAttention 分块执行是否意味着只计算相邻 token？",
+          "answer": "我会先把显存、带宽和通信预算算出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "不同 chunk 边界的输出与一次性 Prefill 不一致，排查次序是什么？",
+          "answer": "我会先把正确性和性能分开验证，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "Prefill 与 Decode 共用一个 batch 时会产生何种调度挑战？",
+          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "GQA 模型的 Prefill 是否仍可沿序列维并行？",
+          "answer": "我会先锁定真正进入线上路径的配置，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "有些架构在 Prefill 使用卷积或状态更新层，还能说 token 全并行吗？",
+          "answer": "我会先准备能让问题复现的最小 workload，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "如何验证一个 Prefill kernel 没有意外读取未来位置？",
+          "answer": "我会先把失败后的状态清理和恢复写出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "batch 内序列长度不同会影响 Prefill 并行效率吗？",
+          "answer": "我会先把结果用指标和 trace 说清楚，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        }
       ],
       "origins": [
         "infra:IG035-Q10"
-      ]
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "我先给判断：Prefill 与 Decode 不能脱离请求生命周期单独回答。框架适配时我会先说它影响 admission、排队、prefill、decode、KV 分配、网络还是客户端消费，再给出指标。"
+          },
+          {
+            "label": "原理链路",
+            "body": "把请求从进入网关到最后一个 token 的时间线拆开，明确 scheduler 的 token budget、batch 组成、KV block、抢占和重算关系。短请求、长上下文、流式取消和突发流量必须落到同一套状态机里解释。"
+          },
+          {
+            "label": "工程落地",
+            "body": "先用固定模型和流量跑出基线，再逐项调整并发、max_num_batched_tokens、cache 水位、量化、并行度或路由策略。配置要有版本号、灰度范围、超时、降级和回滚开关，模型加载和缓存预热也要单独计时。"
+          },
+          {
+            "label": "性能证据",
+            "body": "我会记录 TTFT、TPOT、P50/P95/P99、waiting/running 请求数、KV 命中率、分配等待、抢占重算、GPU 利用率、网络流量和单位 token 成本。优化只有在端到端 trace 里缩短关键路径，才算真正生效。"
+          },
+          {
+            "label": "故障边界",
+            "body": "线上最容易出问题的是 cache 版本不一致、长请求饿死短请求、取消后 block 没释放、流式连接断开后重试放大流量，以及高水位触发连锁 OOM。处理时先保留旧路径，再按请求 ID 追踪状态和资源归属。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "我会用 SLO 约束优化方向。吞吐、TTFT、TPOT、质量、显存余量和成本一起看，任何一个指标的改善都要标出额外代价，避免把排队时间或失败重试藏到系统外面。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v1"
     },
     {
       "title": "Decode 与 KV 量化",
       "prompt": "Decode 更接近 Compute-bound 还是 Memory-bound，KV 量化优化什么？",
-      "spoken": "很多 batch 较小的自回归 Decode 会受权重与 KV 数据移动影响，表现出 memory-bound 特征；KV Cache 量化主要降低缓存占用及读取流量，可能增加可承载序列数并改善带宽压力。但具体瓶颈需依据 GPU、batch、上下文长度、模型结构和 kernel 实测。",
-      "detail": "随着 batch 增大，矩阵计算量上升，decode 也可能转向计算受限。低显存带宽利用率不能排除延迟受限访存，仍要看内存层级、stall、指令和同步。用 Roofline 对代表性 decode shape 估算算术强度，再结合 Nsight Compute 和端到端 TPOT。\nKV 量化需要 scale 或其他元数据，并在读取或计算时做反量化。若 backend 缺少高效融合 kernel，额外转换可能抵消节省的带宽。对照 BF16/FP8/其他支持格式时，要同时评估数值质量、缓存容量、kernel 时延、输出速度和任务评测。\nKV Cache 与权重的影响要分开测。若上下文很短，权重读取或 kernel launch 可能主导，量化 KV 收益不明显；若长上下文并发多，KV 内存容量与带宽更可能成为约束。压测使用目标请求长度分布才有代表性。",
+      "spoken": "在《Decode 与 KV 量化》这题里，我先给判断：Prefill 与 Decode 不能脱离请求生命周期单独回答。Kernel 实现时我会先说它影响 admission、排队、prefill、decode、KV 分配、网络还是客户端消费，再给出指标。",
+      "detail": "### 本章定位\n本章围绕《Decode 与 KV 量化》展开。\n### 结论先说\n我先给判断：Prefill 与 Decode 不能脱离请求生命周期单独回答。Kernel 实现时我会先说它影响 admission、排队、prefill、decode、KV 分配、网络还是客户端消费，再给出指标。\n### 原理链路\n把请求从进入网关到最后一个 token 的时间线拆开，明确 scheduler 的 token budget、batch 组成、KV block、抢占和重算关系。短请求、长上下文、流式取消和突发流量必须落到同一套状态机里解释。\n### 工程落地\n先用固定模型和流量跑出基线，再逐项调整并发、max_num_batched_tokens、cache 水位、量化、并行度或路由策略。配置要有版本号、灰度范围、超时、降级和回滚开关，模型加载和缓存预热也要单独计时。\n### 性能证据\n我会记录 TTFT、TPOT、P50/P95/P99、waiting/running 请求数、KV 命中率、分配等待、抢占重算、GPU 利用率、网络流量和单位 token 成本。优化只有在端到端 trace 里缩短关键路径，才算真正生效。\n### 故障边界\n线上最容易出问题的是 cache 版本不一致、长请求饿死短请求、取消后 block 没释放、流式连接断开后重试放大流量，以及高水位触发连锁 OOM。处理时先保留旧路径，再按请求 ID 追踪状态和资源归属。\n### 取舍判断\n我会用 SLO 约束优化方向。吞吐、TTFT、TPOT、质量、显存余量和成本一起看，任何一个指标的改善都要标出额外代价，避免把排队时间或失败重试藏到系统外面。",
       "probes": [
-        [
-          "batch=1 时 decode 慢，batch=32 后 GPU 算力利用率上升，瓶颈判断会怎样变化？",
-          "我会先把数据流和边界条件摊开，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "KV 量化后并发增加，却没有降低单请求 TPOT，是否矛盾？",
-          "我会先做一个可重复的基线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "怎样证实 Decode 是 KV 带宽受限？",
-          "我会先按请求或训练 step 拆时间线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "量化 KV 需要哪些精度验证样本？",
-          "我会先把显存、带宽和通信预算算出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "KV dtype 改变后启动时报不支持，下一步查什么？",
-          "我会先把正确性和性能分开验证，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "KV 压缩后模型质量退化，如何定位误差来源？",
-          "我会先看最慢的 rank、最慢的请求或最慢的 kernel，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "Prefill 阶段的 KV 量化和 Decode 阶段的 KV 量化要分开理解吗？",
-          "我会先锁定真正进入线上路径的配置，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如果 decode 主要被权重流量限制，KV 量化能带来多少收益？",
-          "我会先准备能让问题复现的最小 workload，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如何验证 KV 量化没有因反量化而降低吞吐？",
-          "我会先把失败后的状态清理和恢复写出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "长上下文下 TPOT 随 token 位置持续增加，可能说明什么？",
-          "我会先把结果用指标和 trace 说清楚，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ]
+        {
+          "question": "batch=1 时 decode 慢，batch=32 后 GPU 算力利用率上升，瓶颈判断会怎样变化？",
+          "answer": "我会先把数据流和边界条件摊开，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "KV 量化后并发增加，却没有降低单请求 TPOT，是否矛盾？",
+          "answer": "我会先做一个可重复的基线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "怎样证实 Decode 是 KV 带宽受限？",
+          "answer": "我会先按请求或训练 step 拆时间线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "量化 KV 需要哪些精度验证样本？",
+          "answer": "我会先把显存、带宽和通信预算算出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "KV dtype 改变后启动时报不支持，下一步查什么？",
+          "answer": "我会先把正确性和性能分开验证，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "KV 压缩后模型质量退化，如何定位误差来源？",
+          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "Prefill 阶段的 KV 量化和 Decode 阶段的 KV 量化要分开理解吗？",
+          "answer": "我会先锁定真正进入线上路径的配置，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "如果 decode 主要被权重流量限制，KV 量化能带来多少收益？",
+          "answer": "我会先准备能让问题复现的最小 workload，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "如何验证 KV 量化没有因反量化而降低吞吐？",
+          "answer": "我会先把失败后的状态清理和恢复写出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "长上下文下 TPOT 随 token 位置持续增加，可能说明什么？",
+          "answer": "我会先把结果用指标和 trace 说清楚，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        }
       ],
       "origins": [
         "infra:IG162-Q12"
-      ]
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "我先给判断：Prefill 与 Decode 不能脱离请求生命周期单独回答。Kernel 实现时我会先说它影响 admission、排队、prefill、decode、KV 分配、网络还是客户端消费，再给出指标。"
+          },
+          {
+            "label": "原理链路",
+            "body": "把请求从进入网关到最后一个 token 的时间线拆开，明确 scheduler 的 token budget、batch 组成、KV block、抢占和重算关系。短请求、长上下文、流式取消和突发流量必须落到同一套状态机里解释。"
+          },
+          {
+            "label": "工程落地",
+            "body": "先用固定模型和流量跑出基线，再逐项调整并发、max_num_batched_tokens、cache 水位、量化、并行度或路由策略。配置要有版本号、灰度范围、超时、降级和回滚开关，模型加载和缓存预热也要单独计时。"
+          },
+          {
+            "label": "性能证据",
+            "body": "我会记录 TTFT、TPOT、P50/P95/P99、waiting/running 请求数、KV 命中率、分配等待、抢占重算、GPU 利用率、网络流量和单位 token 成本。优化只有在端到端 trace 里缩短关键路径，才算真正生效。"
+          },
+          {
+            "label": "故障边界",
+            "body": "线上最容易出问题的是 cache 版本不一致、长请求饿死短请求、取消后 block 没释放、流式连接断开后重试放大流量，以及高水位触发连锁 OOM。处理时先保留旧路径，再按请求 ID 追踪状态和资源归属。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "我会用 SLO 约束优化方向。吞吐、TTFT、TPOT、质量、显存余量和成本一起看，任何一个指标的改善都要标出额外代价，避免把排队时间或失败重试藏到系统外面。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v1"
     },
     {
       "title": "专家深挖 · Prefill 与 Decode · 版本升级",
       "prompt": "面试官围绕 Prefill 与 Decode 的版本升级会怎么拷问？",
-      "spoken": "我会把 Prefill 与 Decode 放回真实链路里讲，不只背概念。版本升级时先看 请求生命周期、prefill/decode、KV cache、scheduler、批处理和端到端 SLO，再把收益和代价落到具体请求、具体 shape 和具体硬件上。",
-      "detail": "我会按请求从 admission、排队、prefill、decode、KV 分配、网络传输到客户端消费的顺序解释 Prefill 与 Decode。版本升级时先算显存和 token budget，再看 scheduler 如何在短请求、长上下文、流式输出和取消请求之间分配资源。压测会同时记录 TTFT、TPOT、P50/P99、waiting/running 数、KV 命中与回收、抢占重算、GPU 利用率和单位 token 成本，最后用 trace 证明瓶颈确实移动了。",
+      "spoken": "在《专家深挖 · Prefill 与 Decode · 版本升级》这题里，我先给判断：Prefill 与 Decode 不能脱离请求生命周期单独回答。版本升级时我会先说它影响 admission、排队、prefill、decode、KV 分配、网络还是客户端消费，再给出指标。",
+      "detail": "### 本章定位\n本章围绕《专家深挖 · Prefill 与 Decode · 版本升级》展开。\n### 结论先说\n我先给判断：Prefill 与 Decode 不能脱离请求生命周期单独回答。版本升级时我会先说它影响 admission、排队、prefill、decode、KV 分配、网络还是客户端消费，再给出指标。\n### 原理链路\n把请求从进入网关到最后一个 token 的时间线拆开，明确 scheduler 的 token budget、batch 组成、KV block、抢占和重算关系。短请求、长上下文、流式取消和突发流量必须落到同一套状态机里解释。\n### 工程落地\n先用固定模型和流量跑出基线，再逐项调整并发、max_num_batched_tokens、cache 水位、量化、并行度或路由策略。配置要有版本号、灰度范围、超时、降级和回滚开关，模型加载和缓存预热也要单独计时。\n### 性能证据\n我会记录 TTFT、TPOT、P50/P95/P99、waiting/running 请求数、KV 命中率、分配等待、抢占重算、GPU 利用率、网络流量和单位 token 成本。优化只有在端到端 trace 里缩短关键路径，才算真正生效。\n### 故障边界\n线上最容易出问题的是 cache 版本不一致、长请求饿死短请求、取消后 block 没释放、流式连接断开后重试放大流量，以及高水位触发连锁 OOM。处理时先保留旧路径，再按请求 ID 追踪状态和资源归属。\n### 取舍判断\n我会用 SLO 约束优化方向。吞吐、TTFT、TPOT、质量、显存余量和成本一起看，任何一个指标的改善都要标出额外代价，避免把排队时间或失败重试藏到系统外面。",
       "probes": [
-        [
-          "面试官追问 Prefill 与 Decode 的版本升级【Prefill 与 Decode·版本升级】，你先讲哪条主线？",
-          "我会先把数据流和边界条件摊开，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如果 Prefill 与 Decode 在真实部署中变慢【Prefill 与 Decode·版本升级】，你第一轮会查哪些证据？",
-          "我会先做一个可重复的基线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "围绕 Prefill 与 Decode【Prefill 与 Decode·版本升级】，框架适配最容易在哪个边界上出问题？",
-          "我会先按请求或训练 step 拆时间线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "Prefill 与 Decode【Prefill 与 Decode·版本升级】 的显存、带宽或通信预算怎样当场估算？",
-          "我会先把显存、带宽和通信预算算出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如何证明 Prefill 与 Decode【Prefill 与 Decode·版本升级】 的优化真的改善了端到端结果？",
-          "我会先把正确性和性能分开验证，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如果只允许保留一个 profiling 或监控指标【Prefill 与 Decode·版本升级】，你选什么，为什么？",
-          "我会先看最慢的 rank、最慢的请求或最慢的 kernel，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "Prefill 与 Decode 遇到异常 shape、长请求或热点负载时【Prefill 与 Decode·版本升级】 怎样处理？",
-          "我会先锁定真正进入线上路径的配置，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "Prefill 与 Decode 的失败恢复、重试和回滚【Prefill 与 Decode·版本升级】 应该怎样设计？",
-          "我会先准备能让问题复现的最小 workload，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "升级框架、驱动或硬件后【Prefill 与 Decode·版本升级】，Prefill 与 Decode 需要做哪些回归？",
-          "我会先把失败后的状态清理和恢复写出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "假设你明天要值班【Prefill 与 Decode·版本升级】，Prefill 与 Decode 你会留下哪套排障手册？",
-          "我会先把结果用指标和 trace 说清楚，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ]
+        {
+          "question": "面试官追问 Prefill 与 Decode 的版本升级【Prefill 与 Decode·版本升级】，你先讲哪条主线？",
+          "answer": "我会先把数据流和边界条件摊开，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "如果 Prefill 与 Decode 在真实部署中变慢【Prefill 与 Decode·版本升级】，你第一轮会查哪些证据？",
+          "answer": "我会先做一个可重复的基线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "围绕 Prefill 与 Decode【Prefill 与 Decode·版本升级】，框架适配最容易在哪个边界上出问题？",
+          "answer": "我会先按请求或训练 step 拆时间线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "Prefill 与 Decode【Prefill 与 Decode·版本升级】 的显存、带宽或通信预算怎样当场估算？",
+          "answer": "我会先把显存、带宽和通信预算算出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "如何证明 Prefill 与 Decode【Prefill 与 Decode·版本升级】 的优化真的改善了端到端结果？",
+          "answer": "我会先把正确性和性能分开验证，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "如果只允许保留一个 profiling 或监控指标【Prefill 与 Decode·版本升级】，你选什么，为什么？",
+          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "Prefill 与 Decode 遇到异常 shape、长请求或热点负载时【Prefill 与 Decode·版本升级】 怎样处理？",
+          "answer": "我会先锁定真正进入线上路径的配置，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "Prefill 与 Decode 的失败恢复、重试和回滚【Prefill 与 Decode·版本升级】 应该怎样设计？",
+          "answer": "我会先准备能让问题复现的最小 workload，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "升级框架、驱动或硬件后【Prefill 与 Decode·版本升级】，Prefill 与 Decode 需要做哪些回归？",
+          "answer": "我会先把失败后的状态清理和恢复写出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "假设你明天要值班【Prefill 与 Decode·版本升级】，Prefill 与 Decode 你会留下哪套排障手册？",
+          "answer": "我会先把结果用指标和 trace 说清楚，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        }
       ],
       "origins": [
         "web:expert-047-00"
-      ]
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "我先给判断：Prefill 与 Decode 不能脱离请求生命周期单独回答。版本升级时我会先说它影响 admission、排队、prefill、decode、KV 分配、网络还是客户端消费，再给出指标。"
+          },
+          {
+            "label": "原理链路",
+            "body": "把请求从进入网关到最后一个 token 的时间线拆开，明确 scheduler 的 token budget、batch 组成、KV block、抢占和重算关系。短请求、长上下文、流式取消和突发流量必须落到同一套状态机里解释。"
+          },
+          {
+            "label": "工程落地",
+            "body": "先用固定模型和流量跑出基线，再逐项调整并发、max_num_batched_tokens、cache 水位、量化、并行度或路由策略。配置要有版本号、灰度范围、超时、降级和回滚开关，模型加载和缓存预热也要单独计时。"
+          },
+          {
+            "label": "性能证据",
+            "body": "我会记录 TTFT、TPOT、P50/P95/P99、waiting/running 请求数、KV 命中率、分配等待、抢占重算、GPU 利用率、网络流量和单位 token 成本。优化只有在端到端 trace 里缩短关键路径，才算真正生效。"
+          },
+          {
+            "label": "故障边界",
+            "body": "线上最容易出问题的是 cache 版本不一致、长请求饿死短请求、取消后 block 没释放、流式连接断开后重试放大流量，以及高水位触发连锁 OOM。处理时先保留旧路径，再按请求 ID 追踪状态和资源归属。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "我会用 SLO 约束优化方向。吞吐、TTFT、TPOT、质量、显存余量和成本一起看，任何一个指标的改善都要标出额外代价，避免把排队时间或失败重试藏到系统外面。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v1"
     },
     {
       "title": "专家深挖 · Prefill 与 Decode · 机制拆解",
       "prompt": "面试官围绕 Prefill 与 Decode 的机制拆解会怎么拷问？",
-      "spoken": "我会把 Prefill 与 Decode 放回真实链路里讲，不只背概念。机制拆解时先看 请求生命周期、prefill/decode、KV cache、scheduler、批处理和端到端 SLO，再把收益和代价落到具体请求、具体 shape 和具体硬件上。",
-      "detail": "我会按请求从 admission、排队、prefill、decode、KV 分配、网络传输到客户端消费的顺序解释 Prefill 与 Decode。机制拆解时先算显存和 token budget，再看 scheduler 如何在短请求、长上下文、流式输出和取消请求之间分配资源。压测会同时记录 TTFT、TPOT、P50/P99、waiting/running 数、KV 命中与回收、抢占重算、GPU 利用率和单位 token 成本，最后用 trace 证明瓶颈确实移动了。",
+      "spoken": "在《专家深挖 · Prefill 与 Decode · 机制拆解》这题里，我先给判断：Prefill 与 Decode 不能脱离请求生命周期单独回答。机制拆解时我会先说它影响 admission、排队、prefill、decode、KV 分配、网络还是客户端消费，再给出指标。",
+      "detail": "### 本章定位\n本章围绕《专家深挖 · Prefill 与 Decode · 机制拆解》展开。\n### 结论先说\n我先给判断：Prefill 与 Decode 不能脱离请求生命周期单独回答。机制拆解时我会先说它影响 admission、排队、prefill、decode、KV 分配、网络还是客户端消费，再给出指标。\n### 原理链路\n把请求从进入网关到最后一个 token 的时间线拆开，明确 scheduler 的 token budget、batch 组成、KV block、抢占和重算关系。短请求、长上下文、流式取消和突发流量必须落到同一套状态机里解释。\n### 工程落地\n先用固定模型和流量跑出基线，再逐项调整并发、max_num_batched_tokens、cache 水位、量化、并行度或路由策略。配置要有版本号、灰度范围、超时、降级和回滚开关，模型加载和缓存预热也要单独计时。\n### 性能证据\n我会记录 TTFT、TPOT、P50/P95/P99、waiting/running 请求数、KV 命中率、分配等待、抢占重算、GPU 利用率、网络流量和单位 token 成本。优化只有在端到端 trace 里缩短关键路径，才算真正生效。\n### 故障边界\n线上最容易出问题的是 cache 版本不一致、长请求饿死短请求、取消后 block 没释放、流式连接断开后重试放大流量，以及高水位触发连锁 OOM。处理时先保留旧路径，再按请求 ID 追踪状态和资源归属。\n### 取舍判断\n我会用 SLO 约束优化方向。吞吐、TTFT、TPOT、质量、显存余量和成本一起看，任何一个指标的改善都要标出额外代价，避免把排队时间或失败重试藏到系统外面。",
       "probes": [
-        [
-          "面试官追问 Prefill 与 Decode 的机制拆解【Prefill 与 Decode·机制拆解】，你先讲哪条主线？",
-          "我会先把数据流和边界条件摊开，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如果 Prefill 与 Decode 在真实部署中变慢【Prefill 与 Decode·机制拆解】，你第一轮会查哪些证据？",
-          "我会先做一个可重复的基线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "围绕 Prefill 与 Decode【Prefill 与 Decode·机制拆解】，框架适配最容易在哪个边界上出问题？",
-          "我会先按请求或训练 step 拆时间线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "Prefill 与 Decode【Prefill 与 Decode·机制拆解】 的显存、带宽或通信预算怎样当场估算？",
-          "我会先把显存、带宽和通信预算算出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如何证明 Prefill 与 Decode【Prefill 与 Decode·机制拆解】 的优化真的改善了端到端结果？",
-          "我会先把正确性和性能分开验证，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "如果只允许保留一个 profiling 或监控指标【Prefill 与 Decode·机制拆解】，你选什么，为什么？",
-          "我会先看最慢的 rank、最慢的请求或最慢的 kernel，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "Prefill 与 Decode 遇到异常 shape、长请求或热点负载时【Prefill 与 Decode·机制拆解】 怎样处理？",
-          "我会先锁定真正进入线上路径的配置，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "Prefill 与 Decode 的失败恢复、重试和回滚【Prefill 与 Decode·机制拆解】 应该怎样设计？",
-          "我会先准备能让问题复现的最小 workload，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "升级框架、驱动或硬件后【Prefill 与 Decode·机制拆解】，Prefill 与 Decode 需要做哪些回归？",
-          "我会先把失败后的状态清理和恢复写出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ],
-        [
-          "假设你明天要值班【Prefill 与 Decode·机制拆解】，Prefill 与 Decode 你会留下哪套排障手册？",
-          "我会先把结果用指标和 trace 说清楚，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。"
-        ]
+        {
+          "question": "面试官追问 Prefill 与 Decode 的机制拆解【Prefill 与 Decode·机制拆解】，你先讲哪条主线？",
+          "answer": "我会先把数据流和边界条件摊开，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "如果 Prefill 与 Decode 在真实部署中变慢【Prefill 与 Decode·机制拆解】，你第一轮会查哪些证据？",
+          "answer": "我会先做一个可重复的基线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "围绕 Prefill 与 Decode【Prefill 与 Decode·机制拆解】，框架适配最容易在哪个边界上出问题？",
+          "answer": "我会先按请求或训练 step 拆时间线，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "Prefill 与 Decode【Prefill 与 Decode·机制拆解】 的显存、带宽或通信预算怎样当场估算？",
+          "answer": "我会先把显存、带宽和通信预算算出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "如何证明 Prefill 与 Decode【Prefill 与 Decode·机制拆解】 的优化真的改善了端到端结果？",
+          "answer": "我会先把正确性和性能分开验证，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "如果只允许保留一个 profiling 或监控指标【Prefill 与 Decode·机制拆解】，你选什么，为什么？",
+          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        },
+        {
+          "question": "Prefill 与 Decode 遇到异常 shape、长请求或热点负载时【Prefill 与 Decode·机制拆解】 怎样处理？",
+          "answer": "我会先锁定真正进入线上路径的配置，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+        },
+        {
+          "question": "Prefill 与 Decode 的失败恢复、重试和回滚【Prefill 与 Decode·机制拆解】 应该怎样设计？",
+          "answer": "我会先准备能让问题复现的最小 workload，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "正确性 → 性能 → SLO → 成本"
+        },
+        {
+          "question": "升级框架、驱动或硬件后【Prefill 与 Decode·机制拆解】，Prefill 与 Decode 需要做哪些回归？",
+          "answer": "我会先把失败后的状态清理和恢复写出来，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "机制 → 落地 → 指标 → 边界"
+        },
+        {
+          "question": "假设你明天要值班【Prefill 与 Decode·机制拆解】，Prefill 与 Decode 你会留下哪套排障手册？",
+          "answer": "我会先把结果用指标和 trace 说清楚，按请求生命周期讲 Prefill 与 Decode。真正影响线上体验的是 admission、queue、prefill、decode、KV 分配、网络和客户端消费的总和，我会把每一段的时间和 token 数拆出来。配置上锁定 max_num_batched_tokens、并发、cache 水位、抢占策略和超时，压测短请求、长上下文、流式取消和突发流量。最终用 TTFT、TPOT、P99、waiting/running、KV 命中、重算率、GPU 利用率和单位 token 成本验收，而不是拿单次吞吐当结论。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
+          "interviewer_checks": "请求状态机、token budget、KV cache、SLO、排队和端到端 trace",
+          "answer_route": "基线 → 改动 → 证据 → 回退"
+        }
       ],
       "origins": [
         "web:expert-047-01"
-      ]
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "我先给判断：Prefill 与 Decode 不能脱离请求生命周期单独回答。机制拆解时我会先说它影响 admission、排队、prefill、decode、KV 分配、网络还是客户端消费，再给出指标。"
+          },
+          {
+            "label": "原理链路",
+            "body": "把请求从进入网关到最后一个 token 的时间线拆开，明确 scheduler 的 token budget、batch 组成、KV block、抢占和重算关系。短请求、长上下文、流式取消和突发流量必须落到同一套状态机里解释。"
+          },
+          {
+            "label": "工程落地",
+            "body": "先用固定模型和流量跑出基线，再逐项调整并发、max_num_batched_tokens、cache 水位、量化、并行度或路由策略。配置要有版本号、灰度范围、超时、降级和回滚开关，模型加载和缓存预热也要单独计时。"
+          },
+          {
+            "label": "性能证据",
+            "body": "我会记录 TTFT、TPOT、P50/P95/P99、waiting/running 请求数、KV 命中率、分配等待、抢占重算、GPU 利用率、网络流量和单位 token 成本。优化只有在端到端 trace 里缩短关键路径，才算真正生效。"
+          },
+          {
+            "label": "故障边界",
+            "body": "线上最容易出问题的是 cache 版本不一致、长请求饿死短请求、取消后 block 没释放、流式连接断开后重试放大流量，以及高水位触发连锁 OOM。处理时先保留旧路径，再按请求 ID 追踪状态和资源归属。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "我会用 SLO 约束优化方向。吞吐、TTFT、TPOT、质量、显存余量和成本一起看，任何一个指标的改善都要标出额外代价，避免把排队时间或失败重试藏到系统外面。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v1"
     }
   ],
   "references": [

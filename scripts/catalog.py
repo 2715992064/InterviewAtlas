@@ -53,8 +53,22 @@ def validate_lesson(book, point, ids, used):
             unique(value, field)
         require(len(section["spoken"]) >= 45 and len(section["detail"]) >= 100,
                 f"Incomplete explanation: {where}")
+        standard = section.get("standard")
+        require(standard and standard.get("version") == 1 and standard.get("order") == [
+            "结论先说", "原理链路", "工程落地", "性能证据", "故障边界", "取舍判断"
+        ], f"Missing AI Infra standard structure: {where}")
+        require(len(standard.get("sections", [])) == 6, f"Incomplete AI Infra standard structure: {where}")
+        for block in standard["sections"]:
+            require(block.get("label", "").strip() and block.get("body", "").strip(),
+                    f"Missing standard section: {where}")
         require(len(section["probes"]) >= 10, f"Too few follow-ups: {where}")
-        for prompt, answer in section["probes"]:
+        for probe in section["probes"]:
+            if isinstance(probe, dict):
+                prompt, answer = probe.get("question", ""), probe.get("answer", "")
+                require(probe.get("interviewer_checks", "").strip() and probe.get("answer_route", "").strip(),
+                        f"Missing follow-up metadata: {where}")
+            else:
+                prompt, answer = probe
             require(prompt.strip() and answer.strip(), f"Missing follow-up content: {where}")
             unique(prompt, "follow-up")
     require(ids == linked, f"Unmapped questions in {key}: {ids - linked}")

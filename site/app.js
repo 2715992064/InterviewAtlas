@@ -268,25 +268,39 @@ function promptLine(question, index, href) {
   </div>`;
 }
 
-function chapter(q, index, point) {
-  return `<section class="chapter" data-section="${index}" aria-label="${esc(q.title)}">
-    ${promptLine(q.prompt, index, pointHref(point.id, index))}
-    <div class="spoken">
-      <h3>面试时说法</h3>
-      <p>${inline(q.spoken)}</p>
+function standardSections(q) {
+  if (q.standard?.sections?.length) return q.standard.sections;
+  return [{ label: '结论先说', body: q.spoken }, { label: '原理链路', body: q.detail }];
+}
+
+function probeView(probe, n) {
+  const question = probe.question ?? probe[0];
+  const answer = probe.answer ?? probe[1];
+  const checks = probe.interviewer_checks || '';
+  const route = probe.answer_route || '';
+  return `<details class="probe">
+    <summary><small>${number(n)}</small><span>${inline(question)}</span>${icon('down')}</summary>
+    <div class="probe-answer"><h4>建议回答</h4><div class="prose">${prose(answer)}</div>
+      ${checks ? `<div class="probe-check"><strong>面试官在看</strong><span>${esc(checks)}</span></div>` : ''}
+      ${route ? `<div class="probe-route"><strong>回答路径</strong><code>${esc(route)}</code></div>` : ''}
     </div>
-    <details class="explanation" open>
-      <summary>详细解析 ${icon('down')}</summary>
-      <div class="prose">${prose(q.detail)}</div>
-    </details>
+  </details>`;
+}
+
+function chapter(q, index, point) {
+  const blocks = standardSections(q);
+  return `<section class="chapter" data-section="${index}" aria-label="${esc(q.title)}">
+    <div class="chapter-kicker">AI Infra 标准回答</div>
+    ${promptLine(q.prompt, index, pointHref(point.id, index))}
+    <div class="spoken"><h3>${esc(blocks[0]?.label || '结论先说')}</h3><p>${inline(q.spoken)}</p></div>
+    <div class="answer-order"><span>建议回答顺序</span>${blocks.map(block => `<b>${esc(block.label)}</b>`).join('<i>→</i>')}</div>
+    <div class="standard-grid">
+      ${blocks.slice(1).map(block => `<section class="standard-block"><h3>${esc(block.label)}</h3><div class="prose">${prose(block.body)}</div></section>`).join('')}
+    </div>
     <details class="followups">
-      <summary>实战追问 <small>${q.probes.length}</small> ${icon('down')}</summary>
-      <div class="probe-actions"><button type="button" data-expand>展开全部要点</button></div>
-      ${q.probes.map(([question, answer], n) => `
-        <details class="probe">
-          <summary><small>${number(n)}</small><span>${inline(question)}</span>${icon('down')}</summary>
-          <div class="hint">${prose(answer)}</div>
-        </details>`).join('')}
+      <summary>专家追问 <small>${q.probes.length}</small> ${icon('down')}</summary>
+      <div class="probe-actions"><button type="button" data-expand>展开全部追问</button></div>
+      <div class="probe-list">${q.probes.map((probe, n) => probeView(probe, n)).join('')}</div>
     </details>
   </section>`;
 }
