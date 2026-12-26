@@ -29,6 +29,7 @@ const icon = (name, size = 16) => `<svg aria-hidden="true" width="${size}" heigh
   stroke-linecap="round" stroke-linejoin="round"><path d="${icons[name]}"/></svg>`;
 
 let catalog;
+let changelog = [];
 let originals;
 let originalRequest;
 let current;
@@ -51,7 +52,10 @@ function loadOriginals() {
   if (!originalRequest) {
     originalRequest = json('./data/corpus.json').then(data => {
       const byId = new Map(), byPoint = new Map(), units = new Map(data.units.map(u => [u.id, u]));
-      for (const q of data.questions) {
+      for (const source of data.questions) {
+        const visiblePointIds = source.pointIds.filter(id => topics.has(id));
+        if (!visiblePointIds.length) continue;
+        const q = visiblePointIds.length === source.pointIds.length ? source : { ...source, pointIds: visiblePointIds };
         byId.set(q.id, q);
         for (const id of q.pointIds) {
           if (!byPoint.has(id)) byPoint.set(id, []);
@@ -170,6 +174,16 @@ function home() {
         <h2>${esc(c.name)}</h2><p>${esc(c.children.slice(0, 3).join(' · '))}</p>
       </a>`).join('')}
     </div>
+    ${changelog.length ? `<section class="changelog" aria-labelledby="changelog-title">
+      <div class="section-heading"><h2 id="changelog-title">更新日志</h2><span>持续记录题库变化</span></div>
+      <div class="changelog-list">${changelog.map(item => `
+        <article class="changelog-entry">
+          <div class="changelog-date">${esc(item.date)}</div>
+          <div><h3>${esc(item.title)}</h3><p>${esc(item.summary)}</p>
+            ${item.items?.length ? `<ul>${item.items.map(line => `<li>${esc(line)}</li>`).join('')}</ul>` : ''}
+          </div>
+        </article>`).join('')}</div>
+    </section>` : ''}
   </div>`;
 }
 
@@ -641,7 +655,10 @@ function bind() {
 }
 
 async function init() {
-  catalog = await json('./data/catalog.json?v=study-1');
+  [catalog, changelog] = await Promise.all([
+    json('./data/catalog.json?v=study-2'),
+    json('./data/changelog.json?v=study-1').catch(() => []),
+  ]);
   readIndex();
   collectTitles();
   bind();

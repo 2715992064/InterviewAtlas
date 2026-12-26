@@ -9,6 +9,7 @@ from zlib import crc32
 
 DATA = Path(__file__).resolve().parents[1] / "site" / "data"
 INFRA = "AI Infra"
+HIDDEN_CATEGORIES = {"数学", "专业", "业务", "产品", "概率"}
 
 
 def read(path):
@@ -61,7 +62,8 @@ def validate_lesson(book, point, ids, used):
 
 def build(preview=False):
     data = read(DATA / "corpus.json")
-    point_ids = {p["id"] for p in data["points"] if p["category"].startswith(INFRA + "/")}
+    visible_points = [p for p in data["points"] if p["category"].split("/", 1)[0] not in HIDDEN_CATEGORIES]
+    point_ids = {p["id"] for p in visible_points if p["category"].startswith(INFRA + "/")}
     expected = {key.split(":")[1] for key in point_ids}
     files = {f.stem: f for f in (DATA / "infra").glob("*.json")}
     require(not files.keys() - expected, f"Orphan lessons: {files.keys() - expected}")
@@ -73,7 +75,7 @@ def build(preview=False):
             source_ids[pid].add(q["id"])
     topics, used = [], defaultdict(dict)
     linked_ids, totals = set(), Counter()
-    for p in data["points"]:
+    for p in visible_points:
         key, title = p["id"], p["title"]
         category, group = p["category"].split("/")[:2]
         topic = dict(id=key, title=title, category=category, group=group,
@@ -96,8 +98,9 @@ def build(preview=False):
     totals["uniqueSources"] = len(linked_ids)
     totals["withOriginalAnswers"] = sum(bool(q["answer"]) and q["id"] in linked_ids
                                        for q in data["questions"])
-    categories = sorted(data["categories"], key=lambda c: -c["frequency"])
-    return dict(meta=data["meta"], study=totals, points=topics, categories=[
+    categories = sorted((c for c in data["categories"] if c["name"] not in HIDDEN_CATEGORIES), key=lambda c: -c["frequency"])
+    meta = dict(data["meta"], categoryCount=len(categories), pointCount=len(visible_points))
+    return dict(meta=meta, study=totals, points=topics, categories=[
         dict(name=c["name"], count=counts[c["name"]],
              children=[sub["name"] for sub in c["children"]]) for c in categories
     ])
