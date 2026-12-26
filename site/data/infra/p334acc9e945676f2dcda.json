@@ -9,62 +9,62 @@
       "detail": "### 本章定位\n本章围绕《Router 到 Dispatch/Combine》展开。\n### 结论先说\n我先给判断：MoE 专家通信与负载均衡 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。机制拆解时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
       "probes": [
         {
-          "question": "《Router 到 Dispatch/Combine》 的 collective 选 ring、tree 还是 hierarchical，依据是什么？【本章第1问·追问1】",
-          "answer": "看消息大小、GPU/NIC 拓扑、跨节点比例和同步频率。小消息更在意 latency，大消息看链路带宽；跨节点要把节点内 NVLink 和节点间 IB/RoCE 分层，不能只背 ring 的公式。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《Router 到 Dispatch/Combine》 的 token dispatch 为什么会把 all-to-all 变成尾延迟问题？【本章第1问·追问1】",
+          "answer": "路由把 token 按专家重新分布，热点专家会让某些 rank 收到更多 token，其他 rank 在 combine 前等待。要同时看专家 token 方差、dispatch/combine 字节、链路拥塞和专家 kernel 时间。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "《Router 到 Dispatch/Combine》 的 all-reduce 时间怎样拆成算法和硬件两部分？【本章第1问·追问2】",
-          "answer": "先用数据量和 rank 数算理论通信量，再用 nccl-tests 看实际带宽，最后用 trace 对齐上游 kernel、collective 和下游同步。差距大时检查拓扑、网卡亲和、P2P、协议和消息切分。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《Router 到 Dispatch/Combine》 的 capacity factor 怎样和 token 丢弃做取舍？【本章第1问·追问2】",
+          "answer": "capacity factor 大能减少溢出和质量损失，但会增加 padding、显存和通信。训练看 loss 与专家负载，推理看 P99 和容量，不能只追求专家利用率。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
-          "question": "《Router 到 Dispatch/Combine》 的 rank 只慢一个，为什么全局 step 都慢？【本章第1问·追问3】",
-          "answer": "collective 要求所有 rank 在同一调用点会合，慢 rank 会让其他 rank 在同步处等待。我要比较每个 rank 的进入/离开时间、上游 kernel、输入 shape、CPU 调度和网卡流量，先找最慢的源头。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《Router 到 Dispatch/Combine》 的专家热点怎样判断是 router 还是硬件拓扑？【本章第1问·追问3】",
+          "answer": "先按专家统计 token 分布，再按 rank、节点和链路统计通信。如果 token 本身均匀但某条链路拥塞，重点看 placement；如果 token 集中在少数专家，先处理 router 和容量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "《Router 到 Dispatch/Combine》 怎样证明通信和计算真的 overlap？【本章第1问·追问4】",
-          "answer": "看不同 stream 的时间线、event 依赖和通信占用，比较 overlap 前后的 critical path，而不是只看两个总时长相加。若通信提前发起却在 barrier 等待，不能算有效重叠。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《Router 到 Dispatch/Combine》 的 expert parallel 和 tensor parallel 怎样组合？【本章第1问·追问4】",
+          "answer": "注意力、专家 MLP、权重和 KV 的切分目标不同。先把每层的通信集合、显存和拓扑列出来，再选择 attention DP/TP 与 expert EP 的组合，避免两套并行在同一个链路上互相打架。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
-          "question": "《Router 到 Dispatch/Combine》 遇到 NCCL timeout，你会按什么顺序排查？【本章第1问·追问5】",
-          "answer": "先确认所有 rank 的调用次数、shape 和进程存活，再看 CUDA error、拓扑、网卡、IB/RoCE、共享内存和启动参数。NCCL_DEBUG 只用来收证据，修复后要用小消息、大消息和真实模型复现。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《Router 到 Dispatch/Combine》 的专家迁移或复制怎样避免状态不一致？【本章第1问·追问5】",
+          "answer": "迁移前冻结路由版本和权重版本，传输完成后做 checksum、容量注册和小流量探测，再切换路由。正在运行的 token 要有旧 placement 的完成路径。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "《Router 到 Dispatch/Combine》 的 socket/interface 配错会表现成什么？【本章第1问·追问6】",
-          "answer": "可能表现为带宽异常、连接失败、超时或跨节点 P99 大幅抬升。把 NCCL_SOCKET_IFNAME、路由、网卡速率、NUMA 和 GPU-NIC 亲和一起检查，不要只改一个环境变量碰运气。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《Router 到 Dispatch/Combine》 的 all-to-all overlap 怎样落到 kernel 和 stream？【本章第1问·追问6】",
+          "answer": "dispatch 先按 bucket 组织，通信和本地 expert GEMM 分 stream 运行，用 event 只等待实际依赖。profile 要看链路是否被填满、专家是否空等、combine 是否重新串行。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
-          "question": "《Router 到 Dispatch/Combine》 的通信 buffer 怎样做容量规划？【本章第1问·追问7】",
-          "answer": "按 collective 类型、bucket、并发 stream、pipeline stage 和是否 overlap 计算峰值，留出 allocator 和 checkpoint 的余量。buffer 过大挤压 KV/激活，过小又会增加调用次数。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《Router 到 Dispatch/Combine》 的 MoE 质量回归怎样定位到专家路由？【本章第1问·追问7】",
+          "answer": "记录 router logits、top-k、专家 token、溢出和 combine 权重，对比同一输入的 dense/reference 输出。先确认 token 丢失和权重精度，再看 kernel 或通信。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "《Router 到 Dispatch/Combine》 的通信故障如何做到可恢复？【本章第1问·追问8】",
-          "answer": "把 step 或请求边界作为恢复点，记录 rank、拓扑、数据分片和状态版本。遇到 timeout 先终止不一致的 collective，再重建 communicator 或回退副本，不能让一部分 rank 继续写共享状态。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《Router 到 Dispatch/Combine》 的多租户 MoE 服务怎样防止一个租户制造热点？【本章第1问·追问8】",
+          "answer": "按租户限制 token budget、专家容量和优先级，统计租户到专家的分布。热点租户可以限流、复制专家或切独立池，不能让全局 scheduler 盲目吸收。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
-          "question": "《Router 到 Dispatch/Combine》 的 benchmark 怎样避免只测到理想拓扑？【本章第1问·追问9】",
-          "answer": "覆盖单机、多机、不同 rank 排布、不同消息大小、节点混部和真实 stream 并发，记录有效带宽、P99、失败率和 CPU 开销。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《Router 到 Dispatch/Combine》 的故障恢复要保存什么状态？【本章第1问·追问9】",
+          "answer": "至少保存路由版本、专家 placement、权重版本、未完成 token 和通信 epoch。恢复后先重建一致的 expert map，再让请求继续，避免同一 token 在两个 rank 重复合并。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "面试官要求你总结 《Router 到 Dispatch/Combine》，你会给哪个判断？【本章第1问·追问10】",
-          "answer": "先看调用语义和拓扑，再用 trace 证明通信是否在关键路径，最后按消息大小、故障域和恢复成本选实现。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "面试官问 《Router 到 Dispatch/Combine》 的核心指标，你会报什么？【本章第1问·追问10】",
+          "answer": "专家 token 方差、溢出率、dispatch/combine 时间、all-to-all 有效带宽、专家 GEMM 利用率、P99、质量指标和单位 token 成本。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         }
@@ -115,7 +115,7 @@
       },
       "format": "ai-infra-standard-v1",
       "probe_domain": "distributed",
-      "probe_subtype": "collective"
+      "probe_subtype": "moe"
     },
     {
       "title": "负载均衡与专家容量",
@@ -124,62 +124,62 @@
       "detail": "### 本章定位\n本章围绕《负载均衡与专家容量》展开。\n### 结论先说\n我先给判断：MoE 专家通信与负载均衡 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。部署落地时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
       "probes": [
         {
-          "question": "《负载均衡与专家容量》 的 collective 选 ring、tree 还是 hierarchical，依据是什么？【本章第2问·追问1】",
-          "answer": "看消息大小、GPU/NIC 拓扑、跨节点比例和同步频率。小消息更在意 latency，大消息看链路带宽；跨节点要把节点内 NVLink 和节点间 IB/RoCE 分层，不能只背 ring 的公式。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《负载均衡与专家容量》 的 token dispatch 为什么会把 all-to-all 变成尾延迟问题？【本章第2问·追问1】",
+          "answer": "路由把 token 按专家重新分布，热点专家会让某些 rank 收到更多 token，其他 rank 在 combine 前等待。要同时看专家 token 方差、dispatch/combine 字节、链路拥塞和专家 kernel 时间。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "《负载均衡与专家容量》 的 all-reduce 时间怎样拆成算法和硬件两部分？【本章第2问·追问2】",
-          "answer": "先用数据量和 rank 数算理论通信量，再用 nccl-tests 看实际带宽，最后用 trace 对齐上游 kernel、collective 和下游同步。差距大时检查拓扑、网卡亲和、P2P、协议和消息切分。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《负载均衡与专家容量》 的 capacity factor 怎样和 token 丢弃做取舍？【本章第2问·追问2】",
+          "answer": "capacity factor 大能减少溢出和质量损失，但会增加 padding、显存和通信。训练看 loss 与专家负载，推理看 P99 和容量，不能只追求专家利用率。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
-          "question": "《负载均衡与专家容量》 的 rank 只慢一个，为什么全局 step 都慢？【本章第2问·追问3】",
-          "answer": "collective 要求所有 rank 在同一调用点会合，慢 rank 会让其他 rank 在同步处等待。我要比较每个 rank 的进入/离开时间、上游 kernel、输入 shape、CPU 调度和网卡流量，先找最慢的源头。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《负载均衡与专家容量》 的专家热点怎样判断是 router 还是硬件拓扑？【本章第2问·追问3】",
+          "answer": "先按专家统计 token 分布，再按 rank、节点和链路统计通信。如果 token 本身均匀但某条链路拥塞，重点看 placement；如果 token 集中在少数专家，先处理 router 和容量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "《负载均衡与专家容量》 怎样证明通信和计算真的 overlap？【本章第2问·追问4】",
-          "answer": "看不同 stream 的时间线、event 依赖和通信占用，比较 overlap 前后的 critical path，而不是只看两个总时长相加。若通信提前发起却在 barrier 等待，不能算有效重叠。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《负载均衡与专家容量》 的 expert parallel 和 tensor parallel 怎样组合？【本章第2问·追问4】",
+          "answer": "注意力、专家 MLP、权重和 KV 的切分目标不同。先把每层的通信集合、显存和拓扑列出来，再选择 attention DP/TP 与 expert EP 的组合，避免两套并行在同一个链路上互相打架。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
-          "question": "《负载均衡与专家容量》 遇到 NCCL timeout，你会按什么顺序排查？【本章第2问·追问5】",
-          "answer": "先确认所有 rank 的调用次数、shape 和进程存活，再看 CUDA error、拓扑、网卡、IB/RoCE、共享内存和启动参数。NCCL_DEBUG 只用来收证据，修复后要用小消息、大消息和真实模型复现。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《负载均衡与专家容量》 的专家迁移或复制怎样避免状态不一致？【本章第2问·追问5】",
+          "answer": "迁移前冻结路由版本和权重版本，传输完成后做 checksum、容量注册和小流量探测，再切换路由。正在运行的 token 要有旧 placement 的完成路径。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "《负载均衡与专家容量》 的 socket/interface 配错会表现成什么？【本章第2问·追问6】",
-          "answer": "可能表现为带宽异常、连接失败、超时或跨节点 P99 大幅抬升。把 NCCL_SOCKET_IFNAME、路由、网卡速率、NUMA 和 GPU-NIC 亲和一起检查，不要只改一个环境变量碰运气。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《负载均衡与专家容量》 的 all-to-all overlap 怎样落到 kernel 和 stream？【本章第2问·追问6】",
+          "answer": "dispatch 先按 bucket 组织，通信和本地 expert GEMM 分 stream 运行，用 event 只等待实际依赖。profile 要看链路是否被填满、专家是否空等、combine 是否重新串行。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
-          "question": "《负载均衡与专家容量》 的通信 buffer 怎样做容量规划？【本章第2问·追问7】",
-          "answer": "按 collective 类型、bucket、并发 stream、pipeline stage 和是否 overlap 计算峰值，留出 allocator 和 checkpoint 的余量。buffer 过大挤压 KV/激活，过小又会增加调用次数。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《负载均衡与专家容量》 的 MoE 质量回归怎样定位到专家路由？【本章第2问·追问7】",
+          "answer": "记录 router logits、top-k、专家 token、溢出和 combine 权重，对比同一输入的 dense/reference 输出。先确认 token 丢失和权重精度，再看 kernel 或通信。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "《负载均衡与专家容量》 的通信故障如何做到可恢复？【本章第2问·追问8】",
-          "answer": "把 step 或请求边界作为恢复点，记录 rank、拓扑、数据分片和状态版本。遇到 timeout 先终止不一致的 collective，再重建 communicator 或回退副本，不能让一部分 rank 继续写共享状态。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《负载均衡与专家容量》 的多租户 MoE 服务怎样防止一个租户制造热点？【本章第2问·追问8】",
+          "answer": "按租户限制 token budget、专家容量和优先级，统计租户到专家的分布。热点租户可以限流、复制专家或切独立池，不能让全局 scheduler 盲目吸收。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
-          "question": "《负载均衡与专家容量》 的 benchmark 怎样避免只测到理想拓扑？【本章第2问·追问9】",
-          "answer": "覆盖单机、多机、不同 rank 排布、不同消息大小、节点混部和真实 stream 并发，记录有效带宽、P99、失败率和 CPU 开销。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《负载均衡与专家容量》 的故障恢复要保存什么状态？【本章第2问·追问9】",
+          "answer": "至少保存路由版本、专家 placement、权重版本、未完成 token 和通信 epoch。恢复后先重建一致的 expert map，再让请求继续，避免同一 token 在两个 rank 重复合并。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "面试官要求你总结 《负载均衡与专家容量》，你会给哪个判断？【本章第2问·追问10】",
-          "answer": "先看调用语义和拓扑，再用 trace 证明通信是否在关键路径，最后按消息大小、故障域和恢复成本选实现。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "面试官问 《负载均衡与专家容量》 的核心指标，你会报什么？【本章第2问·追问10】",
+          "answer": "专家 token 方差、溢出率、dispatch/combine 时间、all-to-all 有效带宽、专家 GEMM 利用率、P99、质量指标和单位 token 成本。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         }
@@ -230,7 +230,7 @@
       },
       "format": "ai-infra-standard-v1",
       "probe_domain": "distributed",
-      "probe_subtype": "collective"
+      "probe_subtype": "moe"
     },
     {
       "title": "DeepEP/EPLB 的线上证据",
@@ -239,62 +239,62 @@
       "detail": "### 本章定位\n本章围绕《DeepEP/EPLB 的线上证据》展开。\n### 结论先说\n我先给判断：MoE 专家通信与负载均衡 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。框架适配时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
       "probes": [
         {
-          "question": "《DeepEP/EPLB 的线上证据》 的 collective 选 ring、tree 还是 hierarchical，依据是什么？【本章第3问·追问1】",
-          "answer": "看消息大小、GPU/NIC 拓扑、跨节点比例和同步频率。小消息更在意 latency，大消息看链路带宽；跨节点要把节点内 NVLink 和节点间 IB/RoCE 分层，不能只背 ring 的公式。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《DeepEP/EPLB 的线上证据》 的 TP 切分点在哪里，为什么要在这里做 collective？【本章第3问·追问1】",
+          "answer": "看线性层的列/行切分和下一层是否需要完整 hidden。列切分可以局部算，行切分后通常需要 all-reduce；我要把 tensor shape 和 collective 放在同一张图里讲。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "《DeepEP/EPLB 的线上证据》 的 all-reduce 时间怎样拆成算法和硬件两部分？【本章第3问·追问2】",
-          "answer": "先用数据量和 rank 数算理论通信量，再用 nccl-tests 看实际带宽，最后用 trace 对齐上游 kernel、collective 和下游同步。差距大时检查拓扑、网卡亲和、P2P、协议和消息切分。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《DeepEP/EPLB 的线上证据》 的 PP bubble 怎样估，microbatch 增加会带来什么代价？【本章第3问·追问2】",
+          "answer": "bubble 由 stage 数、microbatch 数和调度策略决定，microbatch 增加能提高填充率，却会增加激活、调度和通信。用 stage time 方差和实际空闲区间验证公式。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
-          "question": "《DeepEP/EPLB 的线上证据》 的 rank 只慢一个，为什么全局 step 都慢？【本章第3问·追问3】",
-          "answer": "collective 要求所有 rank 在同一调用点会合，慢 rank 会让其他 rank 在同步处等待。我要比较每个 rank 的进入/离开时间、上游 kernel、输入 shape、CPU 调度和网卡流量，先找最慢的源头。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《DeepEP/EPLB 的线上证据》 的并行度怎样和 GPU 拓扑对齐？【本章第3问·追问3】",
+          "answer": "单机内优先把高频 TP collective 放在 NVLink，跨节点再考虑 PP/DP/EP。GPU 数量能整除不是充分条件，必须看网卡、NUMA、stage balance 和故障域。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "《DeepEP/EPLB 的线上证据》 怎样证明通信和计算真的 overlap？【本章第3问·追问4】",
-          "answer": "看不同 stream 的时间线、event 依赖和通信占用，比较 overlap 前后的 critical path，而不是只看两个总时长相加。若通信提前发起却在 barrier 等待，不能算有效重叠。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《DeepEP/EPLB 的线上证据》 的 DP 副本怎样做负载均衡？【本章第3问·追问4】",
+          "answer": "按 token、序列长度和 KV 使用量分发，不要只按请求数。记录每副本的 queue、running、GPU、cache 和 P99，必要时让路由器做容量感知。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
-          "question": "《DeepEP/EPLB 的线上证据》 遇到 NCCL timeout，你会按什么顺序排查？【本章第3问·追问5】",
-          "answer": "先确认所有 rank 的调用次数、shape 和进程存活，再看 CUDA error、拓扑、网卡、IB/RoCE、共享内存和启动参数。NCCL_DEBUG 只用来收证据，修复后要用小消息、大消息和真实模型复现。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《DeepEP/EPLB 的线上证据》 的 sequence/context parallel 改变了哪些内存和通信？【本章第3问·追问5】",
+          "answer": "它把序列维度的激活或 attention 工作分到 rank，能降低单卡 activation，但会引入额外 gather/scatter 或上下文通信。要把序列长度、通信量和激活峰值一起算。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "《DeepEP/EPLB 的线上证据》 的 socket/interface 配错会表现成什么？【本章第3问·追问6】",
-          "answer": "可能表现为带宽异常、连接失败、超时或跨节点 P99 大幅抬升。把 NCCL_SOCKET_IFNAME、路由、网卡速率、NUMA 和 GPU-NIC 亲和一起检查，不要只改一个环境变量碰运气。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《DeepEP/EPLB 的线上证据》 的并行 checkpoint 怎样保存和恢复？【本章第3问·追问6】",
+          "answer": "保存 global shape、mesh、rank mapping、shard placement 和 optimizer state version。恢复时先验证拓扑和分片能否重映射，再加载，不能只把文件按 rank 顺序读回来。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
-          "question": "《DeepEP/EPLB 的线上证据》 的通信 buffer 怎样做容量规划？【本章第3问·追问7】",
-          "answer": "按 collective 类型、bucket、并发 stream、pipeline stage 和是否 overlap 计算峰值，留出 allocator 和 checkpoint 的余量。buffer 过大挤压 KV/激活，过小又会增加调用次数。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《DeepEP/EPLB 的线上证据》 的 rank 数从 8 扩到 16，哪些结论不能直接复制？【本章第3问·追问7】",
+          "answer": "通信量、拓扑、stage bubble、batch 组成和数值规约都变了。重新跑小规模基线、collective benchmark 和质量回归，再决定并行度，而不是按线性比例估算。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "《DeepEP/EPLB 的线上证据》 的通信故障如何做到可恢复？【本章第3问·追问8】",
-          "answer": "把 step 或请求边界作为恢复点，记录 rank、拓扑、数据分片和状态版本。遇到 timeout 先终止不一致的 collective，再重建 communicator 或回退副本，不能让一部分 rank 继续写共享状态。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《DeepEP/EPLB 的线上证据》 的 overlap 失败通常是哪里插入了同步？【本章第3问·追问8】",
+          "answer": "常见是 tensor materialize、stream wait、allocator、Python 控制流或下游算子需要完整结果。trace 找到第一个 wait，再看能否改 bucket、分块或依赖关系。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
-          "question": "《DeepEP/EPLB 的线上证据》 的 benchmark 怎样避免只测到理想拓扑？【本章第3问·追问9】",
-          "answer": "覆盖单机、多机、不同 rank 排布、不同消息大小、节点混部和真实 stream 并发，记录有效带宽、P99、失败率和 CPU 开销。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《DeepEP/EPLB 的线上证据》 的某个 stage 负载不均怎样处理？【本章第3问·追问9】",
+          "answer": "按 layer FLOPs、参数、激活和通信分别估计，调整 layer partition、microbatch 或 stage placement。最后看实际 stage idle 和端到端 step time。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "面试官要求你总结 《DeepEP/EPLB 的线上证据》，你会给哪个判断？【本章第3问·追问10】",
-          "answer": "先看调用语义和拓扑，再用 trace 证明通信是否在关键路径，最后按消息大小、故障域和恢复成本选实现。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "面试官追问 《DeepEP/EPLB 的线上证据》 的扩展性，你怎样回答？【本章第3问·追问10】",
+          "answer": "给出通信/计算随 rank 的变化、拓扑约束、负载方差、bubble 和故障恢复成本，再用实测 scaling curve 说明拐点。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         }
@@ -344,7 +344,7 @@
       },
       "format": "ai-infra-standard-v1",
       "probe_domain": "distributed",
-      "probe_subtype": "collective"
+      "probe_subtype": "parallel"
     },
     {
       "title": "EP all-to-all 的热点专家治理",
@@ -353,62 +353,62 @@
       "detail": "### 本章定位\n本章围绕《EP all-to-all 的热点专家治理》展开。\n### 结论先说\n我先给判断：MoE 专家通信与负载均衡 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。Kernel 实现时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
       "probes": [
         {
-          "question": "《EP all-to-all 的热点专家治理》 的 collective 选 ring、tree 还是 hierarchical，依据是什么？【本章第4问·追问1】",
-          "answer": "看消息大小、GPU/NIC 拓扑、跨节点比例和同步频率。小消息更在意 latency，大消息看链路带宽；跨节点要把节点内 NVLink 和节点间 IB/RoCE 分层，不能只背 ring 的公式。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《EP all-to-all 的热点专家治理》 的 token dispatch 为什么会把 all-to-all 变成尾延迟问题？【本章第4问·追问1】",
+          "answer": "路由把 token 按专家重新分布，热点专家会让某些 rank 收到更多 token，其他 rank 在 combine 前等待。要同时看专家 token 方差、dispatch/combine 字节、链路拥塞和专家 kernel 时间。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "《EP all-to-all 的热点专家治理》 的 all-reduce 时间怎样拆成算法和硬件两部分？【本章第4问·追问2】",
-          "answer": "先用数据量和 rank 数算理论通信量，再用 nccl-tests 看实际带宽，最后用 trace 对齐上游 kernel、collective 和下游同步。差距大时检查拓扑、网卡亲和、P2P、协议和消息切分。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《EP all-to-all 的热点专家治理》 的 capacity factor 怎样和 token 丢弃做取舍？【本章第4问·追问2】",
+          "answer": "capacity factor 大能减少溢出和质量损失，但会增加 padding、显存和通信。训练看 loss 与专家负载，推理看 P99 和容量，不能只追求专家利用率。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
-          "question": "《EP all-to-all 的热点专家治理》 的 rank 只慢一个，为什么全局 step 都慢？【本章第4问·追问3】",
-          "answer": "collective 要求所有 rank 在同一调用点会合，慢 rank 会让其他 rank 在同步处等待。我要比较每个 rank 的进入/离开时间、上游 kernel、输入 shape、CPU 调度和网卡流量，先找最慢的源头。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《EP all-to-all 的热点专家治理》 的专家热点怎样判断是 router 还是硬件拓扑？【本章第4问·追问3】",
+          "answer": "先按专家统计 token 分布，再按 rank、节点和链路统计通信。如果 token 本身均匀但某条链路拥塞，重点看 placement；如果 token 集中在少数专家，先处理 router 和容量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "《EP all-to-all 的热点专家治理》 怎样证明通信和计算真的 overlap？【本章第4问·追问4】",
-          "answer": "看不同 stream 的时间线、event 依赖和通信占用，比较 overlap 前后的 critical path，而不是只看两个总时长相加。若通信提前发起却在 barrier 等待，不能算有效重叠。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《EP all-to-all 的热点专家治理》 的 expert parallel 和 tensor parallel 怎样组合？【本章第4问·追问4】",
+          "answer": "注意力、专家 MLP、权重和 KV 的切分目标不同。先把每层的通信集合、显存和拓扑列出来，再选择 attention DP/TP 与 expert EP 的组合，避免两套并行在同一个链路上互相打架。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
-          "question": "《EP all-to-all 的热点专家治理》 遇到 NCCL timeout，你会按什么顺序排查？【本章第4问·追问5】",
-          "answer": "先确认所有 rank 的调用次数、shape 和进程存活，再看 CUDA error、拓扑、网卡、IB/RoCE、共享内存和启动参数。NCCL_DEBUG 只用来收证据，修复后要用小消息、大消息和真实模型复现。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《EP all-to-all 的热点专家治理》 的专家迁移或复制怎样避免状态不一致？【本章第4问·追问5】",
+          "answer": "迁移前冻结路由版本和权重版本，传输完成后做 checksum、容量注册和小流量探测，再切换路由。正在运行的 token 要有旧 placement 的完成路径。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "《EP all-to-all 的热点专家治理》 的 socket/interface 配错会表现成什么？【本章第4问·追问6】",
-          "answer": "可能表现为带宽异常、连接失败、超时或跨节点 P99 大幅抬升。把 NCCL_SOCKET_IFNAME、路由、网卡速率、NUMA 和 GPU-NIC 亲和一起检查，不要只改一个环境变量碰运气。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《EP all-to-all 的热点专家治理》 的 all-to-all overlap 怎样落到 kernel 和 stream？【本章第4问·追问6】",
+          "answer": "dispatch 先按 bucket 组织，通信和本地 expert GEMM 分 stream 运行，用 event 只等待实际依赖。profile 要看链路是否被填满、专家是否空等、combine 是否重新串行。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
-          "question": "《EP all-to-all 的热点专家治理》 的通信 buffer 怎样做容量规划？【本章第4问·追问7】",
-          "answer": "按 collective 类型、bucket、并发 stream、pipeline stage 和是否 overlap 计算峰值，留出 allocator 和 checkpoint 的余量。buffer 过大挤压 KV/激活，过小又会增加调用次数。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《EP all-to-all 的热点专家治理》 的 MoE 质量回归怎样定位到专家路由？【本章第4问·追问7】",
+          "answer": "记录 router logits、top-k、专家 token、溢出和 combine 权重，对比同一输入的 dense/reference 输出。先确认 token 丢失和权重精度，再看 kernel 或通信。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "《EP all-to-all 的热点专家治理》 的通信故障如何做到可恢复？【本章第4问·追问8】",
-          "answer": "把 step 或请求边界作为恢复点，记录 rank、拓扑、数据分片和状态版本。遇到 timeout 先终止不一致的 collective，再重建 communicator 或回退副本，不能让一部分 rank 继续写共享状态。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《EP all-to-all 的热点专家治理》 的多租户 MoE 服务怎样防止一个租户制造热点？【本章第4问·追问8】",
+          "answer": "按租户限制 token budget、专家容量和优先级，统计租户到专家的分布。热点租户可以限流、复制专家或切独立池，不能让全局 scheduler 盲目吸收。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
-          "question": "《EP all-to-all 的热点专家治理》 的 benchmark 怎样避免只测到理想拓扑？【本章第4问·追问9】",
-          "answer": "覆盖单机、多机、不同 rank 排布、不同消息大小、节点混部和真实 stream 并发，记录有效带宽、P99、失败率和 CPU 开销。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "《EP all-to-all 的热点专家治理》 的故障恢复要保存什么状态？【本章第4问·追问9】",
+          "answer": "至少保存路由版本、专家 placement、权重版本、未完成 token 和通信 epoch。恢复后先重建一致的 expert map，再让请求继续，避免同一 token 在两个 rank 重复合并。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
-          "question": "面试官要求你总结 《EP all-to-all 的热点专家治理》，你会给哪个判断？【本章第4问·追问10】",
-          "answer": "先看调用语义和拓扑，再用 trace 证明通信是否在关键路径，最后按消息大小、故障域和恢复成本选实现。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "question": "面试官问 《EP all-to-all 的热点专家治理》 的核心指标，你会报什么？【本章第4问·追问10】",
+          "answer": "专家 token 方差、溢出率、dispatch/combine 时间、all-to-all 有效带宽、专家 GEMM 利用率、P99、质量指标和单位 token 成本。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         }
@@ -455,7 +455,7 @@
       },
       "format": "ai-infra-standard-v1",
       "probe_domain": "distributed",
-      "probe_subtype": "collective"
+      "probe_subtype": "moe"
     },
     {
       "title": "专家深挖 · MoE 专家通信与负载均衡 · 数值与正确性",
