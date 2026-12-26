@@ -74,9 +74,48 @@ def validate_lesson(book, point, ids, used):
     require(ids == linked, f"Unmapped questions in {key}: {ids - linked}")
 
 
+def validate_general_standards(visible_points):
+    root = DATA / "standards"
+    if not root.exists():
+        return
+    index_path = root / "index.json"
+    require(index_path.exists(), "Missing general standards index")
+    index = read(index_path)
+    expected = {}
+    for point in visible_points:
+        category = point["category"].split("/", 1)[0]
+        if category != INFRA:
+            expected.setdefault(category, set()).add(point["id"])
+    require(set(index) == set(expected), f"General standards categories mismatch: {set(expected) ^ set(index)}")
+    order = ["结论先说", "原理链路", "工程落地", "性能证据", "故障边界", "取舍判断"]
+    for category, point_ids in expected.items():
+        path = root / index[category]
+        require(path.exists(), f"Missing general standards file: {category}")
+        bundle = read(path)
+        require(set(bundle.get("points", {})) == point_ids, f"General standards points mismatch: {category}")
+        for point_id, entry in bundle["points"].items():
+            chapter = entry.get("chapter", {})
+            standard = chapter.get("standard")
+            require(standard and standard.get("version") == 1 and standard.get("order") == order,
+                    f"Missing general standard structure: {point_id}")
+            require(len(standard.get("sections", [])) == 6, f"Incomplete general standard: {point_id}")
+            for block in standard["sections"]:
+                require(block.get("label", "").strip() and block.get("body", "").strip(),
+                        f"Empty general standard section: {point_id}")
+            probes = chapter.get("probes", [])
+            require(len(probes) >= 10, f"Too few general follow-ups: {point_id}")
+            for probe in probes:
+                require(isinstance(probe, dict) and probe.get("question", "").strip()
+                        and probe.get("answer", "").strip()
+                        and probe.get("interviewer_checks", "").strip()
+                        and probe.get("answer_route", "").strip(),
+                        f"Invalid general follow-up: {point_id}")
+
+
 def build(preview=False):
     data = read(DATA / "corpus.json")
     visible_points = [p for p in data["points"] if p["category"].split("/", 1)[0] not in HIDDEN_CATEGORIES]
+    validate_general_standards(visible_points)
     point_ids = {p["id"] for p in visible_points if p["category"].startswith(INFRA + "/")}
     expected = {key.split(":")[1] for key in point_ids}
     files = {f.stem: f for f in (DATA / "infra").glob("*.json")}

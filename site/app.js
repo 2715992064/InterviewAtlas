@@ -32,6 +32,8 @@ let catalog;
 let changelog = [];
 let originals;
 let originalRequest;
+let standardIndex;
+let standardIndexRequest;
 let current;
 let renderId = 0;
 const topics = new Map();
@@ -70,6 +72,31 @@ function loadOriginals() {
     }).catch(error => { originalRequest = null; throw error; });
   }
   return originalRequest;
+}
+
+const standardBundles = new Map();
+async function loadStandardBundle(category) {
+  if (!standardIndexRequest) {
+    standardIndexRequest = json('./data/standards/index.json').then(data => {
+      standardIndex = data;
+      return data;
+    }).catch(error => { standardIndexRequest = null; throw error; });
+  }
+  const index = await standardIndexRequest;
+  const filename = index[category];
+  if (!filename) return null;
+  if (!standardBundles.has(category)) {
+    standardBundles.set(category, json(`./data/standards/${filename}`).catch(error => {
+      standardBundles.delete(category);
+      throw error;
+    }));
+  }
+  return standardBundles.get(category);
+}
+
+async function loadPointStandard(point) {
+  const bundle = await loadStandardBundle(point.category);
+  return bundle?.points?.[point.id] || null;
 }
 
 async function loadBook(point) {
@@ -263,8 +290,8 @@ function titleLine(point, note) {
 function promptLine(question, index, href) {
   return `<div class="prompt">
     <span class="number">${number(index)}</span><h2 tabindex="-1">${inline(question)}</h2>
-    <button type="button" class="icon-button copy" aria-label="复制第 ${index + 1} 题链接"
-      title="复制题目链接" data-copy="${href}">${icon('link', 17)}</button>
+    ${href ? `<button type="button" class="icon-button copy" aria-label="复制第 ${index + 1} 题链接"
+      title="复制题目链接" data-copy="${href}">${icon('link', 17)}</button>` : ''}
   </div>`;
 }
 
@@ -287,11 +314,12 @@ function probeView(probe, n) {
   </details>`;
 }
 
-function chapter(q, index, point) {
+function chapter(q, index, point, standalone = false) {
   const blocks = standardSections(q);
+  const kicker = q.format === 'ai-infra-standard-v1' ? 'AI Infra 标准回答' : '标准回答';
   return `<section class="chapter" data-section="${index}" aria-label="${esc(q.title)}">
-    <div class="chapter-kicker">AI Infra 标准回答</div>
-    ${promptLine(q.prompt, index, pointHref(point.id, index))}
+    <div class="chapter-kicker">${kicker}</div>
+    ${promptLine(q.prompt, index, standalone ? null : pointHref(point.id, index))}
     <div class="spoken"><h3>${esc(blocks[0]?.label || '结论先说')}</h3><p>${inline(q.spoken)}</p></div>
     <div class="answer-order"><span>建议回答顺序</span>${blocks.map(block => `<b>${esc(block.label)}</b>`).join('<i>→</i>')}</div>
     <div class="standard-grid">
@@ -326,9 +354,14 @@ function studyPage(point, book) {
     ${pager(neighbor(siblings[position - 1]), neighbor(siblings[position + 1]), '个知识点')}`, contents);
 }
 
-function originalPointPage(point) {
+function originalPointPage(point, pointStandard) {
   const questions = originals.byPoint.get(point.id) || [];
+  const preview = pointStandard?.chapter
+    ? chapter(pointStandard.chapter, 0, point, true)
+    : '';
   return frame(`${titleLine(point, fmt(questions.length) + ' 题')}
+    ${preview}
+    <div class="section-heading"><span>原始面经题目</span><small>${fmt(questions.length)} 题</small></div>
     <div class="index-list">${questions.map((q, i) => `
       <a class="index-row" href="${questionHref(q.id, point.id)}">
         <div><h2>${esc(q.question)}</h2><p>${number(i)}${q.answer ? ' · 含答案' : ''}</p></div>
@@ -337,7 +370,7 @@ function originalPointPage(point) {
     </div>`);
 }
 
-function originalQuestionPage(question, point) {
+function originalQuestionPage(question, point, standardChapter) {
   const list = originals.byPoint.get(point?.id) || [question];
   const index = Math.max(0, list.indexOf(question));
   const links = list.map(q => ({
@@ -347,11 +380,18 @@ function originalQuestionPage(question, point) {
     .filter(unit => unit && unit.point_id === point?.id);
   const otherLessons = (legacyRoutes.get(question.id) || []).map(({ point, index }) =>
     `<a href="${pointHref(point.id, index)}">${esc(point.title)} · ${esc(point.chapters[index].title)} ${icon('arrow')}</a>`);
+  const standard = standardChapter ? {
+    ...standardChapter,
+    title: question.question,
+    prompt: question.question,
+  } : null;
+  const standardView = standard ? chapter(standard, 0, point, true) : '';
   return frame(`${titleLine(point, point ? (index + 1) + ' / ' + list.length : '')}
+    ${standardView}
     <section class="chapter original">
-      ${promptLine(question.question, index, links[index].href)}
+      <div class="chapter-kicker">原始面经记录</div>
       <p class="meta">出现 ${fmt(question.frequency)} 次</p>
-      <div class="prose">${question.answer ? prose(question.answer) : '<p class="empty">暂未收录答案。</p>'}</div>
+      <div class="prose">${question.answer ? prose(question.answer) : '<p class="empty">这条原始面经没有附带答案，建议直接按上面的标准回答准备。</p>'}</div>
       ${units.length ? `<div class="units"><h3>追问维度</h3>${units.map(u => `<span>${esc(u.title)}</span>`).join('')}</div>` : ''}
       ${otherLessons.length ? `<div class="units"><h3>AI Infra 解析</h3>${otherLessons.join('')}</div>` : ''}
     </section>
@@ -385,7 +425,14 @@ async function resolvePage(hash) {
   }
   if (point || question) {
     await loadOriginals();
-    return { point, category: point?.category || '未分类', question };
+    const pointStandard = point ? await loadPointStandard(point) : null;
+    return {
+      point,
+      category: point?.category || '未分类',
+      question,
+      pointStandard,
+      standardChapter: pointStandard?.chapter || null,
+    };
   }
   return {};
 }
@@ -455,13 +502,13 @@ async function route() {
     const previousPosition = current?.category === page.category ? lastTree?.scrollTop : 0;
     rememberTree();
     current = page;
-    const { category, point, question, book } = page;
+    const { category, point, question, book, pointStandard, standardChapter } = page;
     header(category);
     const title = point?.title || category;
     document.title = title ? title + ' · 面经题库' : '面经题库';
     if (book) app.innerHTML = studyPage(point, book);
-    else if (question) app.innerHTML = originalQuestionPage(question, point);
-    else if (point) app.innerHTML = originalPointPage(point);
+    else if (question) app.innerHTML = originalQuestionPage(question, point, standardChapter);
+    else if (point) app.innerHTML = originalPointPage(point, pointStandard);
     else if (category) app.innerHTML = categoryPage(category);
     else app.innerHTML = home();
     const tree = $('.knowledge-tree', app);
