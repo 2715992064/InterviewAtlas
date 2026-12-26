@@ -274,7 +274,7 @@ function standardSections(q) {
 }
 
 function probeView(probe, n) {
-  const question = probe.question ?? probe[0];
+  const question = (probe.question ?? probe[0]).replace(/【本章第\d+问·追问\d+】$/, '');
   const answer = probe.answer ?? probe[1];
   const checks = probe.interviewer_checks || '';
   const route = probe.answer_route || '';
