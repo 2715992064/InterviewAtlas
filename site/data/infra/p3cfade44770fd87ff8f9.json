@@ -9,64 +9,64 @@
       "detail": "### 本章定位\n本章围绕《FlashAttention 与 PagedAttention》展开。\n### 结论先说\n我先给判断：FlashAttention 与 PagedAttention 比较 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "FlashAttention 把显存峰值降下来了，为什么它没有把稠密 attention 的复杂度变成线性？",
-          "answer": "我会先把数据流和边界条件摊开，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《FlashAttention 与 PagedAttention》 的 KV block key 由哪些信息组成，漏掉一个会怎样？【本章第1问·追问1】",
+          "answer": "至少要包含模型版本、token 前缀、位置、量化/LoRA 配置和安全域。漏掉模型或适配器版本会复用错误状态，漏掉位置或 tokenizer 会让同样的字符串得到不同语义。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "PagedAttention 的 block table 里通常存什么映射，kernel 如何使用它？",
-          "answer": "我会先做一个可重复的基线，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《FlashAttention 与 PagedAttention》 的 prefix cache 命中率低，你先按什么维度切？【本章第1问·追问2】",
+          "answer": "按租户、模型、system prompt、tokenizer、请求长度和时间段拆命中率，再看最长公共前缀和 block 边界。一个 token 的差异会让后面的 block 全部失去复用，所以要先检查 prompt 拼接和动态字段。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
-          "question": "为什么 PagedAttention 能减少碎片，却不能直接减少 KV Cache 的总字节数？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《FlashAttention 与 PagedAttention》 的 cache eviction 怎样兼顾长请求和热点短前缀？【本章第1问·追问3】",
+          "answer": "把正在运行的 block、可重算 block、热点前缀和租户配额分开管理。LRU 只是起点，生产里要结合重算成本、命中概率、请求优先级和显存水位，避免长请求把所有热点都挤掉。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "同一个前缀被多个请求共享时，PagedAttention 需要额外维护哪些状态？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《FlashAttention 与 PagedAttention》 的 KV offload 什么时候值得做，什么时候只会增加延迟？【本章第1问·追问4】",
+          "answer": "先测 GPU 到 CPU/NVMe/远端的有效带宽和往返延迟，再和重算 prefill 的代价比较。长上下文、高复用、GPU 紧张时更有价值，随机 prompt 或短请求通常会被搬运成本吃掉。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
-          "question": "一批请求做 prefill 时，你会优先用 FlashAttention 还是 PagedAttention，依据是什么？",
-          "answer": "我会先把正确性和性能分开验证，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《FlashAttention 与 PagedAttention》 的 cache 命中后仍然 TTFT 很高，可能卡在哪里？【本章第1问·追问5】",
+          "answer": "命中只跳过部分 prefill，仍可能卡在 admission、block 迁移、GPU allocator、batch 等待、网络和首 token kernel。要把 hit、load、compute、queue 分段打点，不能用命中率解释全部 TTFT。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "decode 的上下文从 2K 增到 32K，为什么 PagedAttention 可能受带宽影响而不是算力影响？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《FlashAttention 与 PagedAttention》 遇到取消请求，KV block 怎样回收才不会泄漏？【本章第1问·追问6】",
+          "answer": "请求状态机要把取消传播到 scheduler、stream、cache manager 和传输层，block 只能由 owner 释放。回收要幂等，重试和客户端断连都不能留下孤儿 block。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
-          "question": "把 block size 从 16 改成 128 后吞吐下降，你会怎样解释并验证？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《FlashAttention 与 PagedAttention》 多租户共享 cache 时怎样做隔离？【本章第1问·追问7】",
+          "answer": "key 里带租户安全域，缓存容量、命中收益和淘汰都按租户计量。跨租户复用需要明确数据是否可共享，默认把安全边界放在 cache manager 而不是业务约定里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "FlashAttention 和 paged KV 同时启用后性能没有叠加，可能是哪一层成为瓶颈？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《FlashAttention 与 PagedAttention》 的 block size 怎样选？【本章第1问·追问8】",
+          "answer": "block 小能减少尾部浪费和碎片，block 大能降低 metadata、hash 和调度开销。要用真实 prompt 长度、batch、命中率和 allocator 碎片扫一遍，别只按单请求显存算。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
-          "question": "如果把 PagedAttention 换成连续 KV，哪种请求分布最容易暴露问题？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《FlashAttention 与 PagedAttention》 cache 版本升级怎样避免脏复用？【本章第1问·追问9】",
+          "answer": "把模型、tokenizer、kernel layout、dtype、LoRA 和 cache schema 写入 namespace 或 manifest，升级时切新 namespace，旧 cache 异步淘汰。热更新不能让新旧 worker 共享同一套不兼容 block。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "怎样证明 FlashAttention 的结果仍与参考实现等价到可接受误差？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官追问 《FlashAttention 与 PagedAttention》 的收益，你会报哪些数字？【本章第1问·追问10】",
+          "answer": "我会报 prefix hit、复用 token、cache load 时间、重算比例、TTFT、显存占用、网络流量和单位 token 成本，按请求长度和租户分桶。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         }
       ],
       "origins": [
@@ -109,7 +109,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "inference",
+      "probe_subtype": "cache"
     },
     {
       "title": "专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级",
@@ -118,64 +120,64 @@
       "detail": "### 本章定位\n本章围绕《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》展开。\n### 结论先说\n我先给判断：FlashAttention 与 PagedAttention 比较 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。版本升级时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "面试官追问 FlashAttention 与 PagedAttention 比较 的版本升级【FlashAttention 与 PagedAttention 比较·版本升级】，你先讲哪条主线？",
-          "answer": "我会先把数据流和边界条件摊开，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 的 KV block key 由哪些信息组成，漏掉一个会怎样？【本章第2问·追问1】",
+          "answer": "至少要包含模型版本、token 前缀、位置、量化/LoRA 配置和安全域。漏掉模型或适配器版本会复用错误状态，漏掉位置或 tokenizer 会让同样的字符串得到不同语义。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "如果 FlashAttention 与 PagedAttention 比较 在真实部署中变慢【FlashAttention 与 PagedAttention 比较·版本升级】，你第一轮会查哪些证据？",
-          "answer": "我会先做一个可重复的基线，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 的 prefix cache 命中率低，你先按什么维度切？【本章第2问·追问2】",
+          "answer": "按租户、模型、system prompt、tokenizer、请求长度和时间段拆命中率，再看最长公共前缀和 block 边界。一个 token 的差异会让后面的 block 全部失去复用，所以要先检查 prompt 拼接和动态字段。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
-          "question": "围绕 FlashAttention 与 PagedAttention 比较【FlashAttention 与 PagedAttention 比较·版本升级】，框架适配最容易在哪个边界上出问题？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 的 cache eviction 怎样兼顾长请求和热点短前缀？【本章第2问·追问3】",
+          "answer": "把正在运行的 block、可重算 block、热点前缀和租户配额分开管理。LRU 只是起点，生产里要结合重算成本、命中概率、请求优先级和显存水位，避免长请求把所有热点都挤掉。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "FlashAttention 与 PagedAttention 比较【FlashAttention 与 PagedAttention 比较·版本升级】 的显存、带宽或通信预算怎样当场估算？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 的 KV offload 什么时候值得做，什么时候只会增加延迟？【本章第2问·追问4】",
+          "answer": "先测 GPU 到 CPU/NVMe/远端的有效带宽和往返延迟，再和重算 prefill 的代价比较。长上下文、高复用、GPU 紧张时更有价值，随机 prompt 或短请求通常会被搬运成本吃掉。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
-          "question": "如何证明 FlashAttention 与 PagedAttention 比较【FlashAttention 与 PagedAttention 比较·版本升级】 的优化真的改善了端到端结果？",
-          "answer": "我会先把正确性和性能分开验证，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 的 cache 命中后仍然 TTFT 很高，可能卡在哪里？【本章第2问·追问5】",
+          "answer": "命中只跳过部分 prefill，仍可能卡在 admission、block 迁移、GPU allocator、batch 等待、网络和首 token kernel。要把 hit、load、compute、queue 分段打点，不能用命中率解释全部 TTFT。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "如果只允许保留一个 profiling 或监控指标【FlashAttention 与 PagedAttention 比较·版本升级】，你选什么，为什么？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 遇到取消请求，KV block 怎样回收才不会泄漏？【本章第2问·追问6】",
+          "answer": "请求状态机要把取消传播到 scheduler、stream、cache manager 和传输层，block 只能由 owner 释放。回收要幂等，重试和客户端断连都不能留下孤儿 block。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
-          "question": "FlashAttention 与 PagedAttention 比较 遇到异常 shape、长请求或热点负载时【FlashAttention 与 PagedAttention 比较·版本升级】 怎样处理？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 多租户共享 cache 时怎样做隔离？【本章第2问·追问7】",
+          "answer": "key 里带租户安全域，缓存容量、命中收益和淘汰都按租户计量。跨租户复用需要明确数据是否可共享，默认把安全边界放在 cache manager 而不是业务约定里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "FlashAttention 与 PagedAttention 比较 的失败恢复、重试和回滚【FlashAttention 与 PagedAttention 比较·版本升级】 应该怎样设计？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 的 block size 怎样选？【本章第2问·追问8】",
+          "answer": "block 小能减少尾部浪费和碎片，block 大能降低 metadata、hash 和调度开销。要用真实 prompt 长度、batch、命中率和 allocator 碎片扫一遍，别只按单请求显存算。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
-          "question": "升级框架、驱动或硬件后【FlashAttention 与 PagedAttention 比较·版本升级】，FlashAttention 与 PagedAttention 比较 需要做哪些回归？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 cache 版本升级怎样避免脏复用？【本章第2问·追问9】",
+          "answer": "把模型、tokenizer、kernel layout、dtype、LoRA 和 cache schema 写入 namespace 或 manifest，升级时切新 namespace，旧 cache 异步淘汰。热更新不能让新旧 worker 共享同一套不兼容 block。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "假设你明天要值班【FlashAttention 与 PagedAttention 比较·版本升级】，FlashAttention 与 PagedAttention 比较 你会留下哪套排障手册？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 FlashAttention 与 PagedAttention 比较 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官追问 《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 的收益，你会报哪些数字？【本章第2问·追问10】",
+          "answer": "我会报 prefix hit、复用 token、cache load 时间、重算比例、TTFT、显存占用、网络流量和单位 token 成本，按请求长度和租户分桶。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         }
       ],
       "origins": [
@@ -218,7 +220,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "inference",
+      "probe_subtype": "cache"
     }
   ],
   "references": [

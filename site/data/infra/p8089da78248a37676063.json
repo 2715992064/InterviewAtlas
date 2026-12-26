@@ -9,64 +9,64 @@
       "detail": "### 本章定位\n本章围绕《FlashAttention 核心机制》展开。\n### 结论先说\n我先给判断：FlashAttention 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "如果序列长度从 2K 增至 8K，FLOPs、显式中间矩阵规模和 FlashAttention 的主要收益分别怎样变化？",
-          "answer": "我会先把数据流和边界条件摊开，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《FlashAttention 核心机制》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第1问·追问1】",
+          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "为什么在线 softmax 必须维护运行最大值 m 和指数和 l？",
-          "answer": "我会先做一个可重复的基线，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《FlashAttention 核心机制》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第1问·追问2】",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "GPU 利用率不低但长序列注意力仍受限时，你会检查哪些访存证据？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《FlashAttention 核心机制》 做 fusion 时，哪一个中间张量最值得消掉？【本章第1问·追问3】",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "模型只拿到少量长序列请求，改用 FlashAttention 后速度提升不明显，可能是什么原因？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《FlashAttention 核心机制》 的 online softmax 怎样保证数值稳定？【本章第1问·追问4】",
+          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "为何说 FlashAttention 节省显存却没有把精确稠密注意力的计算复杂度降为线性？",
-          "answer": "我会先把正确性和性能分开验证，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《FlashAttention 核心机制》 的长上下文性能掉下来时，你先查哪一类证据？【本章第1问·追问5】",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "反向传播时重计算哪些量，为什么这可能更划算？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《FlashAttention 核心机制》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第1问·追问6】",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "把注意力改成滑动窗口后还需要 FlashAttention 吗？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《FlashAttention 核心机制》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第1问·追问7】",
+          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "怎么验证自定义分块核与参考实现数值一致？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《FlashAttention 核心机制》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第1问·追问8】",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "序列很短、batch 很小的时候，融合内核为何可能没有明显收益？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《FlashAttention 核心机制》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第1问·追问9】",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如果输出与参考实现只在最后一个 tile 有偏差，优先排查什么？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官继续拷打 《FlashAttention 核心机制》，你会报哪些硬指标？【本章第1问·追问10】",
+          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -125,7 +125,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention"
     },
     {
       "title": "从 FA1 到 FA4",
@@ -134,64 +136,64 @@
       "detail": "### 本章定位\n本章围绕《从 FA1 到 FA4》展开。\n### 结论先说\n我先给判断：FlashAttention 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。部署落地时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "只有 1 个请求、8 个 query heads、序列很长时，V1 与 V2 的并行差异会体现在哪里？",
-          "answer": "我会先把数据流和边界条件摊开，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《从 FA1 到 FA4》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第2问·追问1】",
+          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "V2 把 Q 分成多个块后，各块怎样避免跨 CTA 同步？",
-          "answer": "我会先做一个可重复的基线，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《从 FA1 到 FA4》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第2问·追问2】",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "为什么切得更细并不总能让 V2 更快？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《从 FA1 到 FA4》 做 fusion 时，哪一个中间张量最值得消掉？【本章第2问·追问3】",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "你会如何解释 V2 减少非矩阵乘法 FLOPs 的工程意义？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《从 FA1 到 FA4》 的 online softmax 怎样保证数值稳定？【本章第2问·追问4】",
+          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "warp 分工调整后，哪些证据能说明共享内存通信下降？",
-          "answer": "我会先把正确性和性能分开验证，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《从 FA1 到 FA4》 的长上下文性能掉下来时，你先查哪一类证据？【本章第2问·追问5】",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "线上升级到 FA3 后不再命中原有 kernel，你会先核验什么？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《从 FA1 到 FA4》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第2问·追问6】",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "FA4 的定位如何核实，部署时有哪些兼容性风险？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《从 FA1 到 FA4》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第2问·追问7】",
+          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "Flash-Decoding 的 combine kernel 占整次解码多少时间？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《从 FA1 到 FA4》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第2问·追问8】",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "发现查询块 CTA 很多但吞吐仍低，下一步会检查什么？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《从 FA1 到 FA4》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第2问·追问9】",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如何做公平的 V1/V2 对比，避免测量结论被环境误导？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官继续拷打 《从 FA1 到 FA4》，你会报哪些硬指标？【本章第2问·追问10】",
+          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -238,7 +240,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention"
     },
     {
       "title": "FA1 分块伪代码",
@@ -247,64 +251,64 @@
       "detail": "### 本章定位\n本章围绕《FA1 分块伪代码》展开。\n### 结论先说\n我先给判断：FlashAttention 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。框架适配时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "一行 softmax 的所有 logits 不能一次装入片上内存时，伪代码怎样保持严格稳定？",
-          "answer": "我会先把数据流和边界条件摊开，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《FA1 分块伪代码》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第3问·追问1】",
+          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "因果掩码跨过对角线的 tile 应如何构造？",
-          "answer": "我会先做一个可重复的基线，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《FA1 分块伪代码》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第3问·追问2】",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "尾部 K tile 只有 13 个有效 token 时，剩余 lane 应怎样处理？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《FA1 分块伪代码》 做 fusion 时，哪一个中间张量最值得消掉？【本章第3问·追问3】",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "若对每个 Q tile 使用不同的 m，如何确认最终块间合并正确？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《FA1 分块伪代码》 的 online softmax 怎样保证数值稳定？【本章第3问·追问4】",
+          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "head_dim 为 96 时选择 tile 有何额外考量？",
-          "answer": "我会先把正确性和性能分开验证，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《FA1 分块伪代码》 的长上下文性能掉下来时，你先查哪一类证据？【本章第3问·追问5】",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "反向时只存 log-sum-exp 是否足够重建概率？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《FA1 分块伪代码》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第3问·追问6】",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "在线 softmax 的 l 很小或为零时会出现什么边界问题？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《FA1 分块伪代码》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第3问·追问7】",
+          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "调大 Bk 后吞吐下降，你会记录哪些指标定位原因？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《FA1 分块伪代码》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第3问·追问8】",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "伪代码中的 `P @ Vb` 若累加精度较低，如何验证误差？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《FA1 分块伪代码》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第3问·追问9】",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "怎样判断一个实现的内存复杂度确实没有物化全局注意力矩阵？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官继续拷打 《FA1 分块伪代码》，你会报哪些硬指标？【本章第3问·追问10】",
+          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -350,7 +354,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention"
     },
     {
       "title": "分布式训练中的接入",
@@ -359,64 +365,64 @@
       "detail": "### 本章定位\n本章围绕《分布式训练中的接入》展开。\n### 结论先说\n我先给判断：FlashAttention 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。Kernel 实现时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "DeepSpeed 配置显示启用了 fused attention，但 profiler 里仍出现普通 attention，怎么查？",
-          "answer": "我会先把数据流和边界条件摊开，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《分布式训练中的接入》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第4问·追问1】",
+          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "多卡吞吐下降时如何区分通信与 attention kernel 是瓶颈？",
-          "answer": "我会先做一个可重复的基线，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《分布式训练中的接入》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第4问·追问2】",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "启用 FlashAttention 后峰值显存下降，为什么仍可能 OOM？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《分布式训练中的接入》 做 fusion 时，哪一个中间张量最值得消掉？【本章第4问·追问3】",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "换成 DDP 后梯度不同步的异常与 attention 数值误差怎样区分？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《分布式训练中的接入》 的 online softmax 怎样保证数值稳定？【本章第4问·追问4】",
+          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "使用梯度检查点时，FlashAttention 的重计算会带来什么测量影响？",
-          "answer": "我会先把正确性和性能分开验证，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《分布式训练中的接入》 的长上下文性能掉下来时，你先查哪一类证据？【本章第4问·追问5】",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "不同 rank 的序列长度不一致时，哪些地方容易拖慢并行训练？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《分布式训练中的接入》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第4问·追问6】",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "如果 DeepSpeed ZeRO 已分片优化器状态，FlashAttention 还能提供什么价值？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《分布式训练中的接入》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第4问·追问7】",
+          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "混合精度训练中如何确认 attention 的 dtype 路径安全？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《分布式训练中的接入》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第4问·追问8】",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "上线前应留哪些证据说明组合配置确实生效？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《分布式训练中的接入》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第4问·追问9】",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "遇到动态序列长度后某些 batch 突然退回慢路径，如何定位？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官继续拷打 《分布式训练中的接入》，你会报哪些硬指标？【本章第4问·追问10】",
+          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -459,7 +465,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention"
     },
     {
       "title": "量化与注意力优化",
@@ -468,64 +476,64 @@
       "detail": "### 本章定位\n本章围绕《量化与注意力优化》展开。\n### 结论先说\n我先给判断：FlashAttention 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。性能剖析时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "量化后 attention kernel 从 BF16 路径退回通用 kernel，你会检查哪些接口条件？",
-          "answer": "我会先把数据流和边界条件摊开，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《量化与注意力优化》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第5问·追问1】",
+          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "为什么权重 INT8 不一定降低 attention 的主要耗时？",
-          "answer": "我会先做一个可重复的基线，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《量化与注意力优化》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第5问·追问2】",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "量化误差导致长上下文输出漂移时，如何隔离 attention 贡献？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《量化与注意力优化》 做 fusion 时，哪一个中间张量最值得消掉？【本章第5问·追问3】",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "组合优化的基准怎样覆盖不同阶段？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《量化与注意力优化》 的 online softmax 怎样保证数值稳定？【本章第5问·追问4】",
+          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "反量化融合能否消除额外开销？",
-          "answer": "我会先把正确性和性能分开验证，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《量化与注意力优化》 的长上下文性能掉下来时，你先查哪一类证据？【本章第5问·追问5】",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "量化配置提高吞吐却降低任务质量，如何确定可接受点？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《量化与注意力优化》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第5问·追问6】",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "部署进程报告显存下降但并发能力没增加，可能的限制是什么？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《量化与注意力优化》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第5问·追问7】",
+          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如何避免把 kernel launch 差异误记为量化带来的收益？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《量化与注意力优化》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第5问·追问8】",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "量化和 fused attention 对数值精度的要求有哪些冲突？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《量化与注意力优化》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第5问·追问9】",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "配置升级后性能回退，哪种回滚证据最有用？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官继续拷打 《量化与注意力优化》，你会报哪些硬指标？【本章第5问·追问10】",
+          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -568,7 +576,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention"
     },
     {
       "title": "KV 缓存与注意力",
@@ -577,64 +587,64 @@
       "detail": "### 本章定位\n本章围绕《KV 缓存与注意力》展开。\n### 结论先说\n我先给判断：FlashAttention 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。故障排查时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "batch 为 4、每层 32 个 KV heads、head_dim 128、上下文 4096、FP16 时，如何估算单层 KV cache？",
-          "answer": "我会先把数据流和边界条件摊开，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《KV 缓存与注意力》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第6问·追问1】",
+          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "采用 GQA 将 KV heads 从 32 降至 8，缓存量理论上如何变化？",
-          "answer": "我会先做一个可重复的基线，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《KV 缓存与注意力》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第6问·追问2】",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "解码速度随上下文变长而下降，如何判断瓶颈是 KV 带宽？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《KV 缓存与注意力》 做 fusion 时，哪一个中间张量最值得消掉？【本章第6问·追问3】",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "KV Cache 开启后显存占用仍随输出长度增长，是否符合预期？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《KV 缓存与注意力》 的 online softmax 怎样保证数值稳定？【本章第6问·追问4】",
+          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "FlashAttention 可以消除 KV Cache 吗？",
-          "answer": "我会先把正确性和性能分开验证，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《KV 缓存与注意力》 的长上下文性能掉下来时，你先查哪一类证据？【本章第6问·追问5】",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "为什么单 token decode 不能直接照搬大块 prefill kernel 的最优 tile？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《KV 缓存与注意力》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第6问·追问6】",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "Paged KV 与 FlashAttention 分别要如何用 profiler 验证效果？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《KV 缓存与注意力》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第6问·追问7】",
+          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "多租户服务中上下文长度不同会造成什么调度问题？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《KV 缓存与注意力》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第6问·追问8】",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "Beam search 使 KV cache 估算发生什么变化？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《KV 缓存与注意力》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第6问·追问9】",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "模型启用 Flash-Decoding 后还需要关注哪些 KV 相关成本？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官继续拷打 《KV 缓存与注意力》，你会报哪些硬指标？【本章第6问·追问10】",
+          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -677,7 +687,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention"
     },
     {
       "title": "FlashAttention-2 外层 Q 与 FlashDecoding 合并",
@@ -686,64 +698,64 @@
       "detail": "### 本章定位\n本章围绕《FlashAttention-2 外层 Q 与 FlashDecoding 合并》展开。\n### 结论先说\n我先给判断：FlashAttention 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。显存与带宽时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "FlashAttention-2 外层 Q 与 FlashDecoding 合并 的最小基线怎样定义？",
-          "answer": "我会先把数据流和边界条件摊开，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《FlashAttention-2 外层 Q 与 FlashDecoding 合并》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第7问·追问1】",
+          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "FlashAttention-2 外层 Q 与 FlashDecoding 合并 的瓶颈如何从时间线中确认？",
-          "answer": "我会先做一个可重复的基线，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《FlashAttention-2 外层 Q 与 FlashDecoding 合并》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第7问·追问2】",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "FlashAttention-2 外层 Q 与 FlashDecoding 合并 在长输入或大 batch 下会发生什么？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《FlashAttention-2 外层 Q 与 FlashDecoding 合并》 做 fusion 时，哪一个中间张量最值得消掉？【本章第7问·追问3】",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "FlashAttention-2 外层 Q 与 FlashDecoding 合并 的实现怎样处理不支持的 shape？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《FlashAttention-2 外层 Q 与 FlashDecoding 合并》 的 online softmax 怎样保证数值稳定？【本章第7问·追问4】",
+          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "怎样证明 FlashAttention-2 外层 Q 与 FlashDecoding 合并 没有改变数值或生成质量？",
-          "answer": "我会先把正确性和性能分开验证，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《FlashAttention-2 外层 Q 与 FlashDecoding 合并》 的长上下文性能掉下来时，你先查哪一类证据？【本章第7问·追问5】",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "FlashAttention-2 外层 Q 与 FlashDecoding 合并 并发升高后 P99 变差，先查什么？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《FlashAttention-2 外层 Q 与 FlashDecoding 合并》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第7问·追问6】",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "FlashAttention-2 外层 Q 与 FlashDecoding 合并 的故障恢复怎样演练？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《FlashAttention-2 外层 Q 与 FlashDecoding 合并》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第7问·追问7】",
+          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "FlashAttention-2 外层 Q 与 FlashDecoding 合并 的参数怎样做 sweep？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《FlashAttention-2 外层 Q 与 FlashDecoding 合并》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第7问·追问8】",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "上线 FlashAttention-2 外层 Q 与 FlashDecoding 合并 时如何灰度？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《FlashAttention-2 外层 Q 与 FlashDecoding 合并》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第7问·追问9】",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如何用一句话说明 FlashAttention-2 外层 Q 与 FlashDecoding 合并 的工程取舍？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官继续拷打 《FlashAttention-2 外层 Q 与 FlashDecoding 合并》，你会报哪些硬指标？【本章第7问·追问10】",
+          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -786,7 +798,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention"
     },
     {
       "title": "专家深挖 · FlashAttention · 故障排查",
@@ -795,64 +809,64 @@
       "detail": "### 本章定位\n本章围绕《专家深挖 · FlashAttention · 故障排查》展开。\n### 结论先说\n我先给判断：FlashAttention 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。故障排查时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "面试官追问 FlashAttention 的故障排查【FlashAttention·故障排查】，你先讲哪条主线？",
-          "answer": "我会先把数据流和边界条件摊开，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · FlashAttention · 故障排查》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第8问·追问1】",
+          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如果 FlashAttention 在真实部署中变慢【FlashAttention·故障排查】，你第一轮会查哪些证据？",
-          "answer": "我会先做一个可重复的基线，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《专家深挖 · FlashAttention · 故障排查》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第8问·追问2】",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "围绕 FlashAttention【FlashAttention·故障排查】，框架适配最容易在哪个边界上出问题？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《专家深挖 · FlashAttention · 故障排查》 做 fusion 时，哪一个中间张量最值得消掉？【本章第8问·追问3】",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "FlashAttention【FlashAttention·故障排查】 的显存、带宽或通信预算怎样当场估算？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《专家深挖 · FlashAttention · 故障排查》 的 online softmax 怎样保证数值稳定？【本章第8问·追问4】",
+          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "如何证明 FlashAttention【FlashAttention·故障排查】 的优化真的改善了端到端结果？",
-          "answer": "我会先把正确性和性能分开验证，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · FlashAttention · 故障排查》 的长上下文性能掉下来时，你先查哪一类证据？【本章第8问·追问5】",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如果只允许保留一个 profiling 或监控指标【FlashAttention·故障排查】，你选什么，为什么？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《专家深挖 · FlashAttention · 故障排查》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第8问·追问6】",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "FlashAttention 遇到异常 shape、长请求或热点负载时【FlashAttention·故障排查】 怎样处理？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《专家深挖 · FlashAttention · 故障排查》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第8问·追问7】",
+          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "FlashAttention 的失败恢复、重试和回滚【FlashAttention·故障排查】 应该怎样设计？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《专家深挖 · FlashAttention · 故障排查》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第8问·追问8】",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "升级框架、驱动或硬件后【FlashAttention·故障排查】，FlashAttention 需要做哪些回归？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · FlashAttention · 故障排查》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第8问·追问9】",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "假设你明天要值班【FlashAttention·故障排查】，FlashAttention 你会留下哪套排障手册？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官继续拷打 《专家深挖 · FlashAttention · 故障排查》，你会报哪些硬指标？【本章第8问·追问10】",
+          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -895,7 +909,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention"
     },
     {
       "title": "专家深挖 · FlashAttention · 显存与带宽",
@@ -904,64 +920,64 @@
       "detail": "### 本章定位\n本章围绕《专家深挖 · FlashAttention · 显存与带宽》展开。\n### 结论先说\n我先给判断：FlashAttention 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。显存与带宽时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "面试官追问 FlashAttention 的显存与带宽【FlashAttention·显存与带宽】，你先讲哪条主线？",
-          "answer": "我会先把数据流和边界条件摊开，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · FlashAttention · 显存与带宽》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第9问·追问1】",
+          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如果 FlashAttention 在真实部署中变慢【FlashAttention·显存与带宽】，你第一轮会查哪些证据？",
-          "answer": "我会先做一个可重复的基线，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《专家深挖 · FlashAttention · 显存与带宽》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第9问·追问2】",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "围绕 FlashAttention【FlashAttention·显存与带宽】，框架适配最容易在哪个边界上出问题？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《专家深挖 · FlashAttention · 显存与带宽》 做 fusion 时，哪一个中间张量最值得消掉？【本章第9问·追问3】",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "FlashAttention【FlashAttention·显存与带宽】 的显存、带宽或通信预算怎样当场估算？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《专家深挖 · FlashAttention · 显存与带宽》 的 online softmax 怎样保证数值稳定？【本章第9问·追问4】",
+          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "如何证明 FlashAttention【FlashAttention·显存与带宽】 的优化真的改善了端到端结果？",
-          "answer": "我会先把正确性和性能分开验证，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · FlashAttention · 显存与带宽》 的长上下文性能掉下来时，你先查哪一类证据？【本章第9问·追问5】",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如果只允许保留一个 profiling 或监控指标【FlashAttention·显存与带宽】，你选什么，为什么？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《专家深挖 · FlashAttention · 显存与带宽》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第9问·追问6】",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "FlashAttention 遇到异常 shape、长请求或热点负载时【FlashAttention·显存与带宽】 怎样处理？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《专家深挖 · FlashAttention · 显存与带宽》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第9问·追问7】",
+          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "FlashAttention 的失败恢复、重试和回滚【FlashAttention·显存与带宽】 应该怎样设计？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《专家深挖 · FlashAttention · 显存与带宽》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第9问·追问8】",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "升级框架、驱动或硬件后【FlashAttention·显存与带宽】，FlashAttention 需要做哪些回归？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · FlashAttention · 显存与带宽》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第9问·追问9】",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "假设你明天要值班【FlashAttention·显存与带宽】，FlashAttention 你会留下哪套排障手册？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 FlashAttention 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官继续拷打 《专家深挖 · FlashAttention · 显存与带宽》，你会报哪些硬指标？【本章第9问·追问10】",
+          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -1004,7 +1020,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention"
     }
   ],
   "references": [

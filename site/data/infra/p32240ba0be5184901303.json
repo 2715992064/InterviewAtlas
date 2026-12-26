@@ -9,64 +9,64 @@
       "detail": "### 本章定位\n本章围绕《ZeRO 分片层级》展开。\n### 结论先说\n我先给判断：ZeRO 与 FSDP 状态分片 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。机制拆解时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
       "probes": [
         {
-          "question": "为什么 ZeRO Stage 1 仍然需要每张卡保留完整参数？",
-          "answer": "我会先把数据流和边界条件摊开，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《ZeRO 分片层级》 的单卡显存怎样拆成参数、梯度、优化器和激活？【本章第1问·追问1】",
+          "answer": "按 dtype 和生命周期分别计算，参数/梯度/optimizer state 是否分片要写清楚，activation 还要乘 batch、sequence、layer 和 checkpoint 策略。峰值常出现在 all-gather 或 optimizer step，不是模型加载时。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "Stage 2 的梯度分片怎样减少重复存储？",
-          "answer": "我会先做一个可重复的基线，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《ZeRO 分片层级》 的 ZeRO/FSDP all-gather 为什么会出现在 critical path？【本章第1问·追问2】",
+          "answer": "forward/backward 需要 materialize 参数，通信如果没有和计算重叠就会直接拉长 step。看 prefetch、bucket、stream、limit all-gathers 和参数大小，别只看分片后的静态显存。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "Stage 3 前向时参数究竟何时被聚合？",
-          "answer": "我会先按请求或训练 step 拆时间线，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《ZeRO 分片层级》 的 shard state 怎样和 optimizer step 对齐？【本章第1问·追问3】",
+          "answer": "每个 rank 只更新自己的 shard，但参数、梯度、momentum 和 step counter 必须属于同一 global key。checkpoint 保存 global metadata，恢复时按 mesh 重建，不要依赖文件名排序。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "为什么不能只看 Stage 3 的静态显存公式判断能否训练？",
-          "answer": "我会先把显存、带宽和通信预算算出来，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《ZeRO 分片层级》 的 offload 什么时候会把训练变慢？【本章第1问·追问4】",
+          "answer": "CPU/NVMe offload 节省显存，但 PCIe、页锁定内存和拷贝会进入 critical path。先测传输带宽和 overlap，再决定只 offload optimizer、参数还是 activation。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "ZeRO 和张量并行解决的显存重复问题有什么不同？",
-          "answer": "我会先把正确性和性能分开验证，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《ZeRO 分片层级》 的显存优化怎样验证没有改变训练轨迹？【本章第1问·追问5】",
+          "answer": "固定数据顺序、随机状态、精度和 loss scale，对比 loss、梯度范数、溢出、checkpoint 恢复后的下一步输出。性能和数值要分开验收。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "打开 CPU offload 后 GPU 显存下降，吞吐却明显变差，你会看什么？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《ZeRO 分片层级》 的梯度累积会影响哪些通信和显存？【本章第1问·追问6】",
+          "answer": "micro step 期间可以延迟梯度规约，但 activation 和临时状态会重复产生，global batch、optimizer step 和 scheduler step 的边界必须保持一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "Stage 3 保存的 checkpoint 为什么不能简单只让 rank 0 写一个模型文件？",
-          "answer": "我会先锁定真正进入线上路径的配置，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《ZeRO 分片层级》 的混合精度下哪些状态必须保留高精度？【本章第1问·追问7】",
+          "answer": "通常 master weights、optimizer moments 和关键归约保留 FP32 或更高精度，forward/backward 用低精度。按模型和硬件验证溢出、收敛和吞吐。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "激活检查点和 ZeRO Stage 3 分别节省哪部分内存？",
-          "answer": "我会先准备能让问题复现的最小 workload，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《ZeRO 分片层级》 的大模型初始化怎样避免 rank 同时爆内存？【本章第1问·追问8】",
+          "answer": "用 meta/init empty、分片加载和 device mesh 让每个 rank 只 materialize 自己的 shard，控制权重加载和 optimizer 初始化的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "如何证明 Stage 3 真的命中了参数分片而不是完整复制？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《ZeRO 分片层级》 的状态分片升级怎样处理 schema 变化？【本章第1问·追问9】",
+          "answer": "给 shard manifest 加版本、global shape、dtype、placement 和转换函数。先在小规模恢复并做 loss/参数校验，再切到大规模。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "小 batch、短序列时 Stage 3 可能变慢的原因是什么？",
-          "answer": "我会先把结果用指标和 trace 说清楚，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官问 《ZeRO 分片层级》 的性能收益，你会报哪三个数字？【本章第1问·追问10】",
+          "answer": "单卡峰值显存、step time/吞吐和通信占比，补充 loss 一致性和恢复时间，说明节省显存没有被通信吃掉。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         }
       ],
       "origins": [
@@ -120,7 +120,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "training",
+      "probe_subtype": "sharding"
     },
     {
       "title": "Qwen 显存估算",
@@ -129,70 +131,70 @@
       "detail": "### 本章定位\n本章围绕《Qwen 显存估算》展开。\n### 结论先说\n我先给判断：ZeRO 与 FSDP 状态分片 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。部署落地时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
       "probes": [
         {
-          "question": "为什么 72B 乘以 18 字节后还不能直接除以 GPU 数量？",
-          "answer": "我会先把数据流和边界条件摊开，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Qwen 显存估算》 的单卡显存怎样拆成参数、梯度、优化器和激活？【本章第2问·追问1】",
+          "answer": "按 dtype 和生命周期分别计算，参数/梯度/optimizer state 是否分片要写清楚，activation 还要乘 batch、sequence、layer 和 checkpoint 策略。峰值常出现在 all-gather 或 optimizer step，不是模型加载时。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "8 张卡按这个口径的模型状态约是多少？",
-          "answer": "我会先做一个可重复的基线，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《Qwen 显存估算》 的 ZeRO/FSDP all-gather 为什么会出现在 critical path？【本章第2问·追问2】",
+          "answer": "forward/backward 需要 materialize 参数，通信如果没有和计算重叠就会直接拉长 step。看 prefetch、bucket、stream、limit all-gathers 和参数大小，别只看分片后的静态显存。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "如果改成 16 张卡，显存一定减半吗？",
-          "answer": "我会先按请求或训练 step 拆时间线，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Qwen 显存估算》 的 shard state 怎样和 optimizer step 对齐？【本章第2问·追问3】",
+          "answer": "每个 rank 只更新自己的 shard，但参数、梯度、momentum 和 step counter 必须属于同一 global key。checkpoint 保存 global metadata，恢复时按 mesh 重建，不要依赖文件名排序。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "Qwen2-72B 的序列长度为什么会显著影响峰值？",
-          "answer": "我会先把显存、带宽和通信预算算出来，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Qwen 显存估算》 的 offload 什么时候会把训练变慢？【本章第2问·追问4】",
+          "answer": "CPU/NVMe offload 节省显存，但 PCIe、页锁定内存和拷贝会进入 critical path。先测传输带宽和 overlap，再决定只 offload optimizer、参数还是 activation。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "如何区分 allocated 和 reserved 导致的 OOM？",
-          "answer": "我会先把正确性和性能分开验证，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Qwen 显存估算》 的显存优化怎样验证没有改变训练轨迹？【本章第2问·追问5】",
+          "answer": "固定数据顺序、随机状态、精度和 loss scale，对比 loss、梯度范数、溢出、checkpoint 恢复后的下一步输出。性能和数值要分开验收。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "启用 CPU offload 后应该把哪部分显存从公式中移走？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《Qwen 显存估算》 的梯度累积会影响哪些通信和显存？【本章第2问·追问6】",
+          "answer": "micro step 期间可以延迟梯度规约，但 activation 和临时状态会重复产生，global batch、optimizer step 和 scheduler step 的边界必须保持一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "如果是 LoRA 微调，为什么底座权重仍可能占用很多显存？",
-          "answer": "我会先锁定真正进入线上路径的配置，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Qwen 显存估算》 的混合精度下哪些状态必须保留高精度？【本章第2问·追问7】",
+          "answer": "通常 master weights、optimizer moments 和关键归约保留 FP32 或更高精度，forward/backward 用低精度。按模型和硬件验证溢出、收敛和吞吐。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "最大层聚合项怎样从模型配置估算？",
-          "answer": "我会先准备能让问题复现的最小 workload，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Qwen 显存估算》 的大模型初始化怎样避免 rank 同时爆内存？【本章第2问·追问8】",
+          "answer": "用 meta/init empty、分片加载和 device mesh 让每个 rank 只 materialize 自己的 shard，控制权重加载和 optimizer 初始化的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "为什么实际显存比 18P/W 高很多？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Qwen 显存估算》 的状态分片升级怎样处理 schema 变化？【本章第2问·追问9】",
+          "answer": "给 shard manifest 加版本、global shape、dtype、placement 和转换函数。先在小规模恢复并做 loss/参数校验，再切到大规模。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "现场估算后怎样验证结论可部署？",
-          "answer": "我会先把结果用指标和 trace 说清楚，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官问 《Qwen 显存估算》 的性能收益，你会报哪三个数字？【本章第2问·追问10】",
+          "answer": "单卡峰值显存、step time/吞吐和通信占比，补充 loss 一致性和恢复时间，说明节省显存没有被通信吃掉。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "如何处理十进制 GB 与 GiB 的口径混淆？",
-          "answer": "我会先把数据流和边界条件摊开，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Qwen 显存估算》 的单卡显存怎样拆成参数、梯度、优化器和激活？【本章第2问·追问11】",
+          "answer": "按 dtype 和生命周期分别计算，参数/梯度/optimizer state 是否分片要写清楚，activation 还要乘 batch、sequence、layer 和 checkpoint 策略。峰值常出现在 all-gather 或 optimizer step，不是模型加载时。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         }
       ],
       "origins": [
@@ -236,7 +238,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "training",
+      "probe_subtype": "sharding"
     },
     {
       "title": "Stage 通信差异",
@@ -245,64 +249,64 @@
       "detail": "### 本章定位\n本章围绕《Stage 通信差异》展开。\n### 结论先说\n我先给判断：ZeRO 与 FSDP 状态分片 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。框架适配时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
       "probes": [
         {
-          "question": "为什么 Stage 1 的理论通信量能和普通 DDP 相同？",
-          "answer": "我会先把数据流和边界条件摊开，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Stage 通信差异》 的单卡显存怎样拆成参数、梯度、优化器和激活？【本章第3问·追问1】",
+          "answer": "按 dtype 和生命周期分别计算，参数/梯度/optimizer state 是否分片要写清楚，activation 还要乘 batch、sequence、layer 和 checkpoint 策略。峰值常出现在 all-gather 或 optimizer step，不是模型加载时。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "Stage 2 既然只保留梯度分片，反向时怎样得到正确的全局梯度？",
-          "answer": "我会先做一个可重复的基线，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《Stage 通信差异》 的 ZeRO/FSDP all-gather 为什么会出现在 critical path？【本章第3问·追问2】",
+          "answer": "forward/backward 需要 materialize 参数，通信如果没有和计算重叠就会直接拉长 step。看 prefetch、bucket、stream、limit all-gathers 和参数大小，别只看分片后的静态显存。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "论文里的通信量和 NCCL trace 不一致时先检查什么？",
-          "answer": "我会先按请求或训练 step 拆时间线，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Stage 通信差异》 的 shard state 怎样和 optimizer step 对齐？【本章第3问·追问3】",
+          "answer": "每个 rank 只更新自己的 shard，但参数、梯度、momentum 和 step counter 必须属于同一 global key。checkpoint 保存 global metadata，恢复时按 mesh 重建，不要依赖文件名排序。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "为什么 Stage 2 的显存降低可能伴随通信等待增加？",
-          "answer": "我会先把显存、带宽和通信预算算出来，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Stage 通信差异》 的 offload 什么时候会把训练变慢？【本章第3问·追问4】",
+          "answer": "CPU/NVMe offload 节省显存，但 PCIe、页锁定内存和拷贝会进入 critical path。先测传输带宽和 overlap，再决定只 offload optimizer、参数还是 activation。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "怎样用 profiler 区分通信字节增加和通信重叠变差？",
-          "answer": "我会先把正确性和性能分开验证，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Stage 通信差异》 的显存优化怎样验证没有改变训练轨迹？【本章第3问·追问5】",
+          "answer": "固定数据顺序、随机状态、精度和 loss scale，对比 loss、梯度范数、溢出、checkpoint 恢复后的下一步输出。性能和数值要分开验收。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "梯度累积开启后通信量为何会下降或形态改变？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《Stage 通信差异》 的梯度累积会影响哪些通信和显存？【本章第3问·追问6】",
+          "answer": "micro step 期间可以延迟梯度规约，但 activation 和临时状态会重复产生，global batch、optimizer step 和 scheduler step 的边界必须保持一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "网络带宽翻倍却没有加速，通信数据可能去哪里了？",
-          "answer": "我会先锁定真正进入线上路径的配置，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Stage 通信差异》 的混合精度下哪些状态必须保留高精度？【本章第3问·追问7】",
+          "answer": "通常 master weights、optimizer moments 和关键归约保留 FP32 或更高精度，forward/backward 用低精度。按模型和硬件验证溢出、收敛和吞吐。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "如何公平比较 Stage 1、Stage 2 和 DDP 的通信？",
-          "answer": "我会先准备能让问题复现的最小 workload，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Stage 通信差异》 的大模型初始化怎样避免 rank 同时爆内存？【本章第3问·追问8】",
+          "answer": "用 meta/init empty、分片加载和 device mesh 让每个 rank 只 materialize 自己的 shard，控制权重加载和 optimizer 初始化的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "为什么不能用一次 all-reduce 的理论字节数代表整个训练步？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Stage 通信差异》 的状态分片升级怎样处理 schema 变化？【本章第3问·追问9】",
+          "answer": "给 shard manifest 加版本、global shape、dtype、placement 和转换函数。先在小规模恢复并做 loss/参数校验，再切到大规模。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "代码实现中 bucket 过小会出现什么现象？",
-          "answer": "我会先把结果用指标和 trace 说清楚，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官问 《Stage 通信差异》 的性能收益，你会报哪三个数字？【本章第3问·追问10】",
+          "answer": "单卡峰值显存、step time/吞吐和通信占比，补充 loss 一致性和恢复时间，说明节省显存没有被通信吃掉。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         }
       ],
       "origins": [
@@ -345,7 +349,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "training",
+      "probe_subtype": "sharding"
     },
     {
       "title": "显存公式推导",
@@ -354,64 +360,64 @@
       "detail": "### 本章定位\n本章围绕《显存公式推导》展开。\n### 结论先说\n我先给判断：ZeRO 与 FSDP 状态分片 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。Kernel 实现时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
       "probes": [
         {
-          "question": "为什么混合精度 Adam 常见的是 18 字节而不是只算 2 字节参数？",
-          "answer": "我会先把数据流和边界条件摊开，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《显存公式推导》 的单卡显存怎样拆成参数、梯度、优化器和激活？【本章第4问·追问1】",
+          "answer": "按 dtype 和生命周期分别计算，参数/梯度/optimizer state 是否分片要写清楚，activation 还要乘 batch、sequence、layer 和 checkpoint 策略。峰值常出现在 all-gather 或 optimizer step，不是模型加载时。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "ZeRO-1 的 6P 与 12P/W 分别代表什么？",
-          "answer": "我会先做一个可重复的基线，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《显存公式推导》 的 ZeRO/FSDP all-gather 为什么会出现在 critical path？【本章第4问·追问2】",
+          "answer": "forward/backward 需要 materialize 参数，通信如果没有和计算重叠就会直接拉长 step。看 prefetch、bucket、stream、limit all-gathers 和参数大小，别只看分片后的静态显存。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "ZeRO-2 为什么是 2P 加 16P/W？",
-          "answer": "我会先按请求或训练 step 拆时间线，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《显存公式推导》 的 shard state 怎样和 optimizer step 对齐？【本章第4问·追问3】",
+          "answer": "每个 rank 只更新自己的 shard，但参数、梯度、momentum 和 step counter 必须属于同一 global key。checkpoint 保存 global metadata，恢复时按 mesh 重建，不要依赖文件名排序。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "ZeRO-3 的 18P/W 何时会失真？",
-          "answer": "我会先把显存、带宽和通信预算算出来，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《显存公式推导》 的 offload 什么时候会把训练变慢？【本章第4问·追问4】",
+          "answer": "CPU/NVMe offload 节省显存，但 PCIe、页锁定内存和拷贝会进入 critical path。先测传输带宽和 overlap，再决定只 offload optimizer、参数还是 activation。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "如果优化器换成 SGD，公式如何改？",
-          "answer": "我会先把正确性和性能分开验证，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《显存公式推导》 的显存优化怎样验证没有改变训练轨迹？【本章第4问·追问5】",
+          "answer": "固定数据顺序、随机状态、精度和 loss scale，对比 loss、梯度范数、溢出、checkpoint 恢复后的下一步输出。性能和数值要分开验收。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "FP16 参数和 BF16 参数在这份账本里有什么区别？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《显存公式推导》 的梯度累积会影响哪些通信和显存？【本章第4问·追问6】",
+          "answer": "micro step 期间可以延迟梯度规约，但 activation 和临时状态会重复产生，global batch、optimizer step 和 scheduler step 的边界必须保持一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "只做推理时能否使用这套训练公式？",
-          "answer": "我会先锁定真正进入线上路径的配置，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《显存公式推导》 的混合精度下哪些状态必须保留高精度？【本章第4问·追问7】",
+          "answer": "通常 master weights、optimizer moments 和关键归约保留 FP32 或更高精度，forward/backward 用低精度。按模型和硬件验证溢出、收敛和吞吐。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "为什么增加 W 后每卡显存不会无限下降？",
-          "answer": "我会先准备能让问题复现的最小 workload，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《显存公式推导》 的大模型初始化怎样避免 rank 同时爆内存？【本章第4问·追问8】",
+          "answer": "用 meta/init empty、分片加载和 device mesh 让每个 rank 只 materialize 自己的 shard，控制权重加载和 optimizer 初始化的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "怎样把十进制字节换成单卡 GiB？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《显存公式推导》 的状态分片升级怎样处理 schema 变化？【本章第4问·追问9】",
+          "answer": "给 shard manifest 加版本、global shape、dtype、placement 和转换函数。先在小规模恢复并做 loss/参数校验，再切到大规模。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "如何用运行时数据校准公式中的系数？",
-          "answer": "我会先把结果用指标和 trace 说清楚，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官问 《显存公式推导》 的性能收益，你会报哪三个数字？【本章第4问·追问10】",
+          "answer": "单卡峰值显存、step time/吞吐和通信占比，补充 loss 一致性和恢复时间，说明节省显存没有被通信吃掉。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         }
       ],
       "origins": [
@@ -455,7 +461,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "training",
+      "probe_subtype": "sharding"
     },
     {
       "title": "FSDP 与 ZeRO 比较",
@@ -464,64 +472,64 @@
       "detail": "### 本章定位\n本章围绕《FSDP 与 ZeRO 比较》展开。\n### 结论先说\n我先给判断：ZeRO 与 FSDP 状态分片 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。性能剖析时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
       "probes": [
         {
-          "question": "为什么说 FULL_SHARD 只是概念上接近 ZeRO-3？",
-          "answer": "我会先把数据流和边界条件摊开，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《FSDP 与 ZeRO 比较》 的单卡显存怎样拆成参数、梯度、优化器和激活？【本章第5问·追问1】",
+          "answer": "按 dtype 和生命周期分别计算，参数/梯度/optimizer state 是否分片要写清楚，activation 还要乘 batch、sequence、layer 和 checkpoint 策略。峰值常出现在 all-gather 或 optimizer step，不是模型加载时。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "FSDP 的 all-gather 通常发生在什么时机？",
-          "answer": "我会先做一个可重复的基线，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《FSDP 与 ZeRO 比较》 的 ZeRO/FSDP all-gather 为什么会出现在 critical path？【本章第5问·追问2】",
+          "answer": "forward/backward 需要 materialize 参数，通信如果没有和计算重叠就会直接拉长 step。看 prefetch、bucket、stream、limit all-gathers 和参数大小，别只看分片后的静态显存。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "FSDP 与 ZeRO-3 的梯度同步如何对照？",
-          "answer": "我会先按请求或训练 step 拆时间线，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《FSDP 与 ZeRO 比较》 的 shard state 怎样和 optimizer step 对齐？【本章第5问·追问3】",
+          "answer": "每个 rank 只更新自己的 shard，但参数、梯度、momentum 和 step counter 必须属于同一 global key。checkpoint 保存 global metadata，恢复时按 mesh 重建，不要依赖文件名排序。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "为什么 FSDP 的 auto wrap 策略会影响显存？",
-          "answer": "我会先把显存、带宽和通信预算算出来，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《FSDP 与 ZeRO 比较》 的 offload 什么时候会把训练变慢？【本章第5问·追问4】",
+          "answer": "CPU/NVMe offload 节省显存，但 PCIe、页锁定内存和拷贝会进入 critical path。先测传输带宽和 overlap，再决定只 offload optimizer、参数还是 activation。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "换框架后 checkpoint 能否直接互读？",
-          "answer": "我会先把正确性和性能分开验证，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《FSDP 与 ZeRO 比较》 的显存优化怎样验证没有改变训练轨迹？【本章第5问·追问5】",
+          "answer": "固定数据顺序、随机状态、精度和 loss scale，对比 loss、梯度范数、溢出、checkpoint 恢复后的下一步输出。性能和数值要分开验收。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "FSDP 的 limit_all_gathers 有什么工程意义？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《FSDP 与 ZeRO 比较》 的梯度累积会影响哪些通信和显存？【本章第5问·追问6】",
+          "answer": "micro step 期间可以延迟梯度规约，但 activation 和临时状态会重复产生，global batch、optimizer step 和 scheduler step 的边界必须保持一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "两套方案都 OOM 时怎样判断是分片策略还是激活问题？",
-          "answer": "我会先锁定真正进入线上路径的配置，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《FSDP 与 ZeRO 比较》 的混合精度下哪些状态必须保留高精度？【本章第5问·追问7】",
+          "answer": "通常 master weights、optimizer moments 和关键归约保留 FP32 或更高精度，forward/backward 用低精度。按模型和硬件验证溢出、收敛和吞吐。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "为什么参数量相同的模型在两个框架中峰值不同？",
-          "answer": "我会先准备能让问题复现的最小 workload，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《FSDP 与 ZeRO 比较》 的大模型初始化怎样避免 rank 同时爆内存？【本章第5问·追问8】",
+          "answer": "用 meta/init empty、分片加载和 device mesh 让每个 rank 只 materialize 自己的 shard，控制权重加载和 optimizer 初始化的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "如何验证 FSDP 恢复后 optimizer state 没有错位？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《FSDP 与 ZeRO 比较》 的状态分片升级怎样处理 schema 变化？【本章第5问·追问9】",
+          "answer": "给 shard manifest 加版本、global shape、dtype、placement 和转换函数。先在小规模恢复并做 loss/参数校验，再切到大规模。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "在混合精度下两者都显示 BF16，为什么结果仍可能不同？",
-          "answer": "我会先把结果用指标和 trace 说清楚，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官问 《FSDP 与 ZeRO 比较》 的性能收益，你会报哪三个数字？【本章第5问·追问10】",
+          "answer": "单卡峰值显存、step time/吞吐和通信占比，补充 loss 一致性和恢复时间，说明节省显存没有被通信吃掉。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         }
       ],
       "origins": [
@@ -564,7 +572,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "training",
+      "probe_subtype": "sharding"
     },
     {
       "title": "ZeRO 分片到底省了哪部分显存",
@@ -573,64 +583,64 @@
       "detail": "### 本章定位\n本章围绕《ZeRO 分片到底省了哪部分显存》展开。\n### 结论先说\n我先给判断：ZeRO 与 FSDP 状态分片 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。故障排查时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
       "probes": [
         {
-          "question": "ZeRO 分片到底省了哪部分显存 的核心机制是什么？",
-          "answer": "我会先把数据流和边界条件摊开，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《ZeRO 分片到底省了哪部分显存》 的单卡显存怎样拆成参数、梯度、优化器和激活？【本章第6问·追问1】",
+          "answer": "按 dtype 和生命周期分别计算，参数/梯度/optimizer state 是否分片要写清楚，activation 还要乘 batch、sequence、layer 和 checkpoint 策略。峰值常出现在 all-gather 或 optimizer step，不是模型加载时。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "ZeRO 分片到底省了哪部分显存 怎样落地？",
-          "answer": "我会先做一个可重复的基线，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《ZeRO 分片到底省了哪部分显存》 的 ZeRO/FSDP all-gather 为什么会出现在 critical path？【本章第6问·追问2】",
+          "answer": "forward/backward 需要 materialize 参数，通信如果没有和计算重叠就会直接拉长 step。看 prefetch、bucket、stream、limit all-gathers 和参数大小，别只看分片后的静态显存。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "ZeRO 分片到底省了哪部分显存 最容易踩什么坑？",
-          "answer": "我会先按请求或训练 step 拆时间线，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《ZeRO 分片到底省了哪部分显存》 的 shard state 怎样和 optimizer step 对齐？【本章第6问·追问3】",
+          "answer": "每个 rank 只更新自己的 shard，但参数、梯度、momentum 和 step counter 必须属于同一 global key。checkpoint 保存 global metadata，恢复时按 mesh 重建，不要依赖文件名排序。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "如何验证 ZeRO 分片到底省了哪部分显存 的收益？",
-          "answer": "我会先把显存、带宽和通信预算算出来，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《ZeRO 分片到底省了哪部分显存》 的 offload 什么时候会把训练变慢？【本章第6问·追问4】",
+          "answer": "CPU/NVMe offload 节省显存，但 PCIe、页锁定内存和拷贝会进入 critical path。先测传输带宽和 overlap，再决定只 offload optimizer、参数还是 activation。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "ZeRO 分片到底省了哪部分显存 遇到性能下降怎样排查？",
-          "answer": "我会先把正确性和性能分开验证，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《ZeRO 分片到底省了哪部分显存》 的显存优化怎样验证没有改变训练轨迹？【本章第6问·追问5】",
+          "answer": "固定数据顺序、随机状态、精度和 loss scale，对比 loss、梯度范数、溢出、checkpoint 恢复后的下一步输出。性能和数值要分开验收。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "ZeRO 分片到底省了哪部分显存 如何处理故障？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《ZeRO 分片到底省了哪部分显存》 的梯度累积会影响哪些通信和显存？【本章第6问·追问6】",
+          "answer": "micro step 期间可以延迟梯度规约，但 activation 和临时状态会重复产生，global batch、optimizer step 和 scheduler step 的边界必须保持一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "ZeRO 分片到底省了哪部分显存 怎样做容量规划？",
-          "answer": "我会先锁定真正进入线上路径的配置，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《ZeRO 分片到底省了哪部分显存》 的混合精度下哪些状态必须保留高精度？【本章第6问·追问7】",
+          "answer": "通常 master weights、optimizer moments 和关键归约保留 FP32 或更高精度，forward/backward 用低精度。按模型和硬件验证溢出、收敛和吞吐。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "ZeRO 分片到底省了哪部分显存 如何保证正确性？",
-          "answer": "我会先准备能让问题复现的最小 workload，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《ZeRO 分片到底省了哪部分显存》 的大模型初始化怎样避免 rank 同时爆内存？【本章第6问·追问8】",
+          "answer": "用 meta/init empty、分片加载和 device mesh 让每个 rank 只 materialize 自己的 shard，控制权重加载和 optimizer 初始化的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "ZeRO 分片到底省了哪部分显存 的参数怎样调优？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《ZeRO 分片到底省了哪部分显存》 的状态分片升级怎样处理 schema 变化？【本章第6问·追问9】",
+          "answer": "给 shard manifest 加版本、global shape、dtype、placement 和转换函数。先在小规模恢复并做 loss/参数校验，再切到大规模。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "如何向面试官总结 ZeRO 分片到底省了哪部分显存？",
-          "answer": "我会先把结果用指标和 trace 说清楚，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官问 《ZeRO 分片到底省了哪部分显存》 的性能收益，你会报哪三个数字？【本章第6问·追问10】",
+          "answer": "单卡峰值显存、step time/吞吐和通信占比，补充 loss 一致性和恢复时间，说明节省显存没有被通信吃掉。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         }
       ],
       "origins": [
@@ -673,7 +683,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "training",
+      "probe_subtype": "sharding"
     },
     {
       "title": "专家深挖 · ZeRO 与 FSDP 状态分片 · 多租户治理",
@@ -682,64 +694,64 @@
       "detail": "### 本章定位\n本章围绕《专家深挖 · ZeRO 与 FSDP 状态分片 · 多租户治理》展开。\n### 结论先说\n我先给判断：ZeRO 与 FSDP 状态分片 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。多租户治理时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
       "probes": [
         {
-          "question": "面试官追问 ZeRO 与 FSDP 状态分片 的多租户治理【ZeRO 与 FSDP 状态分片·多租户治理】，你先讲哪条主线？",
-          "answer": "我会先把数据流和边界条件摊开，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · ZeRO 与 FSDP 状态分片 · 多租户治理》 的单卡显存怎样拆成参数、梯度、优化器和激活？【本章第7问·追问1】",
+          "answer": "按 dtype 和生命周期分别计算，参数/梯度/optimizer state 是否分片要写清楚，activation 还要乘 batch、sequence、layer 和 checkpoint 策略。峰值常出现在 all-gather 或 optimizer step，不是模型加载时。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "如果 ZeRO 与 FSDP 状态分片 在真实部署中变慢【ZeRO 与 FSDP 状态分片·多租户治理】，你第一轮会查哪些证据？",
-          "answer": "我会先做一个可重复的基线，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《专家深挖 · ZeRO 与 FSDP 状态分片 · 多租户治理》 的 ZeRO/FSDP all-gather 为什么会出现在 critical path？【本章第7问·追问2】",
+          "answer": "forward/backward 需要 materialize 参数，通信如果没有和计算重叠就会直接拉长 step。看 prefetch、bucket、stream、limit all-gathers 和参数大小，别只看分片后的静态显存。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "围绕 ZeRO 与 FSDP 状态分片【ZeRO 与 FSDP 状态分片·多租户治理】，框架适配最容易在哪个边界上出问题？",
-          "answer": "我会先按请求或训练 step 拆时间线，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《专家深挖 · ZeRO 与 FSDP 状态分片 · 多租户治理》 的 shard state 怎样和 optimizer step 对齐？【本章第7问·追问3】",
+          "answer": "每个 rank 只更新自己的 shard，但参数、梯度、momentum 和 step counter 必须属于同一 global key。checkpoint 保存 global metadata，恢复时按 mesh 重建，不要依赖文件名排序。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "ZeRO 与 FSDP 状态分片【ZeRO 与 FSDP 状态分片·多租户治理】 的显存、带宽或通信预算怎样当场估算？",
-          "answer": "我会先把显存、带宽和通信预算算出来，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《专家深挖 · ZeRO 与 FSDP 状态分片 · 多租户治理》 的 offload 什么时候会把训练变慢？【本章第7问·追问4】",
+          "answer": "CPU/NVMe offload 节省显存，但 PCIe、页锁定内存和拷贝会进入 critical path。先测传输带宽和 overlap，再决定只 offload optimizer、参数还是 activation。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "如何证明 ZeRO 与 FSDP 状态分片【ZeRO 与 FSDP 状态分片·多租户治理】 的优化真的改善了端到端结果？",
-          "answer": "我会先把正确性和性能分开验证，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · ZeRO 与 FSDP 状态分片 · 多租户治理》 的显存优化怎样验证没有改变训练轨迹？【本章第7问·追问5】",
+          "answer": "固定数据顺序、随机状态、精度和 loss scale，对比 loss、梯度范数、溢出、checkpoint 恢复后的下一步输出。性能和数值要分开验收。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "如果只允许保留一个 profiling 或监控指标【ZeRO 与 FSDP 状态分片·多租户治理】，你选什么，为什么？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《专家深挖 · ZeRO 与 FSDP 状态分片 · 多租户治理》 的梯度累积会影响哪些通信和显存？【本章第7问·追问6】",
+          "answer": "micro step 期间可以延迟梯度规约，但 activation 和临时状态会重复产生，global batch、optimizer step 和 scheduler step 的边界必须保持一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "ZeRO 与 FSDP 状态分片 遇到异常 shape、长请求或热点负载时【ZeRO 与 FSDP 状态分片·多租户治理】 怎样处理？",
-          "answer": "我会先锁定真正进入线上路径的配置，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《专家深挖 · ZeRO 与 FSDP 状态分片 · 多租户治理》 的混合精度下哪些状态必须保留高精度？【本章第7问·追问7】",
+          "answer": "通常 master weights、optimizer moments 和关键归约保留 FP32 或更高精度，forward/backward 用低精度。按模型和硬件验证溢出、收敛和吞吐。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "ZeRO 与 FSDP 状态分片 的失败恢复、重试和回滚【ZeRO 与 FSDP 状态分片·多租户治理】 应该怎样设计？",
-          "answer": "我会先准备能让问题复现的最小 workload，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《专家深挖 · ZeRO 与 FSDP 状态分片 · 多租户治理》 的大模型初始化怎样避免 rank 同时爆内存？【本章第7问·追问8】",
+          "answer": "用 meta/init empty、分片加载和 device mesh 让每个 rank 只 materialize 自己的 shard，控制权重加载和 optimizer 初始化的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "升级框架、驱动或硬件后【ZeRO 与 FSDP 状态分片·多租户治理】，ZeRO 与 FSDP 状态分片 需要做哪些回归？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · ZeRO 与 FSDP 状态分片 · 多租户治理》 的状态分片升级怎样处理 schema 变化？【本章第7问·追问9】",
+          "answer": "给 shard manifest 加版本、global shape、dtype、placement 和转换函数。先在小规模恢复并做 loss/参数校验，再切到大规模。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "假设你明天要值班【ZeRO 与 FSDP 状态分片·多租户治理】，ZeRO 与 FSDP 状态分片 你会留下哪套排障手册？",
-          "answer": "我会先把结果用指标和 trace 说清楚，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官问 《专家深挖 · ZeRO 与 FSDP 状态分片 · 多租户治理》 的性能收益，你会报哪三个数字？【本章第7问·追问10】",
+          "answer": "单卡峰值显存、step time/吞吐和通信占比，补充 loss 一致性和恢复时间，说明节省显存没有被通信吃掉。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         }
       ],
       "origins": [
@@ -782,7 +794,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "training",
+      "probe_subtype": "sharding"
     },
     {
       "title": "专家深挖 · ZeRO 与 FSDP 状态分片 · 版本升级",
@@ -791,64 +805,64 @@
       "detail": "### 本章定位\n本章围绕《专家深挖 · ZeRO 与 FSDP 状态分片 · 版本升级》展开。\n### 结论先说\n我先给判断：ZeRO 与 FSDP 状态分片 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。版本升级时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
       "probes": [
         {
-          "question": "面试官追问 ZeRO 与 FSDP 状态分片 的版本升级【ZeRO 与 FSDP 状态分片·版本升级】，你先讲哪条主线？",
-          "answer": "我会先把数据流和边界条件摊开，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · ZeRO 与 FSDP 状态分片 · 版本升级》 的单卡显存怎样拆成参数、梯度、优化器和激活？【本章第8问·追问1】",
+          "answer": "按 dtype 和生命周期分别计算，参数/梯度/optimizer state 是否分片要写清楚，activation 还要乘 batch、sequence、layer 和 checkpoint 策略。峰值常出现在 all-gather 或 optimizer step，不是模型加载时。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "如果 ZeRO 与 FSDP 状态分片 在真实部署中变慢【ZeRO 与 FSDP 状态分片·版本升级】，你第一轮会查哪些证据？",
-          "answer": "我会先做一个可重复的基线，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《专家深挖 · ZeRO 与 FSDP 状态分片 · 版本升级》 的 ZeRO/FSDP all-gather 为什么会出现在 critical path？【本章第8问·追问2】",
+          "answer": "forward/backward 需要 materialize 参数，通信如果没有和计算重叠就会直接拉长 step。看 prefetch、bucket、stream、limit all-gathers 和参数大小，别只看分片后的静态显存。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "围绕 ZeRO 与 FSDP 状态分片【ZeRO 与 FSDP 状态分片·版本升级】，框架适配最容易在哪个边界上出问题？",
-          "answer": "我会先按请求或训练 step 拆时间线，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《专家深挖 · ZeRO 与 FSDP 状态分片 · 版本升级》 的 shard state 怎样和 optimizer step 对齐？【本章第8问·追问3】",
+          "answer": "每个 rank 只更新自己的 shard，但参数、梯度、momentum 和 step counter 必须属于同一 global key。checkpoint 保存 global metadata，恢复时按 mesh 重建，不要依赖文件名排序。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "ZeRO 与 FSDP 状态分片【ZeRO 与 FSDP 状态分片·版本升级】 的显存、带宽或通信预算怎样当场估算？",
-          "answer": "我会先把显存、带宽和通信预算算出来，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《专家深挖 · ZeRO 与 FSDP 状态分片 · 版本升级》 的 offload 什么时候会把训练变慢？【本章第8问·追问4】",
+          "answer": "CPU/NVMe offload 节省显存，但 PCIe、页锁定内存和拷贝会进入 critical path。先测传输带宽和 overlap，再决定只 offload optimizer、参数还是 activation。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "如何证明 ZeRO 与 FSDP 状态分片【ZeRO 与 FSDP 状态分片·版本升级】 的优化真的改善了端到端结果？",
-          "answer": "我会先把正确性和性能分开验证，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · ZeRO 与 FSDP 状态分片 · 版本升级》 的显存优化怎样验证没有改变训练轨迹？【本章第8问·追问5】",
+          "answer": "固定数据顺序、随机状态、精度和 loss scale，对比 loss、梯度范数、溢出、checkpoint 恢复后的下一步输出。性能和数值要分开验收。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "如果只允许保留一个 profiling 或监控指标【ZeRO 与 FSDP 状态分片·版本升级】，你选什么，为什么？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《专家深挖 · ZeRO 与 FSDP 状态分片 · 版本升级》 的梯度累积会影响哪些通信和显存？【本章第8问·追问6】",
+          "answer": "micro step 期间可以延迟梯度规约，但 activation 和临时状态会重复产生，global batch、optimizer step 和 scheduler step 的边界必须保持一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "ZeRO 与 FSDP 状态分片 遇到异常 shape、长请求或热点负载时【ZeRO 与 FSDP 状态分片·版本升级】 怎样处理？",
-          "answer": "我会先锁定真正进入线上路径的配置，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《专家深挖 · ZeRO 与 FSDP 状态分片 · 版本升级》 的混合精度下哪些状态必须保留高精度？【本章第8问·追问7】",
+          "answer": "通常 master weights、optimizer moments 和关键归约保留 FP32 或更高精度，forward/backward 用低精度。按模型和硬件验证溢出、收敛和吞吐。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "ZeRO 与 FSDP 状态分片 的失败恢复、重试和回滚【ZeRO 与 FSDP 状态分片·版本升级】 应该怎样设计？",
-          "answer": "我会先准备能让问题复现的最小 workload，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《专家深挖 · ZeRO 与 FSDP 状态分片 · 版本升级》 的大模型初始化怎样避免 rank 同时爆内存？【本章第8问·追问8】",
+          "answer": "用 meta/init empty、分片加载和 device mesh 让每个 rank 只 materialize 自己的 shard，控制权重加载和 optimizer 初始化的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         },
         {
-          "question": "升级框架、驱动或硬件后【ZeRO 与 FSDP 状态分片·版本升级】，ZeRO 与 FSDP 状态分片 需要做哪些回归？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · ZeRO 与 FSDP 状态分片 · 版本升级》 的状态分片升级怎样处理 schema 变化？【本章第8问·追问9】",
+          "answer": "给 shard manifest 加版本、global shape、dtype、placement 和转换函数。先在小规模恢复并做 loss/参数校验，再切到大规模。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "状态预算 → step 时间线 → 数值 → checkpoint"
         },
         {
-          "question": "假设你明天要值班【ZeRO 与 FSDP 状态分片·版本升级】，ZeRO 与 FSDP 状态分片 你会留下哪套排障手册？",
-          "answer": "我会先把结果用指标和 trace 说清楚，先画出 rank 拓扑和 collective 顺序，再讲 ZeRO 与 FSDP 状态分片 的数据怎样分片、交换和合并。一个 rank 的 shape、调用次数、网卡亲和或上游 kernel 不一致，都会把整个集合通信拖住，所以我会给每个 rank 记录进入/离开时间、消息大小、stream 和错误码。调优用 nccl-tests 加真实 trace，验证 overlap 是否真的发生，观察带宽、通信占比、负载方差、P99 和失败恢复。配置变更保留回退方案，故障时先收集证据，再处理超时和重试，避免把问题掩盖掉。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "rank 拓扑、collective 顺序、通信重叠、负载方差和恢复语义",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官问 《专家深挖 · ZeRO 与 FSDP 状态分片 · 版本升级》 的性能收益，你会报哪三个数字？【本章第8问·追问10】",
+          "answer": "单卡峰值显存、step time/吞吐和通信占比，补充 loss 一致性和恢复时间，说明节省显存没有被通信吃掉。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "状态分片、step critical path、数值和 checkpoint",
+          "answer_route": "小规模 reference → 并行扩展 → scaling → 恢复"
         }
       ],
       "origins": [
@@ -891,7 +905,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "training",
+      "probe_subtype": "sharding"
     }
   ],
   "references": [

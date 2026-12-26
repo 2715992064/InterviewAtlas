@@ -9,64 +9,64 @@
       "detail": "### 本章定位\n本章围绕《Online Softmax 原理》展开。\n### 结论先说\n我先给判断：Online Softmax 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "处理第二个 block 时，为什么不能直接把两个局部 softmax 的概率相加？",
-          "answer": "我会先把数据流和边界条件摊开，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Online Softmax 原理》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第1问·追问1】",
+          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "局部最大值 mb 比当前 m 小很多时，更新 l 的哪一项可能接近零？",
-          "answer": "我会先做一个可重复的基线，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《Online Softmax 原理》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第1问·追问2】",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "输入是 BF16 时，m 和 l 应用什么精度维护？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Online Softmax 原理》 做 fusion 时，哪一个中间张量最值得消掉？【本章第1问·追问3】",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "一个 block 全是 causal mask，mb 和 lb 应怎样处理？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Online Softmax 原理》 的 online softmax 怎样保证数值稳定？【本章第1问·追问4】",
+          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "为什么 Online Softmax 仍需要遍历全部元素？",
-          "answer": "我会先把正确性和性能分开验证，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Online Softmax 原理》 的长上下文性能掉下来时，你先查哪一类证据？【本章第1问·追问5】",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "把 block 顺序打乱会不会改变结果？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《Online Softmax 原理》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第1问·追问6】",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "如何为 Online Softmax 写一个简单 reference 验证实现？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Online Softmax 原理》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第1问·追问7】",
+          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "输入 logits 含有正无穷时，直接按常规更新会发生什么？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Online Softmax 原理》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第1问·追问8】",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "在线状态只保存 m 和 l，为什么还不能直接得到 attention 输出？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Online Softmax 原理》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第1问·追问9】",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "块大小越大是否一定更快？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官继续拷打 《Online Softmax 原理》，你会报哪些硬指标？【本章第1问·追问10】",
+          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -109,7 +109,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention"
     },
     {
       "title": "Online Softmax 伪代码",
@@ -118,64 +120,64 @@
       "detail": "### 本章定位\n本章围绕《Online Softmax 伪代码》展开。\n### 结论先说\n我先给判断：Online Softmax 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。部署落地时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "伪代码里的 `m`、`l`、`u` 是按 query 行保存还是全 tile 一个标量？",
-          "answer": "我会先把数据流和边界条件摊开，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Online Softmax 伪代码》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第2问·追问1】",
+          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "为什么 `u` 更新时要使用旧的 m 和旧的 u？",
-          "answer": "我会先做一个可重复的基线，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《Online Softmax 伪代码》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第2问·追问2】",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "伪代码中 mask 应该在 row_max 前还是后应用？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Online Softmax 伪代码》 做 fusion 时，哪一个中间张量最值得消掉？【本章第2问·追问3】",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "FlashAttention 的 `P` 是否意味着完整的 L×L 矩阵仍会被存下来？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Online Softmax 伪代码》 的 online softmax 怎样保证数值稳定？【本章第2问·追问4】",
+          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "当 V 的 head_dim 很大时，`u` 的存储会造成什么资源压力？",
-          "answer": "我会先把正确性和性能分开验证，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Online Softmax 伪代码》 的长上下文性能掉下来时，你先查哪一类证据？【本章第2问·追问5】",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如何把不等长 batch 接入这段伪代码？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《Online Softmax 伪代码》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第2问·追问6】",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "为什么 decode 场景的 Q tile 通常很小而 K/V tile 可以循环很多次？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Online Softmax 伪代码》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第2问·追问7】",
+          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "这段伪代码如何扩展 dropout 训练？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Online Softmax 伪代码》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第2问·追问8】",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "如果一个 query 行全是 mask，`u/l` 会遇到什么问题？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Online Softmax 伪代码》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第2问·追问9】",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如何用复杂度说明伪代码没有减少精确 attention 的主阶计算？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官继续拷打 《Online Softmax 伪代码》，你会报哪些硬指标？【本章第2问·追问10】",
+          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -218,7 +220,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention"
     },
     {
       "title": "Online Softmax 与 FlashAttention",
@@ -227,64 +231,64 @@
       "detail": "### 本章定位\n本章围绕《Online Softmax 与 FlashAttention》展开。\n### 结论先说\n我先给判断：Online Softmax 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。框架适配时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "只实现 Online Softmax 能否直接得到 FlashAttention 的全部收益？",
-          "answer": "我会先把数据流和边界条件摊开，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Online Softmax 与 FlashAttention》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第3问·追问1】",
+          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "FlashAttention 为什么需要在线 softmax 而不是每个 tile 独立归一化？",
-          "answer": "我会先做一个可重复的基线，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《Online Softmax 与 FlashAttention》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第3问·追问2】",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "如果 GPU 有足够显存保存 score 矩阵，FlashAttention 仍可能更快吗？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Online Softmax 与 FlashAttention》 做 fusion 时，哪一个中间张量最值得消掉？【本章第3问·追问3】",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "在线 softmax 的状态在反向传播中怎样处理？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Online Softmax 与 FlashAttention》 的 online softmax 怎样保证数值稳定？【本章第3问·追问4】",
+          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "FlashAttention 的 tile 是按什么维度切分的？",
-          "answer": "我会先把正确性和性能分开验证，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Online Softmax 与 FlashAttention》 的长上下文性能掉下来时，你先查哪一类证据？【本章第3问·追问5】",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "为什么 Online Softmax 不能解决长序列 QKᵀ 的平方计算量？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《Online Softmax 与 FlashAttention》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第3问·追问6】",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "一个实现在线 softmax 正确但比普通 softmax 慢，怎样定位？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Online Softmax 与 FlashAttention》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第3问·追问7】",
+          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如何验证 FlashAttention 的数值误差来自在线归约而不是矩阵乘？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Online Softmax 与 FlashAttention》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第3问·追问8】",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "causal mask 对 Online Softmax 的状态更新有什么特殊影响？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Online Softmax 与 FlashAttention》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第3问·追问9】",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "为什么 FlashAttention-2 还需要改并行划分，单有在线 softmax 不够吗？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官继续拷打 《Online Softmax 与 FlashAttention》，你会报哪些硬指标？【本章第3问·追问10】",
+          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -327,7 +331,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention"
     },
     {
       "title": "Softmax 稳定性与实现",
@@ -336,64 +342,64 @@
       "detail": "### 本章定位\n本章围绕《Softmax 稳定性与实现》展开。\n### 结论先说\n我先给判断：Online Softmax 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。Kernel 实现时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "为什么减去行最大值不会改变 softmax 结果？",
-          "answer": "我会先把数据流和边界条件摊开，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Softmax 稳定性与实现》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第4问·追问1】",
+          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "FP16 中 logits 量级很大时，即使先减最大值仍可能不准，下一步检查什么？",
-          "answer": "我会先做一个可重复的基线，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《Softmax 稳定性与实现》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第4问·追问2】",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "全 mask 的 attention 行应返回什么？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Softmax 稳定性与实现》 做 fusion 时，哪一个中间张量最值得消掉？【本章第4问·追问3】",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如果一行有多个 +inf logits，稳定 softmax 应怎样定义？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Softmax 稳定性与实现》 的 online softmax 怎样保证数值稳定？【本章第4问·追问4】",
+          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "为什么把 padding mask 写成一个很大的负数而不是 −inf 可能仍有残余概率？",
-          "answer": "我会先把正确性和性能分开验证，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Softmax 稳定性与实现》 的长上下文性能掉下来时，你先查哪一类证据？【本章第4问·追问5】",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "Online Softmax 的 l 很小或变成零时，怎样区分正常下溢与实现 bug？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《Softmax 稳定性与实现》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第4问·追问6】",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "位置偏置应在取 max 前还是后加入？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Softmax 稳定性与实现》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第4问·追问7】",
+          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如何测试不同归约顺序带来的数值差异是否可接受？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Softmax 稳定性与实现》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第4问·追问8】",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "kernel 输出出现 NaN 但只发生在长度不是 128 倍数的输入，优先查哪里？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Softmax 稳定性与实现》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第4问·追问9】",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "为什么 sum 用 FP32 仍可能出现概率行和偏离 1？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官继续拷打 《Softmax 稳定性与实现》，你会报哪些硬指标？【本章第4问·追问10】",
+          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -436,7 +442,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention"
     },
     {
       "title": "专家深挖 · Online Softmax · 多租户治理",
@@ -445,64 +453,64 @@
       "detail": "### 本章定位\n本章围绕《专家深挖 · Online Softmax · 多租户治理》展开。\n### 结论先说\n我先给判断：Online Softmax 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。多租户治理时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "面试官追问 Online Softmax 的多租户治理【Online Softmax·多租户治理】，你先讲哪条主线？",
-          "answer": "我会先把数据流和边界条件摊开，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · Online Softmax · 多租户治理》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第5问·追问1】",
+          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如果 Online Softmax 在真实部署中变慢【Online Softmax·多租户治理】，你第一轮会查哪些证据？",
-          "answer": "我会先做一个可重复的基线，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《专家深挖 · Online Softmax · 多租户治理》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第5问·追问2】",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "围绕 Online Softmax【Online Softmax·多租户治理】，框架适配最容易在哪个边界上出问题？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《专家深挖 · Online Softmax · 多租户治理》 做 fusion 时，哪一个中间张量最值得消掉？【本章第5问·追问3】",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "Online Softmax【Online Softmax·多租户治理】 的显存、带宽或通信预算怎样当场估算？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《专家深挖 · Online Softmax · 多租户治理》 的 online softmax 怎样保证数值稳定？【本章第5问·追问4】",
+          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "如何证明 Online Softmax【Online Softmax·多租户治理】 的优化真的改善了端到端结果？",
-          "answer": "我会先把正确性和性能分开验证，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · Online Softmax · 多租户治理》 的长上下文性能掉下来时，你先查哪一类证据？【本章第5问·追问5】",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如果只允许保留一个 profiling 或监控指标【Online Softmax·多租户治理】，你选什么，为什么？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《专家深挖 · Online Softmax · 多租户治理》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第5问·追问6】",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "Online Softmax 遇到异常 shape、长请求或热点负载时【Online Softmax·多租户治理】 怎样处理？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《专家深挖 · Online Softmax · 多租户治理》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第5问·追问7】",
+          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "Online Softmax 的失败恢复、重试和回滚【Online Softmax·多租户治理】 应该怎样设计？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《专家深挖 · Online Softmax · 多租户治理》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第5问·追问8】",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "升级框架、驱动或硬件后【Online Softmax·多租户治理】，Online Softmax 需要做哪些回归？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · Online Softmax · 多租户治理》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第5问·追问9】",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "假设你明天要值班【Online Softmax·多租户治理】，Online Softmax 你会留下哪套排障手册？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 Online Softmax 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官继续拷打 《专家深挖 · Online Softmax · 多租户治理》，你会报哪些硬指标？【本章第5问·追问10】",
+          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -545,7 +553,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention"
     }
   ],
   "references": [

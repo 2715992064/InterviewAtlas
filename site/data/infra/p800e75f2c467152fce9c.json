@@ -9,76 +9,76 @@
       "detail": "### 本章定位\n本章围绕《Bank 冲突机制与规避》展开。\n### 结论先说\n我先给判断：Shared Memory Bank Conflict 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "一个 warp 的 32 个 lane 访问 `shared[lane * 32]`，常见 32-bank、4-byte 映射下为什么会冲突？",
-          "answer": "我会先把数据流和边界条件摊开，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Bank 冲突机制与规避》 的访问是 coalesced 还是被 stride 拆散，怎么当场判断？【本章第1问·追问1】",
+          "answer": "我会先写出线程到元素的索引公式，看相邻 lane 是否访问相邻地址，再用 global load efficiency、sector 数和 L2 命中验证。矩阵转置、KV cache 和 gather 场景要分别看读和写，不能只看一个平均带宽。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "同一 warp 的所有 lane 读取 `shared[0]`，是否属于 32-way bank conflict？",
-          "answer": "我会先做一个可重复的基线，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《Bank 冲突机制与规避》 的 roofline 位置怎样估，算术强度取哪段数据？【本章第1问·追问2】",
+          "answer": "用实际 tile 的 FLOPs 除以从 DRAM 读写的字节数，权重、激活、临时张量和重用分别算。再把测到的算力和带宽画回 roofline，才能知道下一步该改 tile、融合还是减少数据搬运。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "矩阵转置采用 32×32 tile，为什么 padding 到 32×33 能消除常见冲突？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Bank 冲突机制与规避》 里 shared memory bank conflict 怎样被制造出来？【本章第1问·追问3】",
+          "answer": "当同一 warp 的地址映射到同一个 bank，访问就会串行。常见修复是 padding、改变 layout 或让线程沿连续维度访问，但我会先用 shared transaction 和 stall 指标确认它是主因，再决定是否值得改数据布局。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "padding 后寄存器或 shared-memory 占用增大，性能反而下降，如何权衡？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Bank 冲突机制与规避》 引入异步拷贝后，怎样证明计算真的和搬运重叠？【本章第1问·追问4】",
+          "answer": "看 Nsight Systems 的 copy/compute 时间线和每个 stage 的 barrier，再比较没有 overlap 时的总时间。只有搬运等待从关键路径消失、而不是把等待挪到另一个同步点，才算真正重叠。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "shared bank conflict 指标接近零但转置依然慢，下一步应看什么？",
-          "answer": "我会先把正确性和性能分开验证，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Bank 冲突机制与规避》 的 tile 变大后为什么可能更慢？【本章第1问·追问5】",
+          "answer": "tile 变大能提高复用，但会吃掉寄存器和 shared memory，降低并发 block 数，还可能让尾块浪费更多线程。我会扫 tile、num_warps 和 stages，记录 occupancy、spill、带宽和端到端时间。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "为什么不能把 bank conflict 说成“两个线程访问同一 bank 就一定串行”？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《Bank 冲突机制与规避》 的显存峰值怎样拆给权重、激活和临时 buffer？【本章第1问·追问6】",
+          "answer": "按生命周期画内存时间线，分别计算常驻权重、KV/激活、workspace 和 allocator 碎片。峰值往往出现在两个算子交叠或 batch 扩大时，不能只拿模型参数乘 dtype bytes。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "读冲突和写冲突是否都值得查？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Bank 冲突机制与规避》 在跨 GPU 或跨 NUMA 时，哪条链路会先成为瓶颈？【本章第1问·追问7】",
+          "answer": "先看 PCIe/NVLink/IB 拓扑和 CPU-NIC-GPU 亲和，再用带宽测试和 trace 对齐传输时间。数据如果先落到错误 NUMA 节点，GPU kernel 再快也会被 host staging 拖住。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "把数组类型从 float 改为 double，原来的 bank 推导还能直接用吗？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Bank 冲突机制与规避》 的 allocator 碎片怎样影响线上稳定性？【本章第1问·追问8】",
+          "answer": "看 reserved、allocated、inactive split 和分配失败的时间点，区分真实容量不足与碎片。长短请求混合时要观察 block 生命周期，必要时改 block size、预留池或回收策略，而不是盲目加显存。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "shared-memory bank width 配置改变后，哪些代码最可能受影响？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Bank 冲突机制与规避》 的带宽优化怎样避免改变结果？【本章第1问·追问9】",
+          "answer": "所有 layout 和向量化读写都保留同一参考路径，用随机 shape、非对齐地址、不同 dtype 和极值对比误差。性能回归同时看吞吐和 P99，避免某个 shape 变快、其他 shape 出现错误。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "使用 `__shfl_sync` 替代 shared-memory 交换时，哪些线程掩码条件要满足？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官问 《Bank 冲突机制与规避》 的经验，你会给哪个 profiling 结论？【本章第1问·追问10】",
+          "answer": "我会把问题说成一条证据链：某段访问导致 L2 miss 上升，DRAM 事务变多，warp stall 变成 memory dependency，最终 TPOT 增长。然后给出改 layout、tile 或融合后的对照数字。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "如何做最小实验确认 padding 真正减少 bank 冲突？",
-          "answer": "我会先把数据流和边界条件摊开，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Bank 冲突机制与规避》 的访问是 coalesced 还是被 stride 拆散，怎么当场判断？【本章第1问·追问11】",
+          "answer": "我会先写出线程到元素的索引公式，看相邻 lane 是否访问相邻地址，再用 global load efficiency、sector 数和 L2 命中验证。矩阵转置、KV cache 和 gather 场景要分别看读和写，不能只看一个平均带宽。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "一个 bank conflict 优化只在某个 GPU 生效，怎样处理跨代部署？",
-          "answer": "我会先做一个可重复的基线，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Bank 冲突机制与规避》 的 roofline 位置怎样估，算术强度取哪段数据？【本章第1问·追问12】",
+          "answer": "用实际 tile 的 FLOPs 除以从 DRAM 读写的字节数，权重、激活、临时张量和重用分别算。再把测到的算力和带宽画回 roofline，才能知道下一步该改 tile、融合还是减少数据搬运。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -130,7 +130,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "memory"
     },
     {
       "title": "转置中的 Padding",
@@ -139,64 +141,64 @@
       "detail": "### 本章定位\n本章围绕《转置中的 Padding》展开。\n### 结论先说\n我先给判断：Shared Memory Bank Conflict 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。部署落地时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "转置时读写 global memory 都要合并，线程映射上需要解决什么矛盾？",
-          "answer": "我会先把数据流和边界条件摊开，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《转置中的 Padding》 的访问是 coalesced 还是被 stride 拆散，怎么当场判断？【本章第2问·追问1】",
+          "answer": "我会先写出线程到元素的索引公式，看相邻 lane 是否访问相邻地址，再用 global load efficiency、sector 数和 L2 命中验证。矩阵转置、KV cache 和 gather 场景要分别看读和写，不能只看一个平均带宽。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "`tile[32][33]` 中逻辑数据只有 32 列，多出来的列会不会写入全局输出？",
-          "answer": "我会先做一个可重复的基线，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《转置中的 Padding》 的 roofline 位置怎样估，算术强度取哪段数据？【本章第2问·追问2】",
+          "answer": "用实际 tile 的 FLOPs 除以从 DRAM 读写的字节数，权重、激活、临时张量和重用分别算。再把测到的算力和带宽画回 roofline，才能知道下一步该改 tile、融合还是减少数据搬运。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "输入宽度为 35 时，最后一个转置 tile 怎样避免越界？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《转置中的 Padding》 里 shared memory bank conflict 怎样被制造出来？【本章第2问·追问3】",
+          "answer": "当同一 warp 的地址映射到同一个 bank，访问就会串行。常见修复是 padding、改变 layout 或让线程沿连续维度访问，但我会先用 shared transaction 和 stall 指标确认它是主因，再决定是否值得改数据布局。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "padding 增加 1 个 float 后，为什么有时会降低向量化效率？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《转置中的 Padding》 引入异步拷贝后，怎样证明计算真的和搬运重叠？【本章第2问·追问4】",
+          "answer": "看 Nsight Systems 的 copy/compute 时间线和每个 stage 的 barrier，再比较没有 overlap 时的总时间。只有搬运等待从关键路径消失、而不是把等待挪到另一个同步点，才算真正重叠。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "如何确认 transposed shared load 的冲突模式已经被打散？",
-          "answer": "我会先把正确性和性能分开验证，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《转置中的 Padding》 的 tile 变大后为什么可能更慢？【本章第2问·追问5】",
+          "answer": "tile 变大能提高复用，但会吃掉寄存器和 shared memory，降低并发 block 数，还可能让尾块浪费更多线程。我会扫 tile、num_warps 和 stages，记录 occupancy、spill、带宽和端到端时间。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "用 16×16 tile 时还要 padding 吗？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《转置中的 Padding》 的显存峰值怎样拆给权重、激活和临时 buffer？【本章第2问·追问6】",
+          "answer": "按生命周期画内存时间线，分别计算常驻权重、KV/激活、workspace 和 allocator 碎片。峰值往往出现在两个算子交叠或 batch 扩大时，不能只拿模型参数乘 dtype bytes。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "输入和输出指针都对齐，转置 kernel 仍有大量全局事务，可能是什么问题？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《转置中的 Padding》 在跨 GPU 或跨 NUMA 时，哪条链路会先成为瓶颈？【本章第2问·追问7】",
+          "answer": "先看 PCIe/NVLink/IB 拓扑和 CPU-NIC-GPU 亲和，再用带宽测试和 trace 对齐传输时间。数据如果先落到错误 NUMA 节点，GPU kernel 再快也会被 host staging 拖住。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "为什么转置 kernel 的 shared memory 使用量增加可能让总时间变长？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《转置中的 Padding》 的 allocator 碎片怎样影响线上稳定性？【本章第2问·追问8】",
+          "answer": "看 reserved、allocated、inactive split 和分配失败的时间点，区分真实容量不足与碎片。长短请求混合时要观察 block 生命周期，必要时改 block size、预留池或回收策略，而不是盲目加显存。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "把转置完全改成寄存器 shuffle 是否总能更快？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《转置中的 Padding》 的带宽优化怎样避免改变结果？【本章第2问·追问9】",
+          "answer": "所有 layout 和向量化读写都保留同一参考路径，用随机 shape、非对齐地址、不同 dtype 和极值对比误差。性能回归同时看吞吐和 P99，避免某个 shape 变快、其他 shape 出现错误。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "对非方阵转置，grid 的行列维度如何对应输出？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官问 《转置中的 Padding》 的经验，你会给哪个 profiling 结论？【本章第2问·追问10】",
+          "answer": "我会把问题说成一条证据链：某段访问导致 L2 miss 上升，DRAM 事务变多，warp stall 变成 memory dependency，最终 TPOT 增长。然后给出改 layout、tile 或融合后的对照数字。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -240,7 +242,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "memory"
     },
     {
       "title": "Bank 冲突诊断",
@@ -249,64 +253,64 @@
       "detail": "### 本章定位\n本章围绕《Bank 冲突诊断》展开。\n### 结论先说\n我先给判断：Shared Memory Bank Conflict 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。框架适配时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "profile 显示 bank conflict 上升，但源代码有多处 shared load，你如何锁定到具体一处？",
-          "answer": "我会先把数据流和边界条件摊开，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Bank 冲突诊断》 的访问是 coalesced 还是被 stride 拆散，怎么当场判断？【本章第3问·追问1】",
+          "answer": "我会先写出线程到元素的索引公式，看相邻 lane 是否访问相邻地址，再用 global load efficiency、sector 数和 L2 命中验证。矩阵转置、KV cache 和 gather 场景要分别看读和写，不能只看一个平均带宽。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "bank conflict 的计数很高，但改变 padding 后计数下降、延迟没变，下一步怎么做？",
-          "answer": "我会先做一个可重复的基线，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《Bank 冲突诊断》 的 roofline 位置怎样估，算术强度取哪段数据？【本章第3问·追问2】",
+          "answer": "用实际 tile 的 FLOPs 除以从 DRAM 读写的字节数，权重、激活、临时张量和重用分别算。再把测到的算力和带宽画回 roofline，才能知道下一步该改 tile、融合还是减少数据搬运。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "一个 warp 内没有冲突，多个 warp 同时访问同一 bank 会怎样？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Bank 冲突诊断》 里 shared memory bank conflict 怎样被制造出来？【本章第3问·追问3】",
+          "answer": "当同一 warp 的地址映射到同一个 bank，访问就会串行。常见修复是 padding、改变 layout 或让线程沿连续维度访问，但我会先用 shared transaction 和 stall 指标确认它是主因，再决定是否值得改数据布局。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "只有 store 侧冲突而 load 侧正常，可能如何重排？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Bank 冲突诊断》 引入异步拷贝后，怎样证明计算真的和搬运重叠？【本章第3问·追问4】",
+          "answer": "看 Nsight Systems 的 copy/compute 时间线和每个 stage 的 barrier，再比较没有 overlap 时的总时间。只有搬运等待从关键路径消失、而不是把等待挪到另一个同步点，才算真正重叠。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "结构体中每线程读取一个 12-byte 记录，bank 计算为什么容易出错？",
-          "answer": "我会先把正确性和性能分开验证，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Bank 冲突诊断》 的 tile 变大后为什么可能更慢？【本章第3问·追问5】",
+          "answer": "tile 变大能提高复用，但会吃掉寄存器和 shared memory，降低并发 block 数，还可能让尾块浪费更多线程。我会扫 tile、num_warps 和 stages，记录 occupancy、spill、带宽和端到端时间。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "Shared Memory 中的原子操作也会受到 bank 冲突影响吗？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《Bank 冲突诊断》 的显存峰值怎样拆给权重、激活和临时 buffer？【本章第3问·追问6】",
+          "answer": "按生命周期画内存时间线，分别计算常驻权重、KV/激活、workspace 和 allocator 碎片。峰值往往出现在两个算子交叠或 batch 扩大时，不能只拿模型参数乘 dtype bytes。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "compiler 改了 tile 布局后 bank 计数变化，如何保证比较公平？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Bank 冲突诊断》 在跨 GPU 或跨 NUMA 时，哪条链路会先成为瓶颈？【本章第3问·追问7】",
+          "answer": "先看 PCIe/NVLink/IB 拓扑和 CPU-NIC-GPU 亲和，再用带宽测试和 trace 对齐传输时间。数据如果先落到错误 NUMA 节点，GPU kernel 再快也会被 host staging 拖住。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "为什么改变 block 维度可能修复冲突却降低 global-memory 效率？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Bank 冲突诊断》 的 allocator 碎片怎样影响线上稳定性？【本章第3问·追问8】",
+          "answer": "看 reserved、allocated、inactive split 和分配失败的时间点，区分真实容量不足与碎片。长短请求混合时要观察 block 生命周期，必要时改 block size、预留池或回收策略，而不是盲目加显存。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "对 `float4` shared store 怎么推导 bank 使用？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Bank 冲突诊断》 的带宽优化怎样避免改变结果？【本章第3问·追问9】",
+          "answer": "所有 layout 和向量化读写都保留同一参考路径，用随机 shape、非对齐地址、不同 dtype 和极值对比误差。性能回归同时看吞吐和 P99，避免某个 shape 变快、其他 shape 出现错误。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如何防止 profiler 的 replay 或测量扰动误导冲突判断？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官问 《Bank 冲突诊断》 的经验，你会给哪个 profiling 结论？【本章第3问·追问10】",
+          "answer": "我会把问题说成一条证据链：某段访问导致 L2 miss 上升，DRAM 事务变多，warp stall 变成 memory dependency，最终 TPOT 增长。然后给出改 layout、tile 或融合后的对照数字。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -350,7 +354,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "memory"
     },
     {
       "title": "Bank 访问粒度",
@@ -359,64 +365,64 @@
       "detail": "### 本章定位\n本章围绕《Bank 访问粒度》展开。\n### 结论先说\n我先给判断：Shared Memory Bank Conflict 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。Kernel 实现时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "一次 warp 指令里 32 个 lane 按 word 连续读取，bank index 如何分布？",
-          "answer": "我会先把数据流和边界条件摊开，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Bank 访问粒度》 的访问是 coalesced 还是被 stride 拆散，怎么当场判断？【本章第4问·追问1】",
+          "answer": "我会先写出线程到元素的索引公式，看相邻 lane 是否访问相邻地址，再用 global load efficiency、sector 数和 L2 命中验证。矩阵转置、KV cache 和 gather 场景要分别看读和写，不能只看一个平均带宽。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "访问 stride 为 8 个 float 时，简化模型预测多少个 bank 被使用？",
-          "answer": "我会先做一个可重复的基线，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《Bank 访问粒度》 的 roofline 位置怎样估，算术强度取哪段数据？【本章第4问·追问2】",
+          "answer": "用实际 tile 的 FLOPs 除以从 DRAM 读写的字节数，权重、激活、临时张量和重用分别算。再把测到的算力和带宽画回 roofline，才能知道下一步该改 tile、融合还是减少数据搬运。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "为什么问“冲突粒度是多少字节”时不能只回答 4 字节？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Bank 访问粒度》 里 shared memory bank conflict 怎样被制造出来？【本章第4问·追问3】",
+          "answer": "当同一 warp 的地址映射到同一个 bank，访问就会串行。常见修复是 padding、改变 layout 或让线程沿连续维度访问，但我会先用 shared transaction 和 stall 指标确认它是主因，再决定是否值得改数据布局。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "在某设备上把 bank width 设成 8 bytes 后，float 访问是否一定无冲突？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Bank 访问粒度》 引入异步拷贝后，怎样证明计算真的和搬运重叠？【本章第4问·追问4】",
+          "answer": "看 Nsight Systems 的 copy/compute 时间线和每个 stage 的 barrier，再比较没有 overlap 时的总时间。只有搬运等待从关键路径消失、而不是把等待挪到另一个同步点，才算真正重叠。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "double 读取的 warp 请求为什么可能分多次完成？",
-          "answer": "我会先把正确性和性能分开验证，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Bank 访问粒度》 的 tile 变大后为什么可能更慢？【本章第4问·追问5】",
+          "answer": "tile 变大能提高复用，但会吃掉寄存器和 shared memory，降低并发 block 数，还可能让尾块浪费更多线程。我会扫 tile、num_warps 和 stages，记录 occupancy、spill、带宽和端到端时间。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "两个 lane 读同一 float 地址和两个 lane 写同一地址，性能与正确性判断一样吗？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《Bank 访问粒度》 的显存峰值怎样拆给权重、激活和临时 buffer？【本章第4问·追问6】",
+          "answer": "按生命周期画内存时间线，分别计算常驻权重、KV/激活、workspace 和 allocator 碎片。峰值往往出现在两个算子交叠或 batch 扩大时，不能只拿模型参数乘 dtype bytes。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "如何从地址算式判断 stride 模式的理论冲突程度？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《Bank 访问粒度》 在跨 GPU 或跨 NUMA 时，哪条链路会先成为瓶颈？【本章第4问·追问7】",
+          "answer": "先看 PCIe/NVLink/IB 拓扑和 CPU-NIC-GPU 亲和，再用带宽测试和 trace 对齐传输时间。数据如果先落到错误 NUMA 节点，GPU kernel 再快也会被 host staging 拖住。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "访问宽度为 16 bytes 时可以直接把 bank 数当成 8 个吗？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《Bank 访问粒度》 的 allocator 碎片怎样影响线上稳定性？【本章第4问·追问8】",
+          "answer": "看 reserved、allocated、inactive split 和分配失败的时间点，区分真实容量不足与碎片。长短请求混合时要观察 block 生命周期，必要时改 block size、预留池或回收策略，而不是盲目加显存。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "一个 CTA 中两个 warp 同时读相同 shared tile，会产生同一种 bank conflict 吗？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《Bank 访问粒度》 的带宽优化怎样避免改变结果？【本章第4问·追问9】",
+          "answer": "所有 layout 和向量化读写都保留同一参考路径，用随机 shape、非对齐地址、不同 dtype 和极值对比误差。性能回归同时看吞吐和 P99，避免某个 shape 变快、其他 shape 出现错误。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如何在面试中给出 bank 粒度而不把架构差异说死？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官问 《Bank 访问粒度》 的经验，你会给哪个 profiling 结论？【本章第4问·追问10】",
+          "answer": "我会把问题说成一条证据链：某段访问导致 L2 miss 上升，DRAM 事务变多，warp stall 变成 memory dependency，最终 TPOT 增长。然后给出改 layout、tile 或融合后的对照数字。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -459,7 +465,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "memory"
     },
     {
       "title": "专家深挖 · Shared Memory Bank Conflict · 容量与成本",
@@ -468,64 +476,64 @@
       "detail": "### 本章定位\n本章围绕《专家深挖 · Shared Memory Bank Conflict · 容量与成本》展开。\n### 结论先说\n我先给判断：Shared Memory Bank Conflict 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。容量与成本时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "面试官追问 Shared Memory Bank Conflict 的容量与成本【Shared Memory Bank Conflict·容量与成本】，你先讲哪条主线？",
-          "answer": "我会先把数据流和边界条件摊开，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · Shared Memory Bank Conflict · 容量与成本》 的访问是 coalesced 还是被 stride 拆散，怎么当场判断？【本章第5问·追问1】",
+          "answer": "我会先写出线程到元素的索引公式，看相邻 lane 是否访问相邻地址，再用 global load efficiency、sector 数和 L2 命中验证。矩阵转置、KV cache 和 gather 场景要分别看读和写，不能只看一个平均带宽。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如果 Shared Memory Bank Conflict 在真实部署中变慢【Shared Memory Bank Conflict·容量与成本】，你第一轮会查哪些证据？",
-          "answer": "我会先做一个可重复的基线，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《专家深挖 · Shared Memory Bank Conflict · 容量与成本》 的 roofline 位置怎样估，算术强度取哪段数据？【本章第5问·追问2】",
+          "answer": "用实际 tile 的 FLOPs 除以从 DRAM 读写的字节数，权重、激活、临时张量和重用分别算。再把测到的算力和带宽画回 roofline，才能知道下一步该改 tile、融合还是减少数据搬运。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "围绕 Shared Memory Bank Conflict【Shared Memory Bank Conflict·容量与成本】，框架适配最容易在哪个边界上出问题？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《专家深挖 · Shared Memory Bank Conflict · 容量与成本》 里 shared memory bank conflict 怎样被制造出来？【本章第5问·追问3】",
+          "answer": "当同一 warp 的地址映射到同一个 bank，访问就会串行。常见修复是 padding、改变 layout 或让线程沿连续维度访问，但我会先用 shared transaction 和 stall 指标确认它是主因，再决定是否值得改数据布局。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "Shared Memory Bank Conflict【Shared Memory Bank Conflict·容量与成本】 的显存、带宽或通信预算怎样当场估算？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《专家深挖 · Shared Memory Bank Conflict · 容量与成本》 引入异步拷贝后，怎样证明计算真的和搬运重叠？【本章第5问·追问4】",
+          "answer": "看 Nsight Systems 的 copy/compute 时间线和每个 stage 的 barrier，再比较没有 overlap 时的总时间。只有搬运等待从关键路径消失、而不是把等待挪到另一个同步点，才算真正重叠。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "如何证明 Shared Memory Bank Conflict【Shared Memory Bank Conflict·容量与成本】 的优化真的改善了端到端结果？",
-          "answer": "我会先把正确性和性能分开验证，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · Shared Memory Bank Conflict · 容量与成本》 的 tile 变大后为什么可能更慢？【本章第5问·追问5】",
+          "answer": "tile 变大能提高复用，但会吃掉寄存器和 shared memory，降低并发 block 数，还可能让尾块浪费更多线程。我会扫 tile、num_warps 和 stages，记录 occupancy、spill、带宽和端到端时间。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如果只允许保留一个 profiling 或监控指标【Shared Memory Bank Conflict·容量与成本】，你选什么，为什么？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《专家深挖 · Shared Memory Bank Conflict · 容量与成本》 的显存峰值怎样拆给权重、激活和临时 buffer？【本章第5问·追问6】",
+          "answer": "按生命周期画内存时间线，分别计算常驻权重、KV/激活、workspace 和 allocator 碎片。峰值往往出现在两个算子交叠或 batch 扩大时，不能只拿模型参数乘 dtype bytes。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "Shared Memory Bank Conflict 遇到异常 shape、长请求或热点负载时【Shared Memory Bank Conflict·容量与成本】 怎样处理？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《专家深挖 · Shared Memory Bank Conflict · 容量与成本》 在跨 GPU 或跨 NUMA 时，哪条链路会先成为瓶颈？【本章第5问·追问7】",
+          "answer": "先看 PCIe/NVLink/IB 拓扑和 CPU-NIC-GPU 亲和，再用带宽测试和 trace 对齐传输时间。数据如果先落到错误 NUMA 节点，GPU kernel 再快也会被 host staging 拖住。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "Shared Memory Bank Conflict 的失败恢复、重试和回滚【Shared Memory Bank Conflict·容量与成本】 应该怎样设计？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《专家深挖 · Shared Memory Bank Conflict · 容量与成本》 的 allocator 碎片怎样影响线上稳定性？【本章第5问·追问8】",
+          "answer": "看 reserved、allocated、inactive split 和分配失败的时间点，区分真实容量不足与碎片。长短请求混合时要观察 block 生命周期，必要时改 block size、预留池或回收策略，而不是盲目加显存。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "升级框架、驱动或硬件后【Shared Memory Bank Conflict·容量与成本】，Shared Memory Bank Conflict 需要做哪些回归？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · Shared Memory Bank Conflict · 容量与成本》 的带宽优化怎样避免改变结果？【本章第5问·追问9】",
+          "answer": "所有 layout 和向量化读写都保留同一参考路径，用随机 shape、非对齐地址、不同 dtype 和极值对比误差。性能回归同时看吞吐和 P99，避免某个 shape 变快、其他 shape 出现错误。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "假设你明天要值班【Shared Memory Bank Conflict·容量与成本】，Shared Memory Bank Conflict 你会留下哪套排障手册？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官问 《专家深挖 · Shared Memory Bank Conflict · 容量与成本》 的经验，你会给哪个 profiling 结论？【本章第5问·追问10】",
+          "answer": "我会把问题说成一条证据链：某段访问导致 L2 miss 上升，DRAM 事务变多，warp stall 变成 memory dependency，最终 TPOT 增长。然后给出改 layout、tile 或融合后的对照数字。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -568,7 +576,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "memory"
     },
     {
       "title": "专家深挖 · Shared Memory Bank Conflict · 多租户治理",
@@ -577,64 +587,64 @@
       "detail": "### 本章定位\n本章围绕《专家深挖 · Shared Memory Bank Conflict · 多租户治理》展开。\n### 结论先说\n我先给判断：Shared Memory Bank Conflict 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。多租户治理时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "面试官追问 Shared Memory Bank Conflict 的多租户治理【Shared Memory Bank Conflict·多租户治理】，你先讲哪条主线？",
-          "answer": "我会先把数据流和边界条件摊开，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · Shared Memory Bank Conflict · 多租户治理》 的访问是 coalesced 还是被 stride 拆散，怎么当场判断？【本章第6问·追问1】",
+          "answer": "我会先写出线程到元素的索引公式，看相邻 lane 是否访问相邻地址，再用 global load efficiency、sector 数和 L2 命中验证。矩阵转置、KV cache 和 gather 场景要分别看读和写，不能只看一个平均带宽。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如果 Shared Memory Bank Conflict 在真实部署中变慢【Shared Memory Bank Conflict·多租户治理】，你第一轮会查哪些证据？",
-          "answer": "我会先做一个可重复的基线，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《专家深挖 · Shared Memory Bank Conflict · 多租户治理》 的 roofline 位置怎样估，算术强度取哪段数据？【本章第6问·追问2】",
+          "answer": "用实际 tile 的 FLOPs 除以从 DRAM 读写的字节数，权重、激活、临时张量和重用分别算。再把测到的算力和带宽画回 roofline，才能知道下一步该改 tile、融合还是减少数据搬运。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "围绕 Shared Memory Bank Conflict【Shared Memory Bank Conflict·多租户治理】，框架适配最容易在哪个边界上出问题？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《专家深挖 · Shared Memory Bank Conflict · 多租户治理》 里 shared memory bank conflict 怎样被制造出来？【本章第6问·追问3】",
+          "answer": "当同一 warp 的地址映射到同一个 bank，访问就会串行。常见修复是 padding、改变 layout 或让线程沿连续维度访问，但我会先用 shared transaction 和 stall 指标确认它是主因，再决定是否值得改数据布局。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "Shared Memory Bank Conflict【Shared Memory Bank Conflict·多租户治理】 的显存、带宽或通信预算怎样当场估算？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《专家深挖 · Shared Memory Bank Conflict · 多租户治理》 引入异步拷贝后，怎样证明计算真的和搬运重叠？【本章第6问·追问4】",
+          "answer": "看 Nsight Systems 的 copy/compute 时间线和每个 stage 的 barrier，再比较没有 overlap 时的总时间。只有搬运等待从关键路径消失、而不是把等待挪到另一个同步点，才算真正重叠。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "如何证明 Shared Memory Bank Conflict【Shared Memory Bank Conflict·多租户治理】 的优化真的改善了端到端结果？",
-          "answer": "我会先把正确性和性能分开验证，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · Shared Memory Bank Conflict · 多租户治理》 的 tile 变大后为什么可能更慢？【本章第6问·追问5】",
+          "answer": "tile 变大能提高复用，但会吃掉寄存器和 shared memory，降低并发 block 数，还可能让尾块浪费更多线程。我会扫 tile、num_warps 和 stages，记录 occupancy、spill、带宽和端到端时间。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "如果只允许保留一个 profiling 或监控指标【Shared Memory Bank Conflict·多租户治理】，你选什么，为什么？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《专家深挖 · Shared Memory Bank Conflict · 多租户治理》 的显存峰值怎样拆给权重、激活和临时 buffer？【本章第6问·追问6】",
+          "answer": "按生命周期画内存时间线，分别计算常驻权重、KV/激活、workspace 和 allocator 碎片。峰值往往出现在两个算子交叠或 batch 扩大时，不能只拿模型参数乘 dtype bytes。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "Shared Memory Bank Conflict 遇到异常 shape、长请求或热点负载时【Shared Memory Bank Conflict·多租户治理】 怎样处理？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《专家深挖 · Shared Memory Bank Conflict · 多租户治理》 在跨 GPU 或跨 NUMA 时，哪条链路会先成为瓶颈？【本章第6问·追问7】",
+          "answer": "先看 PCIe/NVLink/IB 拓扑和 CPU-NIC-GPU 亲和，再用带宽测试和 trace 对齐传输时间。数据如果先落到错误 NUMA 节点，GPU kernel 再快也会被 host staging 拖住。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "Shared Memory Bank Conflict 的失败恢复、重试和回滚【Shared Memory Bank Conflict·多租户治理】 应该怎样设计？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《专家深挖 · Shared Memory Bank Conflict · 多租户治理》 的 allocator 碎片怎样影响线上稳定性？【本章第6问·追问8】",
+          "answer": "看 reserved、allocated、inactive split 和分配失败的时间点，区分真实容量不足与碎片。长短请求混合时要观察 block 生命周期，必要时改 block size、预留池或回收策略，而不是盲目加显存。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
-          "question": "升级框架、驱动或硬件后【Shared Memory Bank Conflict·多租户治理】，Shared Memory Bank Conflict 需要做哪些回归？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · Shared Memory Bank Conflict · 多租户治理》 的带宽优化怎样避免改变结果？【本章第6问·追问9】",
+          "answer": "所有 layout 和向量化读写都保留同一参考路径，用随机 shape、非对齐地址、不同 dtype 和极值对比误差。性能回归同时看吞吐和 P99，避免某个 shape 变快、其他 shape 出现错误。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
-          "question": "假设你明天要值班【Shared Memory Bank Conflict·多租户治理】，Shared Memory Bank Conflict 你会留下哪套排障手册？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 Shared Memory Bank Conflict 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官问 《专家深挖 · Shared Memory Bank Conflict · 多租户治理》 的经验，你会给哪个 profiling 结论？【本章第6问·追问10】",
+          "answer": "我会把问题说成一条证据链：某段访问导致 L2 miss 上升，DRAM 事务变多，warp stall 变成 memory dependency，最终 TPOT 增长。然后给出改 layout、tile 或融合后的对照数字。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
+          "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
       ],
       "origins": [
@@ -677,7 +687,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "gpu",
+      "probe_subtype": "memory"
     }
   ],
   "references": [

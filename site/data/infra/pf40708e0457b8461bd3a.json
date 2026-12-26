@@ -9,76 +9,76 @@
       "detail": "### 本章定位\n本章围绕《稀疏 KV Kernel 实现》展开。\n### 结论先说\n我先给判断：稀疏 KV Kernel 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "若稀疏 kernel 里仍对完整 K 矩阵执行 `tl.dot`，再把无关 score 置 −inf，实际省掉了什么？",
-          "answer": "我会先把数据流和边界条件摊开，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《稀疏 KV Kernel 实现》 接入 vLLM、SGLang 或 TensorRT-LLM 时，先对齐什么？【本章第1问·追问1】",
+          "answer": "先对齐模型 forward contract、权重命名、KV layout、dtype、attention mask、采样接口和并行切分，再看 scheduler 和 kernel。能跑通不代表 cache、流式和异常路径都兼容。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "一条 query 选中的 KV block 数量可变，如何在 Triton program 中避免越界？",
-          "answer": "我会先做一个可重复的基线，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《稀疏 KV Kernel 实现》 的模型适配为什么常常卡在一个算子？【本章第1问·追问2】",
+          "answer": "框架通常假设固定 layout、dtype、shape 或 device placement，定制模型的 rotary、cache、门控或 multimodal 输入一变就会 fallback。我要用 graph trace 找出第一个不支持的 op，再决定写 kernel、注册 op 还是改模型。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
-          "question": "稀疏索引是逻辑块号，KV 通过 paged block table 存储，地址如何组合？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《稀疏 KV Kernel 实现》 的权重转换怎样保证不把 layout 搞反？【本章第1问·追问3】",
+          "answer": "为每个 tensor 写全局 shape、local shard、transpose、dtype 和 owner 的 manifest，加载后用小矩阵和 logits 对照。不要只检查文件能读出来，要检查 TP/PP rank 的语义。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "top-k 从 128 降到 32 后 kernel 快了，端到端却几乎没变，先检查什么？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《稀疏 KV Kernel 实现》 的 streaming、取消和重试怎样跨框架保持一致？【本章第1问·追问4】",
+          "answer": "定义统一的 request ID、sequence 状态、token 事件、错误码和清理语义，适配层只做转换，不让每个 backend 自己发明生命周期。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
-          "question": "不同 query 行的稀疏块数差异很大，GPU 利用率下降，怎样改善负载均衡？",
-          "answer": "我会先把正确性和性能分开验证，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《稀疏 KV Kernel 实现》 在新版本框架升级后怎样做兼容回归？【本章第1问·追问5】",
+          "answer": "固定一组代表性模型和请求 trace，覆盖短长上下文、cache 命中、流式取消、量化、并行和异常输入，比较质量、TTFT、TPOT、显存和 fallback。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "block size 从 16 增到 64 后有效稀疏率提高还是降低应怎样定义？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《稀疏 KV Kernel 实现》 的 fallback 什么时候应该直接失败？【本章第1问·追问6】",
+          "answer": "影响结果正确性、租户隔离或 SLO 的情况直接失败并给可行动错误码，能安全降级且有容量预算的路径才允许 fallback。静默回退会把问题推到线上长尾。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
-          "question": "候选索引排序后 kernel 更快，为什么排序可能改善性能？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《稀疏 KV Kernel 实现》 的编译 cache 和模型 cache 怎样绑定？【本章第1问·追问7】",
+          "answer": "把模型 commit、框架版本、硬件 arch、kernel flags、dtype 和 shape policy 写入 key。共享 cache 只共享兼容 artifact，升级时生成新 namespace。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "相同 KV block 被 top-k 重复选中会带来什么问题？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《稀疏 KV Kernel 实现》 的多 LoRA/adapter batch 适配最容易错在哪里？【本章第1问·追问8】",
+          "answer": "要保持底座权重共享，同时按 token 或 sequence 选择 adapter，不能复制整份底座。检查 adapter 索引、batch padding、cache key 和梯度/推理状态隔离。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
-          "question": "如何给稀疏输出建立可信的正确性基准？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《稀疏 KV Kernel 实现》 的 backend 选型怎样从 demo 走到生产？【本章第1问·追问9】",
+          "answer": "把模型覆盖率、kernel 性能、量化、并行、监控、故障恢复、发布和团队维护成本列成表，用真实 workload 打分，而不是看单个 benchmark。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "在 Triton 中 `tl.load` 使用 mask 是否就代表算法采用了稀疏注意力？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官问 《稀疏 KV Kernel 实现》 的适配经验，你会先讲哪次失败？【本章第1问·追问10】",
+          "answer": "我会讲一个明确的 fallback 或 layout 错误，说明如何用 trace 和小样本定位、怎样改接口或 kernel、最后用质量和 P99 回归证明适配真正完成。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
-          "question": "因果 decode 中 query 位于历史末尾，稀疏块索引如何阻止读到未来 token？",
-          "answer": "我会先把数据流和边界条件摊开，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《稀疏 KV Kernel 实现》 接入 vLLM、SGLang 或 TensorRT-LLM 时，先对齐什么？【本章第1问·追问11】",
+          "answer": "先对齐模型 forward contract、权重命名、KV layout、dtype、attention mask、采样接口和并行切分，再看 scheduler 和 kernel。能跑通不代表 cache、流式和异常路径都兼容。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "候选集中有大量低质量远端块，稀疏速度够快但长文问答下降，如何调索引策略？",
-          "answer": "我会先做一个可重复的基线，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《稀疏 KV Kernel 实现》 的模型适配为什么常常卡在一个算子？【本章第1问·追问12】",
+          "answer": "框架通常假设固定 layout、dtype、shape 或 device placement，定制模型的 rotary、cache、门控或 multimodal 输入一变就会 fallback。我要用 graph trace 找出第一个不支持的 op，再决定写 kernel、注册 op 还是改模型。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         }
       ],
       "origins": [
@@ -121,7 +121,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "inference",
+      "probe_subtype": "framework"
     },
     {
       "title": "专家深挖 · 稀疏 KV Kernel · 机制拆解",
@@ -130,64 +132,64 @@
       "detail": "### 本章定位\n本章围绕《专家深挖 · 稀疏 KV Kernel · 机制拆解》展开。\n### 结论先说\n我先给判断：稀疏 KV Kernel 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
       "probes": [
         {
-          "question": "面试官追问 稀疏 KV Kernel 的机制拆解【稀疏 KV Kernel·机制拆解】，你先讲哪条主线？",
-          "answer": "我会先把数据流和边界条件摊开，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · 稀疏 KV Kernel · 机制拆解》 接入 vLLM、SGLang 或 TensorRT-LLM 时，先对齐什么？【本章第2问·追问1】",
+          "answer": "先对齐模型 forward contract、权重命名、KV layout、dtype、attention mask、采样接口和并行切分，再看 scheduler 和 kernel。能跑通不代表 cache、流式和异常路径都兼容。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "如果 稀疏 KV Kernel 在真实部署中变慢【稀疏 KV Kernel·机制拆解】，你第一轮会查哪些证据？",
-          "answer": "我会先做一个可重复的基线，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《专家深挖 · 稀疏 KV Kernel · 机制拆解》 的模型适配为什么常常卡在一个算子？【本章第2问·追问2】",
+          "answer": "框架通常假设固定 layout、dtype、shape 或 device placement，定制模型的 rotary、cache、门控或 multimodal 输入一变就会 fallback。我要用 graph trace 找出第一个不支持的 op，再决定写 kernel、注册 op 还是改模型。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
-          "question": "围绕 稀疏 KV Kernel【稀疏 KV Kernel·机制拆解】，框架适配最容易在哪个边界上出问题？",
-          "answer": "我会先按请求或训练 step 拆时间线，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《专家深挖 · 稀疏 KV Kernel · 机制拆解》 的权重转换怎样保证不把 layout 搞反？【本章第2问·追问3】",
+          "answer": "为每个 tensor 写全局 shape、local shard、transpose、dtype 和 owner 的 manifest，加载后用小矩阵和 logits 对照。不要只检查文件能读出来，要检查 TP/PP rank 的语义。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "稀疏 KV Kernel【稀疏 KV Kernel·机制拆解】 的显存、带宽或通信预算怎样当场估算？",
-          "answer": "我会先把显存、带宽和通信预算算出来，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《专家深挖 · 稀疏 KV Kernel · 机制拆解》 的 streaming、取消和重试怎样跨框架保持一致？【本章第2问·追问4】",
+          "answer": "定义统一的 request ID、sequence 状态、token 事件、错误码和清理语义，适配层只做转换，不让每个 backend 自己发明生命周期。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
-          "question": "如何证明 稀疏 KV Kernel【稀疏 KV Kernel·机制拆解】 的优化真的改善了端到端结果？",
-          "answer": "我会先把正确性和性能分开验证，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · 稀疏 KV Kernel · 机制拆解》 在新版本框架升级后怎样做兼容回归？【本章第2问·追问5】",
+          "answer": "固定一组代表性模型和请求 trace，覆盖短长上下文、cache 命中、流式取消、量化、并行和异常输入，比较质量、TTFT、TPOT、显存和 fallback。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "如果只允许保留一个 profiling 或监控指标【稀疏 KV Kernel·机制拆解】，你选什么，为什么？",
-          "answer": "我会先看最慢的 rank、最慢的请求或最慢的 kernel，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "《专家深挖 · 稀疏 KV Kernel · 机制拆解》 的 fallback 什么时候应该直接失败？【本章第2问·追问6】",
+          "answer": "影响结果正确性、租户隔离或 SLO 的情况直接失败并给可行动错误码，能安全降级且有容量预算的路径才允许 fallback。静默回退会把问题推到线上长尾。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
-          "question": "稀疏 KV Kernel 遇到异常 shape、长请求或热点负载时【稀疏 KV Kernel·机制拆解】 怎样处理？",
-          "answer": "我会先锁定真正进入线上路径的配置，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "资源预算 → 调度 → 故障 → 恢复"
+          "question": "《专家深挖 · 稀疏 KV Kernel · 机制拆解》 的编译 cache 和模型 cache 怎样绑定？【本章第2问·追问7】",
+          "answer": "把模型 commit、框架版本、硬件 arch、kernel flags、dtype 和 shape policy 写入 key。共享 cache 只共享兼容 artifact，升级时生成新 namespace。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "稀疏 KV Kernel 的失败恢复、重试和回滚【稀疏 KV Kernel·机制拆解】 应该怎样设计？",
-          "answer": "我会先准备能让问题复现的最小 workload，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "正确性 → 性能 → SLO → 成本"
+          "question": "《专家深挖 · 稀疏 KV Kernel · 机制拆解》 的多 LoRA/adapter batch 适配最容易错在哪里？【本章第2问·追问8】",
+          "answer": "要保持底座权重共享，同时按 token 或 sequence 选择 adapter，不能复制整份底座。检查 adapter 索引、batch padding、cache key 和梯度/推理状态隔离。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
-          "question": "升级框架、驱动或硬件后【稀疏 KV Kernel·机制拆解】，稀疏 KV Kernel 需要做哪些回归？",
-          "answer": "我会先把失败后的状态清理和恢复写出来，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "机制 → 落地 → 指标 → 边界"
+          "question": "《专家深挖 · 稀疏 KV Kernel · 机制拆解》 的 backend 选型怎样从 demo 走到生产？【本章第2问·追问9】",
+          "answer": "把模型覆盖率、kernel 性能、量化、并行、监控、故障恢复、发布和团队维护成本列成表，用真实 workload 打分，而不是看单个 benchmark。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
-          "question": "假设你明天要值班【稀疏 KV Kernel·机制拆解】，稀疏 KV Kernel 你会留下哪套排障手册？",
-          "answer": "我会先把结果用指标和 trace 说清楚，把 稀疏 KV Kernel 对应到 GPU 的执行路径。面试官继续追问时，我会说明线程怎么取数、在哪一级缓存停留、同步在哪里发生，以及寄存器和 shared memory 怎样影响 occupancy。落地时先保留 PyTorch 或 CPU 参考实现，再用 Nsight Compute/Nsight Systems、Triton autotune 或 CUDA events 找证据，重点看 dram/L2 吞吐、stall reason、launch 开销和实际 shape。最后拿边界尺寸、不同 dtype、极端值和真实模型回归，确认速度提升没有换来错误结果或更高的尾延迟。 面试现场我会把判断落到一条真实请求或一个训练 step，报出基线、改动和结果，再说清楚哪个开关负责回退。这样答案既有原理，也有工程动作，面试官继续往下问时我能沿着同一条证据链讲到底。",
-          "interviewer_checks": "数据流、访存层次、同步、寄存器/shared memory、Nsight 指标和边界 shape",
-          "answer_route": "基线 → 改动 → 证据 → 回退"
+          "question": "面试官问 《专家深挖 · 稀疏 KV Kernel · 机制拆解》 的适配经验，你会先讲哪次失败？【本章第2问·追问10】",
+          "answer": "我会讲一个明确的 fallback 或 layout 错误，说明如何用 trace 和小样本定位、怎样改接口或 kernel、最后用质量和 P99 回归证明适配真正完成。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
+          "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         }
       ],
       "origins": [
@@ -230,7 +232,9 @@
           }
         ]
       },
-      "format": "ai-infra-standard-v1"
+      "format": "ai-infra-standard-v1",
+      "probe_domain": "inference",
+      "probe_subtype": "framework"
     }
   ],
   "references": [
