@@ -1,0 +1,228 @@
+{
+  "id": "point:pb8bd01d9a880b46f4de4",
+  "title": "Online Softmax",
+  "questions": [
+    {
+      "title": "Online Softmax 原理",
+      "prompt": "Online Softmax 的计算原理是什么？",
+      "spoken": "普通稳定 softmax 要先得到整行最大值，再做一次全行归约；Online Softmax 把这一过程拆成多个块，维护当前最大值 m 和缩放后的指数和 l。新块得到局部最大值 mb 与局部和 lb 后，用 m_new=max(m,mb)，再按 exp(m−m_new) 和 exp(mb−m_new) 重标两个部分。这样可以流式处理数据，不保存整行中间结果，同时保持减最大值的数值稳定性。",
+      "detail": "对新块 x_b，先算 mb=max(x_b)，lb=Σexp(x_b−mb)，再更新 l_new=l·exp(m−m_new)+lb·exp(mb−m_new)。若还要计算加权输出，就同时维护未归一化向量 u，并按相同缩放更新 u。最后返回 exp(x−m)/l 或 u/l。实现通常用 FP32 累加，mask 位置填 −inf，并单独处理整行都被 mask 的情况。\n它的价值是把全局归约变成可合并的状态，适合分块 attention、流式 softmax 和无法一次装入片上存储的长行。它并没有减少 softmax 需要访问的元素，也不能单独消除 QKᵀ 的计算量；收益来自更低的中间存储和更好的数据流。",
+      "probes": [
+        [
+          "处理第二个 block 时，为什么不能直接把两个局部 softmax 的概率相加？",
+          "每个局部概率使用不同最大值和归一化和，必须先用全局新最大值重标局部和，再合并分母，否则结果不等于整行 softmax。"
+        ],
+        [
+          "局部最大值 mb 比当前 m 小很多时，更新 l 的哪一项可能接近零？",
+          "exp(mb−m_new) 可能很小，新块贡献会被压低；这正是全局稳定 softmax 中相对较小 logits 的自然结果。"
+        ],
+        [
+          "输入是 BF16 时，m 和 l 应用什么精度维护？",
+          "通常输入和输出可用 BF16/FP16，但最大值、指数和加权累加用 FP32 更稳；最后再按接口需要转换输出。"
+        ],
+        [
+          "一个 block 全是 causal mask，mb 和 lb 应怎样处理？",
+          "masked score 视为 −inf，局部和为零；不要让 −inf−(−inf) 产生 NaN，需在实现中跳过空块或显式处理无有效元素。"
+        ],
+        [
+          "为什么 Online Softmax 仍需要遍历全部元素？",
+          "它改变了归约和存储方式，没有改变 softmax 的定义；若没有稀疏模式，所有未 mask 的 logits 仍要访问并参与指数和。"
+        ],
+        [
+          "把 block 顺序打乱会不会改变结果？",
+          "数学结果相同，但有限精度下归约顺序会造成微小差异；若要复现需固定顺序和累加策略，不能期待逐 bit 一致。"
+        ],
+        [
+          "如何为 Online Softmax 写一个简单 reference 验证实现？",
+          "用 FP64 或稳定的整行 softmax 作为参考，在随机、极端值、负无穷 mask 和不同 block size 上比较概率和行和误差。"
+        ],
+        [
+          "输入 logits 含有正无穷时，直接按常规更新会发生什么？",
+          "若存在 +inf，应把正无穷位置视为最大值并在这些位置间归一化；盲目计算 inf−inf 会产生 NaN，需要定义异常值策略。"
+        ],
+        [
+          "在线状态只保存 m 和 l，为什么还不能直接得到 attention 输出？",
+          "attention 输出还需要 Σ exp(score)·V，需额外维护同样重标的向量 u，或保存中间结果再做第二遍计算。"
+        ],
+        [
+          "块大小越大是否一定更快？",
+          "大块减少循环和元数据开销，但增加寄存器、片上存储和尾部浪费；应按行长、dtype 和硬件资源测量选择。"
+        ]
+      ],
+      "origins": [
+        "infra:IG071-Q16"
+      ]
+    },
+    {
+      "title": "Online Softmax 伪代码",
+      "prompt": "请编写 Online Softmax 以及 FlashAttention 的伪代码？",
+      "spoken": "我会把关键状态写出来，避免只写“分块计算”四个字。Online Softmax 维护每行的运行最大值和归一化和；FlashAttention 在每个 query tile 上再维护未归一化的输出向量，处理一个 K/V tile 就做一次重标，最后除以累计分母。实际 kernel 还要加入边界、因果 mask、stride 和 dtype 处理。",
+      "detail": "下面的伪代码把 mask 后的无效位置当作 −inf，`u` 是未归一化的加权和。`m`、`l`、`u` 使用 FP32 状态，`exp` 的输入先减去当前合并后的最大值；全 mask 行需要在实现中单独返回零输出或约定结果。\n```text\nonline_softmax(x, block_size):\n    m = -inf; l = 0\n    for xb in blocks(x, block_size):\n        mb = max(xb); lb = sum(exp(xb - mb))\n        mn = max(m, mb)\n        l = l * exp(m - mn) + lb * exp(mb - mn)\n        m = mn\n    return exp(x - m) / l\n\nflash_attention(Q, K, V, scale):\n    for Qb in query_tiles(Q):\n        m = -inf; l = 0; u = zeros(width(V))\n        for Kb, Vb in key_value_tiles(K, V):\n            S = Qb @ transpose(Kb) * scale + mask(Qb, Kb)\n            mb = row_max(S); P = exp(S - mb[:, None]); lb = row_sum(P)\n            mn = maximum(m, mb); a = exp(m - mn); b = exp(mb - mn)\n            u = a[:, None] * u + b[:, None] * (P @ Vb)\n            l = a * l + b * lb; m = mn\n        output[Qb] = u / l[:, None]\n```",
+      "probes": [
+        [
+          "伪代码里的 `m`、`l`、`u` 是按 query 行保存还是全 tile 一个标量？",
+          "按 query 行保存；每行的最大值和分母不同，`u` 还要有对应的 head_dim 向量，不能把整个 tile 共享一个状态。"
+        ],
+        [
+          "为什么 `u` 更新时要使用旧的 m 和旧的 u？",
+          "新最大值改变了旧累计项的尺度，必须先保留 `m_old`、`u_old` 计算 a，再把新块贡献按 b 加入，否则会错误地重复或漏缩放。"
+        ],
+        [
+          "伪代码中 mask 应该在 row_max 前还是后应用？",
+          "在 row_max 前把不可见位置设为 −inf，且 row_sum 时贡献为零；不能先取未 mask 最大值再假装删除概率。"
+        ],
+        [
+          "FlashAttention 的 `P` 是否意味着完整的 L×L 矩阵仍会被存下来？",
+          "这里只在一个 tile 内短暂生成 P，处理后就释放或覆盖；关键是没有把全序列的 score 或概率矩阵写回 HBM。"
+        ],
+        [
+          "当 V 的 head_dim 很大时，`u` 的存储会造成什么资源压力？",
+          "每个 query 行要保留 head_dim 个累加寄存器或片上元素，可能导致寄存器 spill；需要调 tile、warp 映射或分阶段归约。"
+        ],
+        [
+          "如何把不等长 batch 接入这段伪代码？",
+          "为每个序列携带有效 Q/K 长度和基址或 block table，边界 mask 只覆盖有效 token；批内可按长度分桶或采用 ragged layout 减少 padding。"
+        ],
+        [
+          "为什么 decode 场景的 Q tile 通常很小而 K/V tile 可以循环很多次？",
+          "每步新 query 数少，历史 K/V 长；小 Q tile 控制状态资源，循环 K/V tile 让历史分段加载并在线归约。"
+        ],
+        [
+          "这段伪代码如何扩展 dropout 训练？",
+          "在得到未归一化概率 P 后按固定 RNG 生成 mask 和缩放，再计算 P@V；反向需能复现 RNG 或重算相同概率，推理路径应关闭 dropout。"
+        ],
+        [
+          "如果一个 query 行全是 mask，`u/l` 会遇到什么问题？",
+          "l 为零会产生除零；需按接口约定返回零向量或其他定义，并避免 m、指数和梯度路径出现 NaN。"
+        ],
+        [
+          "如何用复杂度说明伪代码没有减少精确 attention 的主阶计算？",
+          "对每个 Q tile 仍遍历所有 K tile，并做 QKᵀ 与 P V，合计仍约为 O(L²d)；分块只降低中间存储和内存流量。"
+        ]
+      ],
+      "origins": [
+        "infra:IG085-Q09"
+      ]
+    },
+    {
+      "title": "Online Softmax 与 FlashAttention",
+      "prompt": "Online Softmax 与 FlashAttention 的核心思想分别是什么，它们之间是什么关系？",
+      "spoken": "Online Softmax 是一种可合并的稳定归约方法，解决分块读取 logits 时如何得到与整行 softmax 相同的最大值和归一化和。FlashAttention 是完整的 IO-aware attention 算法和 kernel 设计，除了使用在线 softmax，还按 tile 读取 Q、K、V，融合缩放、mask、矩阵乘与输出归一化，避免写出完整 score 矩阵。",
+      "detail": "可以把 Online Softmax 看成 FlashAttention 里的数值和归约组件，而不是两个同级的替代内核。前者单独用于 softmax 也有价值，后者还要处理 QKᵀ、AV、片上缓存、线程映射和反向重算。FlashAttention 的性能取决于 tile 与硬件访存，Online Softmax 本身不会减少矩阵乘的 FLOP。\n面试中要区分两种收益。Online Softmax 让分块计算保持稳定并省下整行中间状态，FlashAttention 进一步减少 HBM 往返和 kernel 间写回；如果瓶颈在 QK/AV 计算、通信或调度，两者的实际端到端收益都可能受限。",
+      "probes": [
+        [
+          "只实现 Online Softmax 能否直接得到 FlashAttention 的全部收益？",
+          "不能，它没有规定 Q/K/V 的 tile 组织、矩阵乘融合、片上复用和输出写回；这些是 FlashAttention 设计的一部分。"
+        ],
+        [
+          "FlashAttention 为什么需要在线 softmax 而不是每个 tile 独立归一化？",
+          "不同 K tile 的 logits 共享同一整行分母，独立归一化会改变注意力权重；在线状态用于合并所有 tile 的全局分母。"
+        ],
+        [
+          "如果 GPU 有足够显存保存 score 矩阵，FlashAttention 仍可能更快吗？",
+          "可能，主要因为减少 HBM 写读和 kernel 间同步；显存容量足够不等于中间张量的带宽成本消失。"
+        ],
+        [
+          "在线 softmax 的状态在反向传播中怎样处理？",
+          "可以保存必要的统计量或在反向重算分块 logits，按相同最大值和分母恢复概率；选择取决于显存与额外 FLOP 的权衡。"
+        ],
+        [
+          "FlashAttention 的 tile 是按什么维度切分的？",
+          "通常沿 query 行和 key/value 序列分块，head_dim 也受硬件向量化约束；具体 tile 由 dtype、显存层级、寄存器和并行度共同决定。"
+        ],
+        [
+          "为什么 Online Softmax 不能解决长序列 QKᵀ 的平方计算量？",
+          "它只改变归约和存储，仍要为每个 query 访问所有未 mask key；要降阶需稀疏、窗口或其他改变连接结构的方法。"
+        ],
+        [
+          "一个实现在线 softmax 正确但比普通 softmax 慢，怎样定位？",
+          "比较额外重标、非合并访存、分支、同步和低 occupancy 的成本；小行长时固定开销可能超过省下的中间写回。"
+        ],
+        [
+          "如何验证 FlashAttention 的数值误差来自在线归约而不是矩阵乘？",
+          "分别替换 reference 的 QK、softmax、PV 阶段，在 FP32 和低精度下做逐阶段对照，观察误差随序列长度和 tile 顺序变化。"
+        ],
+        [
+          "causal mask 对 Online Softmax 的状态更新有什么特殊影响？",
+          "每个 query 行只允许当前及以前 key，边界 tile 的无效位置要设为 −inf；不同 query 行的有效 key 数不同，状态不能跨行共享。"
+        ],
+        [
+          "为什么 FlashAttention-2 还需要改并行划分，单有在线 softmax 不够吗？",
+          "在线 softmax 解决数值和 I/O 组织，但 GPU 利用率还受 work partition、warp 负载和共享内存同步影响；并行划分决定实际吞吐。"
+        ]
+      ],
+      "origins": [
+        "infra:IG104-Q03"
+      ]
+    },
+    {
+      "title": "Softmax 稳定性与实现",
+      "prompt": "Softmax 的数值稳定性问题如何处理，Online Softmax 在工程中怎样落地？",
+      "spoken": "直接算 exp(x) 可能上溢，直接算 exp(很小的 x) 可能下溢，因此先减去每行最大值 m，再算 exp(x−m) 并用和归一化。Online Softmax 把 m 与归一化和分块合并，避免一次保留整行。工程实现通常用 FP32 计算 max、sum 和输出累加，输入 mask 用 −inf，明确处理全 mask 行、NaN、正无穷和非有限输入。",
+      "detail": "落地时先写稳定的整行 reference，再加入块化版本，对随机值、全相同值、极大极小值、长行、非整块和 mask 做误差测试。GPU kernel 还要检查 exp 的 dtype、归约顺序、边界 load/store、向量化和寄存器压力；性能调优不能牺牲 mask 语义或把低精度溢出藏在近似容差里。\n对于 attention，softmax 的 logits 还包括 scale、causal 或 padding mask，以及可能的相对位置偏置。应在同一数值域内先完成这些变换再取最大值；如果把 −inf 与有限 bias 错误相加，或者对空行做 −inf−(−inf)，就会出现 NaN。生产代码应有异常计数与小形状回归，而不只依赖平均误差。",
+      "probes": [
+        [
+          "为什么减去行最大值不会改变 softmax 结果？",
+          "分子和分母同时乘以 exp(−m)，比值不变；m 取最大值后所有有限指数输入不大于零，降低上溢风险。"
+        ],
+        [
+          "FP16 中 logits 量级很大时，即使先减最大值仍可能不准，下一步检查什么？",
+          "检查 max、sum 和加权输出是否在 FP32，scale 和 bias 是否在正确精度，以及是否存在非有限输入或错误 mask。"
+        ],
+        [
+          "全 mask 的 attention 行应返回什么？",
+          "取决于接口约定，常见是零输出并避免 NaN；关键是显式判断分母为零，不能让除零结果传播。"
+        ],
+        [
+          "如果一行有多个 +inf logits，稳定 softmax 应怎样定义？",
+          "把这些 +inf 位置视为并列最大，有限位置权重为零，+inf 位置均分；实现需在 max 后识别 inf，避免 inf−inf。"
+        ],
+        [
+          "为什么把 padding mask 写成一个很大的负数而不是 −inf 可能仍有残余概率？",
+          "有限负数经过指数后可能非零，长行或低精度下影响更明显；若使用 −inf 要确保 kernel 能安全处理空块和全 mask 行。"
+        ],
+        [
+          "Online Softmax 的 l 很小或变成零时，怎样区分正常下溢与实现 bug？",
+          "记录 m、l 的范围并与高精度 reference 对照；相对最大值的指数和至少应包含最大项约为 1，正常非空行不应为零。"
+        ],
+        [
+          "位置偏置应在取 max 前还是后加入？",
+          "它属于 logits 定义的一部分，应在 scale、mask 和 bias 都应用后再取行最大值；否则归一化基准不对。"
+        ],
+        [
+          "如何测试不同归约顺序带来的数值差异是否可接受？",
+          "固定输入改变 block size、线程布局和顺序，与 FP64 reference 比较最大绝对误差、相对误差和下游 logits 变化。"
+        ],
+        [
+          "kernel 输出出现 NaN 但只发生在长度不是 128 倍数的输入，优先查哪里？",
+          "查尾块 mask、越界 load、空局部块和 store 边界；非整 tile 是最常见的路径差异来源。"
+        ],
+        [
+          "为什么 sum 用 FP32 仍可能出现概率行和偏离 1？",
+          "指数计算、重标因子、最终除法或低精度输出都会引入误差；分别检查未归一化 l、u/l 和写回转换。"
+        ]
+      ],
+      "origins": [
+        "infra:IG180-Q06"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "Triton Fused Softmax 教程",
+      "https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html"
+    ],
+    [
+      "Triton Fused Attention 教程",
+      "https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html"
+    ],
+    [
+      "FlashAttention 原论文",
+      "https://arxiv.org/abs/2205.14135"
+    ],
+    [
+      "FlashAttention-2 论文",
+      "https://arxiv.org/abs/2307.08691"
+    ]
+  ]
+}

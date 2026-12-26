@@ -1,0 +1,287 @@
+{
+  "id": "point:p88537b170aabeb37aa72",
+  "title": "稀疏注意力",
+  "questions": [
+    {
+      "title": "稀疏模式设计",
+      "prompt": "如果前面提到的第一篇论文采用稀疏注意力，你会怎样拆解它的设计并说明收益与代价？",
+      "spoken": "我会先明确它把哪些 query-key 连接保留下来，以及选择规则是在训练时固定、按块固定还是由当前 query 动态决定。然后说明 selector 或路由如何产生候选集合，精确 attention 在候选集合上如何执行，因果和 padding mask 如何叠加。最后用实际 token 数、块大小、稀疏率和 kernel 说明收益，不能只说复杂度变成线性。",
+      "detail": "常见设计包括局部滑窗、全局 sink token、固定块模式、按 query 选择 token 或块，以及压缩后再精细选择。固定模式容易做高效 kernel，但可能漏掉远端证据。动态模式能适应内容，却增加打分、top-k、索引重排和负载不均。块稀疏通常牺牲一部分选择粒度换取规整访存，真实收益取决于块大小和有效利用率。\n复现论文时应做四层对照。先用 dense reference 验证同一 mask 下的输出，再确认保留集合与论文一致，然后检查稀疏 kernel 的输出顺序和梯度，最后测端到端 prefill、decode、显存和质量。若输入只给“第一篇论文”而未给名称，应先说明采用的稀疏模式假设，避免把某一论文的细节冒充通用结论。",
+      "probes": [
+        [
+          "固定块稀疏和动态 token 稀疏的主要差别是什么？",
+          "前者连接模式可提前规划、kernel 更规整，后者按 query 选择内容、适应性强但有 selector 和索引开销。"
+        ],
+        [
+          "块大小增大时可能发生什么？",
+          "调度和元数据减少，但块内无效 token 增多，选择粒度变粗，质量和实际稀疏率都要测。"
+        ],
+        [
+          "如何证明一个远端 token 被稀疏规则漏掉？",
+          "记录 query 的候选集合，与 dense attention 的高权重或任务关键证据位置对照，并复现失败样本。"
+        ],
+        [
+          "动态 top-k 的 k 应按什么确定？",
+          "结合长度、质量曲线、kernel 负载和显存预算选择，不能只按理论稀疏率固定。"
+        ],
+        [
+          "稀疏率 90% 为什么可能没有十倍加速？",
+          "selector、重排、块填充和 GPU 低占用会消耗收益，需用真实 kernel 的算术和访存计数验证。"
+        ],
+        [
+          "训练稀疏模式时为什么要考虑可微性？",
+          "离散 top-k 的梯度路径受限，若只推理稀疏可能产生训练推理分布差异；原生训练方案要明确其处理方式。"
+        ],
+        [
+          "如何叠加 causal mask 和稀疏 mask？",
+          "有效 key 必须同时满足因果可见和稀疏选择，边界块要逐位置屏蔽未来 token。"
+        ],
+        [
+          "稀疏 attention 的质量回退先看哪些日志？",
+          "看每 query 保留位置、selector 分数、保留率、被丢弃证据和各长度任务的失败样本。"
+        ],
+        [
+          "如何判断收益来自稀疏而不是 batch 变化？",
+          "固定 batch、序列长度、精度和硬件，使用 dense 与 sparse 相同输入并分别预热计时。"
+        ],
+        [
+          "论文中 reported speedup 能直接迁移到线上吗？",
+          "不能，需核对 GPU、kernel、长度、batch、编译状态和指标口径，再做端到端复测。"
+        ]
+      ],
+      "origins": [
+        "local:Q45577"
+      ]
+    },
+    {
+      "title": "稀疏注意力原理",
+      "prompt": "稀疏注意力的基本原理是什么，为什么能降低长上下文成本？",
+      "spoken": "稀疏注意力不再为每个 query 计算全部历史 key，而是定义一个可见集合 S_t，只在 S_t 上计算 Q_tK_Sᵀ、softmax 和 V_S 加权。若每个 query 只访问 k 个 token 或少量块，主计算从 T² 下降到大致 Tk，缓存和中间工作集也可能减少。代价是未选信息无法直接影响当前输出，选择规则必须能保留任务关键证据。",
+      "detail": "稀疏模式可以是固定的，也可以由 query、历史块统计或轻量 indexer 动态选择。块稀疏把候选 token 组织成连续块，适合 GPU 矩阵乘法，但块内会有冗余计算。层级方法先用压缩表示做粗筛，再对选中块或 token 做精确 attention。训练中若模型原生学习稀疏模式，通常比只在推理阶段裁剪更容易保持分布一致。\n实现复杂度不只在公式。要处理 top-k 的并列和边界、因果约束、不同请求长度、KV cache 布局、索引排序、负载均衡及反向传播。正确性先用小序列显式构造 S_t，对照 dense 结果和梯度，再测 selector、attention 和重排各阶段的时间，最后验证长程检索与生成质量。",
+      "probes": [
+        [
+          "稀疏后每个 query 只看 k 个 token，attention 计算大致如何变化？",
+          "从每个 query 访问 T 个 key 变为 k 个，主 pair 计算近似从 T² 降为 Tk，但 selector 和索引开销另计。"
+        ],
+        [
+          "稀疏模式会自动减少 KV cache 的存储吗？",
+          "不一定，若只是选择读取范围，完整 cache 仍可能保留；只有压缩、淘汰或结构改变才减少存储。"
+        ],
+        [
+          "为什么块稀疏通常比 token 稀疏更容易加速？",
+          "连续块适合批量矩阵乘和规则访存，GPU 利用率更高，代价是块内可能计算无效 token。"
+        ],
+        [
+          "动态选择如何保证不看未来？",
+          "selector 的候选和最终 attention 都应用全局因果边界，不能只在最后一步加 mask。"
+        ],
+        [
+          "稀疏率提高时质量为何可能突然下降？",
+          "关键证据跨过保留阈值后，信息路径断裂可能呈非线性退化，需画质量随 k 的曲线。"
+        ],
+        [
+          "如何处理不同 query 的候选集合长度不同？",
+          "用分桶、packed layout 或 block mask 组织计算，避免逐 query Python 循环造成严重调度开销。"
+        ],
+        [
+          "稀疏 attention 能否直接用于训练反向？",
+          "取决于模式和 kernel 是否支持梯度，需明确 top-k 的梯度策略及未选路径是否参与更新。"
+        ],
+        [
+          "如何验证稀疏选择器没有成为瓶颈？",
+          "单独计时 selector、top-k、重排和 attention，并比较它们随 T、batch、k 的增长曲线。"
+        ],
+        [
+          "最小正确性用例应包含什么？",
+          "短序列、非方形 Q/K、causal、padding、边界长度和重复分数，逐位置比较输出与 mask 可见集合。"
+        ],
+        [
+          "为什么“复杂度下降”不能直接等于“延迟下降”？",
+          "硬件执行效率、内存访问、索引开销和 kernel 启动会改变常数，必须做目标硬件 benchmark。"
+        ]
+      ],
+      "origins": [
+        "local:Q54632"
+      ]
+    },
+    {
+      "title": "DSA 与 NSA",
+      "prompt": "DSA 的全称是什么，NSA 和 DSA 的区别在哪里？",
+      "spoken": "DSA 通常指 DeepSeek Sparse Attention，NSA 指 Native Sparse Attention。DSA 采用 lightning indexer 为 query 与历史 token 计算索引分数，再做细粒度 token 选择，只对 top-k 选中的 key-value 项执行注意力。NSA 是硬件对齐且原生可训练的层级稀疏设计，结合 token compression、token selection 和 sliding window，目标是在训练和推理中都保持可用的稀疏路径。",
+      "detail": "两者的选择粒度和训练背景不同。DSA 的 prototype 以 token 级选择为核心，并在 DeepSeek-V3.2 的 MLA 路径下实例化，还要考虑跨 query 共享 KV 的 kernel 效率。NSA 先把连续历史块压成粗粒度表示，再选择重要块并保留局部窗口，结构上更强调层级信息和硬件规整。论文中的配置和指标不能直接互换。\n工程比较应看 indexer 或压缩器的额外成本、候选数、块大小、局部窗口、KV 访问字节、训练吞吐、decode TPOT 和长程质量。DSA 若选择过少会漏掉细粒度证据，NSA 若压缩块过粗会损失局部信息。都应保留 dense attention 作为精确回归基线，并验证 causal、GQA/MLA 布局和不同长度。",
+      "probes": [
+        [
+          "DSA 的 lightning indexer 做什么？",
+          "它用轻量 query-key 打分估计历史 token 重要性，为每个 query 产生选择依据，不直接替代最终 attention。"
+        ],
+        [
+          "DSA 最终 attention 是否对所有历史 token 计算？",
+          "不是，按 index score 取 top-k 对应的 KV 项后再做稀疏注意力，需遵守因果边界。"
+        ],
+        [
+          "NSA 的层级流程包含哪些阶段？",
+          "通常先做块级 token compression，再做重要块选择，并保留滑动窗口覆盖局部近期信息。"
+        ],
+        [
+          "NSA 为什么强调 native trainable？",
+          "稀疏结构在训练阶段就参与优化，减少只在推理裁剪带来的分布和质量落差。"
+        ],
+        [
+          "DSA 与 NSA 的选择粒度有什么差别？",
+          "DSA prototype 以细粒度 token 选择为核心，NSA 将压缩、块级选择和局部窗口组合成层级策略。"
+        ],
+        [
+          "二者都需要 top-k 吗？",
+          "都可能有选择步骤，但 k 的对象、分数定义、块粒度和局部固定部分不同，不能只比较一个 k。"
+        ],
+        [
+          "DSA 在 MLA 下实现要注意什么？",
+          "缓存 latent 和位置相关分量的布局，以及多 query 共享 KV 项时的复用和索引一致性。"
+        ],
+        [
+          "NSA 的压缩块太大时会怎样？",
+          "压缩表示可能丢失块内关键细节，选择虽然便宜但最终精度可能下降，应做块长消融。"
+        ],
+        [
+          "如何公平比较 DSA 与 NSA？",
+          "固定模型规模、训练预算、精度、硬件、长度分布和质量任务，分别报告 selector、attention 及端到端成本。"
+        ],
+        [
+          "为什么不能用“DSA 更稀疏”概括二者？",
+          "稀疏率、候选单位、压缩和局部窗口不同，真实计算量及质量要按具体配置计算。"
+        ]
+      ],
+      "origins": [
+        "local:Q56648"
+      ]
+    },
+    {
+      "title": "DSA、NSA 与 MoBA",
+      "prompt": "DeepSeek-DSA、NSA 与 MoBA 之间的核心区别是什么？",
+      "spoken": "DSA 用 token 级 lightning indexer 给历史 token 打分并选择 top-k，通常在特定模型的 MLA 结构中实现。NSA 是原生可训练的层级稀疏 attention，结合块压缩、重要块选择和局部滑窗。MoBA 是 Mixture of Block Attention，把历史序列切成 KV blocks，用 query 对块表示做 gating，再对选中的历史块计算 attention。",
+      "detail": "三者都减少 query 访问的历史范围，但粒度和训练路径不同。DSA 的 selector 直接偏向细粒度 token，NSA 用压缩表示做粗筛并保留局部细节，MoBA 的基本路由单位是 block，执行时需要按 block 重新组织 query 和 KV。MoBA 还要处理一个 query 访问多个块时的在线 softmax 合并，并保持严格因果性。\n实现选择取决于任务和硬件。token 选择细但索引不规整，块选择便于 FlashAttention 风格 kernel 却可能多算块内 token。评估必须看选择器开销、块或 token 的实际保留数、重排成本、负载均衡、显存流量和长程质量，不能只看论文中的稀疏比例。",
+      "probes": [
+        [
+          "MoBA 的 gating 选择对象是什么？",
+          "历史 KV block，而不是单个 token；选择前要对块表示打分并应用 causal mask。"
+        ],
+        [
+          "MoBA 为什么要重排 query？",
+          "把被分配到同一 KV block 的 query 聚在一起，便于用变长 attention kernel 批量计算后再还原顺序。"
+        ],
+        [
+          "DSA 和 MoBA 的 selector 输出粒度为何影响 kernel？",
+          "token 索引容易不规则访存，block 索引更规整但块内冗余更多，调度策略不同。"
+        ],
+        [
+          "NSA 的局部窗口与 MoBA 的当前块有什么区别？",
+          "NSA 将滑动窗口作为层级稀疏的一部分，MoBA 通过块分配并保持当前块等因果约束，具体可见集合按论文定义。"
+        ],
+        [
+          "三者的训练支持是否相同？",
+          "NSA 强调原生训练，DSA 随特定模型继续训练，MoBA 可以作为架构和训练方案，不能根据名称推断完全相同。"
+        ],
+        [
+          "如何验证 MoBA 的因果性？",
+          "对每个 query 列出可选 block 和块内 token，确认未来 block 与当前块未来 token 都被屏蔽。"
+        ],
+        [
+          "MoBA 的 top-k block 数固定时，长序列稀疏率会怎样？",
+          "总 block 数增加而保留数固定，理论稀疏率可升高，但 selector 和边界成本仍需测量。"
+        ],
+        [
+          "DSA 选择过少的故障如何定位？",
+          "记录 index score、top-k 集合和 dense 高权重位置，检查关键证据是否被系统性排除。"
+        ],
+        [
+          "NSA 的压缩与选择谁先谁后？",
+          "先用压缩表示做粗粒度候选，再结合选择和滑窗保留可计算项，具体顺序按实现核对。"
+        ],
+        [
+          "线上选择三者要看哪些硬件证据？",
+          "看 kernel occupancy、显存读写字节、top-k/重排耗时、负载方差和端到端 TPOT。"
+        ]
+      ],
+      "origins": [
+        "infra:IG005-Q10"
+      ]
+    },
+    {
+      "title": "Sparse Python kernel",
+      "prompt": "Sparse Attention 的 Python kernel 应如何实现，怎样从参考代码走向高性能 kernel？",
+      "spoken": "我会先写一个明确的参考路径。对每个 query block 计算与候选 key 或压缩 block 的分数，应用 causal mask 后取 top-k，按索引 gather K/V，再执行稳定 softmax 和加权求和。伪代码可写成 scores=Q_block@K_candidates.T，idx=topk(scores+mask,k)，out=softmax(gather(scores,idx))@gather(V,idx)。先保证输出和梯度正确，再把循环下沉到 Triton 或 CUDA。",
+      "detail": "直接用 Python for 循环逐 token 选择会被 kernel launch、索引 gather 和小矩阵乘拖慢。更实用的是按 block 组织 Q、K、V，使用批量 matmul、topk、packed indices 和变长 kernel。若选择模式固定，可预计算 block mask。若动态选择，需控制索引排序、重复加载和不同 query 负载，避免稀疏后 GPU 反而空转。\n测试分三层。小形状用 FP32 对照 dense attention 和有限差分，覆盖非方形、causal、padding、重复分数和空候选边界。中等形状比较 selector、gather、attention 的时间和显存。大形状用 profiler 看 occupancy、全局内存事务、分支发散、top-k 时间和端到端阶段延迟。复杂度约为 O(BHTkd) 的候选 attention 加上选择和索引成本，实际应按保留 token 数计算。",
+      "probes": [
+        [
+          "为什么不建议在 Python 中逐 token for 循环？",
+          "每次循环都可能启动小 kernel 并产生 Python 调度开销，应批量按 block 处理或使用融合 kernel。"
+        ],
+        [
+          "参考 kernel 的 mask 应在哪一步应用？",
+          "在选择和最终 softmax 前都要保证因果约束，不能只对输出做事后置零。"
+        ],
+        [
+          "top-k 返回的索引如何保证和 V 对齐？",
+          "沿 key 位置维取索引，并用相同索引 gather K 和 V，测试每个位置的哨兵值对应关系。"
+        ],
+        [
+          "候选数小于 k 时怎么处理？",
+          "按有效候选数裁剪或填充无效项并屏蔽，不能让填充值获得 softmax 概率。"
+        ],
+        [
+          "如何避免重复加载同一 KV block？",
+          "对 query 分组并按 block 排序，复用连续块数据，或设计共享 block 的 fused kernel。"
+        ],
+        [
+          "为什么要记录索引排序成本？",
+          "动态选择的索引重排可能占用可观时间，理论 attention FLOPs 下降不代表端到端下降。"
+        ],
+        [
+          "Triton kernel 里如何处理不同长度的最后一个 block？",
+          "用 mask load/store 保护越界元素，并在 causal 边界对有效 key 精确屏蔽。"
+        ],
+        [
+          "如何验证 backward？",
+          "先对小张量做 FP64 有限差分，再比较 sparse 与 dense 对选中路径的梯度，明确 top-k 离散边界的测试方式。"
+        ],
+        [
+          "哪些指标能判断 kernel 受访存限制？",
+          "看 DRAM bytes、带宽利用率、cache hit、occupancy 和 FLOPs 利用率，再与不同块大小对照。"
+        ],
+        [
+          "为什么稀疏 kernel 常需要按块排序 query？",
+          "让同一块 KV 的 query 连续，减少随机访存和变长调用，但需保存 inverse permutation 恢复输出顺序。"
+        ],
+        [
+          "上线前如何处理不支持的形状？",
+          "保留 dense 或通用回退路径，按 head_dim、块大小、batch 和长度建立覆盖矩阵并监控回退率。"
+        ]
+      ],
+      "origins": [
+        "infra:IG054-Q11"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention",
+      "https://arxiv.org/html/2502.11089"
+    ],
+    [
+      "DeepSeek-V3.2: Pushing the Frontier of Open Large Language Models",
+      "https://arxiv.org/html/2512.02556"
+    ],
+    [
+      "MoBA: Mixture of Block Attention for Long-Context LLMs",
+      "https://arxiv.org/html/2502.13189"
+    ],
+    [
+      "Triton Fused Attention tutorial",
+      "https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html"
+    ],
+    [
+      "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+      "https://arxiv.org/abs/2205.14135"
+    ]
+  ]
+}

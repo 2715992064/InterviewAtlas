@@ -1,0 +1,134 @@
+{
+  "id": "point:p6ab2ffab41b9d8f0acf9",
+  "title": "Triton 与 CUDA 选型",
+  "questions": [
+    {
+      "title": "Triton 与 CUDA",
+      "prompt": "Triton 与 CUDA 在算子开发中的主要区别是什么？",
+      "spoken": "Triton 是面向 GPU tile/block 的领域特定语言，开发者描述一个程序实例处理的数据块，编译器负责把布局、索引和部分并行细节降低到目标后端。CUDA C++ 允许直接组织线程块、warp、共享内存和各种运行时 API。Triton 通常更适合规则的融合算子和快速迭代，CUDA 在硬件控制、复杂同步、生态兼容和极限调优上更完整，最终要用目标形状的基准决定。",
+      "detail": "Triton 的核心抽象不是逐线程函数，而是由 `tl.program_id` 标识的 program instance 和向量化的指针/张量操作。`tl.load`、mask、block pointer 以及 `tl.dot` 让开发者表达 tile 级计算，编译器再处理布局传播、寄存器分配和代码生成。这样可以少写线程索引与同步样板，但生成代码和资源使用仍需用编译结果及 profiler 验证。\nCUDA 暴露的控制面更广，可以精确使用 warp shuffle、shared memory、cooperative groups、异步拷贝、动态并行以及 CUDA Graph 等能力，也能直接接入 C++ 库、构建系统和 ABI。Triton 的优势在于算子表达紧凑、融合和自动调参方便，边界在于不适合所有不规则控制流、特殊硬件路径和已有 CUDA 生态。两者都可能因为访存、寄存器、同步或算法选择不当而慢。",
+      "probes": [
+        [
+          "一个 reduction 的维度不是 2 的幂次，Triton 和 CUDA 分别怎样处理尾部元素？",
+          "Triton 用 mask 保护越界 load/store，并在归约前处理无效值。CUDA 通常用边界判断或分阶段归约，最后验证空行、奇数长度和 NaN 语义。"
+        ],
+        [
+          "你怎样判断某个算子适合 Triton 的 tile 抽象？",
+          "检查访问是否规则、工作可按块分解、控制流是否大体一致以及是否能在块内完成融合。若大量线程独立追指针或依赖复杂同步，CUDA 更可能合适。"
+        ],
+        [
+          "Triton kernel 的 `num_warps` 调大后变慢，你会看哪些证据？",
+          "比较寄存器、共享内存、occupancy、warp stall 和绝对 kernel 时间，确认是否因每个 program 的资源增长或调度粒度改变造成收益抵消。"
+        ],
+        [
+          "CUDA kernel 只比 Triton 快 3%，你会怎样判断是否值得维护两套实现？",
+          "把编译维护、形状覆盖、部署稳定性、调优成本和端到端收益一起量化。只在关键形状、长期收益或 Triton 无法覆盖的能力上保留 CUDA 特化。"
+        ],
+        [
+          "Triton 能否直接替代 CUDA 库里的高性能 GEMM？",
+          "不能默认替代。先比较 cuBLAS/cuDNN 等库在目标形状的结果，再确认自定义融合是否省掉中间读写。只有整体路径有稳定收益才考虑自研实现。"
+        ],
+        [
+          "如何排查 Triton 与 CUDA 输出略有差异？",
+          "固定输入和 dtype，比较累加精度、舍入、mask、边界、NaN/Inf 处理及原子操作顺序。用高精度参考和逐阶段中间结果缩小差异来源。"
+        ],
+        [
+          "你会如何查看 Triton 最终生成的代码而不是只凭 DSL 猜测？",
+          "保存编译缓存或使用框架提供的 IR/PTX/目标代码查看接口，再结合 Nsight Compute 的源码/SASS 关联检查访存、指令和资源使用。"
+        ],
+        [
+          "同一 Triton kernel 在不同 GPU 上表现差异很大，怎样定位？",
+          "记录 GPU 架构、驱动、编译版本和 autotune 配置，比较寄存器、共享内存、tensor core 路径和时钟，再分别在目标设备上调参。"
+        ],
+        [
+          "CUDA 里依赖两个 block 的协作，Triton 能否直接表达同样同步？",
+          "不能假设普通 Triton program instance 间存在全局同步。若算法依赖 block 间屏障或复杂原子协议，应改写为多阶段 kernel 或选择 CUDA 等能明确表达该协作的实现。"
+        ],
+        [
+          "你会用什么指标比较 Triton 和 CUDA，而不是只报 kernel 平均时间？",
+          "按固定形状报告稳态 kernel 时间、端到端延迟、吞吐和尾延迟，补充编译/缓存状态、正确性、显存以及多 batch 或多并发下的结果。"
+        ],
+        [
+          "算子需要动态共享内存、warp shuffle 和异步拷贝，选型时如何取舍？",
+          "先确认 Triton 后端和版本是否有等价、稳定的表达。若不能保持正确语义或需要精确控制硬件流水，使用 CUDA，并保留 Triton 作为规则路径或验证原型。"
+        ]
+      ],
+      "origins": [
+        "infra:IG088-Q05"
+      ]
+    },
+    {
+      "title": "选用 Triton 的条件",
+      "prompt": "如果可以用 CUDA，什么情况下仍会选择 Triton 开发算子？",
+      "spoken": "我会在访问规则、tile 形状稳定且需要融合多个逐元素或归约阶段时优先评估 Triton，因为它能用较少代码表达块级并行，便于快速改布局和做 autotune。选择不是因为 Triton 必然更快，而是因为开发效率与生成代码已经在目标形状上达到要求。遇到不规则控制流、特殊 warp 协作、精确异步流水线或必须复用成熟 CUDA 接口时，我会保留 CUDA 方案。",
+      "detail": "评估流程先建立 CUDA 库或现有 kernel 的正确性和性能基线，列出关键 shape、dtype、stride、batch、序列长度及并发条件。然后实现最小 Triton kernel，处理 mask、累加精度和边界，再用 `triton.autotune` 或受控配置搜索 block size、`num_warps`、`num_stages` 等参数。性能结论应覆盖代表性分布，而不是只在一个最有利的 shape 上成立。\n部署前还要确认编译缓存、设备架构、驱动和框架版本，检查 CUDA Graph、混合精度、反向传播、多流和异常输入。对 Triton 不能覆盖的形状提供 fallback，并用一致的数值测试和端到端基准验证。若融合省下的内存读写超过了额外寄存器和编译成本，Triton 才可能带来整体收益，单 kernel 变快并不自动等于服务变快。",
+      "probes": [
+        [
+          "你面对一个 bias、activation、residual 融合机会时，怎样估算 Triton 的潜在收益？",
+          "先统计未融合路径的中间张量读写、kernel launch 和同步，再估计融合后的 tile 寄存器需求，用端到端基线验证收益是否被寄存器压力抵消。"
+        ],
+        [
+          "autotune 配置很多时如何避免把搜索时间带入线上首请求？",
+          "离线覆盖代表性 shape 生成配置，持久化编译缓存或预热。线上限制候选和编译并发，并为未命中的 shape 选择稳定 fallback。"
+        ],
+        [
+          "动态序列长度导致最优 block size 不同，如何组织 Triton 版本？",
+          "按长度或工作量分桶，给每个桶有限的候选配置和缓存键，设置超出范围的通用配置，并比较整个长度分布的加权端到端指标。"
+        ],
+        [
+          "你怎样验证 Triton kernel 的 mask 没有让越界线程污染结果？",
+          "覆盖零长度、奇数长度、尾部不足一个 tile、非连续 stride 和 padding 输入，使用参考实现比较输出及梯度，并在 sanitizer 或边界测试中检查非法访问。"
+        ],
+        [
+          "Triton 的累加用 FP32 但输出 BF16，如何决定与 CUDA 版本一致的精度语义？",
+          "明确中间累加、转换时机、舍入和 NaN/Inf 处理，逐元素比较允许误差。若模型依赖特定数学模式，按同一编译和硬件路径验证。"
+        ],
+        [
+          "融合后 kernel 更少但寄存器明显上升，你会怎样取舍？",
+          "看 spill、occupancy、内存流量和绝对时间，尝试拆成两阶段或调整 tile/num_warps。以端到端和目标延迟约束选择，而不是按 kernel 数量决定。"
+        ],
+        [
+          "Triton kernel 在 eager 模式快，在 CUDA Graph replay 中收益消失，排查什么？",
+          "比较 capture/replay 的编译与执行路径，检查动态分配、未捕获操作和 stream 依赖。用图内独立计时确认是否是图外开销或图构建状态造成的差异。"
+        ],
+        [
+          "你会怎样处理 Triton 对不规则稀疏索引的支持？",
+          "先评估索引分布、分支发散和随机访存成本。若能按块重排或预处理成规则布局则尝试 Triton，否则用成熟稀疏库或 CUDA 设计专用数据结构。"
+        ],
+        [
+          "Triton 的编译缓存命中率下降，会怎样影响服务？",
+          "按代码、设备、dtype、shape 和编译选项检查缓存键，记录编译耗时和命中率。固定可控配置、预热常见路径，并限制异常 shape 触发无限编译。"
+        ],
+        [
+          "如何判断 Triton 代码的可维护性已经超过手写 CUDA 的收益？",
+          "让第二位开发者独立修改并通过数值、性能和跨 shape 检查，统计代码复杂度、调参配置、fallback 和升级成本，再看长期维护而非一次性开发时间。"
+        ],
+        [
+          "你会在什么证据下放弃 Triton 改写 CUDA？",
+          "目标形状持续落后于基线、需要的同步/硬件路径无法表达、数值或部署约束无法满足，且融合收益不能抵消维护成本时，记录基准和限制后切换方案。"
+        ]
+      ],
+      "origins": [
+        "infra:IG162-Q09"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "Triton Programming Guide Introduction",
+      "https://triton-lang.org/main/programming-guide/chapter-1/introduction.html"
+    ],
+    [
+      "Triton Fused Softmax Tutorial",
+      "https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html"
+    ],
+    [
+      "Triton autotune API",
+      "https://triton-lang.org/main/python-api/generated/triton.autotune.html"
+    ],
+    [
+      "NVIDIA CUDA C++ Programming Guide",
+      "https://docs.nvidia.com/cuda/cuda-programming-guide/index.html"
+    ]
+  ]
+}

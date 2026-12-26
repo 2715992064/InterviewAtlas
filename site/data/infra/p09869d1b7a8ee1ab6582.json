@@ -1,0 +1,380 @@
+{
+  "id": "point:p09869d1b7a8ee1ab6582",
+  "title": "GPU 共享内存",
+  "questions": [
+    {
+      "title": "共享内存分块与复用",
+      "prompt": "CUDA kernel 如何把全局内存数据分块搬进 shared memory 并复用？以矩阵乘法说明同步边界？",
+      "spoken": "共享内存是 block 内可显式管理的片上存储，适合把一次全局读取供多个线程重复使用。矩阵乘法中每个 block 负责一块 C，协作加载 A、B 的小 tile，等数据齐备后同步并做乘加，再在覆盖 tile 前同步。它减少重复显存流量，但会增加同步和资源占用，需一起衡量。",
+      "detail": "例如一个 block 计算 BM×BN 的 C tile，每轮加载 A 的 BM×BK 与 B 的 BK×BN 元素，乘加后累加到寄存器中的输出。忽略写回时，算术量约为 2×BM×BN×BK FLOP，而输入搬运约为元素字节数乘 BK×(BM+BN)，tile 越大复用越高。边界块对越界输入写零；全体线程完成加载后执行 `__syncthreads()`，消费完后再同步，才可复用同一 shared 区域。\n调试时先确认 block 内每个有效槽都初始化、所有线程以一致控制流经过 barrier，再看 shared memory 用量、寄存器数与 active blocks。每 SM 可驻留的 block 数受这些资源共同限制。较新架构可选异步拷贝或流水化，但需要正确处理完成等待；对数据只用一次的 kernel，额外搬运与同步可能抵消复用收益。",
+      "probes": [
+        [
+          "一个 tile 的 A、B 都由线程加载，怎样安排 lane 才能减少全局内存事务？",
+          "让相邻 lane 读取相邻地址，并结合行跨度和边界掩码检查 Nsight Compute 的 sector 数与有效字节比例。"
+        ],
+        [
+          "矩阵 K 维大于 BK 时，下一轮能否在所有线程读完当前 tile 前开始覆盖 shared memory？",
+          "不能。先保证所有消费者结束读取，再开始写下一 tile；可用 block barrier，或使用正确编排的双缓冲与异步完成等待。"
+        ],
+        [
+          "尾块的无效 lane 在乘加阶段应如何处理？",
+          "越界 A/B load 写入零，仍参与共同同步并执行乘加。输出仅在 row、col 有效时写，避免未初始化读取和漏算。"
+        ],
+        [
+          "tile 变大后 global load 减少但 occupancy 掉到一块/SM，你会如何判断是否继续放大？",
+          "比较端到端时间、spill、active warps、stall 和 DRAM bytes。若复用收益小于并发下降或寄存器溢出成本，就回退到较小 tile。"
+        ],
+        [
+          "同一数据被 block 内多个 warp 复用，但 warp 间结果偶尔错误，第一步检查什么？",
+          "检查生产者和消费者之间是否有 block 级同步，以及 barrier 是否被分支不一致地跳过；warp 内同步不能替代跨 warp 协作。"
+        ],
+        [
+          "shared tile 用动态大小时，launch 端如何验证每个 block 的字节数？",
+          "按元素大小计算 A/B tile 与 padding 后的总字节，传入动态 shared 参数，并查询设备和 kernel 的 opt-in 上限及实际属性。"
+        ],
+        [
+          "异步 global-to-shared copy 后立即计算，偶发读到旧 tile，通常缺了哪类保证？",
+          "缺少 copy completion wait 或 pipeline stage 的正确屏障。确认每个消费者阶段等待对应拷贝完成后再读取，覆盖前也要保证旧消费者已结束。"
+        ],
+        [
+          "小矩阵使用 shared tile 比朴素 kernel 慢，哪些固定开销应计入判断？",
+          "计入额外 load/store、barrier、地址计算、tile 初始化和 kernel launch。用相同形状多轮事件计时，再决定是否保留简单路径。"
+        ],
+        [
+          "矩阵乘法 A、B 都可复用，但 C 累加器导致寄存器压力高，怎样分解问题？",
+          "缩小每线程负责的输出片、调整 BM/BN/BK 或线程映射，并看寄存器 spill 与计算吞吐，避免只优化输入共享内存。"
+        ],
+        [
+          "使用 `__syncthreads()` 后 kernel 在某些 block 卡住，怎样从控制流定位？",
+          "检查是否有线程在 barrier 前 return 或走不同分支，确保每个 block 的所有线程以一致次数经过 barrier，越界线程应掩码而不是提前退出。"
+        ]
+      ],
+      "origins": [
+        "infra:IG002-Q07",
+        "infra:IG053-Q03",
+        "infra:IG131-Q12"
+      ]
+    },
+    {
+      "title": "转置为何使用共享内存",
+      "prompt": "GPU 矩阵转置中，shared memory 如何帮助同时实现合并读取与合并写回？",
+      "spoken": "转置会交换行列方向，单纯按一种方向映射线程时，另一侧往往跨大步长访问。shared memory 让 warp 先连续读入 tile，再在片上交换索引，最后按输出顺序连续写回。它的主要价值是重排访问，tile 很小或缓存已能吸收代价时收益可能不明显。",
+      "detail": "若 A 为 M×N，线程可先按原矩阵行方向加载 `tile[ty][tx]`，block 同步后按转置索引读取 `tile[tx][ty]` 写入 B。这样全局 load 和 store 都能让相邻 lane 对应连续元素，避免把不合并的访问直接推到显存。shared tile 还可能引入 bank conflict，因此常用 padding 或其他布局变换改善片上访问。\n要验证收益，先对比朴素版本和分块版本的正确性、读写事务数和总耗时，再看 tile 尺寸、尾块、同步和占用率。转置无乘加，理想目标是有效带宽接近设备可达到的 copy 吞吐；应按读写各一遍数据计算有效流量，避免只比较单侧字节。",
+      "probes": [
+        [
+          "朴素转置中 warp 的输入地址间隔约为一整行，profile 出现大量 sector，你会怎样重映射？",
+          "把 lane 映射到输入连续列，读入 shared tile 后交换索引，让写回 lane 对应输出连续列，再核对 load/store sector。"
+        ],
+        [
+          "矩阵宽度为 17 且 tile 为 32，shared tile 的尾部会有哪些未初始化风险？",
+          "分别掩码输入 load 和转置后 store。只有 store 对应的源坐标有效时才读取 tile，不能假设整块都已填满。"
+        ],
+        [
+          "转置后 global store 已合并但 shared load 出现 bank conflict，如何验证 padding 的作用？",
+          "用 `TILE` 与 `TILE+1` 两种行跨度测 shared bank conflict 指标和耗时，并确认编译器生成的访问宽度与目标 GPU bank 组织。"
+        ],
+        [
+          "缓存能命中原始矩阵时，为什么仍要实测 shared-memory transpose？",
+          "缓存会改变显存流量，但跨 lane 的访问布局和事务效率仍可能受影响。分别测冷数据与重复热数据，才能说明收益来自哪里。"
+        ],
+        [
+          "非方阵输出的 leading dimension 应取什么值，地址怎样计算？",
+          "若 B 是 N×M 且紧密 row-major，ldb=M；一般情况按实际行跨度，地址为 `out_row*ldb+out_col`，不应误用输入 N。"
+        ],
+        [
+          "转置代码只对 32×32 测例正确，如何构造能暴露边界缺陷的测试？",
+          "覆盖小于 tile、恰好 tile、超过 tile 一格、非方阵、奇数 stride，并用坐标编码值核对所有元素和越界检测工具。"
+        ],
+        [
+          "block 间交换 tile 时 shared memory 能否直接传递数据？",
+          "不能，普通 shared memory 只在 block 内共享。跨 block 的重排要通过全局内存分阶段完成，或采用受限的协作机制。"
+        ],
+        [
+          "对半精度和 float64 复用同一 padding 规则前应查什么？",
+          "查目标架构 bank 宽度、每条指令访问的字节数和编译后 shared 访问模式，padding 是否有效必须结合冲突计数实测。"
+        ],
+        [
+          "矩阵转置原地进行，为什么 tile 内同步不足以保证正确？",
+          "不同 block 可能读写对方 tile，block 内 barrier 无法建立跨 block 顺序。需专门 tile-pair 交换算法或独立输出 buffer。"
+        ],
+        [
+          "转置 kernel 的有效带宽超过标称显存带宽，最可能是统计口径哪里错了？",
+          "检查是否把读写总字节与单向带宽混用、是否用逻辑元素数估算却有缓存复用，以及计时区间是否排除了必要同步。"
+        ]
+      ],
+      "origins": [
+        "infra:IG004-Q03"
+      ]
+    },
+    {
+      "title": "RTX 3090 共享内存上限",
+      "prompt": "RTX 3090 上单个 CUDA block 最多能使用多少 shared memory，如何在程序里核验？",
+      "spoken": "RTX 3090 属于 compute capability 8.6，常见公开规格是每 SM 100 KiB shared memory，单 block 通过 opt-in 可申请约 99 KiB，默认每 block 上限通常是 48 KiB。具体可用字节受设备属性、静态用量和 kernel 配置影响，不能把每 SM 容量直接当成每 block 容量。",
+      "detail": "程序中用 `cudaDeviceGetAttribute` 查询 `cudaDevAttrMaxSharedMemoryPerBlock` 与 `cudaDevAttrMaxSharedMemoryPerBlockOptin`，并按当前 kernel 的静态和动态 shared 用量核算。若动态申请超过默认阈值，需用 `cudaFuncSetAttribute` 设置 `cudaFuncAttributeMaxDynamicSharedMemorySize`，再检查调用与 kernel launch 错误。多个 block 并发时还要受每 SM 总容量约束。\n面试时应区分设备型号、计算能力、每 SM 总量和每 block opt-in 上限。程序应在目标机器上查询，而非硬编码 3090 数值；用 profiler 查看每 block 实际 shared 用量、驻留 block 数和 occupancy，确认更大 tile 是否真的有收益。",
+      "probes": [
+        [
+          "设备报告 sharedMemPerBlockOptin 为 101376 字节，你怎样解释它与“100 KB”说法？",
+          "前者是精确字节数，后者是约数；核对属性和单位换算，并区分每 block opt-in 与每 SM 总容量。"
+        ],
+        [
+          "kernel 静态 shared 用量 40 KiB，动态申请 60 KiB 后 launch 失败，第一步检查什么？",
+          "核算静态加动态总量，查询 opt-in 上限，并确认已对该 kernel 设置最大动态 shared 属性且错误来自当前设备。"
+        ],
+        [
+          "某 block 申请 96 KiB 成功，但 occupancy 从两块降为一块，是否说明申请错了？",
+          "不一定。每 SM 的总 shared 容量会限制并发 block 数；比较吞吐和耗时，确认单 block 复用是否足以抵消并发下降。"
+        ],
+        [
+          "如何在不依赖 3090 硬编码的情况下兼容不同 GPU？",
+          "启动时读取设备属性，按 kernel 和设备选择 tile 与动态 shared 字节数，超出限制时回退到较小配置或其他 kernel。"
+        ],
+        [
+          "共享内存上限查询值很大，为什么仍可能因 launch 资源不足失败？",
+          "还要计入静态 shared、寄存器、线程数、block 数及其他 kernel 属性，并检查错误码和实际 launch 参数。"
+        ],
+        [
+          "怎样验证 `cudaFuncSetAttribute` 设置作用到了正确 kernel？",
+          "检查 API 返回码，在目标 kernel launch 后检查 `cudaGetLastError`，并通过 profiler 或设备函数属性确认所选 kernel 的资源用量。"
+        ],
+        [
+          "同一个 RTX 3090 上容器和宿主程序查询值不一致，应优先排查什么？",
+          "确认两边选中的 CUDA device、驱动/runtime、MIG 或虚拟化环境和 API 属性；不要仅凭产品名称推断可见资源。"
+        ],
+        [
+          "单个 block 使用约 99 KiB 后还有空间，为什么不能再启动第二个同样的 block？",
+          "SM 总 shared memory 约 100 KiB，两个 block 的需求超过可分配总量，调度器通常无法同时驻留它们。"
+        ],
+        [
+          "普通默认配置可以申请超过 48 KiB 吗？",
+          "通常需要 opt-in，并通过函数属性声明允许的动态 shared 上限。实际阈值由设备和 kernel 决定，启动前查询并处理错误。"
+        ],
+        [
+          "测量 shared-memory kernel 时，如何确认大容量 tile 没把性能压低？",
+          "同时记录 shared bytes/block、active blocks/SM、active warps、spill、DRAM bytes 和 kernel 时间，并用较小 tile 做同输入对照。"
+        ]
+      ],
+      "origins": [
+        "infra:IG008-Q11"
+      ]
+    },
+    {
+      "title": "特殊 Shape 下结果错误排查",
+      "prompt": "shared memory kernel 只在某些特殊 shape 下计算错误，应怎样定位？",
+      "spoken": "我会先用最小失败 shape 复现，并把 tile 边界、奇数维度、stride 和 dtype 逐项变化。重点排查尾块越界、未初始化 shared 槽位、错误的索引或 padding，以及 barrier 前的分支退出。用 memcheck、racecheck、synccheck 和 CPU 参考结果，把内存错误与同步错误分开。",
+      "detail": "先在 load、shared 写入、barrier 后读取和 global store 处检查坐标，确认每次地址计算使用逻辑维度与真实 stride。尾块要对每个输入单独掩码，越界 load 写零；所有参与同步的线程都必须到达同一 barrier。若 tile 被复用，覆盖前必须确保前一轮读者完成。\n将失败 shape 与 tile 倍数的相邻尺寸比较，例如 T−1、T、T+1，并在输入中编码 row/col 便于追踪错位。用 `compute-sanitizer --tool memcheck` 查越界，`racecheck` 查共享内存竞争，`synccheck` 查同步违规。工具通过后再检查浮点累加顺序、精度和未定义行为，避免把容差问题误判成索引 bug。",
+      "probes": [
+        [
+          "仅当 M 不是 tile 整数倍时最后一行结果错，如何定位边界坐标？",
+          "记录每个线程的 row/col 和有效掩码，核对 tile 起点加局部坐标，并确认输出边界按输出 shape 而非输入 shape 判断。"
+        ],
+        [
+          "失败只发生在奇数 leading dimension，怀疑什么布局问题？",
+          "检查按元素还是按字节计算 stride、向量化对齐假设和 shared padding 索引，并用带 sentinel 的行尾检测错误覆盖。"
+        ],
+        [
+          "`racecheck` 报 shared 写读竞争，但代码有 barrier，可能哪里不对？",
+          "检查生产者是否在 barrier 前有条件跳过、消费者是否在下一轮覆盖后仍读取旧 tile，以及 barrier 是否处在一致控制流中。"
+        ],
+        [
+          "一个 warp 的越界 lane 直接 return，其他 warp 偶发卡住，如何修复？",
+          "在 block barrier 前取消线程级早退。无效 lane 写入安全占位值并参加同步，最后只对有效输出坐标执行 store。"
+        ],
+        [
+          "错误只在 BK 尾部不足一整 tile 时出现，最可能漏了什么？",
+          "最后一轮的无效 K 元素需填零，且每次循环都要初始化所有被消费者读取的 shared 槽位，避免读取上轮残留值。"
+        ],
+        [
+          "优化后仅 FP16 结果偏差超过容差，如何区分索引错误与精度变化？",
+          "先用小尺寸精确模式或 FP32 累加对照逐元素位置，再核对舍入、累加顺序与容差，并检查是否发生错位或越界。"
+        ],
+        [
+          "compute-sanitizer 没有报错但不同 block 的结果不稳定，下一步看什么？",
+          "检查跨 block 数据依赖、全局写后读顺序、原子操作和 kernel 间 event/stream 依赖；block 内 barrier 不提供全设备同步。"
+        ],
+        [
+          "如何用输入值快速识别转置 tile 的行列交换错误？",
+          "设输入值为 `row*large_constant+col`，输出应满足 B[col,row]=A[row,col]，同时对角线和非对称矩阵做检查。"
+        ],
+        [
+          "修复后测试集只含整齐方阵，仍有哪些形状组合必须补上？",
+          "补非方阵、极窄/极宽、维度为 1、非 tile 倍数、不同 stride、多个 dtype 和最大允许 tile，覆盖 load 与 store 两侧尾块。"
+        ],
+        [
+          "racecheck 提示冲突但输出数值每次相同，能否当作无害？",
+          "先检查报告位置和共享访问意图，广播同地址与不同地址冲突含义不同；数据稳定不代表没有未定义竞争，应消除或证明同步正确。"
+        ]
+      ],
+      "origins": [
+        "infra:IG016-Q06"
+      ]
+    },
+    {
+      "title": "何时不使用共享内存",
+      "prompt": "哪些情况下应放弃 shared memory，直接使用合并的全局访存和 L1/L2 cache？",
+      "spoken": "如果数据只被读取一次、全局访问已经合并，或工作集能由缓存有效复用，手工搬运可能只增加 load/store、同步和索引成本。shared memory 还会占用每 SM 资源，压低 occupancy。是否采用应通过相同输入的 A/B 测试和 profiler 证据决定，不能仅凭“片上更快”推断。",
+      "detail": "先看内存访问是否合并、全局事务效率和 L1/L2 命中，再确认数据在 block 内是否存在足够复用。若一份数据只用一次，shared memory 不会减少总需求，甚至多一次显式搬运。若 cache 已经利用相邻访问或重复读，强行缓存可能与硬件策略重复。\n比较朴素与 shared 版本时保持计算、精度、launch 和测量方法一致，观察 DRAM bytes、cache hit、barrier stall、shared bank conflict、寄存器和 occupancy。只对部分 shape 有收益时可做分派或选择不同 tile。缓存命中和吞吐计数是解释证据，最终以端到端时间及多轮稳定性为准。",
+      "probes": [
+        [
+          "元素只被一个线程读取一次且地址连续，shared memory 版本多了两道 barrier，你会怎样做决策？",
+          "先测直接读取基线与 shared 版，确认是否真的减少 DRAM bytes；若无复用且同步耗时可见，保留直接路径。"
+        ],
+        [
+          "矩阵很小且全部落在 L1，手动 tile 仍更慢，哪些机制可能造成差异？",
+          "shared 版增加显式搬运、同步和索引，且可能限制并发。用 profile 对比这些指令与 kernel launch 的占比。"
+        ],
+        [
+          "只在大 batch 版本中 shared tile 有收益，如何设计 shape 分派？",
+          "对代表性 batch/shape 扫参，设定有统计把握的阈值并保留通用回退路径，监控分派后的端到端时间。"
+        ],
+        [
+          "L2 命中率高但 DRAM bytes 没降，能据此得出缓存无价值吗？",
+          "不能只看命中率。核对请求字节、重复事务、cache line 利用和总时延，并判断计数器是否对应同一 kernel 与同一工作集。"
+        ],
+        [
+          "shared memory 使用导致 active blocks 从四个降到一个，直接绕过它前应测什么？",
+          "测更小 tile 或减少驻留数据后的耗时、spill、DRAM 流量与 warp stall，确认并发下降是否超过复用节省。"
+        ],
+        [
+          "只读表跨 block 重复访问，能否因为 shared memory 仅 block 可见就完全排除它？",
+          "不一定。若每个 block 内也有多次复用可局部缓存；跨 block 复用则更可能由 L2 承担，需按工作集和时间测量。"
+        ],
+        [
+          "Profiler 显示内核受带宽限制但 shared 版没有加速，下一步检查哪些现象？",
+          "检查两版 DRAM bytes 是否相同、shared bank conflict 与额外指令是否增多，以及是否因低 occupancy 无法隐藏延迟。"
+        ],
+        [
+          "何时可以在一个 kernel 中保留 shared 与直接访存两条路径？",
+          "当固定几类 shape 的实测性能差异稳定且选择成本低时，可按编译期或运行时元数据分派，并覆盖回归基准。"
+        ],
+        [
+          "读写两端都不连续，shared memory 是否一定能解决？",
+          "它可在 block 内重排，但需要协作加载和写回。若数据布局、跨 block 依赖或尾部代价不合适，仍可能不划算。"
+        ],
+        [
+          "如何证明性能提升不是缓存热身或时钟波动造成的？",
+          "随机化 A/B 顺序、做预热和多轮事件计时，记录中位数与离散度，并对冷/热工作集分别验证。"
+        ]
+      ],
+      "origins": [
+        "infra:IG016-Q08"
+      ]
+    },
+    {
+      "title": "Bank conflict 的成因与处理",
+      "prompt": "shared memory 的 bank conflict 如何形成，怎样通过布局或 padding 降低冲突？",
+      "spoken": "共享内存被划分为多个 bank，warp 内多个线程访问不同 bank 可并行完成。同一 bank 上若请求不同地址，访问会被拆分处理；同地址读取通常可广播。常见 32-bank、32-bit 访问下，连续字通常分到不同 bank。矩阵转置改变 lane 到地址的映射，padding 或 swizzle 可减少冲突，但要结合实际访问宽度与架构测量。",
+      "detail": "对简单标量 32-bit 访问，可近似按 `(地址字节偏移/4) mod 32` 理解 bank 编号；同一 warp 同一条指令的 lane 若映射到相同 bank 的不同字地址，会形成冲突。典型 `tile[32][32]` 按列读取时，lane 跨行而行跨度为 32，容易落到同一 bank；改成 `tile[32][33]` 后行跨度偏移，通常能打散映射。\n这只是常见模式的推理模型，向量化访问、64-bit 数据、广播和不同架构可能改变事务行为。排查时先写出 lane 到字地址的映射，再看 profiler 的 shared bank conflict 指标和 SASS。padding 会增加占用，swizzle 会增加地址计算，最终需用目标 shape 实测耗时。",
+      "probes": [
+        [
+          "32 个 lane 读取 `tile[lane][0]` 且行跨度是 32 个 float，可能出现什么冲突？",
+          "简单 32-bank 模型下 lane 地址同余，集中到相同 bank 的不同字，形成高阶冲突；检查实际指令和冲突计数确认。"
+        ],
+        [
+          "把行跨度从 32 改为 33 后冲突下降，为什么也要检查 shared 用量？",
+          "padding 额外占字节并可能减少每 SM 可驻留 block 数。应同时对比冲突、occupancy、耗时和 tile 边界。"
+        ],
+        [
+          "warp 中所有 lane 读取同一个 shared 地址是否一定是 bank conflict？",
+          "常见硬件会对同地址读取做广播或 multicast，与同 bank 不同地址的串行冲突不同；结合访问类型和 profiler 指标判断。"
+        ],
+        [
+          "float64 tile 的 stride padding 是否仍只需加一个元素？",
+          "不能直接套用 float32 经验。需按访问字宽、对齐和 bank 组织推导映射，再用目标设备冲突计数验证。"
+        ],
+        [
+          "不同 warp 访问相同 bank 是否必然互相串行？",
+          "bank conflict 通常按 warp 内的一条共享内存指令分析，不同 warp 的调度与并发受其他资源影响；应检查具体计数口径和总延迟。"
+        ],
+        [
+          "使用 swizzle 后寄存器指令增加，怎样判断它比简单 padding 更划算？",
+          "对同一访问模式编译两版，比较 bank conflict、地址指令、寄存器、occupancy 和真实耗时，避免只看冲突指标。"
+        ],
+        [
+          "Profiler 显示 shared conflict 很高但 kernel 很快，是否必须优化？",
+          "先确认冲突是否位于关键路径、占耗时比例如何。若算力或其他访问主导，消除局部冲突可能没有端到端收益。"
+        ],
+        [
+          "一个 tile 按行访问无冲突，转置阶段突然冲突，怎样针对第二阶段设计？",
+          "把转置阶段 lane 到 `tile[col][row]` 地址列出来，调整 shared stride 或 swizzle，并分别统计 load/store 两条指令。"
+        ],
+        [
+          "动态 shared tile 的 padding 怎样避免主机传入字节数少算？",
+          "用同一套 tile 维度常量计算 `(TILE*(TILE+PAD))*sizeof(T)`，并检查所有 shared 数组、对齐和多 buffer 总和。"
+        ],
+        [
+          "若同 bank 请求落在同一地址但有写操作，能否假设也会广播？",
+          "不能把读取广播规则推广到写冲突。检查写地址是否唯一，必要时重构 lane 映射或使用正确的原子/归约算法。"
+        ]
+      ],
+      "origins": [
+        "infra:IG068-Q07"
+      ]
+    },
+    {
+      "title": "共享内存与 L1 缓存",
+      "prompt": "shared memory 与 L1 cache 在管理方式、作用域和硬件资源上有什么差别？",
+      "spoken": "shared memory 是程序显式管理的 block 级地址空间，适合确定的线程协作和数据重排。L1 是硬件按访问自动缓存的 SM 局部结构，开发者通常控制的是偏好而非内容。两者在部分架构上共享片上资源或可配置划分，但语义和生命周期不同，不能当成同一块可互换的内存。",
+      "detail": "对 shared memory，程序明确决定何时搬运、如何布局、哪些线程复用，并用 barrier 建立 block 内可见性。L1 自动决定缓存与替换，适合顺序或短期复用，但命中无法作为程序正确性的前提。L2 通常跨 SM 共享，可承接设备范围的重复访问；它也不等同于 shared memory。\n实际配置取决于 GPU 架构和 kernel。CUDA 的 cache preference/共享内存 carveout 接口是提示或配置片上资源划分，具体效果由硬件和编译器决定。用 Nsight Compute 查看 cache 命中、shared 用量、冲突和 occupancy，比较显式 tile 与直接缓存路径的耗时，避免把“L1 更快”或“shared 一定更快”当成绝对结论。",
+      "probes": [
+        [
+          "两个 lane 重复读同一地址，shared memory 和 L1 分别由谁保证访问合并或广播？",
+          "shared 由其 bank 访问机制处理，L1 命中由缓存硬件处理；具体事务和吞吐依地址、数据宽度与架构而定。"
+        ],
+        [
+          "数据被一个 block 多次重用但访问索引动态变化，如何比较 shared 与 L1？",
+          "shared 可显式确保驻留和重排但需搬运同步，L1 无需代码管理但命中不确定。固定访问模式做 A/B profile。"
+        ],
+        [
+          "设置更大的 shared-memory carveout 后 L1 hit rate 下降，是否代表 kernel 必然变慢？",
+          "不必然。复用可能从 L1 转到 shared，或减少显存流量；比较总请求、DRAM bytes、occupancy 和耗时。"
+        ],
+        [
+          "多个 block 读取同一只读数据，L1 与 shared 的作用域差异会怎样影响选择？",
+          "shared 只能在各自 block 内协作，L1 为 SM 局部缓存且不同 SM 不共享其内容；跨 SM 重复流量可由 L2 承接。"
+        ],
+        [
+          "为什么不能依赖某次 L1 命中来保证 kernel 正确性？",
+          "缓存可能被替换，命中状态随运行与架构变化。正确性必须依赖地址、同步和内存模型，而非缓存驻留。"
+        ],
+        [
+          "shared memory 与 L1 在某 GPU 上共用片上空间，编程模型是否因此允许用 shared 指针读 L1？",
+          "不允许。物理资源可能共享或可划分，但 CUDA 地址空间、访问语义和同步规则仍各自独立。"
+        ],
+        [
+          "`cudaFuncSetCacheConfig` 改成偏好 shared 后无性能变化，哪些原因合理？",
+          "该接口是偏好而非保证，编译器/硬件可能忽略或自动选择；检查实际属性、架构支持和 kernel 的真实资源瓶颈。"
+        ],
+        [
+          "一个访问稀疏且无明显局部性的 kernel，shared 与 L1 哪种更可能省事？",
+          "先使用直接全局访问并观察缓存和事务指标。无可利用复用时，手工 shared 搬运常会增加指令与同步。"
+        ],
+        [
+          "共享内存同步能否让其他 block 的 L1 内容立即可见？",
+          "不能。`__syncthreads()` 只同步 block 内线程，不建立跨 block 的全局同步或缓存一致性协议。"
+        ],
+        [
+          "怎样用 profiler 证明 shared-memory 改造的收益来自复用而非仅改变缓存状态？",
+          "比较改造前后的 global load 请求、L1/L2 命中、DRAM bytes 与 shared 指令，并用冷/热输入和端到端计时交叉验证。"
+        ]
+      ],
+      "origins": [
+        "infra:IG071-Q22",
+        "infra:IG161-Q11"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C++ Best Practices Guide：Shared Memory, Banks, and Cache Optimization",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#shared-memory"
+    ],
+    [
+      "CUDA C++ Programming Guide：Compute Capability Shared Memory Limits",
+      "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html"
+    ],
+    [
+      "CUDA Runtime API：Device Attributes for Shared Memory Limits",
+      "https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__DEVICE.html"
+    ]
+  ]
+}

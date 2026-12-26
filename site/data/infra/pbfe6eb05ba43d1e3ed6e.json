@@ -1,0 +1,75 @@
+{
+  "id": "point:pbfe6eb05ba43d1e3ed6e",
+  "title": "Attention 端到端占比",
+  "questions": [
+    {
+      "title": "Attention 端到端占比",
+      "prompt": "Attention 模块在整个系统端到端延迟中占多少，怎样测量和判断优化空间？",
+      "spoken": "不能脱离 workload 给一个固定比例。我会用端到端 trace 先拆出排队、tokenize、prefill、decode、通信和输出等阶段，再用 profiler 标记 attention kernel 的 GPU 时间。若 attention 占比为 p，即使把它无限加速，整体加速上限也只有 1/(1−p)；实际优化还要考虑新增调度、拷贝和同步成本。最后按 prompt 长度、生成长度和并发分桶报告 TTFT、TPOT、吞吐与 p95/p99。",
+      "detail": "测量时区分墙钟时延与 GPU kernel 累计时长，避免把重叠执行的阶段简单相加。CUDA 异步需要用正确的事件或同步边界，生产请求则用分布式 trace 关联排队和多卡通信。分别评估 prefill 与 decode，因为前者常由长序列 attention 计算及 I/O 主导，后者常因每步读取 KV、batch 形状和调度成为瓶颈。\n例如 attention 占端到端 30%，即使该模块加速 2 倍，Amdahl 计算的整体加速是 1/(0.7+0.3/2)≈1.18 倍。若目标是 TTFT，应检查 prefill 及队列；若目标是 TPOT，应观察 decode 的 KV 带宽和每步调度。优化后必须在相同请求分布、输出 token 数、并发及硬件下复测，防止用吞吐变化误判单请求延迟。",
+      "probes": [
+        [
+          "服务墙钟显示 attention 占 40%，GPU profiler 却只有 20%，这两种口径差异可能来自哪里？",
+          "墙钟可能包含排队、同步、CPU launch 和通信等待，GPU 时间是设备执行区间；用 trace 对齐 host/device 时间线并识别重叠阶段。"
+        ],
+        [
+          "一个请求的 attention kernel 累计时长比端到端还长，数据是否矛盾？",
+          "异步、多 stream 或并发请求可让设备累计时间重叠；单个请求归因需按关联 ID 与时间线分析，不能将重叠 kernel 简单求和。"
+        ],
+        [
+          "Attention 占 25%，模块单独快 4 倍，端到端理论上限加速是多少？",
+          "按 Amdahl 定律为 1/(0.75+0.25/4)=约 1.23 倍；还未计入优化引入的额外开销。"
+        ],
+        [
+          "TTFT 恶化但 TPOT 基本不变，你会优先检查哪个 Attention 阶段？",
+          "优先看 prefill 时长、长 prompt 排队和首轮 kernel；decode 每 token 不变说明问题更可能发生在生成开始之前。"
+        ],
+        [
+          "TPOT 随上下文增长而线性上升，哪些证据支持 KV 读取成为瓶颈？",
+          "测 DRAM 吞吐、每 token 读取字节及 decode attention 时间随 KV 长度的变化；用缩短 KV 或 GQA 对照观察斜率。"
+        ],
+        [
+          "请求输出 token 数不同，端到端平均延迟如何避免被长生成样本支配？",
+          "同时报告 TTFT、TPOT、总时延和生成长度分布，按输出 token 分桶；可比较每请求延迟及每 token 成本但不要混为一个指标。"
+        ],
+        [
+          "异步 CUDA 计时如何避免只量到 kernel launch 时间？",
+          "使用 CUDA events 或同步设备端区间，并在正确 stream 记录；分别报告纯 kernel 与包含同步、拷贝的调用耗时。"
+        ],
+        [
+          "在线 p99 上升而平均 GPU 利用率下降，是否说明 Attention kernel 变慢？",
+          "不一定，排队抖动、请求到达突发、CPU 调度或负载失衡都可能导致；按请求 trace 拆分等待和执行时间。"
+        ],
+        [
+          "一次 kernel 优化提高了总吞吐，却让单请求 p95 变差，如何决定是否上线？",
+          "在服务目标下评估吞吐、延迟分位数、公平性和容量成本；看批处理等待是否扩大，并按业务 SLA 进行分场景权衡。"
+        ],
+        [
+          "模型并行后 attention kernel 变短，但端到端更慢，应核对哪些通信开销？",
+          "查看 Q/K/V 或输出的 all-gather、reduce-scatter、同步和跨节点传输，测通信与计算重叠以及慢 rank 等待。"
+        ]
+      ],
+      "origins": [
+        "infra:IG162-Q11"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "NVIDIA Nsight Systems 用户指南",
+      "https://docs.nvidia.com/nsight-systems/UserGuide/index.html"
+    ],
+    [
+      "PyTorch Profiler 文档",
+      "https://docs.pytorch.org/docs/stable/profiler.html"
+    ],
+    [
+      "vLLM Metrics 文档",
+      "https://docs.vllm.ai/en/latest/usage/metrics.html"
+    ],
+    [
+      "FlashAttention 原论文",
+      "https://arxiv.org/abs/2205.14135"
+    ]
+  ]
+}

@@ -1,0 +1,122 @@
+{
+  "id": "point:p024fd2f3703320ee2603",
+  "title": "FlashDecoding",
+  "questions": [
+    {
+      "title": "解码阶段的并行瓶颈",
+      "prompt": "FlashAttention 在单 token 解码时为什么可能没有充分利用 GPU，Flash-Decoding 如何改进？",
+      "spoken": "自回归解码通常每步只有一个 query token，FlashAttention 原本主要沿 batch、head 和 query 方向并行；当 batch 很小而上下文很长时，可运行的 query block 数量不足，很多 SM 会空闲。Flash-Decoding 再沿 KV 序列切分，让多个 CTA 并行扫描不同的 key/value chunk，最后依据各 chunk 的 log-sum-exp 合并结果。",
+      "detail": "每个 split 计算局部的注意力输出 O_j 和归一化统计量 lse_j。若局部输出已经按本 split 的 softmax 归一化，全局输出可写为 `sum_j exp(lse_j-lse) * O_j`，其中 `lse=logsumexp_j(lse_j)`。这增加了一个合并 kernel 和少量中间量，换来长上下文、低 batch 下更高的并行度；短上下文或 batch 已经很大时，切分收益可能被额外开销抵消。\n它解决的是解码阶段的并行度不足，不会减少 KV cache 本身的容量，也不会让单个 query 少读历史 KV。切分时还要付出局部输出写回、log-sum-exp 归约和 kernel 调度成本；对分页 KV、变长 batch 或短上下文，地址访问和尾部 split 可能主导收益。工程上应按 prefill 与 decode 分开测量，并确认最终命中的是 split attention 与 combine 两条目标路径。",
+      "probes": [
+        [
+          "为什么 batch=1、query 长度=1 时，沿 Q 方向并行几乎帮不上忙？",
+          "每个请求只有一行 query，Q tile 数很少，无法产生足够 CTA；主要工作是扫描很长的 KV，需沿 KV 维度拆分才能增加并行任务。"
+        ],
+        [
+          "Flash-Decoding 的 KV split 太小会出现什么问题？",
+          "split 数过多会增加 kernel、局部输出写回和 combine 归约开销，还可能降低每个 CTA 的计算粒度，应按上下文长度和 GPU 做搜索。"
+        ],
+        [
+          "如果 batch 已经足够大，为什么可能不启用 KV split？",
+          "batch×head 已能填满 SM，额外 split 只增加中间结果和合并步骤；需要比较同形状的端到端延迟而非只看 attention kernel。"
+        ],
+        [
+          "局部输出与 log-sum-exp 如何合成为全局输出？",
+          "先对各 split 的 lse 做 logsumexp，再以 exp(lse_j-全局lse) 作为权重对已归一化的局部输出加权，避免直接拼接概率矩阵。"
+        ],
+        [
+          "combine kernel 的耗时占比能否给一个固定百分比？",
+          "不能跨模型和配置固定给值，split 数、head_dim、batch、GPU 和调度都会改变比例；应在目标请求分布中用 profiler 量化。"
+        ],
+        [
+          "因果解码时每个 KV split 如何处理尚未可见的位置？",
+          "按当前 query 的绝对位置屏蔽未来 key；无效元素不能参与局部 max、sum 或输出，边界 split 需要单独验证。"
+        ],
+        [
+          "KV cache 使用分页布局时，split 应按什么单位切分？",
+          "通常按逻辑 token 范围映射到物理页，需处理页表和非连续地址；切分策略要避免把大量小页访问变成低效随机访存。"
+        ],
+        [
+          "上下文长度动态变化时如何选择 split 数？",
+          "可按有效 KV 长度、batch 和设备能力设上限与启发式，记录每种区间的吞吐和 p99，避免短请求套用长上下文配置。"
+        ],
+        [
+          "合并时使用 FP16 的 log-sum-exp 会有什么风险？",
+          "极大或接近的 lse 可能造成权重下溢、溢出或累加误差，通常用 FP32 做 max、exp 和归约，再按输出 dtype 写回。"
+        ],
+        [
+          "怎样证明提升来自 KV 维度并行而不是其他优化？",
+          "保持模型、KV 布局、dtype、batch、上下文和软件版本不变，比较关闭与开启 split 的 kernel 时间、SM 利用率、HBM 吞吐和端到端 tokens/s。"
+        ]
+      ],
+      "origins": [
+        "infra:IG120-Q14"
+      ]
+    },
+    {
+      "title": "Q 外层循环与合并开销",
+      "prompt": "FlashAttention v2 为什么让查询块处于外层循环，Flash-Decoding 的 combine kernel 耗时应如何判断？",
+      "spoken": "FlashAttention v2 把查询序列块作为外层工作单元，是为了让不同 Q block 由独立 thread block 并行执行，在 batch 和 head 较少、序列较长时提高占用率；每个查询块可独立扫描 K/V，不需要跨块同步。Flash-Decoding 的 combine kernel 属于沿 KV split 并行后的最终归约，官方描述为小的额外步骤，但耗时占比没有通用固定值，必须对目标负载测量。",
+      "detail": "combine 时每个 split 提供局部输出和 log-sum-exp，先合并归一化因子，再加权局部输出。split 越多，主 attention 的并行度越高，但写回的局部结果和归约工作也越多；若上下文短、batch 大或 split 数过度，combine 可能抵消收益。应分别统计 attention kernel、combine kernel、其他模型层和调度空洞，而不是用一次总延迟推断。\nFA2 的 Q 外层并非“Q 一定比 K 更适合循环”的数学结论，而是并行映射和同步成本的工程选择。最终表现还受 Q/K/V layout、head_dim、mask、GPU 架构和实现版本影响。比较版本时应固定 warmup、CUDA events 的同步边界和请求形状，并同时检查正确性。",
+      "probes": [
+        [
+          "Q 外层循环如何提高小 batch 长序列的 occupancy？",
+          "把长序列拆成多个独立 Q block，CTA 数量随 query 长度增加，使较少的 batch×head 任务也能覆盖更多 SM。"
+        ],
+        [
+          "为什么不同 Q block 通常不需要互相通信？",
+          "每个 query 行只依赖完整 K/V 扫描，输出和 softmax 统计属于该行；Q block 之间没有归约依赖。"
+        ],
+        [
+          "当 query 长度很长时，Q block 的输出如何处理因果边界？",
+          "普通 tile 直接扫描有效 K/V，位于对角线的 tile 使用位置掩码，右上方完全不可见的 tile 可跳过。"
+        ],
+        [
+          "combine kernel 读取哪些中间数据？",
+          "读取各 split 的局部输出和 log-sum-exp，按 query/head 归约后写回最终输出；中间量大小随 split 数和输出形状增长。"
+        ],
+        [
+          "怎样通过时间线判断 combine 已成为瓶颈？",
+          "在 Nsight Systems/Compute 中标出 attention 与 combine kernel 的持续时间和间隙，按 split 数分组观察 combine 占比是否随拆分增加。"
+        ],
+        [
+          "若 combine kernel 的占比很高，先调大还是调小 split？",
+          "通常减少 split 数或增大每 split 的 KV 范围以降低归约次数，但要重新检查主 kernel 的并行度和长上下文吞吐。"
+        ],
+        [
+          "多头注意力改成 GQA 后，Q 外层并行映射要注意什么？",
+          "Q heads 共享较少 KV heads，需正确映射共享组并避免重复加载或错误广播；并行度来自 Q heads 但 KV 访问模式不同。"
+        ],
+        [
+          "Q/K/V 采用 paged cache 时，如何验证外层 Q 映射没有破坏地址访问？",
+          "用带页边界和不同长度的输入做结果对照，检查页表索引、stride、合并访存和尾块 mask，再做 profiler 对比。"
+        ],
+        [
+          "为什么不能只比较 combine kernel 的绝对微秒数？",
+          "总效果还取决于 split attention 的时间和 kernel 数量；小 combine 可能对应很大的主计算节省，也可能在短请求中成为主要开销。"
+        ],
+        [
+          "升级 FlashAttention 版本后 Q 外层收益消失，如何定位？",
+          "记录 GPU、编译参数、kernel 名、tile 配置和输入形状，确认是否退回兼容路径，再以同一基线复测 occupancy 与端到端延迟。"
+        ]
+      ],
+      "origins": [
+        "infra:IG003-Q02"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "Flash-Decoding for long-context inference",
+      "https://crfm.stanford.edu/2023/10/12/flashdecoding.html"
+    ],
+    [
+      "FlashAttention 原论文",
+      "https://arxiv.org/html/2205.14135"
+    ],
+    [
+      "FlashAttention-2 论文并行章节",
+      "https://arxiv.org/html/2307.08691#S3.2"
+    ]
+  ]
+}

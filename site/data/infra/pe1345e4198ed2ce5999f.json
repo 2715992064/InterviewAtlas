@@ -1,0 +1,134 @@
+{
+  "id": "point:pe1345e4198ed2ce5999f",
+  "title": "计算访存重叠",
+  "questions": [
+    {
+      "title": "TMA 数据搬运机制",
+      "prompt": "Hopper 上的 TMA 解决什么问题，如何发起传输，数据是否必须经过 L1？",
+      "spoken": "TMA 是 Hopper 起提供的异步张量搬运引擎，适合把带多维布局的 global-memory tile 搬到 shared memory，或反向写回。多维 tensor copy 先准备 tensor map，再由线程发起 bulk-tensor 异步操作，并用 mbarrier 或 pipeline 等待完成。它的目标是 global 与 shared 之间的硬件搬运，L1 不是必需的软件暂存步骤；具体缓存行为仍要按指令、策略和架构理解。",
+      "detail": "对 global→shared，多维路径通常由 host 侧 `cuTensorMapEncodeTiled` 创建 tensor map，device 侧调用 `cuda::ptx::cp_async_bulk_tensor` 发起 TMA，再把完成事件关联到 shared-memory barrier。TMA 可处理 1D 到 5D 张量，按描述符表达维度、字节步长和 tile 形状，减少逐元素地址计算、寄存器中转和 SM 搬运指令。是否支持某种元素类型、边界填充或 multicast，需看目标架构、CUDA 版本与具体 API。\n正确性依赖生产者/消费者协议：发起前确认目标 shared-memory buffer 可写，消费者只在传输完成后读取；消费者结束后再通知生产者复用该 buffer。双缓冲可让计算 tile i 与搬运 tile i+1 重叠，但要防止过早覆盖、barrier generation 混淆和 shared-memory 越界。TMA 的 global-memory 访问经由硬件内存系统，L1 不是必经的显式 staging 环节；具体缓存行为受指令形式及 cache policy 影响，不能由“TMA”三个字推断一定命中或绕过某一级缓存。\n若只搬很小的数据、tile 很碎、描述符准备成本占比高，或计算没有独立工作可重叠，TMA 可能不占优。应和普通合并加载及 `cp.async` 等路径对比，检查对齐、事务大小、barrier 等待、shared-memory bank 行为、SM 空转与 DRAM/L2 流量，并在真实 shape 上测时间。",
+      "probes": [
+        [
+          "输入矩阵带 batch 维和非紧密行跨度，TMA 描述符里哪些信息必须与实际地址布局一致？",
+          "核对全局维度、字节步长、元素类型、tile 形状及 base pointer 对齐；用小型已知张量逐坐标比较搬运结果，不能把元素 stride 误填成字节 stride。"
+        ],
+        [
+          "TMA load 已发出，consumer warp 偶尔读到旧 tile，优先检查什么同步顺序？",
+          "确认 barrier 已初始化并以正确 phase 等待该次传输完成，consumer 读前不能只等“请求已发出”；检查 buffer 复用时的 empty/full 两阶段协议。"
+        ],
+        [
+          "一个 CTA 使用两块 shared-memory 缓冲，怎样避免生产者覆盖计算尚未结束的数据？",
+          "每块缓冲分别维护可用/就绪状态，consumer 完成读取后才归还该槽；用 generation 或 pipeline phase 处理环回，并在压力测试中验证无越代读取。"
+        ],
+        [
+          "输入边缘 tile 超出矩阵范围时，TMA 是否自动替你保证任意语义正确？",
+          "不能假设。按 tensor map 与 API 支持的 OOB 行为配置填充值或限制坐标，store 侧尤其要保证目标有效；另用不整除尺寸做保护区测试。"
+        ],
+        [
+          "TMA 版本比普通向量化加载慢，怎样确认是粒度还是等待策略造成？",
+          "先固定 tile 和计算量测搬运基线，再记录 barrier 等待、传输大小、SM 指令与 overlap；小 tile 可合并搬运或回退普通加载，避免只看理论带宽。"
+        ],
+        [
+          "多 CTA 访问同一只读权重 tile 时，TMA multicast 有何前提？",
+          "需使用支持的 thread-block cluster 与 multicast mask，并让参与 CTA 的描述符、目标 shared-memory 区域和同步协议一致；验证集群拓扑和目标 GPU 支持度。"
+        ],
+        [
+          "调试时 descriptor 合法但 kernel 报地址或访问错误，哪些对齐条件值得逐项核验？",
+          "检查 global base、shared destination、tensor-map 编码的维度/步长及 TMA 支持的数据粒度，读取编译器或 CUDA 错误并用最小 tile 复现，不能只检查 malloc 对齐。"
+        ],
+        [
+          "使用 TMA 时仍看到明显 L2 流量，是否说明传输经过了 L1？",
+          "不能据此下结论。L2 计数体现全局访问层级流量，L1 是否参与由具体访问指令和策略决定；结合 PTX/SASS 与对应架构文档判断缓存路径。"
+        ],
+        [
+          "一个 kernel 的 TMA pipeline 在 Hopper 快，在较旧 GPU 上如何部署同一算子？",
+          "按 compute capability 做 dispatch，保留普通合并加载或 `cp.async` 实现作兼容路径，并分别编译、校验和测量，避免在不支持的设备上依赖 Hopper 专属指令。"
+        ],
+        [
+          "描述符由 host 创建后被多个 stream 使用，如何管理其生命周期？",
+          "确保映射数据在所有异步 kernel 完成前保持有效且不可被并发改写；用事件或 stream 顺序管理 descriptor 与 backing allocation 生命周期，避免释放后复用地址。"
+        ]
+      ],
+      "origins": [
+        "infra:IG003-Q01"
+      ]
+    },
+    {
+      "title": "计算访存流水重叠",
+      "prompt": "CUDA kernel 中怎样让计算与访存重叠，怎样判断流水线真正生效？",
+      "spoken": "核心是把输入分块，并在计算当前块时异步搬运下一块，同时用明确的生产者/消费者同步保护缓冲区。可以用 double buffering、`cp.async` 或 Hopper TMA，也可把搬运 warp 与计算 warp 分工。发起异步操作本身不代表已经重叠，必须证明存在独立计算、等待点正确，并用时间线或计数器看到传输与计算并行。",
+      "detail": "以分块 GEMM 为例，主循环先确保 buffer A 中的 tile k 已就绪，计算该 tile 的累加；与此同时把 tile k+1 写入 buffer B。计算结束后切换角色，生产者只能写已归还的 buffer。双缓冲可降低等待，但会额外占用 shared memory；多级流水能容纳更长延迟，却增加 barrier 状态、资源和尾部 drain 复杂度。若 tile 计算时间短于搬运延迟，增加流水深度或提高独立工作量可能有效，前提是 occupancy 没被资源占用压垮。\n实现时拆开“发起、完成、可消费、可复用”四个时刻，按 API 规定使用 barrier/warp-group fence 和正确的 phase。尾块、K 维不足一整 tile、提前退出及异常路径都要完成必要的同步。对写后读、读后写和跨 stream 依赖，使用正确 event/stream 关系；不能靠线程块调度顺序推断全局先后。\n验证分三层做：先用依赖检查和小尺寸随机输入验证无 race，再用 Nsight Systems 查看 memcpy/kernel/等待的时间关系，用 Nsight Compute 观察 eligible warps、stall、带宽和 occupancy。和同步基线相比，还需重复测量端到端延迟；若时间线中传输仍在计算前串行，通常是缺少可并行工作、缓冲协议过于保守、拷贝太小或资源限制，而非简单再加一个 stream 就能修好。",
+      "probes": [
+        [
+          "循环开始时异步加载 tile 0，什么时候可以安全发起 tile 1 并开始 tile 0 的 MMA？",
+          "tile 0 对应的完成 barrier 达到预期 phase 后可消费；只要 tile 1 写入另一个空闲 buffer，就能并行发起，不能复用 tile 0 的同一缓冲直到 consumer 归还。"
+        ],
+        [
+          "把单缓冲改成双缓冲后寄存器和 shared memory 上升，kernel 反而更慢，如何判断是否值得？",
+          "检查每 CTA shared memory 是否降低驻留 block 数、寄存器是否 spill，再比较实际等待减少量；若 occupancy 降幅超过隐藏延迟收益，退回单缓冲或缩小 tile。"
+        ],
+        [
+          "流水线在 K 维尾部卡住，最常见的 barrier 错误是什么？",
+          "生产者和消费者对 phase/generation 的推进不一致，或尾块没有发起却仍等待；将每次 arrive、wait 和 buffer slot 记账，分别测 K=0、1、tile±1。"
+        ],
+        [
+          "Nsight 时间线上 copy 与 MMA 仍完全串行，你会先检查哪条依赖？",
+          "检查计算是否等待当前 tile 而非下一 tile、异步拷贝是否被同步 API 隐式等待，以及 shared buffer 是否只有一个；用最小循环确认发起与等待的边界。"
+        ],
+        [
+          "某个小 kernel 增加多个 CUDA stream 后吞吐没有提升，原因可能是什么？",
+          "同一 kernel 内缺少独立工作或硬件资源已饱和时，多 stream 不会制造重叠；还可能引入竞争与调度开销，需看时间线而非 stream 数量。"
+        ],
+        [
+          "global→shared 的异步拷贝完成了，但计算仍读到不一致数据，如何定位？",
+          "先确认 copy completion barrier 与 consumer 可见性 fence 的 API 配对和调用顺序，再检查是否提前重用 buffer；用固定图案和 sanitizer 验证每阶段数据。"
+        ],
+        [
+          "通信和计算都在不同 stream，怎样建立“输入可读”和“输出可复用”的依赖？",
+          "生产 stream 记录完成 event，消费 stream 等待后再读；消费完成另记录 event，生产者在覆盖同一 buffer 前等待，明确 buffer 所有权而非依靠默认流副作用。"
+        ],
+        [
+          "三阶段流水相对双缓冲没有收益，调参时哪些因素要一起看？",
+          "增加的在途 tile 是否足以覆盖延迟、共享内存是否压低 occupancy、每阶段 tile 是否平衡，以及启动/尾部开销；对稳态主体和短 K 单独统计。"
+        ],
+        [
+          "如何证明重叠收益不是计时器漏掉了异步工作？",
+          "计时前后在同一 stream 用 event 并同步终点，保证测量覆盖 kernel 完成；对多 stream 用明确 join event，并交叉核对 Nsight Systems 时间线。"
+        ],
+        [
+          "计算阶段有大量寄存器 spill 时，访存重叠是否仍可能改善性能？",
+          "spill 会引入额外 local-memory 流量并争用内存系统，可能抵消原始拷贝重叠；先降低累加器或 tile 压力，确认 local load/store 消失后再评估流水。"
+        ],
+        [
+          "输入 tile 已缓存于 L2，异步搬入 shared 还值得做吗？",
+          "可能值得，因为可减少 SM 发指令和支持预取，但收益取决于复用、copy 粒度和同步成本；分别测热 L2、冷工作集与计算占比，避免把缓存命中误当成无搬运。"
+        ]
+      ],
+      "origins": [
+        "infra:IG071-Q20"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "NVIDIA Hopper Tuning Guide：Tensor Memory Accelerator",
+      "https://docs.nvidia.com/cuda/hopper-tuning-guide/index.html#tensor-memory-accelerator"
+    ],
+    [
+      "CUDA C++ Programming Guide：Asynchronous Data Copies using TMA",
+      "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html#async-copies-tma"
+    ],
+    [
+      "CUTLASS Efficient GEMM：Hopper warp-specialized pipeline",
+      "https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_gemm.html"
+    ],
+    [
+      "CUDA C++ Best Practices Guide：异步拷贝与计算重叠",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#asynchronous-and-overlapping-transfers-with-computation"
+    ],
+    [
+      "CUDA C++ Programming Guide：异步执行与同步",
+      "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-barriers.html#asynchronous-barriers"
+    ]
+  ]
+}

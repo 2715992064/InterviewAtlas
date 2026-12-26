@@ -1,0 +1,91 @@
+{
+  "id": "point:pf40708e0457b8461bd3a",
+  "title": "稀疏 KV Kernel",
+  "questions": [
+    {
+      "title": "稀疏 KV Kernel 实现",
+      "prompt": "请介绍 KV Cache 稀疏计算的实现细节、vLLM Triton kernel 写法，以及为何不用掩码实现稀疏？",
+      "spoken": "我会先说明稀疏索引怎么来，再说 kernel 如何只读取被选中的 KV 块。请求通常带有每个 query/head 的块索引或 top-k 位置，Triton program 按索引查 block table，gather K/V，累积带 mask 的分块 softmax 与输出。稀疏必须让未选中的数据不发生 load 和矩阵乘，单纯把完整 attention score 乘零仍做了稠密计算。",
+      "detail": "实现上定义清楚逻辑块索引、物理 KV block、块内 token、head 映射、batch stride 和有效 top-k 长度。每个 program 处理一个 query tile 或 query/head，循环候选 KV tile，按全局位置应用 causal/padding mask，用 FP32 维护 m、l、u。候选数不齐时用长度 mask，索引需边界检查；若 KV 是分页布局，则地址由 block table 加块内偏移组成。\n稀疏模式若以 token mask 表示，计算仍可能加载所有 K/V 并执行完整 QKᵀ，只是在 score 上把一部分置 −inf，除非后端利用结构化稀疏硬件或编译器能跳过整个块。块稀疏或显式索引让 kernel 只遍历活跃 tile，能减少 FLOP 和带宽，但引入索引生成、gather 不连续、负载不均和归约开销。要对照 dense baseline 测有效稀疏率、召回质量和真实端到端时延。\n实际 Triton 写法会用 program_id 映射 batch、head 和 query tile，`tl.load` 根据候选块索引形成地址，并用 `mask` 防止越界；这里的 mask 是边界保护，不是把稠密计算伪装成稀疏。随后用 `tl.dot` 或适配的累加路径算局部 score 与 P@V，在线更新 m、l、u。具体 layout 和 dot 支持受 Triton、GPU 架构及 vLLM 版本限制，应沿目标版本源码与测试核验，不能假定一个 kernel 适用于所有 head_dim 和 block size。",
+      "probes": [
+        [
+          "若稀疏 kernel 里仍对完整 K 矩阵执行 `tl.dot`，再把无关 score 置 −inf，实际省掉了什么？",
+          "基本没有省掉 QK 的稠密 FLOP 和 K 的主体读取；稀疏需在 load 与 dot 之前跳过未选块，mask 仅适合边界和正确性控制。"
+        ],
+        [
+          "一条 query 选中的 KV block 数量可变，如何在 Triton program 中避免越界？",
+          "传入每行有效 top-k 长度，对候选索引和块内位置做 load mask；空候选行要定义输出并避免分母为零。"
+        ],
+        [
+          "稀疏索引是逻辑块号，KV 通过 paged block table 存储，地址如何组合？",
+          "先按序列和逻辑块号读取物理 block id，再加块内 token、head 和维度偏移；需核对表的 stride 与块边界。"
+        ],
+        [
+          "top-k 从 128 降到 32 后 kernel 快了，端到端却几乎没变，先检查什么？",
+          "看索引生成、调度、KV gather 和其他层耗时是否主导，并确认实际跳过的块和 DRAM 字节确实下降。"
+        ],
+        [
+          "不同 query 行的稀疏块数差异很大，GPU 利用率下降，怎样改善负载均衡？",
+          "将相近稀疏度分组、按固定 chunk 分段处理候选，或用多个 CTA 拆分长列表再归并；测索引重排与归约成本。"
+        ],
+        [
+          "block size 从 16 增到 64 后有效稀疏率提高还是降低应怎样定义？",
+          "分别报告选中 token 数/总 token 数与选中块覆盖 token 数/总 token 数；大块可能增加无关 token 计算，应按任务召回一并评估。"
+        ],
+        [
+          "候选索引排序后 kernel 更快，为什么排序可能改善性能？",
+          "连续或邻近物理块有更好的合并访问与缓存局部性，也可减少重复块；排序要计入预处理开销并保持因果语义。"
+        ],
+        [
+          "相同 KV block 被 top-k 重复选中会带来什么问题？",
+          "会重复读取和累加相同 key，改变权重并浪费计算；可在索引生成阶段去重，或在 kernel 侧验证唯一性约束。"
+        ],
+        [
+          "如何给稀疏输出建立可信的正确性基准？",
+          "按同一索引构造 dense reference，把未选位置置 −inf 后计算，再比较输出和梯度；另测索引召回与任务质量，二者是不同指标。"
+        ],
+        [
+          "在 Triton 中 `tl.load` 使用 mask 是否就代表算法采用了稀疏注意力？",
+          "不代表，mask 可能只是屏蔽尾块和越界；要检查 program 实际遍历的块数以及未选 K/V 是否被加载或参与 dot。"
+        ],
+        [
+          "因果 decode 中 query 位于历史末尾，稀疏块索引如何阻止读到未来 token？",
+          "按绝对位置计算每个候选块的可见上界，对最后一个部分块再做 token 级 causal mask，并测试块边界前后位置。"
+        ],
+        [
+          "候选集中有大量低质量远端块，稀疏速度够快但长文问答下降，如何调索引策略？",
+          "构造按证据距离和任务分桶的召回曲线，调整全局块配额、局部窗口与检索候选混合，并固定 kernel 测策略变化。"
+        ]
+      ],
+      "origins": [
+        "infra:IG082-Q07"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "vLLM Triton Decode Attention API",
+      "https://docs.vllm.ai/en/v0.20.1/api/vllm/v1/attention/ops/triton_decode_attention/"
+    ],
+    [
+      "vLLM Paged Attention 设计",
+      "https://docs.vllm.ai/en/v0.20.1/design/paged_attention/"
+    ],
+    [
+      "vLLM Triton decode attention 源码",
+      "https://github.com/vllm-project/vllm/blob/v0.20.1/vllm/v1/attention/ops/triton_decode_attention.py"
+    ],
+    [
+      "Triton Fused Attention 教程",
+      "https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html"
+    ],
+    [
+      "FlashAttention 原论文",
+      "https://arxiv.org/abs/2205.14135"
+    ],
+    [
+      "Longformer 论文",
+      "https://arxiv.org/abs/2004.05150"
+    ]
+  ]
+}

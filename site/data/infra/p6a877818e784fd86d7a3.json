@@ -1,0 +1,75 @@
+{
+  "id": "point:p6a877818e784fd86d7a3",
+  "title": "torchrun 启动",
+  "questions": [
+    {
+      "title": "torchrun 启动与清理",
+      "prompt": "torchrun 常用启动参数有哪些，Linux 上怎样批量终止由 torchrun 启动的训练进程？",
+      "spoken": "torchrun 是 PyTorch Elastic 的分布式启动器，核心参数分成进程数与节点数、静态 rendezvous 地址、弹性 rendezvous、重启策略和日志转发。单机常用 `--standalone --nproc-per-node=GPU数`，多机静态方式配置 `--nnodes`、`--nproc-per-node`、`--node-rank`、`--master-addr` 和 `--master-port`；弹性方式则配置 `--rdzv-backend`、`--rdzv-endpoint`、`--rdzv-id` 和 `--max-restarts`。worker 可从环境变量读取 rank、local rank 和 world size。",
+      "detail": "例如，固定两机每机八卡时，每台分别设置不同的 node rank，指向同一个 master 地址和端口。弹性 rendezvous 使用唯一作业 ID 和可达 endpoint，worker 故障后 agent 可按重启策略重启进程，但它不会自动保证训练状态已恢复，程序仍需从一致 checkpoint 加载。调试时用 `--log-dir`、`--tee` 或 `--redirects` 收集各 worker 日志，并避免端口冲突。\n批量结束时先按唯一 rendezvous ID 筛选当前用户的 launcher 并预览命令行，只对目标作业发 SIGTERM。等待 agent 收尾后再次筛选同一个 ID，确认残留仍是目标 launcher 再发 SIGKILL。若训练由 `python -m torch.distributed.run` 启动，应按命令行中的唯一作业标记筛选，不能依赖 `torchrun` 字样；若 worker 脱离 launcher，则核对 PID、父子关系和进程组后单独处理。\n下面以唯一的 rendezvous ID 为筛选条件，执行前先检查预览结果：\n```bash\nJOB_ID='replace-with-the-target-rdzv-id'\nMATCH=\"[t]orchrun.*--rdzv-id[= ]${JOB_ID}([[:space:]]|$)\"\npgrep -u \"$USER\" -af \"$MATCH\"\nmapfile -t pids < <(pgrep -u \"$USER\" -f \"$MATCH\" || true)\nif ((${#pids[@]})); then\n  kill -TERM \"${pids[@]}\"\n  sleep 5\n  mapfile -t pids < <(pgrep -u \"$USER\" -f \"$MATCH\" || true)\n  if ((${#pids[@]})); then\n    kill -KILL \"${pids[@]}\"\n  fi\nfi\n```",
+      "probes": [
+        [
+          "`--nproc-per-node` 与 `--nnodes` 分别控制什么？",
+          "前者设置每节点启动的 worker 数，后者设置参与作业的节点数。单机多卡通常每张可见 GPU 启一个进程，但也可按设备和并行策略调整。"
+        ],
+        [
+          "静态 rendezvous 参数需要在各节点如何保持一致？",
+          "节点数、master 地址和端口必须一致，node rank 按节点唯一。检查防火墙、路由和端口监听，避免所有节点误用相同 node rank。"
+        ],
+        [
+          "弹性 rendezvous 的 `--rdzv-id` 有什么作用？",
+          "它标识加入同一 rendezvous 的作业实例。并发作业应使用不同 ID，并确保 endpoint 可达且 backend 配置兼容。"
+        ],
+        [
+          "`--max-restarts` 能否替代训练 checkpoint？",
+          "不能。它限制 agent 对 worker 组的重启次数，模型、optimizer、scheduler 和数据进度仍需训练代码从一致 checkpoint 恢复。"
+        ],
+        [
+          "worker 应从哪些环境变量拿到分布式身份？",
+          "常用 `RANK`、`LOCAL_RANK`、`WORLD_SIZE`、`MASTER_ADDR` 和 `MASTER_PORT`。代码应结合所用 PyTorch 版本初始化 process group。"
+        ],
+        [
+          "多机启动后只有一个节点报端口连接失败，先检查什么？",
+          "检查 master 地址解析和可达性、防火墙、端口占用、网卡选择、节点时钟与启动日志，并确认所有节点使用相同 rendezvous 参数。"
+        ],
+        [
+          "为什么清理命令使用 `'[t]orchrun'` 而不是直接写 `torchrun`？",
+          "它仍能匹配命令行中的 torchrun 字样，但通常不会匹配自身包含字面量 `[t]orchrun` 的 pgrep/pkill 命令行，从而减少误杀匹配命令本身的风险。"
+        ],
+        [
+          "为什么先发 SIGTERM 再考虑 SIGKILL？",
+          "TERM 给 launcher 和 worker 清理通信、写日志或执行退出回调的机会；KILL 无法捕获，可能留下不完整 checkpoint 或孤儿进程。"
+        ],
+        [
+          "执行清理前怎样确认命中的是目标训练而非别的作业？",
+          "先查看 PID、用户、完整命令行、父 PID 和启动目录，与作业 ID 或节点清单核对，再仅对确认的 PID 操作。"
+        ],
+        [
+          "launcher 退出后 GPU 上仍有 worker，下一步怎样排查？",
+          "用 `ps -o pid,ppid,pgid,args` 和 `nvidia-smi` 对齐残留 PID，确认父子关系或独立进程组后再向目标 worker 组发信号，避免按 GPU 进程列表全量误杀。"
+        ],
+        [
+          "如何让训练脚本兼容不同版本传入的 local rank 参数？",
+          "优先读取 `LOCAL_RANK` 环境变量；若解析命令行参数，同时接受 `--local-rank` 与旧版 `--local_rank`，并用实际 torchrun 版本验证。"
+        ],
+        [
+          "日志转发参数如何帮助定位某个 rank 的故障？",
+          "为 worker 设置独立日志目录和 stdout/stderr 转发，结合 rank、节点、时间戳与 global step 搜索首个异常，而不是只看 agent 汇总错误。"
+        ]
+      ],
+      "origins": [
+        "infra:IG003-Q10"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "PyTorch torchrun文档",
+      "https://docs.pytorch.org/docs/stable/elastic/run.html"
+    ],
+    [
+      "Linux pkill手册",
+      "https://man7.org/linux/man-pages/man1/pkill.1.html"
+    ]
+  ]
+}

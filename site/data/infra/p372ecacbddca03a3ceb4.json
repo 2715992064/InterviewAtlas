@@ -1,0 +1,118 @@
+{
+  "id": "point:p372ecacbddca03a3ceb4",
+  "title": "Kubernetes 资源隔离",
+  "questions": [
+    {
+      "title": "Kubernetes 任务资源隔离",
+      "prompt": "Kubernetes 任务如何通过调度和内核机制实现资源隔离？",
+      "spoken": "Kubernetes 先由调度器按资源 requests 和节点可分配量挑选节点，随后 kubelet 与容器运行时把 Pod 资源配置落实到内核 cgroup。CPU limit 通常体现为配额节流，内存 limit 是硬边界，压力下越界可能触发 OOM kill。QoS、驱逐策略、存储和设备插件也会影响隔离结果，因此要同时看 Pod 配置、节点状态和内核证据。",
+      "detail": "requests 是调度与资源记账的重要输入，不等同于独占物理核或内存预留。节点可能存在系统开销、可超卖资源和突发负载；CPU 可以在空闲时使用超过 request 的部分，直到受 limit 或节点竞争约束。内存无法像 CPU 一样简单压缩，limit 与工作集不匹配会造成容器被杀。\n实操应检查 Pod 的 `resources`、QoS class、cgroup 配置、`cpu.stat`、内存事件、节点可分配资源及 kubelet 驱逐日志。GPU 等扩展资源通常以整数资源由设备插件上报，CPU/内存 cgroup 并不能单独隔离 GPU 显存或算力。版本和特性门控会影响 Pod 级资源配置，需结合集群版本核验。",
+      "probes": [
+        [
+          "Pod 的 CPU 使用没有超过 limit，为什么仍出现延迟升高？",
+          "同节点其他负载可能争抢 CPU，或容器已被 quota throttling；对照 `cpu.stat`、运行队列长度、节点压力与应用延迟分位数。"
+        ],
+        [
+          "节点仍有空闲内存但 Pod 被 OOMKilled，怎样解释？",
+          "容器可能先触及自身 memory limit，内核在该 cgroup 内执行 OOM；检查 Pod limit、cgroup 事件和进程峰值工作集。"
+        ],
+        [
+          "requests 设置过低会怎样影响调度和运行？",
+          "调度器可能把更多 Pod 装入节点，形成超额承诺；运行时突发时竞争加剧，需用历史峰值和目标 SLO 校准 requests。"
+        ],
+        [
+          "如何证明一个高优先级 Pod 被驱逐与节点压力有关？",
+          "查看 Pod events、节点 MemoryPressure/DiskPressure、kubelet 驱逐日志和 QoS，按时间线关联驱逐阈值与资源曲线。"
+        ],
+        [
+          "GPU Pod 声明了一个 GPU，为什么还可能显存 OOM？",
+          "设备插件分配整卡或可见设备不代表按 Pod 限制显存；需要应用层并发与显存预算，或采用支持切分的设备方案并验证隔离。"
+        ],
+        [
+          "两个 Pod 都设 CPU limit 为 2，是否保证各自独占两颗核？",
+          "不保证。CPU limit 通常是可用时间配额，独占核要看 CPU Manager static 策略、Guaranteed QoS 和完整整数 CPU 请求等条件。"
+        ],
+        [
+          "磁盘写入导致 Pod 被驱逐，哪些资源配置需要检查？",
+          "检查 ephemeral-storage requests/limits、容器可写层、emptyDir 用量以及节点 inode/磁盘压力，确定是 Pod 超限还是节点触发阈值。"
+        ],
+        [
+          "如何判断 cgroup 配置是否与 Pod YAML 一致？",
+          "定位容器 PID 对应的 cgroup 路径，核对 `cpu.max`、`memory.max`、cpuset 等文件，并与 kubelet/运行时报告交叉验证。"
+        ],
+        [
+          "Pod 被调度成功却启动后很快退出，资源隔离是否失效？",
+          "不一定，调度只说明当时满足放置条件；检查容器退出码、OOM、探针、镜像与应用日志，再看运行期资源压力。"
+        ],
+        [
+          "需要防止租户同时启动大量推理任务，Pod 资源声明够不够？",
+          "不够。还需用 namespace quota、准入策略和应用侧并发/令牌预算限制请求速率，避免 GPU 和外部模型容量被超额预订。"
+        ]
+      ],
+      "origins": [
+        "local:Q00677"
+      ]
+    },
+    {
+      "title": "Request 与 Limit 语义",
+      "prompt": "Kubernetes 的 Request 与 Limit 分别怎样影响调度和资源隔离？",
+      "spoken": "Request 主要用于调度器判断节点是否还能承诺这类资源，也参与 QoS 等决策；它不是对实际用量的硬上限。Limit 由容器运行时和内核机制落实，CPU 超限会被节流，内存超限可能导致 OOM。Pod 能否调度只说明声明的资源在账面上可放置，仍要观察运行时竞争和业务容量。",
+      "detail": "比如节点可分配 CPU 为 8 核，已调度 Pod 的 requests 合计 7 核时，一个 request 为 2 核的 Pod 通常不能仅凭当前 CPU 利用率很低就调度上去。相反，容器 request 500m、limit 2 核时，空闲时可使用到更高水平，但会受到 quota 和节点资源影响。内存 request/limit 的差距则可能让突发工作集越界。\n缺省值、LimitRange、Pod 级资源能力和 QoS 细节受集群策略与 Kubernetes 版本影响。排查时对比默认值注入后的 Pod spec、scheduler events、QoS class 和 cgroup 实际值；对 AI 服务还要把模型副本、KV cache、请求并发和外部配额纳入应用层准入控制。",
+      "probes": [
+        [
+          "Pod 只写 limit 没写 request 时，request 一定为零吗？",
+          "可能受 LimitRange 或默认值策略影响，且有的场景会从 limit 推导 request；检查最终 Pod 对象而不是仅看提交的 YAML。"
+        ],
+        [
+          "request 为 1 CPU、limit 为 4 CPU 的容器能否稳定用满 4 核？",
+          "只有在节点有可用算力且不受其他约束时才可能，limit 是上限而非保证；观察 throttling 与节点竞争。"
+        ],
+        [
+          "为什么 scheduler 不按节点瞬时 CPU 利用率决定能否放置？",
+          "瞬时利用率不能代表持续承诺和未来峰值；scheduler 主要对照 allocatable 与已分配 requests，避免按短时空闲过度放置。"
+        ],
+        [
+          "将 CPU limit 删除后，Pod 是否就获得独占 CPU？",
+          "不会。它可能在节点空闲时突发使用更多 CPU，但仍与其他任务竞争；独占核需要特定 CPU Manager 配置和 QoS 条件。"
+        ],
+        [
+          "Guaranteed QoS 对 CPU 和内存字段有什么要求？",
+          "通常要求 Pod 内每个容器对 CPU、内存都同时设置且 request 等于 limit；应按目标 Kubernetes 版本核对 Pod QoS 文档。"
+        ],
+        [
+          "内存 request 很低、limit 很高的批任务遇到节点压力时会怎样？",
+          "它可能因较低 QoS 在节点压力驱逐中处于更不利位置；同时仍可能触及自身 limit 被 OOM，应分别分析驱逐与 OOM。"
+        ],
+        [
+          "两个容器共享一个 Pod 的资源总量时，怎样判断 limit 是否按容器还是 Pod 生效？",
+          "检查容器级字段、Pod 级资源特性是否启用及 cgroup 层级；相关能力取决于版本、feature gate 和运行时支持。"
+        ],
+        [
+          "为什么一个 Pod 有足够 request 却因 taint 或 affinity 无法调度？",
+          "资源只是调度过滤条件之一；再检查污点容忍、节点亲和、拓扑约束、卷绑定和扩展资源等条件。"
+        ],
+        [
+          "大模型推理容器的 CPU limit 设得过紧，会出现什么可观测现象？",
+          "可能出现较高 throttled time、排队和首 token 延迟；用容器 CPU 统计与请求分位延迟关联，逐步调整配额。"
+        ],
+        [
+          "如何为内存 limit 选择安全余量？",
+          "用代表性上下文、并发和峰值批次压测工作集，包含运行时和缓存开销，再按 OOM 记录与节点容量设置余量。"
+        ]
+      ],
+      "origins": [
+        "local:GQ0809"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "Kubernetes 容器资源管理",
+      "https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/"
+    ],
+    [
+      "Kubernetes Pod QoS",
+      "https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/"
+    ]
+  ]
+}

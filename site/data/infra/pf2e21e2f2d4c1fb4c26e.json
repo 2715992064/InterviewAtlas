@@ -1,0 +1,67 @@
+{
+  "id": "point:pf2e21e2f2d4c1fb4c26e",
+  "title": "KL 散度 Kernel 优化",
+  "questions": [
+    {
+      "title": "KL 散度融合与归约",
+      "prompt": "KL 散度 Kernel 在训练中有哪些可落地的融合和归约优化，如何保证定义一致？",
+      "spoken": "先固定输入约定。常见实现接收模型分布的 log-prob `log_q` 和目标分布 `p`，逐元素项为 `p*(log(p)-log_q)`，沿类别维求和；`p=0` 时按极限贡献 0。若目标已经是 log-prob，则计算 `exp(log_p)*(log_p-log_q)`。Kernel 可融合目标变换、逐元素差与乘法，在线做行内归约，减少中间张量读写，再用分块 partial sum 完成 batch 或 token 维归约。",
+      "detail": "工程重点是 reduction 语义和数值处理。PyTorch 的 KL 输入通常是 log-space，target 默认是概率空间，`log_target=True` 才按 log target 解释；`batchmean` 是总和除 batch size，`mean` 会除以所有元素数，二者不是同一目标。变长 token 训练还要明确是否除有效 token 数，padding 应屏蔽。概率和 log-prob 的 dtype、归约累加精度以及零概率都要按接口处理。\n优化前后用参考实现逐元素比较，并单独核对 loss 标量和梯度，覆盖 target 为零、接近零、归一化误差、长类别维、mask 和不整齐尾块。用 profiler 检查是否消除了中间分配、全局读写次数和多余 kernel launch，再在相同 batch、类别数、dtype 与 reduction 下比较吞吐。若类别维很大，分块归约能降低单 CTA 资源占用，但会增加 partial sum 的归约步骤。",
+      "probes": [
+        [
+          "输入传入的是概率 `q` 而不是 `log_q`，能否直接代入常见 KLDivLoss 接口？",
+          "不能按 log-space 接口直接代入；要先计算稳定的 log q 或选用明确接收概率的实现，并核对方向定义。"
+        ],
+        [
+          "为什么 `p=0` 的 KL 项要显式定义为 0？",
+          "极限上 p log(p/q) 为 0，但直接算 `p*log(p)` 会产生 `0*(-inf)` 的 NaN，需用 where/xlogy 语义处理。"
+        ],
+        [
+          "PyTorch `mean` 与 `batchmean` 会造成什么训练差异？",
+          "mean 除以所有元素数，batchmean 除以 batch 大小；类别维或 token 数变化时缩放不同，可能改变梯度尺度。"
+        ],
+        [
+          "target 已经是 log-prob，却忘记启用 log_target 会发生什么？",
+          "实现会把 log 值当概率参与公式，方向和数值都错；应检查 target 范围并与显式公式做小样本核对。"
+        ],
+        [
+          "变长序列的 KL 应按 batch 还是有效 token 平均？",
+          "这是训练目标定义，需和 loss 设计一致；若按有效 token 平均，分母是有效 token 数而不是 padding 后的总元素数。"
+        ],
+        [
+          "类别维很大时如何避免一个 block 的寄存器压力过高？",
+          "分块读取类别并累积 partial sum，再做二级归约；同时测量额外写回与第二次归约成本。"
+        ],
+        [
+          "如何实现 log-space 目标的逐元素 KL？",
+          "设 log_p、log_q 为输入，目标概率为 exp(log_p)，逐项为 exp(log_p)*(log_p-log_q)，按指定维度和 reduction 累加。"
+        ],
+        [
+          "target 概率行没有精确归一化到 1，kernel 应自动归一化吗？",
+          "除非接口明确要求，不应静默改变目标；检查上游生成与容差，按训练定义决定是否归一化。"
+        ],
+        [
+          "怎样确认融合确实减少了开销？",
+          "比较 profiler 中 kernel 数、临时 tensor 分配、HBM 读写、launch 间隙和端到端 step 时间，并固定 reduction 与输入形状。"
+        ],
+        [
+          "只验证 loss 数值够不够？",
+          "不够，还需对 log_q 和 target 做梯度对照，覆盖零概率、极小概率、mask 与低精度输入。"
+        ]
+      ],
+      "origins": [
+        "infra:IG088-Q08"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "PyTorch KLDivLoss 官方文档",
+      "https://docs.pytorch.org/docs/stable/generated/torch.nn.KLDivLoss.html"
+    ],
+    [
+      "PyTorch KLDivLoss 实现源码",
+      "https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/native/Loss.cpp"
+    ]
+  ]
+}

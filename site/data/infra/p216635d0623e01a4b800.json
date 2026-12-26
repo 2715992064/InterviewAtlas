@@ -1,0 +1,68 @@
+{
+  "id": "point:p216635d0623e01a4b800",
+  "title": "缓存感知分块",
+  "questions": [
+    {
+      "title": "缓存感知分块与连续访存",
+      "prompt": "编写 GPU 算子时，如何安排 tile 和访问顺序，让访存连续并提高 L1、L2 的有效复用？",
+      "spoken": "我会先让相邻 lane 访问相邻地址，减少跨 cache line 或 memory transaction 的浪费，再看同一数据是否会被重复使用。分块大小按输入工作集、寄存器与共享内存占用、并发 block 数一起调；L1/L2 是硬件管理的缓存，容量只用于形成假设，最终要靠不同工作集下的基准和 profiler 验证。",
+      "detail": "以矩阵乘法为例，一个 block 计算 BM×BN 的输出 tile，每轮读取 A 的 BM×BK 和 B 的 BK×BN 子块。若元素占 s 字节，当前两块输入约占 s×BK×(BM+BN)，还要加累加器和其他 live data。分块增大可增加复用，却会占用更多 shared memory、寄存器并降低并发度；矩阵乘法通常把 tile 放入 shared memory，而普通缓存阻塞也要考虑同一 SM 的 L1 局部性与跨 SM 可复用的 L2 工作集。\n实际调优时先检查 stride、leading dimension、对齐和 warp 的 lane 到地址映射，再扫几个 tile 形状与 block 线程数。用 Nsight Compute 观察 global load/store sectors、L1/L2 hit、DRAM bytes、occupancy 和 stall 原因，同时计时包含冷缓存和稳定工作集的场景。对于只读一次的流式数据，缓存命中率并非目标；若工作集超出缓存，也不要依赖偶然命中来证明设计有效。",
+      "probes": [
+        [
+          "矩阵列主序输入的内层循环沿行走，profile 显示全局读事务膨胀，你先改什么？",
+          "先把 lane 映射到连续物理地址，必要时交换 tile 维度或做共享内存重排，再对照 sector 利用率和有效带宽。"
+        ],
+        [
+          "把 BM、BN 同时翻倍后 DRAM bytes 减少但耗时上升，哪些资源可能成为新瓶颈？",
+          "检查 shared memory 与寄存器用量、active blocks/SM、occupancy 和同步等待，判断复用收益是否被并发下降或 spill 抵消。"
+        ],
+        [
+          "如何设计输入规模来区分 L2 命中带来的收益和冷显存带宽？",
+          "分别测小于 L2 的重复工作集、明显大于 L2 的工作集及首次冷读场景，固定操作量和时钟条件并记录 DRAM/L2 字节数。"
+        ],
+        [
+          "一个 kernel 只读取每个元素一次，为什么把 tile 调到刚好塞满 L1 可能没有收益？",
+          "单次流式访问没有跨线程块复用，分块会增加索引与边界处理。先保证合并访问，再用实测确认缓存配置能否降低实际显存流量。"
+        ],
+        [
+          "相邻行起始地址不对齐时，即使行内连续读取仍可能多取数据，如何确认？",
+          "检查行 stride 与基址对齐，观察每个请求的 sector 数和有效字节比，再比较 padding 或调整 leading dimension 后的实测流量。"
+        ],
+        [
+          "不同 warp 重复读取同一只读表，怎样判断应由 L1、L2 还是 shared memory 承担？",
+          "看访问是否有 SM 内复用、跨 SM 复用和地址是否统一，再比较缓存命中与手工搬运成本，避免仅凭表大小选路径。"
+        ],
+        [
+          "L2 命中率上升但端到端延迟没变，下一步应查看什么？",
+          "检查 kernel 是否受计算、依赖链、同步或 launch 开销限制，并看 DRAM stall 是否真的下降；命中率不等于关键路径缩短。"
+        ],
+        [
+          "用二维 tile 后尾部维度出现错误，如何同时保证缓存优化和边界正确？",
+          "每个 load/store 按真实行列范围掩码，越界 load 填零；测试尺寸为 tile 边长减一、相等、加一及非方阵。"
+        ],
+        [
+          "多个 block 处理相邻 tile 时重复读取边界数据，什么证据支持更大 tile 而非额外缓存提示？",
+          "量化重复 sector 与 DRAM bytes 后，比较更大 tile 的并发度、寄存器压力和耗时。只有重复流量显著且资源未受限时才扩大 tile。"
+        ],
+        [
+          "针对 L1/L2 做参数搜索时，怎样防止 benchmark 被缓存热身误导？",
+          "区分首次运行与重复运行，固定预热次数、输入驻留和计时区间；对比工作集规模，并多次采样报告中位数及波动。"
+        ]
+      ],
+      "origins": [
+        "infra:IG147-Q03",
+        "infra:IG161-Q03"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C++ Best Practices Guide：Strided Accesses and L2 Cache",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#strided-accesses"
+    ],
+    [
+      "CUDA C++ Best Practices Guide：Shared Memory Tiling",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#shared-memory-in-matrix-multiplication-c-ab"
+    ]
+  ]
+}

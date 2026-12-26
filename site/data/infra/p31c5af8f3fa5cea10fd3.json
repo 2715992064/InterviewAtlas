@@ -1,0 +1,191 @@
+{
+  "id": "point:p31c5af8f3fa5cea10fd3",
+  "title": "GPU 访存优化",
+  "questions": [
+    {
+      "title": "Global 与 Shared 访存",
+      "prompt": "CUDA Global Memory 和 Shared Memory 的访问分别要关注什么，怎样判断问题出在哪里？",
+      "spoken": "Global Memory 重点看同一 warp 的地址是否合并、是否对齐、stride 是否过大以及缓存命中，目标是用尽量少的内存事务搬入有效数据。Shared Memory 重点看 bank 映射、同步和复用，目标是让线程并行访问不同 bank 或同一地址广播。两者都要结合数据布局、边界处理和实际计数器判断，不能把“用了 shared memory”直接等同于更快。",
+      "detail": "对 row-major 的二维数组，通常让相邻 lane 访问相邻列，使一个 warp 的地址连续并尽量对齐。跨行、转置或 AoS 布局可能形成大 stride，即使源码只有一次 load，也可能产生更多事务。事务的具体分段和缓存行为随架构与访问大小变化，所以要用 global load/store efficiency、memory transactions、L2/DRAM 流量等指标验证，而不是死记一个固定字节数。\nShared Memory 以 bank 组织，现代主流 CUDA 设备通常有 32 个 bank，连续的 32-bit word 映射到连续 bank。一个 warp 对不同地址落到同一 bank 会产生冲突并被拆成多个服务阶段，同一地址的读可走 broadcast。还要检查 `__syncthreads()` 或更细粒度同步是否覆盖生产者与消费者，避免为了优化访存引入数据竞争。tile、padding、warp shuffle、布局重排和融合都应按实际复用与同步成本选择。\n我会先画出每个 lane 的逻辑元素和物理地址，再检查对齐、stride、边界和重复访问。随后用 profiler 对照 baseline，看事务效率、bank conflict、cache hit、stall、occupancy 和时间是否一起改善。若改变布局导致额外 transpose 或寄存器压力，需把这段成本计入端到端结果，不能只看某一次 load 变快。",
+      "probes": [
+        [
+          "一个 warp 读取 row-major 矩阵的一行时，threadIdx.x 应如何映射？",
+          "让连续 lane 对应连续列，并保证行首和元素大小满足较好的对齐；尾部用边界谓词处理，不能因补齐 stride 就忽略实际 leading dimension。"
+        ],
+        [
+          "列方向读取每个线程只取一个 float，为什么仍可能很慢？",
+          "若相邻 lane 的地址相隔一整行，warp 形成高 stride 访问，会触发更多事务和较差缓存利用；可用 tile 在 shared memory 中转置后再计算。"
+        ],
+        [
+          "global load efficiency 很高但 kernel 仍慢，你还会查什么？",
+          "检查 DRAM 是否已饱和、L2 命中、计算吞吐、寄存器 spill、同步和 launch 空洞；合并访问只说明事务效率，不能证明总体资源利用率高。"
+        ],
+        [
+          "shared tile 的 bank conflict 指标很高，如何区分是读取阶段还是写入阶段？",
+          "分别保留 load-to-shared、计算读取和写回路径，逐段 profile 或临时禁用阶段；结合访问下标和冲突计数，不要只看整个 kernel 的聚合值。"
+        ],
+        [
+          "所有线程读取 shared memory 的同一个标量会不会产生 32 路冲突？",
+          "对同一地址的读通常可由 broadcast 服务，不等同于不同地址落同一 bank；若地址因索引或类型宽度不同，仍需按实际 bank 映射核验。"
+        ],
+        [
+          "为什么 block 内共享内存生产后不能只用 `__syncwarp()`？",
+          "只有当生产者和消费者严格在同一 warp 且所有参与线程满足该同步范围才安全；跨 warp 的 tile 必须用 block 级或符合设计的异步 barrier。"
+        ],
+        [
+          "为了合并 global load 把数据改成 SoA，哪些代价要一起评估？",
+          "要评估写入端重排、对象访问代码改动、额外布局转换和其他 kernel 的兼容性；按真实调用链测总字节数与端到端时间，不能只看一个读取 kernel。"
+        ],
+        [
+          "cache hit 很高但 DRAM 流量仍大，可能是什么现象？",
+          "命中可能发生在 L2 而非更近层级，或请求被重复发出但部分命中；结合各级 cache 计数、事务数和有效字节分析，不把一个 hit ratio 当成完整解释。"
+        ],
+        [
+          "边界分支只影响一个 warp，为什么仍需关注？",
+          "尾块可能触发未合并访问、额外谓词或分支路径，短 kernel 中固定尾部成本占比也会放大；测整除和非整除 shape，并检查是否安全向量化。"
+        ],
+        [
+          "如何证明 shared-memory tiling 的收益来自复用？",
+          "比较全局有效字节、事务数、shared load 和计算时间，保持输出与精度不变；若只减少了 launch 或改变了频率，应在时间线和多个 tile 规模上交叉验证。"
+        ],
+        [
+          "访存优化后数值出现差异，优先怀疑哪些点？",
+          "检查同步缺失、越界谓词、重排导致的累加顺序和低精度向量化转换；先用确定性小输入对比逐元素结果，再扩大到随机和真实 shape。"
+        ]
+      ],
+      "origins": [
+        "infra:IG005-Q01",
+        "infra:IG153-Q03"
+      ]
+    },
+    {
+      "title": "访存优化路线",
+      "prompt": "面对一个访存受限的 CUDA 算子，你会按什么顺序做优化？",
+      "spoken": "我先固定 shape、dtype、设备和计时口径，用 profiler 确认瓶颈确实是内存系统。然后从减少无效字节和事务开始，修正线程到数据的映射，保证 global access 合并并处理对齐。若数据会被重复使用，再用 shared-memory tile、寄存器缓存或 L2 策略提高复用，最后考虑融合、异步预取和向量化。每一步都同时看时间、真实流量、资源和正确性。",
+      "detail": "减少字节比提高理论带宽更优先。算子若把中间结果写回后又被下一个逐元素 kernel 读回，可以融合或改变接口，让数据在寄存器或 shared memory 中继续流动。对重复读取的权重或输入，用合适的 tile 让一个 warp/block 复用，但要算清搬运一次的成本、同步次数和 shared-memory 容量。对于随机访问，先处理布局和索引，盲目加线程通常只能放大事务。\n全局内存应尽量让相邻 lane 访问连续元素，向量化加载只适用于地址、stride 和尾部都满足对齐的路径。若计算需要转置，可用 shared-memory tile 进行重排，并通过 padding 或 warp-level 操作避免 bank conflict。大工作集要区分 DRAM、L2 和 shared-memory 的瓶颈，提升一个层级的命中不一定减少整个调用链的时间。\n最后再调 block 形状、预取距离和流水深度。更多并行度可以隐藏内存延迟，却可能增加寄存器、shared memory 或 outstanding request 压力。融合也可能扩大活跃值范围并导致 spill。用 Nsight Systems 看端到端时间线，用 Nsight Compute 看内存事务、cache、stall 和 occupancy，再按线上 shape 分布做回归。",
+      "probes": [
+        [
+          "你如何用 profiler 证明 kernel 是 DRAM 受限而不是 L2 受限？",
+          "同时看 DRAM 吞吐、L2 命中与请求量、SM stall 和算力利用率，并改变工作集大小做对照；只看“显存带宽百分比”不足以区分层级。"
+        ],
+        [
+          "一个算子每个元素被读取两次，融合成一次读取后只快 3%，你会怎么解释？",
+          "可能主瓶颈在计算、同步、写回或其他 kernel，或两次读取已由缓存命中；比较真实层级流量、kernel 占比和端到端时间，避免按源码次数估算收益。"
+        ],
+        [
+          "stride 从 1 变成 2，为什么不一定正好慢一半？",
+          "事务按 warp 地址覆盖的段和缓存状态服务，未必与有效元素比例线性对应；按不同 stride 测事务数、有效字节和时间，观察拐点。"
+        ],
+        [
+          "共享内存 tile 应该多大，才能在复用和资源之间取得平衡？",
+          "从数据复用度和目标 block 形状估算，再扫描几组 tile，记录 shared memory、寄存器、驻留 block、事务和时间；选择代表性 shape 上的稳定折中。"
+        ],
+        [
+          "把两个 kernel 融合后全局读写减少了，为什么可能更慢？",
+          "融合可能增加寄存器活跃范围、分支、同步或降低后续并行度，也可能导致 spill；查看 local memory 和 occupancy，并把省下的字节与新增资源成本一起算。"
+        ],
+        [
+          "如何处理无法整除向量宽度的数组尾部？",
+          "主路径对满足对齐和长度的区间使用 vector load，尾部走标量或 masked path，并保证向量指针本身对齐；用长度 1、宽度减一和非整除长度测试。"
+        ],
+        [
+          "多个 kernel 共享一份只读权重，应该优先放 shared memory 还是依靠 L2？",
+          "看单个 block 的复用、权重大小、并发和搬运成本；小而高复用的 tile 可显式缓存，大工作集可依赖 L2，但用实际命中与占用验证。"
+        ],
+        [
+          "提高线程数后内存吞吐上升但延迟变差，如何决定配置？",
+          "按服务目标区分吞吐和单请求延迟，检查是否有更多排队、资源争用、尾块或频率变化；选择目标指标下的配置而不是只追求带宽峰值。"
+        ],
+        [
+          "异步预取的距离如何设？",
+          "让预取提前覆盖内存延迟，同时避免在途 tile 过多占用 shared memory 和缓存；扫描几个阶段深度，单独测稳态和尾部，并看等待比例是否下降。"
+        ],
+        [
+          "随机 gather 无法合并时还有哪些手段？",
+          "压缩或重排索引、按 key 排序分组、使用适合的缓存空间或融合后续操作，先评估排序与重排成本；对不可改变的访问，增加并行度不一定解决事务浪费。"
+        ],
+        [
+          "如何确认 vectorized load 减少的是指令开销而非只改变了缓存状态？",
+          "交叉运行基线和候选、轮换输入与顺序，比较 SASS load 指令、事务、cache 命中和时间；多轮测量后再下结论。"
+        ]
+      ],
+      "origins": [
+        "infra:IG071-Q19"
+      ]
+    },
+    {
+      "title": "float4 与向量化访存",
+      "prompt": "使用 float4 或 int4 读写全局内存为何可能更快，什么时候反而不安全？",
+      "spoken": "向量化把一个线程的多个相邻标量合成较宽的 load/store，通常可减少指令条数、地址计算和循环控制开销，并让编译器更容易形成宽访问。它不会自动修复 warp 内的坏布局，真正收益取决于每个 lane 的向量地址是否连续、对齐是否满足、总长度是否适合以及硬件能否高效服务这些事务。",
+      "detail": "`float4` 通常需要 16 字节对齐，`int4` 也代表四个 32-bit 元素。由 `cudaMalloc` 返回的基址通常有较好对齐，但在数组中加上任意元素偏移、使用非整除 stride 或把不满足对象布局的地址强转后，向量指针可能失去对齐。主路径可按 4 个元素处理，尾部走标量或显式 mask，不能越界读取后再丢弃结果，因为越界本身就是错误。\n合并访问仍是 warp 级规则。若每个 lane 用 `float4` 读取连续的四元素块，warp 覆盖的地址范围应尽量连续和对齐，事务会按架构的段和缓存层级合并。若每个 lane 跨行取一个 `float4`，只会把非合并访问变宽，可能增加事务和缓存污染。写回时同样要检查布局、尾部和是否会与其他线程重叠。\n工程上先用标量版本建立正确性和性能基线，查看编译后的 load/store、内存事务和寄存器，再在满足前置条件的 shape 上加入 vector path。对动态 stride、奇数长度或不对齐子视图，明确回退策略。即使单 kernel 变快，也要把转换、尾部处理、融合边界和整体调用频率纳入端到端评估。",
+      "probes": [
+        [
+          "将 `float*` 强转为 `float4*` 前，你会检查哪些条件？",
+          "检查地址满足 16 字节对齐、连续四元素属于同一合法对象、stride 与长度支持该访问，并保证 alias 与生命周期合法；不满足时走标量或安全的尾部路径。"
+        ],
+        [
+          "为什么 `cudaMalloc` 基址对齐仍不能保证子张量可用 float4？",
+          "子张量可能从任意元素偏移开始，或每行 stride 不是四元素倍数；应对每个 row/base offset 重新计算对齐，不能只检查原始 allocation。"
+        ],
+        [
+          "warp 中每个线程读取四个连续元素，事务数量会严格变成标量的四分之一吗？",
+          "不一定。事务按 warp 覆盖范围、段边界、缓存和架构处理，宽访问还可能拆分；用实际 transaction 和指令计数验证，不能按元素数线性推断。"
+        ],
+        [
+          "长度 1025 的数组怎样写向量化 kernel？",
+          "处理前 1024 个元素时确认基址和边界，以四元素为单位发起 vector load/store，最后一个元素用标量并保护边界；若每行独立还要逐行检查对齐。"
+        ],
+        [
+          "float4 版本的 global load 指令减少了，但性能没变，可能是什么原因？",
+          "瓶颈可能在写回、计算、同步或 DRAM 已饱和，指令减少未必影响关键路径；比较各阶段时间、带宽和 stall，不把 SASS 数量当成最终指标。"
+        ],
+        [
+          "二维矩阵按行存储时，为什么 `row * stride + col * 4` 仍可能不合并？",
+          "若 warp 的 col 不是相邻向量块，或 stride/起始 col 使地址跨段，lane 间仍有大间隔；先画 lane 地址并确认向量块映射连续。"
+        ],
+        [
+          "把 int4 用于量化权重读取时，怎样避免误把打包格式当成四个独立 int？",
+          "明确内存中的打包语义、符号扩展和解包顺序，向量 load 后按格式提取；用已知 bit pattern 测试负值、边界和 scale 对齐。"
+        ],
+        [
+          "向量化 store 可能导致哪些并发问题？",
+          "若不同线程的向量区间重叠或尾部路径重复写同一元素，会出现竞态；按 lane 映射检查区间不交叠，必要时用 sanitizer 和确定性输入验证。"
+        ],
+        [
+          "只有一部分 batch 对齐，dispatch 应怎样设计？",
+          "按指针、stride、长度和 dtype 选择 vector kernel，其余走标量或较窄向量路径；把分支选择成本和真实 shape 频率计入基准。"
+        ],
+        [
+          "向量化访问是否能减少 shared-memory bank conflict？",
+          "不保证。向量元素可能跨多个 bank，冲突取决于 lane、地址和访问宽度；分别分析 global coalescing 与 shared bank 映射，不能把两者混为一谈。"
+        ],
+        [
+          "如何验证向量化没有掩盖尾部越界？",
+          "用受保护的分配区、长度覆盖各种余数并运行 compute-sanitizer，再比较标量参考结果；随机数据还要覆盖最后向量附近的边界。"
+        ],
+        [
+          "不同 GPU 上 float4 版本收益不一致，怎样做移植判断？",
+          "重新编译并检查目标架构的指令、事务和缓存行为，按每代设备建立 dispatch 或回退；不要把某设备的宽访问收益当成通用规律。"
+        ]
+      ],
+      "origins": [
+        "infra:IG131-Q14",
+        "infra:IG144-Q05"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C++ Best Practices Guide：Coalesced Access to Global Memory",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#coalesced-access-to-global-memory"
+    ],
+    [
+      "CUDA C++ Best Practices Guide：Shared Memory and Memory Banks",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#shared-memory-and-memory-banks"
+    ],
+    [
+      "CUDA C++ Programming Guide：Vector Types",
+      "https://docs.nvidia.com/cuda/archive/12.8.1/cuda-c-programming-guide/index.html#vector-types"
+    ]
+  ]
+}

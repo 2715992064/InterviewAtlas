@@ -1,0 +1,130 @@
+{
+  "id": "point:pd22f8cee5331fab50c32",
+  "title": "MQA 解码瓶颈",
+  "questions": [
+    {
+      "title": "MQA 延迟瓶颈排查",
+      "prompt": "采用 MQA 后解码仍然很慢，如何判断是不是 KV 共享没有在内核中生效？",
+      "spoken": "MQA 把 KV head 减到一个，能降低每步读取历史 K、V 的字节数，但 Decoder 每 token 还要跑 QKV 投影、输出投影、FFN、归一化、采样和调度，长 prompt 的 prefill 仍有大块计算。decode 延迟也可能受 FFN 算力、权重带宽、小 batch kernel 利用率、kernel launch、张量并行通信、CPU 调度或同步影响，所以不能由“已用 MQA”推断 attention 不再是瓶颈。",
+      "detail": "vLLM 的 KV Cache 是存储历史 K、V 以避免每步重算的必要状态，通常能降低总计算并支持连续 batching。它会占用显存，读取时会消耗带宽，页块索引和不连续访问也有开销，但这不代表它天然让推理更慢。MQA 会缩小每 token cache 的 KV head 维；若工作集仍很大、并发太高或 cache 访问不合并，读取仍可能成为瓶颈。PagedAttention 管理的是分块 cache，块大小和请求长度会影响碎片、元数据与访问效率。\n排查先分开 TTFT 与每输出 token 延迟，再按 prompt 长度、生成长度、并发和 batch 分桶。用 vLLM 指标看排队、调度和吞吐，用 GPU profiler 分辨 FFN、attention cache 读取、通信和 kernel launch，记录 GPU 内存带宽、利用率及 cache 字节。逐项改变并发、KV dtype、块大小、张量并行度、chunked prefill 和最大上下文，比较质量不变前提下的端到端 p50/p99 与 tokens/s，才能确认瓶颈所在。",
+      "probes": [
+        [
+          "TTFT 很高但每 token decode 时间正常，优先调查哪一段？",
+          "优先看 prefill 的长序列 attention、模型投影和排队时间，分开记录队列等待与 GPU prefill kernel，避免把首 token 延迟全归到 KV cache。"
+        ],
+        [
+          "TTFT 正常而 TPOT 随历史长度持续上升，怎样验证 KV 带宽瓶颈？",
+          "固定并发和生成步数，按历史长度 profile attention 的 HBM 读字节与耗时，观察随 S 增长的斜率及内存带宽占用。"
+        ],
+        [
+          "MQA 配置已启用，显存里的 cache tensor 仍有很多 KV head，可能是什么问题？",
+          "检查 checkpoint 配置、KV head 映射、cache 分配形状和后端是否扩展复制了 K、V，并用每层每 token 实际字节核验。"
+        ],
+        [
+          "GPU 利用率低且 tokens/s 低，如何区分小 kernel 与 CPU 调度问题？",
+          "看 GPU 时间线是否有频繁短 kernel 和空隙，再对照 CPU 线程、调度队列、同步事件及请求到达率；减少并发空档后复测。"
+        ],
+        [
+          "增大连续 batching 后吞吐上升但 p99 延迟恶化，应该怎样定位？",
+          "按排队、prefill 抢占、decode 批大小和 cache 压力拆分 p99，限制最大 batch 或启用分块 prefill 做受控对照。"
+        ],
+        [
+          "张量并行度从 1 提高到 4 后 decode 变慢，优先看什么？",
+          "检查每 token 的 collective 次数、消息大小、跨卡拓扑和同步等待；小 batch 下通信开销可能超过分片带来的计算收益。"
+        ],
+        [
+          "vLLM cache 使用率高时是否说明 cache 已经造成延迟？",
+          "使用率只表明容量占用，不等于带宽瓶颈。还需看 cache 命中、每步读取字节、分页访问时间、排队和 GPU memory throughput。"
+        ],
+        [
+          "KV block size 调大后速度变化不稳定，怎样做可复现的比较？",
+          "固定模型、请求 trace、并发和随机种子，预热后多轮测量，记录页数、碎片、分配失败、kernel 时间和 p50/p99。"
+        ],
+        [
+          "输出变长后显存不足并触发请求抢占，MQA 为什么仍无法避免？",
+          "MQA 降低单 token KV 字节但 cache 仍随层数、序列长度和并发累积，权重和 workspace 也占显存；应按实际布局重新算预算。"
+        ],
+        [
+          "打开 KV cache 量化后 TPOT 下降但质量变差，如何判断收益是否值得？",
+          "在目标 prompt 与长上下文集上测任务质量和 perplexity，同时 profile 反量化开销、cache 字节与延迟，确认收益来自带宽而非测试噪声。"
+        ],
+        [
+          "prefill 和 decode 混跑时，decode 尾延迟偶发尖峰，可能关联哪些调度行为？",
+          "检查长 prompt prefill 是否占用算力、chunked prefill 配置、调度公平性和 cache 分配等待，并用单独请求 trace 对照混跑场景。"
+        ]
+      ],
+      "origins": [
+        "local:Q52951"
+      ]
+    },
+    {
+      "title": "vLLM KV Cache 成本模型",
+      "prompt": "vLLM 的 KV Cache 对推理是负担还是收益，如何估算它对显存和延迟的影响？",
+      "spoken": "KV cache 存储已生成 token 的 key、value，避免每步重新对整段历史做 K、V 投影，并让新 query 只追加当前 token 的状态。其显存近似为 2×层数×活跃 token 总数×KV head 数×head_dim×每元素字节数，量化时还要加 scale、块对齐和元数据。MQA 的 KV head 数为 1，通常比同宽度 MHA 占用更少，但活跃 token 数和层数仍能让总 cache 很大。",
+      "detail": "推理时它的代价有两类。容量占用会限制可并发请求或最大上下文，cache 读取会消耗 HBM 带宽；vLLM 的分页管理则通过按块分配、回收和共享前缀减少连续大块分配要求和外部碎片，不会消除数据本身的字节数。极短请求可能受 launch 主导，长 decode 更可能受 KV 扫描影响，是否值得优化要看当前瓶颈。\n实际测量可以在相同模型、请求 trace、并发、上下文和输出长度下，对比开启缓存与不缓存的正确性基准、GPU 峰值显存、每 token cache bytes、TPOT、吞吐和抢占次数。生产解码通常需要 cache，直接关闭它会重复计算历史状态，虽可作诊断对照，却不是有代表性的部署方案。应把 cache 管理开销和缓存内容的读取开销分开测。",
+      "probes": [
+        [
+          "层数 32、KV heads 1、head_dim 128、cache 长度 8192、FP16 时单条序列 KV 大约多大？",
+          "粗估 2×32×8192×1×128×2 字节，约 128 MiB，不含页对齐、量化元数据和 workspace。"
+        ],
+        [
+          "并发从 8 增到 32 时，显存估算如何变化？",
+          "若长度和布局相同，活跃 token 数近似乘四，KV cache 主体也近似乘四。连续 batching 下应按每条实际长度求和。"
+        ],
+        [
+          "KV cache 提高命中率为何能减少重复计算？",
+          "历史 token 的 K、V 已计算并保留，新步骤只计算新增位置及与历史状态的 attention，不需重新投影全部历史输入。"
+        ],
+        [
+          "PagedAttention 能消除 KV cache 的容量上限吗？",
+          "不能，它减少连续分配和外部碎片并支持分页管理，缓存数据本身仍需占显存，物理容量仍有限。"
+        ],
+        [
+          "共享前缀缓存命中时，哪些内存收益可能出现？",
+          "相同前缀的物理 cache 页可复用，降低重复存储和部分读取流量；不同后缀及查询计算仍各自发生。"
+        ],
+        [
+          "高 cache 使用率但带宽计数不高，下一步查看什么？",
+          "查每步 attention 时间、GPU stall、块映射开销、缓存命中和是否有同步，确认瓶颈不是容量导致的排队或抢占。"
+        ],
+        [
+          "cache 分配或回收频繁会造成什么可观测症状？",
+          "可能出现 CPU 调度开销、请求暂停、抢占重算或尾延迟尖峰；对照 block 分配日志、请求事件和 GPU 时间线。"
+        ],
+        [
+          "为什么 KV head 数减少不一定同比例降低端到端延迟？",
+          "只有 cache 相关流量随 KV heads 近似缩小，FFN、投影、通信、采样和调度仍在，总延迟按各阶段占比变化。"
+        ],
+        [
+          "诊断时完全关闭 KV cache 有什么解释限制？",
+          "它会重复计算历史 K、V，工作量与真实缓存解码不同，可用于验证语义或粗略上界，但不能直接代表正常 serving 性能。"
+        ],
+        [
+          "不同 vLLM 版本对 cache 的性能结果为何不能只比较默认配置？",
+          "默认块大小、kernel、量化、调度与硬件支持可能变化。应锁定版本和请求负载并记录生效的 cache 配置。"
+        ],
+        [
+          "如何将 vLLM 监控指标与 GPU profiler 的证据对应起来？",
+          "按请求或时间窗口对齐队列长度、运行请求数、cache 使用率和 tokens/s，再将同一阶段的 kernel、带宽、同步时间对应分析。"
+        ]
+      ],
+      "origins": [
+        "local:Q52951"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "vLLM PagedAttention 设计",
+      "https://docs.vllm.ai/en/latest/design/paged_attention/"
+    ],
+    [
+      "PagedAttention 论文",
+      "https://arxiv.org/abs/2309.06180"
+    ],
+    [
+      "Fast Transformer Decoding",
+      "https://arxiv.org/abs/1911.02150"
+    ]
+  ]
+}

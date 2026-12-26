@@ -1,0 +1,119 @@
+"""Validate the public lessons and make a small routing index. Python 3.10+."""
+import argparse
+import json
+import re
+from collections import Counter, defaultdict
+from pathlib import Path
+from urllib.parse import urlparse
+from zlib import crc32
+
+DATA = Path(__file__).resolve().parents[1] / "site" / "data"
+INFRA = "AI Infra"
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def validate_lesson(book, point, ids, used):
+    key = point["id"]
+    require((book["id"], book["title"]) == (key, point["title"]), f"Topic mismatch: {key}")
+    require(book["references"], f"No references: {key}")
+    for name, url in book["references"]:
+        loc = urlparse(url)
+        require(name.strip() and loc.scheme == "https" and loc.hostname
+                and not re.search(r"\s", url), f"Invalid reference: {key} {url}")
+    require(book["questions"], f"No questions: {key}")
+    titles, linked = set(), set()
+
+    def unique(text, field):
+        label = re.sub(r"[\W_]+", "", text.casefold())
+        prev = used[field].get(label)
+        require(not prev, f"Repeated {field}: {prev} and {key} {text[:50]}")
+        used[field][label] = key
+
+    for num, section in enumerate(book["questions"], 1):
+        where = f'{point["title"]} #{num}'
+        origins = section["origins"]
+        require(origins and len(set(origins)) == len(origins) and set(origins) <= ids,
+                f"Invalid original question links: {where}, {origins}")
+        linked.update(origins)
+        title = section["title"].strip()
+        require(title and title not in titles, f"Missing or duplicate title: {where}")
+        titles.add(title)
+        for field in ("prompt", "spoken", "detail"):
+            value = section[field]
+            require(value.strip(), f"Missing {field}: {where}")
+            unique(value, field)
+        require(len(section["spoken"]) >= 45 and len(section["detail"]) >= 100,
+                f"Incomplete explanation: {where}")
+        require(len(section["probes"]) >= 10, f"Too few follow-ups: {where}")
+        for prompt, answer in section["probes"]:
+            require(prompt.strip() and answer.strip(), f"Missing follow-up content: {where}")
+            unique(prompt, "follow-up")
+    require(ids == linked, f"Unmapped questions in {key}: {ids - linked}")
+
+
+def build(preview=False):
+    data = read(DATA / "corpus.json")
+    point_ids = {p["id"] for p in data["points"] if p["category"].startswith(INFRA + "/")}
+    expected = {key.split(":")[1] for key in point_ids}
+    files = {f.stem: f for f in (DATA / "infra").glob("*.json")}
+    require(not files.keys() - expected, f"Orphan lessons: {files.keys() - expected}")
+    if not preview:
+        require(files.keys() == expected, f"Missing {len(expected - files.keys())} lessons")
+    source_ids, counts = defaultdict(set), Counter()
+    for q in data["questions"]:
+        for pid in q["pointIds"]:
+            source_ids[pid].add(q["id"])
+    topics, used = [], defaultdict(dict)
+    linked_ids, totals = set(), Counter()
+    for p in data["points"]:
+        key, title = p["id"], p["title"]
+        category, group = p["category"].split("/")[:2]
+        topic = dict(id=key, title=title, category=category, group=group,
+                     frequency=p["frequency"], count=len(source_ids[key]))
+        if key in point_ids and key.split(":")[1] in files:
+            path = files[key.split(":")[1]]
+            book = read(path)
+            validate_lesson(book, p, source_ids[key], used)
+            chapters = book["questions"]
+            topic.update(
+                version=f"{crc32(path.read_text(encoding='utf-8').encode()):08x}",
+                count=len(chapters),
+                chapters=[{k: q[k] for k in ("title", "prompt", "origins")} for q in chapters],
+            )
+            totals.update(points=1, associations=len(source_ids[key]), questions=len(chapters),
+                          followups=sum(len(q["probes"]) for q in chapters))
+            linked_ids.update(source_ids[key])
+        counts[category] += topic["count"]
+        topics.append(topic)
+    totals["uniqueSources"] = len(linked_ids)
+    totals["withOriginalAnswers"] = sum(bool(q["answer"]) and q["id"] in linked_ids
+                                       for q in data["questions"])
+    categories = sorted(data["categories"], key=lambda c: -c["frequency"])
+    return dict(meta=data["meta"], study=totals, points=topics, categories=[
+        dict(name=c["name"], count=counts[c["name"]],
+             children=[sub["name"] for sub in c["children"]]) for c in categories
+    ])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="check the committed index without writing")
+    mode.add_argument("--preview", action="store_true", help="local only: allow missing lessons")
+    args = parser.parse_args()
+    catalog = build(args.preview)
+    out = DATA / "catalog.json"
+    payload = json.dumps(catalog, ensure_ascii=False, separators=(",", ":")) + "\n"
+    if args.check:
+        require(out.read_text(encoding="utf-8") == payload, "Stale catalog: run python scripts/catalog.py")
+    else:
+        out.write_text(payload, encoding="utf-8", newline="\n")
+    print("AI Infra:", dict(catalog["study"]))

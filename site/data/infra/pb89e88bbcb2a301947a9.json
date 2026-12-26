@@ -1,0 +1,202 @@
+{
+  "id": "point:pb89e88bbcb2a301947a9",
+  "title": "寄存器压力与 Occupancy",
+  "questions": [
+    {
+      "title": "寄存器溢出",
+      "prompt": "CUDA kernel 的寄存器会不会溢出，怎样发现和处理寄存器 spill？",
+      "spoken": "寄存器不会在 kernel 运行时动态扩容。编译器为每个线程分配寄存器，活跃变量、循环展开或局部数组造成压力时，可能把值 spill 到 local memory。它通常走设备内存层级，代价远高于寄存器，可能拖慢 kernel。寄存器消耗也会限制每个 SM 驻留的 block 数。",
+      "detail": "发现问题先看编译器输出，例如 `nvcc --ptxas-options=-v` 报告的寄存器数和 local memory，必要时打开 spill warning。Nsight Compute 中检查每线程寄存器、local load/store、warp stall 和实际 kernel 时间，并结合生成代码确认热点。不能只根据寄存器数大就判定 spill，因为寄存器多有时能减少访存和依赖等待。\n处理顺序通常是缩短变量 live range、避免过度 unroll、缩小 tile、拆分过大的局部数组、减少不必要的内联和临时值，再重新编译核对结果。`__launch_bounds__` 或 `-maxrregcount` 可以给编译器资源约束，但强行压低寄存器经常会增加 spill，必须和 occupancy、绝对时间及端到端结果一起比较。若资源无法满足，可能在 launch 时收到资源不足错误，不能把它解释成可忽略的运行时溢出。",
+      "probes": [
+        [
+          "ptxas 报告寄存器数增加但 local memory 仍为零，是否说明 kernel 一定变慢？",
+          "不一定。寄存器增加可能减少访存或依赖等待，先比较绝对 kernel 时间、访存和 stall。只有看到 spill 或资源限制造成的证据才归因于寄存器压力。"
+        ],
+        [
+          "怎样区分 local memory 是 spill 产生的还是显式局部数组产生的？",
+          "结合 ptxas 的 local memory 报告、源码局部数组和 Nsight 的 local load/store，查看优化前后变化。必要时去掉局部数组做受控编译对照。"
+        ],
+        [
+          "`-maxrregcount` 让 occupancy 上升但性能下降，你会怎么解释？",
+          "寄存器上限可能导致更多 spill、额外 local load/store 或指令依赖，occupancy 增益没有覆盖访存代价。比较多组上限的时间和计数器，不按 occupancy 单指标选值。"
+        ],
+        [
+          "一个大模板函数带来寄存器压力，你会优先改哪里？",
+          "检查内联、模板特化、临时对象和变量 live range，减少不必要的中间值或拆分阶段。每次改动后用 ptxas 与数值测试确认代码路径未改变。"
+        ],
+        [
+          "循环 unroll 从 4 改到 16 后性能变差，哪些指标能支持 spill 结论？",
+          "比较寄存器/线程、local load/store、活跃 warp、stall reason 和 kernel 时间。若寄存器和 local 访问同步上升，才能支持 spill 或资源压力假设。"
+        ],
+        [
+          "每线程寄存器数没变但 kernel 仍变慢，寄存器压力还可能是原因吗？",
+          "可能是寄存器分配粒度、block size 或其他资源改变了驻留配置，也可能是指令布局和依赖变化。查看实际 occupancy、SASS、共享内存和端到端路径后再判断。"
+        ],
+        [
+          "编译器提示资源不足时，如何在不盲目降寄存器的情况下处理？",
+          "先缩小 block/tile、降低动态共享内存或拆分 kernel，确认是否因单个 block 资源超过架构限制。再评估寄存器上限和性能代价。"
+        ],
+        [
+          "Nsight 显示 local memory 流量高但 ptxas 报告很小，怎么排查？",
+          "核对采集的 kernel 实例、编译产物和输入路径，检查显式局部数组、函数参数和不同架构的缓存/计数器口径，避免把不同版本结果混在一起。"
+        ],
+        [
+          "拆成两个 kernel 后 spill 消失但总时间变长，怎样决定是否回退？",
+          "把两个 kernel 的 launch、中间读写和同步成本加入端到端测量，比较代表性 shape。若融合版本满足延迟约束且 spill 代价更小，应保留融合并继续局部降压。"
+        ],
+        [
+          "如何检查寄存器优化没有改变边界和数值语义？",
+          "对比随机、极值、尾部 tile、NaN/Inf 和不同 dtype 的输出及梯度，使用同一容差和确定性设置，覆盖拆分前后的所有路径。"
+        ],
+        [
+          "寄存器数与 occupancy 的关系为什么不是简单的反比曲线？",
+          "寄存器按线程和分配粒度消耗，同时受 block 线程数、SM 寄存器总量和最大 block/warp 限制。架构舍入会造成台阶，所以要用目标架构计算或实测。"
+        ]
+      ],
+      "origins": [
+        "infra:IG041-Q03",
+        "infra:IG132-Q07"
+      ]
+    },
+    {
+      "title": "Launch bounds 与传输重叠",
+      "prompt": "`__launch_bounds__` 是什么，H2D 和 D2H 能否与计算重叠？",
+      "spoken": "`__launch_bounds__(maxThreadsPerBlock, minBlocksPerMultiprocessor)` 给编译器启动约束和资源提示。首参声明 block 最大线程数，超出属于错误用法。次参指定期望每个 SM 可驻留的 block 数，可能促使编译器限寄存器并引入 spill。它不保证实际 occupancy，需检查编译结果和运行指标。",
+      "detail": "H2D、D2H 与计算满足硬件和依赖条件时可以重叠，通常需 `cudaMemcpyAsync`、页锁定主机内存、合适的非默认 stream、无隐式同步，以及支持并发拷贝的设备。用 chunk 和 event 建立依赖。H2D 与 D2H 双向重叠还取决于 copy engine，Async 名称本身不作保证。\n工程上常用双缓冲或环形缓冲。把 chunk n 的 H2D 放入传输流，在计算流等待对应 event 后执行 kernel，同时让另一 chunk 回传 D2H。要检查默认 stream 语义、主机缓冲区生命周期和事件依赖，避免在循环中调用全局同步。页锁定内存会占用主机资源，通常要做池化和容量上限，最终用 Nsight Systems 时间线及无 profiler 的端到端基准验证重叠是否带来收益。",
+      "probes": [
+        [
+          "`__launch_bounds__(256, 2)` 中两个参数分别约束什么？",
+          "256 是 kernel 允许的最大 block 线程数，2 是编译器期望每个 SM 至少可驻留的 block 数。第二个参数可能促使编译器降低寄存器使用，但不保证实际运行达到该数。"
+        ],
+        [
+          "实际以 512 线程启动带有 `maxThreadsPerBlock=256` 的 kernel 会怎样？",
+          "启动违反声明的契约，可能得到 launch 失败或未定义行为，必须让 launch 配置与声明一致，并通过错误检查确认结果。"
+        ],
+        [
+          "设置第二个 launch bounds 参数后 ptxas 寄存器数下降，为什么性能可能变差？",
+          "编译器可能缩短寄存器分配以满足驻留目标，增加 spill、重算或依赖。需要比较 local memory、stall、occupancy 和绝对时间。"
+        ],
+        [
+          "`cudaMemcpyAsync` 使用普通 pageable host memory 时能否承诺立即返回并重叠？",
+          "不能作强承诺。运行时可能先做临时页锁定拷贝或在主机侧等待，稳定重叠应使用生命周期明确的页锁定内存并检查时间线。"
+        ],
+        [
+          "H2D、kernel、D2H 都放在同一个 stream，为什么不能重叠？",
+          "同一 stream 内操作按顺序执行。要重叠需使用不同 stream，并用 event 建立必要依赖，同时确认默认流和其他隐式同步没有串行化操作。"
+        ],
+        [
+          "不同 stream 仍然没有重叠，你会先查哪些硬件和代码条件？",
+          "查 device capability、copy engine 数量、页锁定内存、流是否真的不同、事件/默认流依赖、同步调用和传输方向，再看 nsys 的提交与执行区间。"
+        ],
+        [
+          "如何用双缓冲避免计算流读到正在回收的 host buffer？",
+          "为每个 chunk 分配独立 pinned buffer，在 D2H 完成 event 后才复用。生产者和消费者按 event 或有界队列协调，不能只依赖循环下标。"
+        ],
+        [
+          "主机线程调用 `cudaStreamSynchronize` 后重叠消失，怎样改？",
+          "把全局同步改为针对 chunk 的 event 查询或有限等待，只有在真正需要结果的边界同步。同时保证 buffer 复用前有对应完成事件。"
+        ],
+        [
+          "H2D 和 D2H 同时传输是否一定需要两个 copy engine？",
+          "双向同时进行通常需要硬件提供相应独立引擎或路径，具体能力看设备属性和架构。即便有引擎，也可能受 PCIe/NVLink 带宽或驱动调度限制。"
+        ],
+        [
+          "传输和 kernel 在时间线上重叠但总吞吐不升，如何解释？",
+          "可能共享内存/总线资源、chunk 太小、计算已饱和或产生排队开销。比较独立与并发的绝对传输、kernel 和端到端时间，找出关键路径。"
+        ],
+        [
+          "使用 pinned memory 后系统性能反而下降，怎样控制风险？",
+          "限制池大小和并发 buffer，按固定 chunk 复用，监控主机内存压力。页锁定提升 DMA 条件但会减少系统可分页内存，不能无限分配。"
+        ],
+        [
+          "如何验证 launch bounds 的收益来自真实 workload 而不是编译缓存或时钟波动？",
+          "记录编译产物和配置，预热后交错运行不同版本，固定输入、功耗和亲和性，报告寄存器/occupancy 与无 profiler 的多轮时间。"
+        ]
+      ],
+      "origins": [
+        "infra:IG085-Q07"
+      ]
+    },
+    {
+      "title": "Occupancy 调控",
+      "prompt": "Occupancy 受哪些因素影响，怎样调控并判断调高是否真的有益？",
+      "spoken": "Occupancy 是一个 SM 上活跃 warp 数与最大可驻留 warp 数的比值。它受 block 线程数、每线程寄存器、每 block 共享内存、SM 总资源、最大 block/warp 数及架构分配粒度限制。theoretical occupancy 是资源容量估算，不代表 warp 正在发射有效指令，也不等于 GPU 利用率。",
+      "detail": "调控可以从 block size、tile、寄存器 live range、共享内存布局和动态 shared memory 大小入手，也可以谨慎使用 launch bounds、寄存器上限或编译选项。先用 CUDA occupancy API/计算器或 Nsight Compute 找到限制资源，再看 warp stall、访存延迟、计算吞吐和 spill。若 kernel 是延迟隐藏受限，提高 occupancy 可能有效，若已经受带宽、指令依赖或同步限制，继续加 occupancy 可能没有收益。\n实际选择以绝对 kernel 时间和端到端指标为准。比如减少寄存器让 occupancy 从 50% 到 75%，同时引入 local memory 访问，可能整体变慢。增加 tile 复用降低访存，也可能以较低 occupancy 换来更好性能。对候选 block size 做离散扫描，固定输入并重复测量，记录资源用量、正确性、吞吐和尾延迟，避免把某个理论百分比作为优化目标。",
+      "probes": [
+        [
+          "一个 kernel 的 occupancy 只有 25%，你会直接把 block size 调大吗？",
+          "不会。先确认限制来自寄存器、共享内存还是 block 数，再看它是否真的暴露内存延迟。调大 block 可能增加单 block 资源并降低驻留数。"
+        ],
+        [
+          "寄存器每线程不变但 block size 翻倍，occupancy 为什么可能下降？",
+          "每个 block 消耗的总寄存器约随线程数增加，可能触及 SM 寄存器容量或分配粒度，导致可驻留 block 数减少。还要核对最大线程限制。"
+        ],
+        [
+          "共享内存是 occupancy 的限制项时怎样优化？",
+          "检查是否有重复缓存和不必要的 tile，压缩数据类型或重排布局，评估动态 shared memory 大小。降低共享内存后要复测 bank conflict 和访存效率。"
+        ],
+        [
+          "occupancy 达到 100% 但 kernel 仍然慢，最可能的解释是什么？",
+          "驻留容量满不代表执行单元满载。可能受内存延迟、依赖链、分支发散、指令吞吐、同步或低工作量限制，应查看 stall 和资源吞吐。"
+        ],
+        [
+          "如何使用 occupancy API 得到可操作的 block size 建议？",
+          "给出 kernel、动态共享内存和目标 block 线程数候选，调用 occupancy 计算接口得到可驻留 block 数，再把候选放回真实 kernel 测时间，不能把 API 结果当最终排序。"
+        ],
+        [
+          "减少寄存器数后 occupancy 提升且 local memory 也增加，你会如何判断临界点？",
+          "扫描多个限制值，记录寄存器、spill 流量、stall、occupancy 和绝对时间，选择总耗时最低且对代表性 shape 稳定的点。"
+        ],
+        [
+          "动态 shared memory 每个 block 增加一倍时，哪些限制会先变化？",
+          "可驻留 block 数可能因每个 SM 共享内存容量下降，进而降低 active warps。还要检查 block 上限、寄存器和架构分配粒度。"
+        ],
+        [
+          "同一 kernel 在不同 GPU 上 occupancy 一样，性能为什么仍不同？",
+          "占用率是归一化容量比例，设备的绝对计算吞吐、内存带宽、缓存、频率和指令路径可能不同。需比较绝对指标和实际时间。"
+        ],
+        [
+          "怎样识别 occupancy 是为了隐藏访存延迟而不是为了追求数字？",
+          "看 memory dependency stall、cache hit、未完成请求及增加/减少驻留 warp 后的时间变化。若 occupancy 改变不影响延迟，瓶颈可能在其他资源。"
+        ],
+        [
+          "block size 从 128 改成 256 后 occupancy 下降但性能升高，怎样写结论？",
+          "说明更大的 block 可能改善协作、访存或摊薄调度开销，occupancy 下降未必有害。以目标 shape 的绝对时间和资源证据支持结论。"
+        ],
+        [
+          "为什么分配粒度会造成 occupancy 台阶？",
+          "寄存器和共享内存通常按硬件粒度分配，实际消耗会向上取整。小幅修改资源可能跨过一个台阶，导致可驻留 block 数突然变化。"
+        ],
+        [
+          "优化 occupancy 时怎样避免引入隐藏的数值问题？",
+          "每个配置都做边界、随机、极值和不同 dtype 的数值校验，尤其检查共享内存重排、归约顺序和异步依赖，再比较性能。"
+        ]
+      ],
+      "origins": [
+        "infra:IG144-Q02"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C++ Best Practices Guide Occupancy",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#occupancy"
+    ],
+    [
+      "CUDA C++ Best Practices Guide Asynchronous and Overlapping Transfers",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#asynchronous-and-overlapping-transfers-with-computation"
+    ],
+    [
+      "CUDA Runtime API Memory Management",
+      "https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__MEMORY.html"
+    ],
+    [
+      "CUDA Compiler Driver nvcc ptxas options",
+      "https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/index.html#ptxas-options"
+    ],
+    [
+      "CUDA Programming Guide Execution Configuration",
+      "https://docs.nvidia.com/cuda/cuda-programming-guide/index.html"
+    ]
+  ]
+}

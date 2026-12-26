@@ -1,0 +1,79 @@
+{
+  "id": "point:p7c12d8b99bee5bffde16",
+  "title": "循环展开",
+  "questions": [
+    {
+      "title": "CUDA 循环展开",
+      "prompt": "CUDA 中 `#pragma unroll` 有什么作用，什么时候适合使用？",
+      "spoken": "`#pragma unroll` 给编译器一个循环展开控制提示。展开会把循环迭代复制成直线指令，减少分支和循环变量更新，也可能让常量索引、调度和指令级并行更容易优化。它适合迭代次数小且固定、循环体较短的热点循环，完全展开会增大代码和寄存器压力，可能降低占用率、引入 spill 或增加编译时间，所以我会先看编译结果，再用目标 shape 实测。",
+      "detail": "CUDA 中该 pragma 要紧贴目标循环，省略参数时若 trip count 为常量会完全展开，参数为 0 或 1 时不展开，其他正整数指定展开因子。编译器也可能自动展开短循环，写 pragma 并不意味着所有动态边界都能静态完全展开。遇到循环次数运行时才知道、存在复杂控制流或大量代码体时，应检查编译器是否接受以及实际生成的 SASS/PTX。\n展开的收益来自少执行 loop branch、消除部分索引计算、暴露独立操作，但代码体复制可能导致指令缓存压力、寄存器活跃范围变长和 occupancy 下降。比如每线程累加多个独立元素可能增加 ILP，若累加器太多又会 spill 到 local memory。完全展开和按 2、4、8 次部分展开应视为不同候选，结果依赖架构、shape、编译器和其他 tile 参数。\n调试时先保存未展开 baseline，检查编译日志、寄存器数、spill、指令数和分支，再用同一输入重复计时并验证结果。对动态尾部要确保剩余元素仍被正确处理，若展开改变浮点归约顺序，也要检查数值误差和确定性。最终比较端到端调用而非只看源代码变短或循环分支消失。",
+      "probes": [
+        [
+          "`#pragma unroll` 不写因子时具体意味着什么？",
+          "对常量 trip count 的循环请求完全展开，编译器仍需满足语言与资源限制，应用后要检查生成代码和编译诊断。"
+        ],
+        [
+          "`#pragma unroll 1` 会怎样？",
+          "它显式禁止该循环展开，适合验证展开是否造成代码膨胀或寄存器问题，编译器仍可能做其他循环相关优化。"
+        ],
+        [
+          "循环次数由运行时参数决定，还能完全展开吗？",
+          "通常无法直接静态完全展开，编译器可能保留循环或按有限方式处理，可用模板特化或有限 shape dispatch，但要权衡编译数量和 fallback。"
+        ],
+        [
+          "怎样确认 pragma 真正影响了生成代码？",
+          "查看编译后的 PTX/SASS、分支指令和循环体重复次数，并比对寄存器和指令计数，仅凭源代码 pragma 存在不能证明已展开。"
+        ],
+        [
+          "完全展开后寄存器数明显增加，下一步怎么办？",
+          "尝试更小展开因子、缩短临时值存活期或拆小每线程工作量，再观察 spill、occupancy 和时间，不要只以寄存器数下降为目标。"
+        ],
+        [
+          "为什么展开可能提高 ILP？",
+          "多次迭代的独立加载或算术会同时暴露给调度器，让执行单元在等待某条依赖时推进其他指令，若迭代互相依赖，收益会小很多。"
+        ],
+        [
+          "完全展开会影响数值结果吗？",
+          "可能。编译器重排独立浮点操作或改变归约树后，舍入顺序会变化，应对照原循环做数值容差和跨次运行测试。"
+        ],
+        [
+          "带动态尾部的向量化循环怎样安全展开？",
+          "主体只处理完整向量组，尾部用独立谓词或标量循环覆盖，确保不越界，测试长度为 0、1、因子减 1、因子和因子加 1 等边界。"
+        ],
+        [
+          "循环体很短但 kernel 反而变慢，可能是什么原因？",
+          "展开复制可能增大指令缓存压力、寄存器活跃范围或导致 occupancy 下降，也可能让编译器选了不同指令，对比 SASS、资源和稳态时间定位。"
+        ],
+        [
+          "应该怎样挑选部分展开因子？",
+          "从 1、2、4 等少量候选开始，固定其他参数做 shape sweep，记录延迟、寄存器、spill 和编译时间，非幂次 trip count 还要检查尾部处理。"
+        ],
+        [
+          "为什么展开可能让编译时间变长？",
+          "复制的指令和优化分析规模变大，模板或多 shape 特化会进一步放大编译单元，需控制候选数量并统计构建与 JIT 成本。"
+        ],
+        [
+          "自动展开和手动展开怎样取舍？",
+          "先查看编译器默认结果，只有性能证据显示热点循环仍有改进空间才加 pragma，保留基线与实测理由，避免把架构相关的提示当成普遍收益。"
+        ]
+      ],
+      "origins": [
+        "infra:IG041-Q05"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C++ Programming Guide Compiler Optimization Hints and pragma unroll",
+      "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html#pragma-unroll"
+    ],
+    [
+      "CUDA C++ Best Practices Guide Loop Unrolling",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#loop-unrolling"
+    ],
+    [
+      "CUDA C++ Best Practices Guide Register Pressure and Occupancy",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#occupancy"
+    ]
+  ]
+}

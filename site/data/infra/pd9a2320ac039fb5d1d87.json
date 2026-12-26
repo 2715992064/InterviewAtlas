@@ -1,0 +1,134 @@
+{
+  "id": "point:pd9a2320ac039fb5d1d87",
+  "title": "vLLM 与 SGLang 比较",
+  "questions": [
+    {
+      "title": "vLLM 与 SGLang 选型",
+      "prompt": "vLLM 和 SGLang 有哪些设计差异，SGLang 的优势在什么负载下可能体现？",
+      "spoken": "两者都是面向 LLM 服务的推理系统，都支持连续批处理、KV 管理、多种模型与并行能力，具体覆盖随版本变化。vLLM 以通用高吞吐服务和 PagedAttention 生态见长；SGLang 强调面向结构化生成的运行时，并提供 RadixAttention 等前缀复用能力。共享前缀、多轮或多分支工作流中，SGLang 可能减少重复 Prefill，但不代表所有模型和负载都更快，需同硬件和流量实测。",
+      "detail": "SGLang 的 RadixAttention 将可复用前缀组织为树形索引并管理 KV 缓存，适合请求共享长前缀的工作流；结构化程序接口能表达多步生成和约束输出，有助于减少应用层往返。vLLM 的调度与 PagedAttention 体系支持高并发序列和灵活 KV block 管理，并持续扩展模型与特性。双方都可能提供前缀缓存、投机解码和分布式执行，需以当前版本文档为准。\n评测先按模型、Tokenizer、量化、GPU 拓扑和长度分布固定环境，分别测试无共享前缀、共享短前缀、长公共前缀、多轮会话及普通单轮请求。测缓存命中 Token 数、TTFT、TPOT、输出 Token/s、P99、KV 水位、质量和缓存逐出。还要计冷缓存、热缓存、路由亲和与服务多租户下的资源公平，确保缓存命中收益没有被热点负载和内存压力抵消。",
+      "probes": [
+        [
+          "提示词文本相同但 Tokenizer 或聊天模板不同，Radix 缓存还能有效复用吗？",
+          "缓存匹配依赖实际 token 序列和身份边界，先对比 token ID、模板版本、模型与适配器键，再查看命中 Token 数。"
+        ],
+        [
+          "某工作流 80% 请求共享 6K 前缀，如何构造 vLLM 与 SGLang 对照？",
+          "保持前缀和后缀分布、路由、GPU及并发相同，分别测冷/热 TTFT、命中 Token、KV 驻留和 P99。"
+        ],
+        [
+          "共享前缀很多却 SGLang 显存更高，可能由什么引起？",
+          "前缀缓存驻留、分支引用或逐出策略可能保留更多 KV；检查缓存水位、命中收益与回收后可用 block。"
+        ],
+        [
+          "两框架在纯独立短问答下 SGLang 没有优势，是否说明 RadixAttention 无效？",
+          "不一定。该负载公共前缀短或无共享，缓存优势无从体现；使用真实前缀分布与普通请求分别测才可判断。"
+        ],
+        [
+          "SGLang 的结构化生成接口减少了客户端往返，框架基准怎样避免混淆收益？",
+          "同时做框架内模型执行微基准和完整应用端到端测试，分别报告请求数、网络往返与模型 Token 时延。"
+        ],
+        [
+          "多租户的一个热点前缀把缓存挤满，如何验证缓存公平？",
+          "按租户统计缓存驻留、命中、逐出和 KV 配额，注入热点倾斜负载观察其他租户 P99 与命中衰减。"
+        ],
+        [
+          "启动参数开启 Radix Cache 后仍看不到命中，检查哪些条件？",
+          "核对版本参数、token 前缀是否完全一致、缓存是否启用及请求是否路由到同实例，读取生产缓存指标确认。"
+        ],
+        [
+          "模型使用 LoRA 时，不同适配器请求能否共享底座前缀 KV？",
+          "取决于适配器改变的计算路径和实现缓存键；需检查模型/适配器隔离规则并通过输出与缓存命中测试确认。"
+        ],
+        [
+          "SGLang 某模型支持较好但多卡拓扑性能差，框架选择如何权衡？",
+          "测目标 TP/PP 布局下通信、P99 和稳定容量，与 vLLM 相同资源比较；模型支持优势不自动抵消拓扑成本。"
+        ],
+        [
+          "比较两框架吞吐时为什么要包含缓存冷启动和逐出测试？",
+          "纯热缓存会高估持续命中收益，冷请求和缓存压力可揭示编译、查找及内存回收成本。"
+        ]
+      ],
+      "origins": [
+        "infra:IG018-Q06"
+      ]
+    },
+    {
+      "title": "源码架构追踪",
+      "prompt": "你是否阅读过 vLLM 和 SGLang 的底层源码，如何用架构路径说明实现差异？",
+      "spoken": "我会先锁定仓库 tag/commit，再追踪请求从入口、排队、调度到模型执行、KV 分配和流式返回。vLLM 可看 EngineCore、Scheduler、KV 管理与 worker，SGLang 可看 Runtime、scheduler、RadixCache 和模型执行接口。随后用日志与 profiler 验证调用关系。模块名会随版本变化，结论必须带版本。",
+      "detail": "源码比较关注数据结构与状态迁移。调度侧看 waiting/running 请求、Token 预算和迭代循环；缓存侧看逻辑 Token 到物理 block 的映射、前缀树节点引用、匹配和逐出；执行侧看模型适配、Attention backend、CUDA Graph 与并行 collective。还要追异常路径，包括抢占、取消、客户端断连和错误回收，确认资源生命周期完整。\n阅读代码只能形成待验证假设。若观察到前缀树可能复用共享节点，就设计重复前缀 Trace 测命中 Token 与 Prefill 时间；若发现不同调度策略，则混合长度负载测等待和 P99。用同一请求 ID 的日志、Profiler 和指标把源码路径与线上行为对应，最后记录具体 tag/commit、文件路径和配置，避免将当前分支结论泛化到其他版本。",
+      "probes": [
+        [
+          "从 vLLM 的 API 接收到 CUDA 执行，怎样沿调用链定位调度入口？",
+          "从请求 handler 找 engine/client 接口，再追到 EngineCore 的 enqueue、调度循环和 model runner 调用点，记录对应提交版本。"
+        ],
+        [
+          "SGLang RadixCache 的节点引用和 KV block 生命周期如何跟踪？",
+          "搜索匹配、插入、引用计数及逐出调用，给缓存节点和物理 block 记录身份后回放共享、分叉与取消路径。"
+        ],
+        [
+          "源码中发现配置默认启用缓存，运行环境仍未命中，如何追到生效参数？",
+          "从 CLI/API 参数解析跟到 runtime config 和 scheduler/cache 构造，检查日志中的最终值及请求路由实例。"
+        ],
+        [
+          "怀疑调度器按等待队列顺序准入，如何用源码和实验验证？",
+          "跟踪候选选择排序逻辑及约束分支，再构造不同到达时刻与优先级的请求，观察实际入批顺序和等待分布。"
+        ],
+        [
+          "如何确认 SGLang 某次生成调用被拆成多个模型轮次？",
+          "追踪结构化程序执行节点与生成接口调用，给每次模型调用打 Trace span，并核对输入前缀与返回 token。"
+        ],
+        [
+          "vLLM 与 SGLang 的 Attention backend 选择如何定位？",
+          "查看模型注册、配置检查与 backend selector 分支，再用启动日志和 profiler 的实际 kernel 名验证。"
+        ],
+        [
+          "源码版本分支很多，面试中怎样避免讲错已过期实现？",
+          "明确 repository tag/commit 和测试日期，说明所读分支的机制；对跨版本行为只讲稳定接口并标注差异需核对。"
+        ],
+        [
+          "性能热点落在 Python scheduler 而不是 CUDA kernel，源码层如何进一步剖析？",
+          "用 CPU profiler 追调度锁、对象分配和候选扫描成本，按并发规模测每轮调度时间并关联 GPU 空洞。"
+        ],
+        [
+          "抢占后请求输出重复，源码中优先检查哪几处？",
+          "核对已提交 Token 长度、采样状态保存、KV 恢复偏移及流式输出边界，追踪暂停和恢复状态转移。"
+        ],
+        [
+          "怎样证明源码读到的缓存优化真的带来业务收益？",
+          "用固定请求轨迹的冷/热消融测命中 Token、TTFT、P99、显存和逐出率，并报告适用负载与缓存预热假设。"
+        ]
+      ],
+      "origins": [
+        "infra:IG074-Q03"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "vLLM架构概览",
+      "https://docs.vllm.ai/en/latest/design/arch_overview.html"
+    ],
+    [
+      "vLLM自动前缀缓存",
+      "https://docs.vllm.ai/en/latest/features/automatic_prefix_caching.html"
+    ],
+    [
+      "SGLang基础用法概览",
+      "https://docs.sglang.ai/docs/basic_usage/overview"
+    ],
+    [
+      "SGLang Radix缓存策略",
+      "https://docs.sglang.ai/docs/advanced_features/session_radix_cache"
+    ],
+    [
+      "SGLang生产指标",
+      "https://docs.sglang.ai/docs/references/production_metrics"
+    ],
+    [
+      "SGLang推测解码",
+      "https://docs.sglang.ai/docs/advanced_features/speculative_decoding"
+    ]
+  ]
+}

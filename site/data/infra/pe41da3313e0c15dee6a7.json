@@ -1,0 +1,229 @@
+{
+  "id": "point:pe41da3313e0c15dee6a7",
+  "title": "注意力变体比较",
+  "questions": [
+    {
+      "title": "GQA 缓存与带宽",
+      "prompt": "MHA、MQA、GQA 的 KV Cache 大小和推理效率差多少，各自牺牲了什么？",
+      "spoken": "设 query 头数为 h、KV 头数为 g、层数为 L、缓存长度为 T、batch 为 B、每头维度为 d_h、元素字节数为 b，KV cache 近似占 2LBTgd_hb。MHA 取 g=h，MQA 取 g=1，GQA 取 1<g<h，因此相同其他配置下缓存大小按 g 成比例变化。MQA 带宽压力最低，但共享最激进，GQA通常在质量和效率间折中。",
+      "detail": "decode 每步通常只有一个或少量 query，需要读取历史 K/V。减少 KV 头数会减少缓存容量和读取字节，也可能改善 batch 并发上限，但 Q 头仍要与共享 KV 做匹配，所有 attention FLOPs 不会同比下降。实际收益还受 kernel 是否支持广播、缓存布局、量化、batch 和内存带宽限制，不能把理论比例直接当端到端加速比。\n选择时应比较相同模型规模、精度、上下文长度和质量指标。若从 MHA 改成 GQA，必须有与该结构匹配的 checkpoint 或经过 uptraining，简单在运行时重复或平均 KV 头可能造成质量变化。线上要分别测 KV 显存、TTFT、TPOT、吞吐、并发上限和长上下文质量。",
+      "probes": [
+        [
+          "32 个 Q 头、MHA 与 8 个 KV 头的 GQA，KV cache 理论比例是多少？",
+          "在 head_dim 和其他配置相同的前提下，GQA 为 MHA 的 8/32，也就是四分之一。"
+        ],
+        [
+          "MQA 相对 32 头 MHA 的 KV 读取量约降多少？",
+          "理想头数比例约降到 1/32，但实际还受 kernel、布局、batch 和其他内存流量影响。"
+        ],
+        [
+          "GQA 是否同时减少 QKᵀ 的 query 头数？",
+          "通常保留原 query 头，只让多个 query 头映射到同一 KV 头，因此匹配计算不会按 KV 头数同比减少。"
+        ],
+        [
+          "KV cache 公式里的 2 代表什么？",
+          "一份 K 加一份 V，若两者 dtype 或布局不同应分别计算实际字节数。"
+        ],
+        [
+          "为什么 MQA 可能有质量损失？",
+          "所有 query 头共享单组 K/V，表示容量和头间差异被压缩，影响需要多种关系的任务，需实测而非假定。"
+        ],
+        [
+          "如何检查 GQA 的 Q 到 KV 头映射？",
+          "打印每个 Q 头的 group id，构造不同 KV 头哨兵值，验证对应 Q 头读取了预期内容。"
+        ],
+        [
+          "长上下文下 GQA 的优势会变大吗？",
+          "KV cache 随 token 线性增长，头数减少带来的容量和带宽节省通常更明显，但质量与 kernel 效率仍要测。"
+        ],
+        [
+          "GQA 让显存下降却没让 TPOT 下降，可能为什么？",
+          "瓶颈可能转移到权重读取、采样、调度或 Q 侧计算，也可能 kernel 未使用高效共享路径。"
+        ],
+        [
+          "GQA checkpoint 能否直接当 MHA 使用？",
+          "只有在权重布局和广播规则明确兼容时才可以，通常需转换并逐层对照输出。"
+        ],
+        [
+          "线上比较 MHA 与 GQA 要固定哪些变量？",
+          "固定权重、tokenizer、精度、硬件、batch、prompt 长度、生成长度和采样配置，再比较质量与阶段延迟。"
+        ]
+      ],
+      "origins": [
+        "local:Q53862",
+        "local:Q55340",
+        "infra:IG115-Q03"
+      ]
+    },
+    {
+      "title": "GQA 与 MLA 对比",
+      "prompt": "请分别说明 MHA、MQA、GQA、MLA 的核心原理、差异和适用场景？",
+      "spoken": "MHA 为每个 query 头保留独立的 K/V，MQA 让所有 query 头共享一组 K/V，GQA 则让若干 query 头共享一组 K/V。它们通过改变头共享方式减少 KV cache。MLA 的思路不同，它把 K/V 信息压入低维 latent，并结合解耦的位置相关分量缓存，再在计算路径中恢复所需表示。",
+      "detail": "GQA 是沿 KV 头数做结构化共享，改造相对直接，常用于通用推理折中。MLA 是低秩联合压缩，缓存对象和投影路径都改变，需要从训练和 checkpoint 设计支持，不能把 GQA 权重任意替换成 MLA。MHA 表达自由度高但缓存大，MQA 最省缓存但质量风险更集中，MLA 可能更省缓存却实现复杂度和专用 kernel 要求更高。\n适用场景要结合瓶颈。普通服务和已有 MHA checkpoint 常先评估 GQA，极端带宽或缓存压力可考虑 MQA。采用 MLA 的模型必须使用对应权重与位置设计。质量评估要覆盖短上下文、长上下文、不同 batch 和需要多头关系的任务，效率评估要区分 prefill、decode 和显存容量。",
+      "probes": [
+        [
+          "GQA 和 MQA 改变了哪组投影的头数？",
+          "保留多组或一组 Q 头，减少 K/V 头；具体投影输出和 Q 到 KV 的映射由模型配置决定。"
+        ],
+        [
+          "MLA 缓存的 latent 是否等同于无损保存完整 K/V？",
+          "它是模型定义的低维联合表示，不应简单称为通用无损压缩，表达能力由训练结构保证。"
+        ],
+        [
+          "为什么 MLA 需要处理 RoPE 的位置分量？",
+          "直接压缩带位置的 K/V 可能破坏位置关系，MLA 采用解耦位置相关部分以保留所需相对位置信息。"
+        ],
+        [
+          "MHA 改 GQA 最简单的权重转换有什么风险？",
+          "平均或复制 KV 头会丢失头间差异，需用 uptraining 或校准恢复质量并做层级输出对照。"
+        ],
+        [
+          "如何解释“GQA 省显存但不等于省所有计算”？",
+          "缓存和 KV 读取按 KV 头数下降，Q 头的匹配及部分投影仍存在，端到端收益受瓶颈决定。"
+        ],
+        [
+          "MLA 线上实现最容易出现哪类 bug？",
+          "latent、解耦位置分量、头维和缓存索引混用，表现为长上下文质量或逐 token 输出异常。"
+        ],
+        [
+          "何时优先选择 GQA 而不是 MLA？",
+          "已有 GQA checkpoint、希望改动小且 kernel 成熟时，先测 GQA；MLA 需要模型原生支持和更高实现投入。"
+        ],
+        [
+          "何时 MQA 的质量代价可能更明显？",
+          "任务依赖多种同时存在的关系或模型头间分工较强时，共享一组 KV 的限制可能更明显。"
+        ],
+        [
+          "如何避免用论文中的压缩比例冒充通用结论？",
+          "明确模型配置、dtype、缓存对象和测试硬件，报告实际分配与质量结果，注明论文实验边界。"
+        ],
+        [
+          "GQA、MLA 能否和 FlashAttention 组合？",
+          "原则上可以，但要有支持对应 KV 布局或 latent 路径的 kernel，组合后需重新验证数值与性能。"
+        ]
+      ],
+      "origins": [
+        "local:Q54626",
+        "local:GQ0528",
+        "infra:IG088-Q02",
+        "infra:IG168-Q01"
+      ]
+    },
+    {
+      "title": "MLA 参数映射",
+      "prompt": "给定 hidden_size 和 RoPE 维度，MLA 对应多少个 GQA head，怎样严谨回答？",
+      "spoken": "仅给 hidden_size 和 RoPE 维度不能唯一推出 MLA 对应的 GQA head 数。需要知道 query 头数、每头维度、KV latent 维度以及解耦位置分量的设计。若按每 token 缓存元素数比较，假设普通 GQA 每个 KV 头的 K、V 维度都为 d_h，则等效组数为 (d_c+d_h^R)/(2d_h)。这是容量类比，不代表 MLA 的计算图真的有该数量的 KV 头。",
+      "detail": "MLA 每 token 缓存通常包含低秩 KV latent c^KV 的 d_c 个元素和位置相关 key 分量的 d_h^R 个元素。普通 GQA 每个 KV 头则缓存 K 和 V，若两者维度均为 d_h，需 2d_h 个元素，因此等效 GQA 组数是 (d_c+d_h^R)/(2d_h)。例如 d_c=512、d_h^R=64、d_h=128 时为 576/256=2.25 组。hidden_size 和 RoPE 维度本身无法给出 d_c、d_h 或头数。\n严谨面试回答应先追问模型配置，读取 n_heads、qk_nope_head_dim、qk_rope_head_dim、kv_lora_rank 等字段，再按论文或实现的缓存定义计算。不要把 RoPE 维度直接当 KV 头数，也不要拿某个模型的固定配置推广到所有 MLA。最后用实际 cache tensor shape 和每 token 字节数验证公式。",
+      "probes": [
+        [
+          "为什么 hidden_size 不能单独决定 GQA head 数？",
+          "它只给出总表示宽度，Q/KV 头数、每头维度和共享规则仍需独立配置。"
+        ],
+        [
+          "RoPE 维度在 MLA 中表示什么？",
+          "通常表示解耦的旋转位置子空间宽度，不等于总 latent 宽度或 KV 头数。"
+        ],
+        [
+          "如果 d_c=512、d_h^R=64、d_h=128，容量等效 GQA 组数如何算？",
+          "GQA 每组 K、V 共缓存 256 个元素，因此 576/256=2.25 组；这是容量等效值，不是实际头配置。"
+        ],
+        [
+          "为何等效头数可以不是整数？",
+          "它是字节或通道数的归一化比值，实际结构仍由完整 latent 和分量组成。"
+        ],
+        [
+          "要从 checkpoint 先查哪些字段？",
+          "查 query heads、head_dim、KV latent rank、nope/rope head dim 和缓存布局，不能只看 hidden_size。"
+        ],
+        [
+          "MLA 的 RoPE 分量是否一定和 latent 一起缓存？",
+          "取决于具体实现，常需缓存位置相关 key 分量及 latent，必须按模型定义确认。"
+        ],
+        [
+          "怎样用显存实测验证等效公式？",
+          "读取每层每 token 的 cache shape、dtype 和分配字节，与普通 GQA 基线按相同 batch、长度比较。"
+        ],
+        [
+          "为什么不能把 MLA 称作“GQA 的极端压缩版”？",
+          "两者的压缩轴和投影路径不同，MLA 不是仅改变 KV head 数的配置开关。"
+        ],
+        [
+          "如果普通 GQA 的 key 和 value 维度不同，等效组数怎样调整？",
+          "每组缓存改为 d_k+d_v 个元素，等效组数为 (d_c+d_h^R)/(d_k+d_v)，还须保证精度和 batch 等口径一致。"
+        ],
+        [
+          "面试官没有给完整配置时怎样回答才不武断？",
+          "明确说明信息不足，给出所需字段和一般公式，再用一个标注为示例的配置演算。"
+        ]
+      ],
+      "origins": [
+        "infra:IG082-Q02"
+      ]
+    },
+    {
+      "title": "线上选择 GQA",
+      "prompt": "线上推理为什么常关注 GQA，怎样决定是否采用？",
+      "spoken": "decode 阶段每生成一个 token，新的 query 要读取历史 K/V。GQA 减少 KV 头数，能直接降低缓存容量和内存带宽压力，在长上下文、高并发和显存紧张场景更有价值。它保留多个 Q 头，通常比 MQA 更容易维持模型质量，因此常被作为 MHA 与 MQA 之间的工程折中。",
+      "detail": "是否采用 GQA 取决于模型是否原生训练或适配了该结构，以及线上瓶颈是否确实在 KV。若服务受 prefill 算力、权重读取或采样影响，KV 节省未必转成明显收益。应先用 profiler 分离各阶段，再做同权重或可比 checkpoint 的 A/B，记录质量、显存、TTFT、TPOT、吞吐和并发。\n部署还要关注 group size、KV layout、分页缓存、量化和 kernel 回退。转换后的模型要用短长上下文、不同 batch 和边界长度验证输出。若质量阈值不满足，保留 MHA 或减少共享作为回退，而不是只依据理论显存比例上线。",
+      "probes": [
+        [
+          "为什么 GQA 对高并发更有吸引力？",
+          "每个序列的 KV cache 更小，固定显存可容纳更多序列，但调度和其他内存仍需测量。"
+        ],
+        [
+          "线上首先看哪个指标判断 GQA 有效？",
+          "按 prompt 和生成长度分别看 KV 字节、TPOT、并发上限和带宽利用率，不只看总平均延迟。"
+        ],
+        [
+          "group size 过大可能导致什么？",
+          "更多 Q 头共享同一 KV，缓存更省但表示自由度更低，质量风险需用验证集评估。"
+        ],
+        [
+          "GQA 转换后首 token 质量正常但长生成变差，查什么？",
+          "检查每步 KV 写入、共享映射、位置偏移和 cache 读取顺序，长生成更容易暴露累积错误。"
+        ],
+        [
+          "量化与 GQA 的收益能简单相乘吗？",
+          "不能，量化元数据、kernel 融合和瓶颈转移会改变实际收益，应测试组合实现。"
+        ],
+        [
+          "Paged KV cache 对 GQA 有哪些布局要求？",
+          "页中的 KV 头数和 stride 必须匹配共享映射，回收和重排不能破坏 head/group 索引。"
+        ],
+        [
+          "如何验证请求扩容后没有读错别的序列？",
+          "用每个请求和 KV 位置写入唯一哨兵，检查分页表、batch gather 和输出对照。"
+        ],
+        [
+          "GQA 对 prefill 也一定加速吗？",
+          "不一定，prefill 的大矩阵计算可能仍由 Q 头和序列长度主导，需单独 benchmark。"
+        ],
+        [
+          "质量回退时怎样区分转换损失和 kernel bug？",
+          "先用高精度参考实现跑转换模型，再对比融合 kernel；逐层输出和 KV 映射能缩小范围。"
+        ],
+        [
+          "上线回退开关应放在哪一层？",
+          "保留模型和 kernel 级别的可配置路径，能按模型版本、长度或错误率切回已验证实现。"
+        ]
+      ],
+      "origins": [
+        "infra:IG139-Q04"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints",
+      "https://arxiv.org/html/2305.13245"
+    ],
+    [
+      "DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model",
+      "https://arxiv.org/html/2405.04434"
+    ],
+    [
+      "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+      "https://arxiv.org/abs/2205.14135"
+    ]
+  ]
+}

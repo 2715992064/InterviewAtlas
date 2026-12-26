@@ -1,0 +1,71 @@
+{
+  "id": "point:p623761c7c4f3761bf6c3",
+  "title": "GPU 矩阵转置",
+  "questions": [
+    {
+      "title": "CUDA 矩阵转置优化",
+      "prompt": "请说明如何实现 CUDA 二维矩阵转置，并从朴素版本逐步优化到共享内存分块版本？",
+      "spoken": "我会先明确输入 M×N、输出 N×M、行跨度和越界规则，再实现每个线程读写一个元素的正确版本。朴素版本常有一侧访问跨大步长；分块版本先合并读取到 shared memory，再交换 tile 内索引、合并写出。之后检查 bank conflict、尾块和占用率，使用有效带宽与正确性测试衡量每一步。",
+      "detail": "设输入 A 有 M 行 N 列，输出 B 有 N 行 M 列，输入/输出 leading dimension 分别是 lda、ldb。朴素映射可令线程按 B 的行列写连续地址，读取 A 时形成跨行步长；逐线程公式为 `B[col*ldb+row]=A[row*lda+col]`，时间复杂度 O(MN)，总读写流量约为 2MN 个元素。这样正确但通常无法同时让 warp 的全局读写都连续。\n分块版可取 TILE=32、BLOCK_ROWS=8，线程块为 32×8，shared tile 声明为 `tile[TILE][TILE+1]`。先按 `tile[ty+j][tx]=A[(by*TILE+ty+j)*lda+(bx*TILE+tx)]` 连续读取，其中 j 每次增加 BLOCK_ROWS；同步后写 `B[(bx*TILE+ty+j)*ldb+(by*TILE+tx)]=tile[tx][ty+j]`。读和写分别检查自己的二维边界，所有线程在 barrier 前都不能早退。`+1` padding 可缓解常见 32-bit、32-bank 布局下的转置访问冲突，仍要按目标架构和数据类型实测。用非方阵、奇数行跨度和小于 tile 的尺寸验证，再用 profiler 检查事务数、bank conflict、寄存器、occupancy 与实际耗时。",
+      "probes": [
+        [
+          "输入是 1003×517，TILE=32 时 grid 和尾块读写条件应怎样设置？",
+          "grid 取 ceil(517/32)×ceil(1003/32)。读检查输入 row<1003、col<517，转置写检查输出 row<517、col<1003，不能复用一套边界判断。"
+        ],
+        [
+          "线程块用 32×8 而 tile 是 32×32，每个线程如何覆盖四个元素？",
+          "让 ty 分别加 0、8、16、24 做四轮 load/store，tx 始终覆盖列方向。每轮单独做边界掩码，避免漏行或重复写。"
+        ],
+        [
+          "朴素版本读连续但写 stride 很大，为什么换成写连续的映射仍可能慢？",
+          "映射交换后可能变成读 stride 很大。要看每个 warp 的读写地址和事务数，通常用 shared tile 在片上重排以同时合并两侧访问。"
+        ],
+        [
+          "启用 `tile[32][33]` 后结果正确但没有明显加速，首先检查什么？",
+          "确认编译后 shared 访问无严重 bank conflict，再检查小矩阵的 launch 开销、全局访问是否已被缓存、tile 占用率和计时是否包含同步。"
+        ],
+        [
+          "对 float64 或向量化元素仍照搬 +1 padding，怎样验证 padding 是否真的消除冲突？",
+          "结合目标架构的 bank 宽度和访问指令，检查 Nsight Compute 的 shared bank conflict 指标及 SASS，再扫不同 stride 并比较时间。"
+        ],
+        [
+          "输入和输出 buffer 的 leading dimension 大于逻辑宽度，公式里哪些索引必须保留 stride？",
+          "输入地址用 row*lda+col，输出地址用 out_row*ldb+out_col。只有紧密连续时 stride 才恰好等于逻辑列数。"
+        ],
+        [
+          "原地转置同一个方阵 buffer 为什么不能直接套 out-of-place kernel？",
+          "一个 tile 的写入可能覆盖尚未被其他 tile 读取的数据。需要专门的对角 tile 与 tile-pair 交换算法，或先使用独立输出缓冲区。"
+        ],
+        [
+          "转置结果偶发只有右下角错误，你会怎样区分尾块越界和同步错误？",
+          "用精确尺寸与 tile 倍数对照复现，运行 compute-sanitizer 检查越界，再核对共享 tile 的每个有效元素都在 barrier 前写入且写出条件成对正确。"
+        ],
+        [
+          "输入很小，优化版反而更慢，如何判断是 kernel 设计还是测量噪声？",
+          "单独计时多轮并同步事件，比较朴素和分块版本的 launch、同步与数据搬运开销；再扩展规模看有效带宽趋势和波动区间。"
+        ],
+        [
+          "转置吞吐接近显存上限但仍低于 copy kernel，哪些差异可解释剩余差距？",
+          "转置额外包含 shared load/store、同步和边界掩码，且读写方向可能有不对齐事务。检查实际读写字节、sector 利用率与占用率后再判断是否接近合理上限。"
+        ]
+      ],
+      "origins": [
+        "infra:IG004-Q03",
+        "infra:IG008-Q23",
+        "infra:IG071-Q08",
+        "infra:IG078-Q04",
+        "infra:IG144-Q10"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C++ Best Practices Guide：Shared Memory in Matrix Multiplication and Transpose Accesses",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#shared-memory-in-matrix-multiplication-c-aat"
+    ],
+    [
+      "CUDA C++ Best Practices Guide：Shared Memory and Memory Banks",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#shared-memory-and-memory-banks"
+    ]
+  ]
+}

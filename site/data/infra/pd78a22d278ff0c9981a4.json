@@ -1,0 +1,67 @@
+{
+  "id": "point:pd78a22d278ff0c9981a4",
+  "title": "OpenCL GEMM",
+  "questions": [
+    {
+      "title": "OpenCL GEMM 与向量相加",
+      "prompt": "用 OpenCL 实现矩阵乘法和向量相加时，kernel、work-group 与主机侧调度怎样设计？",
+      "spoken": "我会先给每个输出元素分配一个 work-item，按 row-major 和 leading dimension 计算地址，越界 work-item 不写结果。GEMM 的基础版循环累加 K 维，优化版由 work-group 把 A、B 的子块协作搬入 `__local`，复用后再写回。向量逐元素相加则是一维 NDRange，通常不需要组内同步。",
+      "detail": "基础 GEMM 可令 `row=get_global_id(1)`、`col=get_global_id(0)`，在 `row<M && col<N` 时计算 `sum=Σ(k=0..K-1) A[row*lda+k]*B[k*ldb+col]`，最后写 `C[row*ldc+col]=sum`。复杂度是 O(MNK)，输出空间 O(MN)。优化版让一个 work-group 负责 BM×BN 输出 tile，每轮协作加载 A 的 BM×BK 与 B 的 BK×BN 子块到 `__local`，执行 work-group barrier 后累加 BK 项，再在覆盖 local tile 前再次 barrier。越界输入填零、输出掩码写回，所有 work-item 都必须一致经过 barrier。\n向量相加 kernel 让 `i=get_global_id(0)`，在 `i<n` 时写 `C[i]=A[i]+B[i]`，复杂度 O(n)，全局读取和写入尽量连续。主机端创建并检查 platform、device、context、queue、program、kernel 和 buffer，设置 `M/N/K`、leading dimension 及 local 参数，按设备上限把 global size 向上取整，使用事件表达写入、kernel、读回的依赖。若题目中的“向量求和”指多个元素归约成一个标量，则需分组树形归约和第二阶段合并，不能用逐元素加法替代。",
+      "probes": [
+        [
+          "矩阵为 M=1000、N=513、K=127，local tile 取 16×16×16 时哪些位置必须做边界处理？",
+          "A/B 子块的尾部 load 需越界填零，C 写回需检查 row<M、col<N。global size 可补齐到 tile 倍数，但不可省略掩码。"
+        ],
+        [
+          "优化 GEMM 在某些 work-item 提前 return 后挂在 barrier，你会如何改？",
+          "移除 barrier 前的早退，越界 lane 仍参与同步并把无效输入写零；所有 work-item 必须以相同动态控制流经过 work-group barrier。"
+        ],
+        [
+          "给 kernel 参数传入 `__local` tile 时，主机侧需要设置什么？",
+          "通过 `clSetKernelArg` 为每个 local 参数指定所需字节数并传空值，大小按元素宽度和 tile 维度计算，再核对设备 local memory 上限。"
+        ],
+        [
+          "矩阵是带 padding 的子矩阵视图，为什么不能用 N 和 K 直接替代 lda、ldb、ldc？",
+          "逻辑维度描述有效区域，leading dimension 描述相邻行的实际步长。地址公式应使用 stride，测试时覆盖非紧密连续布局。"
+        ],
+        [
+          "K 不是 BK 的整数倍时，tile 累加循环怎样保证结果正确？",
+          "最后一轮对超出 K 的 A/B 元素加载零，仍按固定 BK 做乘加。注意初始化 local tile 的每个有效槽位并在复用前同步。"
+        ],
+        [
+          "同一 GEMM 在 CPU OpenCL 设备和 GPU 上选择相同 local size，可能遇到什么问题？",
+          "设备最大 work-group、每维上限、local memory 和 SIMD 宽度不同。查询设备与 kernel 限制，分别调参并以事件 profiling 的 kernel 时间比较。"
+        ],
+        [
+          "调用 `clEnqueueNDRangeKernel` 后立即读 C，偶发得到旧数据，怎样检查队列依赖？",
+          "核对写入、kernel 和读回是否在同一有序队列，或在多个/无序队列间显式传递 event wait list，并检查返回码。"
+        ],
+        [
+          "向量相加带宽偏低但每个 work-item 只有一次加法，先核对哪些实现细节？",
+          "检查全局地址是否合并、global size 是否覆盖 n、buffer 是否对齐以及计时是否排除了传输；加法通常由内存流量主导。"
+        ],
+        [
+          "`clBuildProgram` 失败时，如何获得能定位到具体 kernel 行的证据？",
+          "读取 `CL_PROGRAM_BUILD_LOG` 并保存设备名、驱动和构建选项，核对 OpenCL C 版本、扩展及类型宽度。"
+        ],
+        [
+          "若“向量求和”其实要求所有 n 个元素归约成一个数，如何避免单个 work-item 串行处理？",
+          "每个 work-group 先做局部树形归约并写部分和，再启动第二阶段合并部分结果；对比原子累加的争用与确定性需求。"
+        ]
+      ],
+      "origins": [
+        "infra:IG010-Q52"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "Khronos OpenCL C Specification：Local Address Space and Work-group Functions",
+      "https://registry.khronos.org/OpenCL/specs/unified/html/OpenCL_C.html#local-or-local"
+    ],
+    [
+      "Khronos OpenCL C Specification：Work-group Functions",
+      "https://registry.khronos.org/OpenCL/specs/unified/html/OpenCL_C.html#work-group-functions"
+    ]
+  ]
+}

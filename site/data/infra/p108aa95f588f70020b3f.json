@@ -1,0 +1,67 @@
+{
+  "id": "point:p108aa95f588f70020b3f",
+  "title": "动态维度模型导出",
+  "questions": [
+    {
+      "title": "动态维度模型导出",
+      "prompt": "模型导出时怎样声明和验证动态维度？",
+      "spoken": "先区分真正动态的维度与导出样例中的固定维度，再按导出器 API 显式声明符号维度、上下界和维度间关系。以 `torch.export` 为例，动态 shape 约束会进入导出图，帮助捕获器判断哪些操作可泛化；下游运行时还需支持这些约束。导出成功不等于部署成功，需覆盖边界 shape、检查图约束，并验证目标引擎的 profile 与实际输入一致。",
+      "detail": "PyTorch 2.x 的 `torch.export` 可用 `dynamic_shapes` 映射模型参数到符号维度，示意如下。若两个维度必须相等，应让它们引用同一符号，并确认运算本身支持该约束。\n```python\nimport torch\n\nclass Model(torch.nn.Module):\n    def forward(self, x):\n        return x.sum(dim=1)\n\nmodel = Model().eval()\nsample = (torch.randn(4, 128),)\nbatch = torch.export.Dim(\"batch\", min=1, max=64)\nseq = torch.export.Dim(\"seq\", min=8, max=2048)\nprogram = torch.export.export(\n    model, sample,\n    dynamic_shapes={\"x\": {0: batch, 1: seq}},\n)\n```\n导出后分别用最小、最大、典型和边界附近的 shape 运行，检查约束错误、输出 shape、精度及编译行为。转 TensorRT 时还要为输入配置 min/opt/max profile；opt shape 影响 tactic 选择。记录 padding、重编译、profile 选择和 fallback，避免只验证导出样例。",
+      "probes": [
+        [
+          "示例输入 batch=4、seq=128，但线上 batch 最大 64，怎样确认 batch 真正动态？",
+          "检查导出图的符号维度与约束，再运行 batch=1、64 及中间值；不能只看 graph 输入注释。"
+        ],
+        [
+          "两个输入的 batch 必须相同，声明成两个独立 Dim 可能造成什么问题？",
+          "导出器可能认为它们可独立变化；共享同一符号并测试不相等输入能否按约束拒绝。"
+        ],
+        [
+          "TensorRT profile 设了 min=1、opt=8、max=64，线上经常 batch=32，opt 应如何选？",
+          "基于实际请求分布和延迟测量选典型点；profile 范围保证合法性，opt 通常影响优化策略，需用目标硬件实测。"
+        ],
+        [
+          "导出时序列长度可变，运行时却提示某个 reshape 约束不成立，排查什么？",
+          "追踪 reshape 前后的符号关系和整除约束，检查导出样例是否触发了特化，再补充合法约束或改写算子。"
+        ],
+        [
+          "动态 shape 导出成功，但引擎对 max shape 分配内存过大，怎么优化？",
+          "查看 profile 与 workspace 分配，按真实长度分桶或收紧上界；比较多 profile 和单大 profile 的内存及延迟。"
+        ],
+        [
+          "输入长度为 0 是否应放进动态范围？",
+          "只有模型语义和后端算子明确支持时才包含；空维常影响归约、切片和分配，应单独验证或设最小值为正。"
+        ],
+        [
+          "模型含 `if x.shape[1] > 512`，导出后两个分支都存在吗？",
+          "取决于导出器对 shape 分支的支持和约束；查看图结构并测试两侧，避免样例路径固化成单分支。"
+        ],
+        [
+          "旧版 ONNX 导出脚本使用 `dynamic_axes`，迁移到 `torch.export` 应注意什么？",
+          "API 和约束表达方式不同，按当前导出器的 `dynamic_shapes` 声明并检查生成的符号关系，不要机械复制参数名。"
+        ],
+        [
+          "有动态 H、W 的卷积输入，怎样设计能发现 stride/padding 边界错误的测试？",
+          "测奇偶尺寸、最小尺寸及接近上下界的输入，核对输出公式、边缘像素和后端结果。"
+        ],
+        [
+          "序列超出声明上限时，服务应如何处理？",
+          "在进入引擎前验证范围，按产品语义拒绝、截断或走回退模型；记录超界率并避免引擎层未定义失败。"
+        ]
+      ],
+      "origins": [
+        "infra:IG104-Q05"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "PyTorch Export 指南",
+      "https://docs.pytorch.org/docs/stable/export.html"
+    ],
+    [
+      "TensorRT Dynamic Shapes 核心概念",
+      "https://docs.nvidia.com/deeplearning/tensorrt/latest/inference-library/dynamic-shapes-basics.html"
+    ]
+  ]
+}

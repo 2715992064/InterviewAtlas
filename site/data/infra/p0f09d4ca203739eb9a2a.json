@@ -1,0 +1,67 @@
+{
+  "id": "point:p0f09d4ca203739eb9a2a",
+  "title": "Attention 并行映射",
+  "questions": [
+    {
+      "title": "多头与批次并行",
+      "prompt": "多头注意力在多 batch 场景下如何映射到 GPU 并行计算？",
+      "spoken": "标准 MHA 可沿 batch、head 和 query 序列块并行。每个 `(batch, head, query tile)` 计算该头的 Q 与 Kᵀ 分数、softmax 和与 V 的加权和；head 之间相互独立，batch 之间也独立，所以可映射到不同 CTA。若 batch 和 head 数较小但序列很长，可沿 query tile 增加并行度；decode 的 query 通常只有一个 token时，还可沿 KV 分块并在末尾合并部分结果。",
+      "detail": "实现要根据张量布局安排连续访存，例如明确 `[B,S,H,D]` 或 `[B,H,S,D]` 的 stride，避免把不连续 head 维当成连续地址。多头结果写回后按模型布局拼接或投影。GQA/MQA 中多个 query heads 共享 KV heads，映射时要正确广播或复用 K/V，不能重复假设每个 Q head 都有独立 KV。因果和 padding mask 必须按 batch 与绝对位置构造。\n调度上可用一个 CTA 负责一个 head 的一块 query，或由 warp 分担同一 tile，具体取决于 head_dim 和资源占用。并行度太少会让 SM 闲置，tile 过细又会增加调度和归约成本。应结合 batch、head 数、序列长度、KV heads、dtype 和 GPU 测量 occupancy、访存、kernel 时间及端到端吞吐。",
+      "probes": [
+        [
+          "batch=2、head 数=8、query 长度=4096 时，至少可从哪些维度增加 CTA 并行度？",
+          "batch、head 和 query tile 都可产生独立工作单元；实际数量还要受 tile 划分与 kernel 支持约束。"
+        ],
+        [
+          "为什么 head 维并行通常比把不同 head 放进同一归约更简单？",
+          "不同 head 的注意力结果互不依赖，可独立计算和写回；只有最终拼接或投影需要按模型布局组合。"
+        ],
+        [
+          "`[B,S,H,D]` 输入却按 `[B,H,S,D]` 推导地址会有什么后果？",
+          "stride 解释错误会读错元素或产生跨 head 的不连续访问；应从真实 stride 推导地址，不能假定张量连续且固定顺序。"
+        ],
+        [
+          "batch 很小、heads 也少但序列很长时，怎样填满 GPU？",
+          "把 query 序列切成多个 tile 供独立 CTA 处理；decode 单 query 的场景则考虑 KV split 与后续合并。"
+        ],
+        [
+          "GQA 中 query heads 多于 KV heads，地址映射怎样确定？",
+          "按 query head 所属共享组映射到对应 KV head，检查分组因子和布局，并验证不会越界或意外复制整份 KV。"
+        ],
+        [
+          "不同 batch 的有效长度不一致时，mask 索引如何计算？",
+          "按每个 batch 的长度或 offset 计算有效 key 范围，再结合 query 绝对位置做因果约束；padding lane 不参加归约。"
+        ],
+        [
+          "一个 CTA 处理多个 head 是否总能提高效率？",
+          "不一定，可能增加寄存器占用并降低 occupancy；应比较 CTA 数、寄存器、共享内存和访存合并情况。"
+        ],
+        [
+          "多 batch 小序列的结果变慢，如何判断是 launch 开销还是低占用？",
+          "用 profiler 看 kernel 持续时间、SM 活跃度与 launch gap，并对多个 batch 合并或改变 tile 后做同形状对照。"
+        ],
+        [
+          "将 query tile 拆得很小会给 softmax 带来什么影响？",
+          "每个 tile 仍需完整处理对应 query 的有效 K/V 或做分段归约；过小会增加 CTA 和边界处理，降低矩阵乘效率。"
+        ],
+        [
+          "如何验证并行映射没有改变多头结果？",
+          "对照高精度参考逐 batch、逐 head 比较输出，覆盖 GQA 分组、变长 mask、非连续 stride 和尾部 tile。"
+        ]
+      ],
+      "origins": [
+        "infra:IG142-Q08"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "FlashAttention-2 论文并行章节",
+      "https://arxiv.org/html/2307.08691#S3.2"
+    ],
+    [
+      "FlashAttention 官方仓库",
+      "https://github.com/Dao-AILab/flash-attention"
+    ]
+  ]
+}

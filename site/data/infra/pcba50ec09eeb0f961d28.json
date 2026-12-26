@@ -1,0 +1,124 @@
+{
+  "id": "point:pcba50ec09eeb0f961d28",
+  "title": "Chunked Prefill",
+  "questions": [
+    {
+      "title": "Chunked Prefill 语义",
+      "prompt": "Chunked Prefill 是同一请求 Prefill 与 Decode 交替，还是不同请求之间插入执行？",
+      "spoken": "Chunked Prefill 通常指把一个较长请求的输入 token 序列切成多个 chunk，分多个调度步处理。chunk 可以与其他请求的 Decode token 一起进入批次，因此它不是专指同一请求的 prefill 和 decode 交替。该请求在自身 prompt 全部处理完并开始生成前，仍处于 prefill 阶段。",
+      "detail": "切分后每个 chunk 都需按正确位置计算，并把产生的 KV 写入缓存。后续 chunk 要能读取前面 chunk 的 KV，最终 decode 也使用完整 prompt 对应的缓存状态。调度器可在有限 token budget 内安排 chunk 与已有 decode 工作，具体策略和参数受 vLLM 版本影响。\n主要动机是限制单次长 prefill 占用执行步的时间，减轻它对已运行请求 TPOT 的干扰，同时提高批次填充与资源调度灵活性。收益是延迟与吞吐的取舍，不保证所有请求都更快；太小的 chunk 可能增加调度和 kernel 启动开销。\n排查应比较启用前后的 TTFT、TPOT、吞吐、每步执行时长、长短请求 p99 和 KV blocks。固定请求长度分布、并发及缓存命中，确认配置确实生效。若只测单个长请求，会漏掉 chunk 对并发流量和短请求尾延迟的作用。",
+      "probes": [
+        [
+          "一个 prompt 分成 4 个 chunk，生成是在第几个 chunk 后开始？",
+          "通常要等该请求全部 prompt token 处理完成才进入生成；具体调度边界查目标版本的实现和 trace。"
+        ],
+        [
+          "Chunked Prefill 是否要求一个请求同时做 Prefill 和 Decode？",
+          "不要求。它切分 prompt prefill，并可让不同请求的 decode 穿插在调度批次中。"
+        ],
+        [
+          "如何从 trace 判断 decode 请求与长 prefill 正在共批执行？",
+          "查看每个调度步的请求 ID、prefill token 数、decode token 数及执行时间，确认是否在同批处理。"
+        ],
+        [
+          "同一请求的第二个 chunk 如何访问第一块的 KV？",
+          "前序 chunk 写入 block 映射，后续 chunk 按位置读取历史 KV 并写入新增部分，核对边界偏移与 block table。"
+        ],
+        [
+          "开启 chunked prefill 后 TTFT 变长是否正常？",
+          "可能因 prefill 被拆成多个调度步或与其他工作共批。结合队列和总 prefill 时间看交换是否换得更好的 TPOT。"
+        ],
+        [
+          "chunk 大小设得很小导致吞吐下降，可能是什么机制？",
+          "调度轮次和 kernel 启动增多、矩阵尺寸变小，可能降低计算效率；阶梯测试 chunk 配置与端到端指标。"
+        ],
+        [
+          "chunked prefill 的 chunk 边界能否改变最终 logits？",
+          "正确实现应保持注意力与位置语义；用固定输入比较分块与整段 prefill 的 logits 和逐 token 输出。"
+        ],
+        [
+          "只用单请求基准能否评价 chunked prefill？",
+          "不能充分评价其调度目的。还需混合长 prefill 与短 decode 请求，观察 TPOT、短请求排队和总吞吐。"
+        ],
+        [
+          "哪个参数决定每轮可处理的 token 总量？",
+          "具体名称和值随版本和配置而异，应查服务版本的 engine arguments，并从有效配置与运行 trace 证实。"
+        ],
+        [
+          "如果 prompt 命中 Prefix Cache，chunked prefill 还处理全部 chunk 吗？",
+          "命中部分可能跳过重复计算，未命中后缀仍需处理；检查命中 token 计数与实际调度 chunk。"
+        ]
+      ],
+      "origins": [
+        "infra:IG028-Q05"
+      ]
+    },
+    {
+      "title": "Chunked Prefill 设计动机",
+      "prompt": "Chunked Prefill 解决什么问题，适用于哪些负载？",
+      "spoken": "Chunked Prefill 把长 prompt 拆成可调度的小段，避免一个巨大的 prefill 工作在单个执行步里长时间占用 GPU，使已有 decode 请求的 token 间隔变大。scheduler 可以在 chunk 间安排其他序列，也可把 prefill token 与 decode 工作按策略共批，从而改善在线服务中长短请求混合时的调度公平性。",
+      "detail": "它尤其适合有明显长 prompt、同时要求交互式 decode 延迟的负载。若全是短 prompt 或离线吞吐任务，chunking 的调度收益可能有限，额外轮次反而降低效率。Chunk 大小和每轮 token budget 影响长请求 TTFT、decode TPOT、批次形状和 kernel 效率，需要测业务折中。\n实现正确性依赖 chunk 间 KV 缓存连续、位置编码偏移准确、mask 不跨越错误边界。对混合 attention 或特殊模型结构，还要确认后端支持。单看参数被接受无法证明生效，应从调度 trace 检查每步处理的 prompt token 数与执行顺序。\n部署前后使用相同到达率和长度分布压测，分别看短请求与长请求的 TTFT/TPOT、p99、tokens/s、队列时延、抢占和显存。若短请求改善而长请求 TTFT 变差，要按业务 SLA 权重判断，并可结合分池、长度准入和缓存策略继续调度。",
+      "probes": [
+        [
+          "线上长 prompt 一到达，短请求 TPOT 尖峰但 GPU 仍有算力余量，如何验证适用性？",
+          "混合长 prefill 与短 decode 回放，对照启用分块前后的 decode 步时和短请求 p99，确认是调度占用而非其他瓶颈。"
+        ],
+        [
+          "全是 1K 以内 prompt 的服务开启 chunked prefill 后变慢，应怎么处理？",
+          "比较调度开销与实际长请求比例，若收益目标不存在可关闭或调整，并以稳定长度分布验证。"
+        ],
+        [
+          "如何选择 chunk size 和最大批次 token 数？",
+          "从版本文档可用范围起步，阶梯扫描配置，绘制长请求 TTFT、短请求 TPOT、吞吐及显存曲线。"
+        ],
+        [
+          "启用后长请求 TTFT 上升、短请求 TPOT 下降，怎样决定参数？",
+          "按业务 SLA 与请求占比计算加权服务目标，分层报告两类请求 p99，并选择满足硬性目标的折中点。"
+        ],
+        [
+          "Chunked Prefill 能否降低长 prompt 的总计算量？",
+          "主要改变调度粒度与共批方式，不自动减少必要的模型计算；若前缀复用才可能跳过重复计算。"
+        ],
+        [
+          "多模态请求也能按文本 token 数直接切分 prefill 吗？",
+          "多模态模型有图像/音频等编码路径与特殊边界，需确认架构和 backend 支持及其切分语义，不能仅按文本 token 推断。"
+        ],
+        [
+          "开了分块配置但 trace 里仍一次处理几千个 prompt token，查哪里？",
+          "确认版本、参数名和生效值，检查模型/执行后端限制，并核对采集到的是单请求长度还是每步调度 token 数。"
+        ],
+        [
+          "Chunked Prefill 对 KV Cache 容量有什么影响？",
+          "最终仍需保存请求后续 decode 所需的 KV，分块主要改变写入时序；观察 block 水位与是否提前分配的版本实现。"
+        ],
+        [
+          "为什么要把每轮 token budget 和 chunk 大小一起考虑？",
+          "一个限制调度批次的总 token 数，另一个决定单请求 prefill 粒度，组合影响混合 batch 的执行时长与吞吐。"
+        ],
+        [
+          "怎样确认 p99 改善不是请求长度分布变化造成的？",
+          "重放同一请求集或对长度、到达率分层加权，固定缓存命中和并发并保存原始分布。"
+        ]
+      ],
+      "origins": [
+        "infra:IG081-Q01",
+        "infra:IG092-Q04",
+        "infra:IG138-Q02"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "vLLM 0.8.5 引擎参数说明",
+      "https://docs.vllm.ai/en/v0.8.5/serving/engine_args.html#schedulerconfig"
+    ],
+    [
+      "vLLM V1 调度器设计",
+      "https://docs.vllm.ai/en/latest/design/v1/scheduler.html"
+    ],
+    [
+      "vLLM 架构概览",
+      "https://docs.vllm.ai/en/latest/design/arch_overview.html"
+    ]
+  ]
+}

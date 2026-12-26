@@ -1,0 +1,279 @@
+{
+  "id": "point:p56c9db8a9319eefc765b",
+  "title": "MLA 低秩注意力",
+  "questions": [
+    {
+      "title": "MLA 解码计算访存比",
+      "prompt": "如何分析 MLA decode 的计算访存比，这个比值与序列长度、batch size 有什么关系？",
+      "spoken": "分析时先定义缓存和实现。设 active batch 为 B，历史长度为 S，query head 数为 H，KV latent rank 为 r，解耦 RoPE 缓存维度为 p，每个元素占 b 字节。MLA 通常读取每个历史 token 的 cKV 和 cR，缓存数据量约为 B×S×(r+p)×b。若采用权重吸收，内容打分可以把每个 query head 变成 r 维查询，再与 cKV 点积，RoPE 部分额外做 p 维点积，随后按权重聚合 cKV 并做 value 上投影，因此扫描项的计算量近似为 B×S×H×O(r+p)。",
+      "detail": "只看 attention 扫描时，S 增大让计算和缓存读取都近似线性增加，算术强度通常不会按 S 成比例提升。把 query 投影、输出投影、kernel launch 和写回也算进去后，固定开销在短序列占比更高，S 变长后逐渐被扫描项摊薄。B 在每条请求独立且没有共享前缀时，计算和读取通常同时乘 B，理论每字节计算量近似抵消，但更大的 batch 会改善矩阵利用率和 launch 摊销，系统测得的吞吐和延迟仍会变化。\n因此这个比值不能只用序列长度或 batch 一项决定。Paged cache 的块对齐、prefix sharing、量化 scale、GPU 访存合并、SM 占用和调度都会改变有效字节数。正确做法是用实际 kernel 统计 FLOPs 或指令量、HBM 读写、cache 命中和端到端 token latency，再按 active sequence、S、B 分桶画出算术强度。",
+      "probes": [
+        [
+          "为什么 MLA decode 的 cache 字节数可以近似写成 B×S×(r+p)×b？",
+          "每个历史 token 主要保存共享的 KV latent cKV 和解耦 RoPE latent cR，未把完整每头 K、V 物化，因此按两部分元素数相加估算。"
+        ],
+        [
+          "权重吸收后，历史 token 的每个 cKV 会被每个 query head 读取吗？",
+          "通常每个 query head 都要用自己的吸收后查询与 cKV 做匹配，因此逻辑扫描仍有 H 份，实际读取能否复用取决于 kernel 和 cache 布局。"
+        ],
+        [
+          "S 从 2048 增长到 8192，attention 扫描的计算和读取如何变化？",
+          "单 token decode 下两者都近似变为原来的四倍，纯扫描算术强度大致稳定，固定的 Q 投影和 launch 成本占比下降。"
+        ],
+        [
+          "B 从 1 增长到 16，理论计算访存比是否一定变成 16 倍？",
+          "若每条请求独立，两项通常同时乘 16，比值近似不变。更大 batch 主要改善利用率，若存在共享前缀或缓存复用，实际有效字节比例才会改变。"
+        ],
+        [
+          "怎样把 Q 投影和输出投影纳入算术强度？",
+          "将每步每层的 Q 变换、吸收矩阵乘、attention 扫描、latent 输出上投影的 FLOPs 相加，再除以 profiler 记录的真实 HBM 字节，不能只算 QK 点积。"
+        ],
+        [
+          "如果 GPU 利用率很低但算术强度估计很高，可能遗漏什么？",
+          "可能漏算了非合并访存、页表间接寻址、同步、kernel launch 或 SM occupancy，需用 Nsight 等工具核对内存吞吐和 stall 原因。"
+        ],
+        [
+          "共享前缀会怎样改变 B 与访存的关系？",
+          "多条请求若共享同一前缀，逻辑计算仍可能按请求发生，但缓存页可以复用，实际 HBM 读取可能低于 B 倍，需区分逻辑 token 数和物理 cache 读数。"
+        ],
+        [
+          "量化 cKV 后应该怎样重新估算比值？",
+          "数据字节按量化格式计算，同时加入 scale、zero point 和对齐开销，解码还要计入反量化或混合精度累加的计算。"
+        ],
+        [
+          "为什么长序列时 MLA 仍可能受内存带宽限制？",
+          "虽然 cache 比 MHA 小，decode 仍要顺序扫描所有历史 latent，工作集很大且每个新 token 计算相对有限，算术强度未必达到计算峰值。"
+        ],
+        [
+          "怎样区分是 MLA 扫描还是 FFN 成了延迟主因？",
+          "做算子级 profile，分别记录 MLA cache 读取、QKV 或 MLA 投影、FFN、通信和采样时间，再固定长度与 batch 做消融。"
+        ],
+        [
+          "prefill 的高算术强度能否代表 decode 的比值？",
+          "不能。prefill 同时处理很多 query，矩阵乘更容易复用，而 decode 的 query 常为一个 token，历史 cache 流式读取占比更高，必须分阶段测量。"
+        ]
+      ],
+      "origins": [
+        "infra:IG003-Q03"
+      ]
+    },
+    {
+      "title": "手写 MLA 模块",
+      "prompt": "请手写或描述一个 MLA 模块从输入到输出的完整计算流程？",
+      "spoken": "我会先明确配置，包括模型 hidden size、query head 数 H、每头维度、KV latent rank r、解耦 RoPE 维度 p，以及是否按 head 保存 value 上投影。输入 h 经过低秩下投影得到 cKV，另一路生成带 RoPE 的 cR。Q 路生成内容查询 qC 和带 RoPE 的 qR。内容分数使用 qC 与由 cKV 表示的 key content 计算，位置分数使用 qR 与 cR 计算，两者相加后缩放、加 mask、沿 key 维 softmax。",
+      "detail": "得到注意力权重后，不必把每个 token 的完整 value head 全部写回 cache。先按 key 维加权聚合 cKV，再经每个 query head 对应的 value 上投影得到输出，合并 heads 后通过输出投影。若实现采用权重吸收，key content 上投影可以吸收到 query 侧，value 上投影可以放在 latent 聚合之后。RoPE 相关分量保持独立，避免把位置旋转错误地吸收到固定权重中。\n手写版本要把张量轴写清楚。prefill 可能是 [B,T,...]，decode 的 query 轴可能为 1，cache 轴是历史长度 S。需要单测无 cache 的全序列结果和逐 token cache 结果一致，分别对拍 MHA 参考实现或论文公式，覆盖 mask、位置偏移、不同 batch、低精度和梯度。生产实现还要检查 fused kernel 是否真的避免了完整 K、V 物化。\n下面写出解码的核心：假设已得到压缩状态 c 和做完 RoPE 的 qr、kr，wk、wv 分别是每个头的 K、V 内容上投影权重。省略末尾的输出线性层。使用普通点积缩放，实际模型若有特殊长上下文缩放应按配置替换。\n```python\nimport torch\n\ndef mla_core(qc, qr, c, kr, wk, wv, keep):\n    # qc [B,H,T,D], qr [B,H,T,P], c [B,S,R], kr [B,S,P]\n    # wk [H,R,D], wv [H,R,V], keep 可广播到 [B,H,T,S]\n    q_latent = torch.einsum(\"bhtd,hrd->bhtr\", qc, wk)\n    scores = torch.einsum(\"bhtr,bsr->bhts\", q_latent, c)\n    scores += torch.einsum(\"bhtp,bsp->bhts\", qr, kr)\n    scale = (qc.size(-1) + qr.size(-1)) ** -0.5\n    logits = scores.float().mul(scale).masked_fill(~keep, -torch.inf)\n    # 每行至少一个有效键\n    prob = logits.softmax(-1).to(c.dtype)\n    z = torch.einsum(\"bhts,bsr->bhtr\", prob, c)\n    return torch.einsum(\"bhtr,hrv->bhtv\", z, wv)\n```",
+      "probes": [
+        [
+          "MLA 的 cache 最少需要保留哪些内容？",
+          "常见路径保存每个 token 的 cKV 和独立的 RoPE 相关 latent cR，具体还取决于实现是否保存额外位置或量化元数据。"
+        ],
+        [
+          "为什么 Q 路也可能有低秩投影？",
+          "低秩 Q 投影可以减少参数和计算，并让内容查询与压缩空间建立关系。它是模型配置的一部分，不能假定所有 MLA 变体都完全相同。"
+        ],
+        [
+          "内容分数和 RoPE 分数如何组合？",
+          "分别计算 qC 与 key content 的点积以及 qR 与 cR 的点积，再按论文或模型配置的缩放规则相加后进入 softmax。"
+        ],
+        [
+          "decode 时 query 长度为 1，cache key 长度为 S，分数形状是什么？",
+          "对每个 query head，分数逻辑形状为 [B,H,1,S]，然后沿 S 归一化并聚合对应的 cKV。"
+        ],
+        [
+          "怎样验证逐 token cache 与一次性 prefill 的位置对齐？",
+          "对相同 token 序列分别跑全序列和逐步 decode，比较每一步 logits 和 attention 输出，并特别测试 cache 起始偏移与 RoPE position id。"
+        ],
+        [
+          "如果输出维度对了但结果和参考差异很大，优先查哪些轴？",
+          "检查 latent 的 batch、序列、head 维顺序，qC 与 cKV 的矩阵乘法方向，RoPE 旋转的偶奇通道，以及 mask 的 key 轴。"
+        ],
+        [
+          "低精度下 MLA 最容易在哪一步出现数值问题？",
+          "QK logits、softmax 累加、latent 聚合和权重吸收矩阵乘都可能放大误差。可用 FP32 累加的小尺寸参考定位误差来源。"
+        ],
+        [
+          "如何测试 cKV 的梯度路径没有被错误 detach？",
+          "对下投影、cKV 缓存模拟张量和上投影分别检查 requires_grad 与梯度，使用有限差分或 gradcheck 比较手写路径。"
+        ],
+        [
+          "能否把 cR 与 cKV 拼接成一个 cache 张量？",
+          "可以在布局上拼接，但必须保留两部分的维度、dtype 和旋转语义，读取和矩阵运算不能把 cR 当作普通 value latent。"
+        ],
+        [
+          "为什么手写版本通过对拍还要测实际 kernel？",
+          "显式实现可能物化大中间张量，数值正确不代表减少了访存。需要检查 cache bytes、临时分配和 kernel 时间，确认优化路径生效。"
+        ]
+      ],
+      "origins": [
+        "infra:IG058-Q03"
+      ]
+    },
+    {
+      "title": "MLA 的阶段复杂度",
+      "prompt": "MLA 在 prefill 和 decode 阶段的计算复杂度有什么差异，矩阵吸收优化如何工作？",
+      "spoken": "设序列长度为 T，query head 数为 H，KV latent rank 为 r，解耦位置维度为 p。prefill 同时处理 T 个 query，注意力配对仍有 T² 个 query-key 对，内容和位置分数的主要项可写成 O(BHT²(r+p))，同时还要计算输入到 latent、Q 以及输出投影。decode 每次处理一个新 query，历史长度 S 下主要扫描项为 O(BHS(r+p))，随 S 线性增长。MLA 压缩的是缓存表示和相关读写，不能把精确 attention 的配对复杂度直接改写成与上下文无关。",
+      "detail": "矩阵吸收利用了结合律。若 key content 为 k_j^C=W_UK c_j，query content 为 q_i^C，则 q_i^C(k_j^C)ᵀ 等于 q_i^C W_UKᵀ 与 c_j 的点积，可以先把 W_UK 吸收到 query 侧，避免为每个历史 token 生成完整 key。value 侧同理，Σ_j a_ij W_UV c_j 等于 W_UV(Σ_j a_ij c_j)，可先聚合 latent 再做 value 上投影。具体转置方向随实现定义变化，但结合律是核心。\nRoPE 的位置旋转依赖 token 位置，不能把所有位置的旋转矩阵当成一个固定权重吸收。MLA 因此保留解耦 RoPE 分支，内容分支做吸收，位置分支仍读取 cR 计算相对位置信息。吸收减少完整 K、V 的生成和读取，但增加 query 侧矩阵变换，是否更快要看 r、H、S、batch 与 kernel 融合。",
+      "probes": [
+        [
+          "prefill 长度从 1K 增加到 2K，注意力配对项大致增加多少？",
+          "在其他配置不变且使用全注意力时，T² 项约增加四倍。输入压缩和线性投影项只约增加两倍。"
+        ],
+        [
+          "decode 的历史长度 S 从 4K 增到 8K，单步 MLA 扫描项如何变化？",
+          "每个新 query 需要读取和匹配更多历史 latent，主要扫描项约增加一倍，固定的 query 侧变换不随 S 增长。"
+        ],
+        [
+          "key content 的吸收需要物化每个历史 key 吗？",
+          "不需要，可以把 key 上投影合到 query 侧后直接与 cKV 点积。实现仍需验证矩阵方向和 head-specific 权重。"
+        ],
+        [
+          "value 吸收为什么不能把 attention 权重也省掉？",
+          "权重仍决定每个 query 对历史 latent 的加权，能省的是先物化完整 V，不能省去 softmax 和加权聚合本身。"
+        ],
+        [
+          "RoPE 分支为什么阻止完全吸收？",
+          "旋转矩阵随位置变化，query 位置和 key 位置组合产生位置相关点积，固定线性矩阵无法覆盖所有位置的旋转。"
+        ],
+        [
+          "矩阵吸收后 FLOPs 一定减少吗？",
+          "不一定。它减少了某些历史 token 的上投影和读写，却增加或重排 query 侧矩阵乘，最终取决于 rank、序列长度和融合内核。"
+        ],
+        [
+          "怎样用 profiler 验证吸收真的生效？",
+          "检查是否出现完整 K、V 物化 kernel 和大临时张量，比较 cache 读写字节、query 侧矩阵乘以及端到端 token latency。"
+        ],
+        [
+          "如果 qC 维度和 cKV rank 不匹配，代码怎样暴露错误？",
+          "在构造吸收矩阵时做显式维度断言，单元测试用非方阵配置覆盖，避免靠广播把错误乘法悄悄执行。"
+        ],
+        [
+          "prefill 使用 FlashAttention 时，MLA 还需要矩阵吸收吗？",
+          "两者解决的问题不同。FlashAttention 优化分块和中间矩阵读写，MLA 改变 KV 表示和 cache 访问，是否同时采用由内核实现决定。"
+        ],
+        [
+          "训练阶段也可以把矩阵吸收写进前向吗？",
+          "可以利用代数等价减少前向工作，但要确认自动微分图、数值误差和 checkpoint 语义，训练与推理的融合策略可能不同。"
+        ]
+      ],
+      "origins": [
+        "infra:IG066-Q06"
+      ]
+    },
+    {
+      "title": "MLA 相对 MHA 的优势",
+      "prompt": "MLA 相比 MHA 的优势体现在哪些方面，代价又是什么？",
+      "spoken": "MHA 为每个历史 token 缓存所有 KV heads 的完整 K、V，decode 时每步重复读取这些向量。MLA 用低秩 KV latent 联合表示内容，并单独处理位置分量，因此能显著减小每 token 的 cache footprint，提升同一显存下的并发容量，降低历史 cache 的带宽压力。它还可以通过权重吸收避免完整 K、V 的物化，适合长上下文和大 batch 的生成服务。",
+      "detail": "代价是模型结构和 kernel 更复杂。latent rank 过小会形成信息瓶颈，RoPE 分支需要额外读取和计算，权重吸收可能增加 query 侧矩阵乘，量化、张量并行和 cache 布局也更难处理。MLA 的质量优势来自训练好的架构与参数，不能把一个现成 MHA checkpoint 只改成压缩缓存就认为等价。评测要同时看质量、prefill、decode、显存、带宽和 p99。\nMHA 的缓存格式直观，很多后端已经高度优化。MLA 的收益在长序列、内存受限或并发受限场景通常更明显，短序列也可能被额外投影和 kernel launch 抵消。生产选择应基于目标模型、硬件、上下文长度分布和可用实现，而不是只比较缓存元素数。",
+      "probes": [
+        [
+          "MLA 减少的是哪一部分内存？",
+          "主要减少每层每个历史 token 的 KV cache 数据，权重、激活、临时 workspace 和页表仍需计入总显存。"
+        ],
+        [
+          "为什么 MLA 有利于提升 decode 并发？",
+          "同样显存能容纳更多请求或更长历史，调度器可形成更大的 active batch，前提是计算和调度仍能承载这些请求。"
+        ],
+        [
+          "MLA 在短上下文上可能没有收益的原因是什么？",
+          "cache 扫描量小，固定的低秩投影、RoPE 分支和复杂 kernel 开销占比高，MHA 的成熟融合实现可能更快。"
+        ],
+        [
+          "如何确认质量回退来自 latent rank？",
+          "固定训练和推理路径，比较不同 rank 的离线质量及长上下文指标，并先排除 RoPE position、mask、权重转换和量化误差。"
+        ],
+        [
+          "MLA 与 GQA 都减少 KV cache，它们的核心差别是什么？",
+          "GQA 减少完整 K、V 的 head 数，保留显式分组结构。MLA 用低秩 latent 联合压缩 K、V，并有独立位置分支和吸收路径。"
+        ],
+        [
+          "为什么缓存小不等于端到端一定更快？",
+          "FFN、投影、通信、采样、kernel launch 或 CPU 调度可能主导，总延迟要用真实 serving 负载测量。"
+        ],
+        [
+          "MLA 对量化有什么特殊挑战？",
+          "cKV 和 cR 的统计分布、矩阵吸收后的动态范围可能不同，统一量化尺度会放大误差，需要分量和累加精度评估。"
+        ],
+        [
+          "张量并行下 MLA 的 latent 应该怎样放置？",
+          "要结合 query head、latent rank 和权重分片设计，保证每个 rank 能高效读取所需 latent，必要时减少跨 rank all-gather。"
+        ],
+        [
+          "如何设计 MLA 的长上下文回归集？",
+          "覆盖不同长度、位置区间、cache 起点、左填充、共享前缀和最大并发，比较逐步 decode 与全序列参考的 logits。"
+        ],
+        [
+          "DeepSeek-V2 论文中的缓存节省数字能直接复现到任意模型吗？",
+          "不能直接外推，数字依赖模型配置、dtype、实现和比较基线。应按目标模型的实际维度和缓存布局重新测量。"
+        ]
+      ],
+      "origins": [
+        "infra:IG158-Q01"
+      ]
+    },
+    {
+      "title": "权重吸收的工程风险",
+      "prompt": "MLA 的权重吸收过程中可能遇到哪些问题，怎样定位和修复？",
+      "spoken": "第一类问题是代数和轴方向。key 侧吸收需要确认 qC、W_UK 和 cKV 的维度及转置，value 侧聚合后再乘 W_UV 也要按每个 head 的参数布局处理。第二类问题是位置分支，RoPE 相关项带有位置依赖，不能用内容分支的固定吸收矩阵替代。第三类问题是数值和系统实现，量化、低精度累加、tensor parallel、LoRA 动态权重、权重版本和 fused kernel 都可能让数学等价在工程上失效。",
+      "detail": "定位时先用小 batch、短序列、FP32 和固定输入，把未吸收路径当参考，逐步比较 q 变换、content logits、RoPE logits、softmax、latent 聚合和最终输出。确认浮点误差后，再单独打开低精度、cache、量化、分片和融合 kernel。吸收矩阵需要随权重版本、adapter 和 dtype 配置失效或重新生成，不能把一次初始化结果长期复用。\n还要留意中间值范围。吸收后 query 侧矩阵可能改变 logits 的尺度，softmax 饱和和低精度溢出会先出现在长上下文或异常输入上。工程上应保留 debug 模式、记录各阶段最大值和 NaN 计数，并用逐 token cache 对拍和端到端质量回归双重验证。",
+      "probes": [
+        [
+          "怎样验证 key 侧吸收的矩阵方向？",
+          "随机生成非方阵 qC、W_UK 和 cKV，分别计算 qC(W_UK c) 与对应的吸收形式，逐元素比较并覆盖 batch 和 head 维。"
+        ],
+        [
+          "为什么使用 per-head 的 W_UK 时不能只生成一个全局吸收矩阵？",
+          "每个 head 的上投影可能不同，全局矩阵会把 head 语义混在一起。应按 head 或按模型实际共享方式分片计算。"
+        ],
+        [
+          "LoRA 或动态 adapter 加载后，预先吸收的矩阵怎么办？",
+          "基础权重发生有效变化就必须重新计算吸收矩阵，或在运行时保留 adapter 分支，否则输出会使用陈旧权重。"
+        ],
+        [
+          "量化后先吸收再量化和先量化再吸收有什么差异？",
+          "矩阵乘与量化误差一般不交换，两条路径的尺度和误差不同。应按目标部署路径校准并与 FP32 参考比较。"
+        ],
+        [
+          "如何判断误差来自 RoPE 而不是 content absorption？",
+          "暂时关闭 RoPE 分支或使用固定零位置，分别对拍 content logits 和 RoPE logits，再恢复完整路径检查组合误差。"
+        ],
+        [
+          "吸收后 logits 变大导致 attention 变尖，先检查什么？",
+          "检查缩放因子、权重转置、Q/K 归一化、dtype 累加和是否重复应用投影，比较吸收前后的 logits 分布和 softmax 熵。"
+        ],
+        [
+          "tensor parallel 切分后为什么容易出现跨 rank 维度错误？",
+          "W_UK、W_UV、latent rank 和 head 可能沿不同轴切分，局部矩阵乘的结果需要按原模型布局重排或通信，不能只按全局 shape 拼接。"
+        ],
+        [
+          "怎样处理权重吸收矩阵的缓存生命周期？",
+          "把模型权重版本、adapter、dtype、设备和分片配置作为键，切换任一项时失效并重新生成，避免热更新使用旧矩阵。"
+        ],
+        [
+          "大模型上如何定位一个 token 的错误？",
+          "保存同一请求的 hidden、qC、cKV、两类 logits、softmax 输出和 latent 聚合，按层逐步与参考路径比较，找到第一处明显偏离。"
+        ],
+        [
+          "为什么正确性对拍通过仍要做长上下文测试？",
+          "短序列误差可能被 softmax 和输出掩盖，长序列会放大 cache 索引、RoPE 偏移、累加和数值范围问题。"
+        ],
+        [
+          "融合 kernel 里如何验证没有偷偷物化完整 K、V？",
+          "查看显存分配、临时 tensor shape 和 profiler kernel，比较实际读取字节与 cache latent 大小，不能只看 Python 图中的算子名称。"
+        ]
+      ],
+      "origins": [
+        "infra:IG158-Q02"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "DeepSeek-V2",
+      "https://arxiv.org/abs/2405.04434"
+    ],
+    [
+      "FlashAttention",
+      "https://arxiv.org/abs/2205.14135"
+    ]
+  ]
+}

@@ -1,0 +1,129 @@
+{
+  "id": "point:p6af9770344646578125f",
+  "title": "梯度检查点",
+  "questions": [
+    {
+      "title": "梯度检查点机制",
+      "prompt": "梯度检查点通过什么机制节省训练显存，通常会付出什么代价？",
+      "spoken": "梯度检查点只保存选定边界的激活，反向传播需要某段内部激活时重新执行该段前向，再继续求梯度。这样减少需要跨越整个前向过程保留的中间张量，主要节省激活显存，不会直接减少权重、优化器状态或梯度占用。代价是额外计算，实际吞吐变化取决于重算比例、算子和当前瓶颈。",
+      "detail": "工程上按 Transformer block 或更细粒度划分 checkpoint 区域，先比较峰值显存和有效 tokens/s，再调整 micro-batch、序列长度或并行策略。PyTorch 当前推荐显式指定 `use_reentrant`，非重入实现支持的 autograd 场景更多；还需注意 checkpoint 函数在重算时应与原前向一致，带副作用的操作可能被执行两次。Dropout 等随机操作依赖 RNG 状态正确恢复。\n如果开启后 OOM 仍存在，应确认峰值是否由 optimizer state、通信 buffer 或单个未 checkpoint 的大算子造成。若显存省下后能容纳更大的 micro-batch，端到端吞吐甚至可能提高；若算力已饱和而 batch 不变，重算通常会降低吞吐。应固定数据、精度和目标 token 数做成对测量，不用笼统固定比例回答减速幅度。",
+      "probes": [
+        [
+          "为什么梯度检查点在反向阶段重新运行前向？",
+          "反向要用中间激活计算局部导数，检查点丢弃部分激活后只能从保留边界重算，以计算时间换取更低的驻留内存。"
+        ],
+        [
+          "梯度检查点省掉的是哪类显存？",
+          "主要省反向依赖的中间激活，不会直接消除参数、梯度和 Adam 状态，需先按显存快照确认激活确实是主因。"
+        ],
+        [
+          "开启检查点后吞吐下降，怎样判断是否值得？",
+          "同时记录峰值显存和 tokens/s，若省出的空间允许更大 micro-batch 或更长序列，要比较相同有效 token 目标下的端到端时间。"
+        ],
+        [
+          "把每一层都单独 checkpoint 会怎样？",
+          "边界张量和重算次数可能变多，调用开销和算子碎片也会增加，应以 block 为单位试测，并从 trace 确认重算范围。"
+        ],
+        [
+          "PyTorch checkpoint 为什么建议明确传 `use_reentrant`？",
+          "两种实现对 autograd 图、输入梯度和嵌套结构的处理不同，显式参数可避免版本默认行为变化导致兼容性和调试差异。"
+        ],
+        [
+          "checkpoint 函数里有 BatchNorm 或计数器会有什么风险？",
+          "重算可能再次更新 running statistics 或推进计数器，使状态变化两次，需把有副作用模块移出重算段或验证状态只更新一次。"
+        ],
+        [
+          "Dropout 在重算前向时怎样保持梯度语义？",
+          "框架通常保存并恢复 CPU 与相关设备的 RNG 状态，使重算掩码匹配原前向；自定义随机操作或跨设备状态要单独验证。"
+        ],
+        [
+          "为什么梯度检查点不能替代训练断点？",
+          "它只控制一次迭代内激活的保存与重算，不保存模型、优化器和数据位置供进程重启，故障恢复仍需 checkpoint 文件。"
+        ],
+        [
+          "检查点区域跨越分布式通信会出现什么问题？",
+          "重算可能再次进入 collective，若各 rank 的重算和控制流不一致会死锁或产生额外通信，需按并行边界选区域并用 trace 验证。"
+        ],
+        [
+          "长序列训练启用检查点后仍然 OOM，下一步查什么？",
+          "看 attention 中间张量、最大序列样本、临时 workspace 和 optimizer state，确认使用高效 attention kernel，再用 allocator snapshot 找到实际峰值分配。"
+        ],
+        [
+          "怎样验证检查点没有改变模型数值？",
+          "固定输入、权重、seed 和 dropout 状态，比较启用前后的输出、梯度范数与一步参数更新，允许混合精度及归约顺序带来的浮点误差。"
+        ]
+      ],
+      "origins": [
+        "local:Q20720",
+        "local:Q53882",
+        "local:Q56152",
+        "local:Q56823"
+      ]
+    },
+    {
+      "title": "检查点与梯度累积",
+      "prompt": "梯度检查点和梯度累积分别优化什么，SFT 训练中如何正确同时使用？",
+      "spoken": "梯度检查点丢弃部分前向激活并在反向重算，降低单次前反向的激活峰值。梯度累积把多个小 micro-batch 的梯度加起来，再执行一次 optimizer step，降低每次处理的样本数并形成较大的有效 batch。两者解决的不是同一问题，可以组合，但梯度累积本身不会减少参数或优化器状态占用。",
+      "detail": "若每个 micro-batch 的 loss 是本地样本平均，累积 K 次时应让总梯度等价于目标 batch 的平均，可按 K 缩放 loss；变长语言模型更稳妥的做法是按全局有效 token 数归一，而不是把每个 micro-batch 的 token 平均值简单平均。DDP 可在前 K 减 1 个 micro-batch 使用 `no_sync()`，最后一次再同步。梯度裁剪应作用在完整累积梯度上，学习率 scheduler 和 optimizer step 也按有效更新次数推进。\n两者一起用时要关注随机性和非线性状态。BatchNorm 的 batch 统计可能不同，dropout mask 和数据顺序应保持可解释，AMP scaler 通常在真正 optimizer step 后更新。若只想降低激活峰值而有效 batch 不变，优先 checkpoint；若单次 micro-batch 放得下但希望增大全局 batch，再增加累积步数。最终比较相同有效 token 数下的显存与吞吐。",
+      "probes": [
+        [
+          "梯度累积后 optimizer.step 应执行几次？",
+          "每完成设定的累积 micro-batch 才执行一次 optimizer step，并同步更新 scheduler 或 scaler，不能把每个 micro-batch 都当成一次全局更新。"
+        ],
+        [
+          "DDP 的 `no_sync()` 应包住哪些代码？",
+          "前 K 减 1 个累积周期把 forward 和 backward 都放在 `no_sync()` 上下文内，最后一个 micro-batch 才触发梯度归约。"
+        ],
+        [
+          "变长 SFT batch 怎样做 loss 归一化？",
+          "按所有 rank 和累积 micro-batch 的有效 label token 总数归一化 loss，padding token 不计入分母，避免长短 batch 权重不一致。"
+        ],
+        [
+          "梯度裁剪放在累积过程的哪个位置？",
+          "通常先累计并同步得到最终梯度，再按全局范数裁剪一次，逐 micro-batch 裁剪会改变梯度合成结果。"
+        ],
+        [
+          "同时启用 checkpoint 和累积后 step 变慢，如何拆分成本？",
+          "分别测前向、重算反向、梯度同步和 optimizer step 时间，再对照显存峰值，判断重算、网络或状态更新哪个环节主导。"
+        ],
+        [
+          "梯度累积能否解决模型参数放不下？",
+          "不能，参数和优化器状态仍需常驻或分片，累积主要减少一次处理样本时的激活需求。"
+        ],
+        [
+          "使用 AMP 时 scaler 何时更新？",
+          "通常在完整累积梯度经过同步和裁剪后执行一次 optimizer step，再调用 scaler 更新，避免每个 micro-batch 重复调整缩放因子。"
+        ],
+        [
+          "累积过程中某个 micro-batch 出现 NaN 怎样处理？",
+          "检查该 batch 的输入、loss 和梯度，清空当前未完成累积并按统一策略跳过或重试，所有 rank 必须做一致决定以避免同步分叉。"
+        ],
+        [
+          "梯度检查点和累积是否会改变 BatchNorm 结果？",
+          "checkpoint 重算会重复执行 BatchNorm，累积又改变每次前向的局部 batch，使用 BN 时要确认状态更新和统计语义，Transformer 常用的 LayerNorm 不受 batch 统计影响。"
+        ],
+        [
+          "如何确认有效 batch 计算正确？",
+          "记录 micro-batch、累积步数、DP 度以及有效 token 数，核对每次 optimizer step 实际消费的样本和 token，并检查 sampler 是否补齐或丢弃尾批。"
+        ]
+      ],
+      "origins": [
+        "local:Q54810"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "PyTorch Checkpoint API",
+      "https://docs.pytorch.org/docs/stable/checkpoint.html"
+    ],
+    [
+      "PyTorch Activation Checkpointing 技术说明",
+      "https://pytorch.org/blog/activation-checkpointing-techniques/"
+    ],
+    [
+      "PyTorch AMP 梯度累积示例",
+      "https://docs.pytorch.org/docs/main/notes/amp_examples.html#gradient-accumulation"
+    ]
+  ]
+}

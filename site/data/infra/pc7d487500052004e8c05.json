@@ -1,0 +1,128 @@
+{
+  "id": "point:pc7d487500052004e8c05",
+  "title": "梯度累积",
+  "questions": [
+    {
+      "title": "累积与检查点",
+      "prompt": "Gradient checkpointing 和 gradient accumulation 分别怎样工作，它们可以一起用吗？",
+      "spoken": "Gradient checkpointing 在前向只保存选定边界的激活，反向需要时重算边界内部的前向，以额外计算换激活显存。Gradient accumulation 把一个有效 batch 拆成多个 micro-batch，分别反向累加梯度，达到目标 token 或样本数后再做一次 optimizer step。前者主要省中间激活，后者降低单次驻留的 micro-batch 峰值并扩大有效 batch，两者可以组合。",
+      "detail": "累积时需让每个 micro-batch 的 loss 按全局有效样本或 token 数正确归一，尾批不足整步时按真实分母处理。AMP 的 scaler、梯度裁剪、scheduler 和 optimizer 应按真实更新步更新。使用 DDP 时可以在非边界 micro-step 禁止不必要的梯度同步，但最后一次必须同步。检查点重算还要保证随机操作、dropout 和有状态层的行为受控。\n它们都可能增加时间，不能保证与单次大 batch 完全等价。BatchNorm、动态 padding、随机层、浮点累加顺序和尾批都会影响结果。工程上应比较有效 token 数、optimizer 更新次数、梯度范数、峰值显存和 loss，并测试中断恢复时累积到一半的梯度如何处置。",
+      "probes": [
+        [
+          "Gradient checkpointing 为什么能省激活显存？",
+          "前向只保留检查点边界，反向到达片段时重跑其前向来重建中间激活，减少长时间驻留的张量数量。"
+        ],
+        [
+          "Gradient accumulation 会减少每次反向的 activation 峰值吗？",
+          "减小 micro-batch 通常会降低单次前反向的激活峰值，但累积梯度本身仍需保存，参数和优化器状态不会因累积自动变少。"
+        ],
+        [
+          "两种技术叠加后时间为什么可能明显变长？",
+          "累积增加 micro-step 数，checkpoint 又重算前向片段，二者的额外 kernel 和调度成本会叠加，需按吞吐目标测量。"
+        ],
+        [
+          "Dropout 在 checkpoint 重算时如何保持一致？",
+          "应保持重计算时 RNG 状态一致，检查框架 checkpoint 的 RNG 保存行为，并用固定种子比较有无 checkpoint 的输出和梯度。"
+        ],
+        [
+          "BatchNorm 下累积是否严格等价于一个大 batch？",
+          "通常不等价，因为每个 micro-batch 使用自己的统计量并更新运行均值。需改用适合的归一化方式或接受并验证差异。"
+        ],
+        [
+          "如何估算 checkpoint 的分段粒度？",
+          "先测每段保存激活的峰值、重算时间和边界缓存，再调整 segment 大小，目标是在可接受吞吐下达到容量预算。"
+        ],
+        [
+          "梯度累积时 scheduler 应按 micro-step 还是 optimizer step 更新？",
+          "通常按参数实际更新的 optimizer step 更新。若按 micro-step 推进，学习率日程会比预期更快。"
+        ],
+        [
+          "怎样验证两种技术没有改变有效 batch？",
+          "记录每次 optimizer 更新覆盖的样本或 token 数、尾批分母和 world size，并在小规模确定性实验中比较梯度与更新。"
+        ],
+        [
+          "checkpointing 与某些自定义算子组合出现错误，如何定位？",
+          "先检查重计算是否触发副作用、算子是否可重入、随机状态和 autocast context 是否一致，再缩小到单层复现。"
+        ],
+        [
+          "训练中断发生在累积中途，恢复需要哪些额外状态？",
+          "若要逐位或近似连续恢复，需要保存未 step 的梯度、累积计数、scaler、随机数和数据游标；否则应明确丢弃未完成累积窗口并从边界恢复。"
+        ]
+      ],
+      "origins": [
+        "local:Q54810"
+      ]
+    },
+    {
+      "title": "梯度累积实现",
+      "prompt": "梯度累积的原理是什么，如何正确实现并处理 AMP、DDP 与尾批？",
+      "spoken": "把目标大 batch 切成 K 个 micro-batch，每个 micro-batch 前向和反向，把梯度留在参数的 grad buffer 中，累计完成后做一次 optimizer.step 和 zero_grad。有效 batch 约等于每卡 micro-batch 乘累积步数再乘数据并行度，但变长语言模型应优先按有效 token 数定义分母。累积能降低激活峰值并减少同步频率，不会减少模型参数或 optimizer state。",
+      "detail": "实现时不要机械地把每个 micro-batch loss 都除以固定 K，除非每个 micro-batch 的有效 token 数相等。若 micro-batch token 数为 n_i，总数为 N，则每批 loss 应对应其 token loss sum 除以 N。AMP 下在累积窗口内使用一致的 scale，边界处 unscale 后裁剪，再 step、update scaler 和清梯度。DDP 可以在非边界批次使用 no_sync，避免每个 micro-step 都归约。\n尾批和异常中断是常见 bug 来源。尾部不足 K 个 micro-batch 时要根据真实 token 数归一，并明确是否更新；scheduler 只按实际参数更新推进。通过记录累积计数、有效 token、梯度范数、optimizer step 数和 DDP collective 次数，可以验证实现确实扩大有效 batch 且没有改变归一化。",
+      "probes": [
+        [
+          "为什么梯度累积不是每个 micro-batch 都调用 optimizer.step？",
+          "每次 step 都会改变参数，使后续 micro-batch 使用更新后的模型，不再等价于在同一参数点累积一个大 batch 的梯度。"
+        ],
+        [
+          "语言模型每个 micro-batch token 数不同，如何归一化累计梯度？",
+          "按每个 micro-batch 的 token loss 总和除以整个更新窗口的有效 token 总数，padding token 应排除，避免按样本平均造成长度偏差。"
+        ],
+        [
+          "AMP 下梯度裁剪应该放在哪个步骤？",
+          "先完成窗口内累计，再 unscale 梯度，随后裁剪、optimizer.step、scaler.update，最后清梯度，避免对缩放后的梯度阈值判断错误。"
+        ],
+        [
+          "如果某个 micro-step 出现 Inf，scaler 应如何处理？",
+          "同一累积窗口的缩放和溢出状态要按 GradScaler 语义处理，检测到非有限梯度时跳过参数更新并更新 scale，不能让部分批次已更新、部分未更新。"
+        ],
+        [
+          "DDP 的 no_sync 应覆盖哪些 micro-step？",
+          "通常覆盖累积窗口内除最后一个需要同步的 backward 外的 micro-step，并确保所有 rank 在最后一次以相同顺序参与 collective。"
+        ],
+        [
+          "尾批只有两个 micro-batch，但目标 K 是四，loss 该除以几？",
+          "若每批有效 token 数相同可按实际两批归一，长度不同则按实际 token 总数归一，不能固定除以四而无条件沿用整窗口配置。"
+        ],
+        [
+          "如何验证累积梯度等于大 batch 梯度？",
+          "在关闭 dropout 等随机性、固定参数和数据的条件下，分别运行大 batch 与多个 micro-batch，按同一分母比较梯度张量和参数更新误差。"
+        ],
+        [
+          "有效 batch 增大后 BatchNorm 结果为何仍不等价？",
+          "BatchNorm 每次只观察当前 micro-batch 的统计量，累积不会合并前向统计量；梯度相加不能修复前向归一化差异。"
+        ],
+        [
+          "Scheduler 误按 micro-step 更新会出现什么结果？",
+          "学习率会按累积次数提前推进，实际每个参数更新的学习率轨迹偏离设定。应记录 scheduler step 与 optimizer step 计数核对。"
+        ],
+        [
+          "如何确认 DDP 通信次数确实减少？",
+          "在固定训练窗口内计数 NCCL all-reduce 或 reduce-scatter 调用，并比较 no_sync 开关下每个 optimizer update 的通信量与 step time。"
+        ],
+        [
+          "分布式中一个 rank 的尾批更短怎么办？",
+          "确保各 rank 进入相同的同步边界，采用一致的采样和 drop_last 策略，或使用能够正确处理不等 token 数的全局归一化，避免 collective 不匹配。"
+        ]
+      ],
+      "origins": [
+        "local:Q56821",
+        "local:GQ0665",
+        "infra:IG009-Q07"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "PyTorch激活检查点文档",
+      "https://docs.pytorch.org/docs/stable/checkpoint.html"
+    ],
+    [
+      "PyTorch AMP梯度累积示例",
+      "https://docs.pytorch.org/docs/stable/notes/amp_examples.html#gradient-accumulation"
+    ],
+    [
+      "PyTorch DDP文档",
+      "https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html"
+    ]
+  ]
+}

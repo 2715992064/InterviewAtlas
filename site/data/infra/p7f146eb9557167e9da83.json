@@ -1,0 +1,154 @@
+{
+  "id": "point:p7f146eb9557167e9da83",
+  "title": "训练框架选型",
+  "questions": [
+    {
+      "title": "训练与推理框架",
+      "prompt": "常见 AI 训练和推理框架分别负责什么，怎样按模型与部署约束选型？",
+      "spoken": "训练框架管理并行、优化器和训练状态。DDP 同步完整模型副本的梯度，FSDP 分片训练状态；DeepSpeed 提供 ZeRO 与 offload，Megatron Core 提供 TP、PP、CP 等大模型并行，Accelerate 统一启动配置并接入后端。推理框架管理执行、请求调度和 KV cache，常见有 vLLM、TensorRT-LLM 与 SGLang。",
+      "detail": "框架之间不是互斥的一对一选择。先确定目标是预训练、微调还是在线推理，再根据模型结构、GPU 拓扑、显存、上下文长度、并发和部署硬件选择。微调常从 PyTorch 原生或 Accelerate 起步，状态显存紧张时评估 FSDP 或 ZeRO，超大模型需要细粒度并行时评估 Megatron。推理则用目标请求分布比较连续批处理、KV cache 占用、首 token 延迟和稳定吞吐。\n选型要以相同模型、精度、prompt/output 长度和硬件做验证。记录 tokens/s、TTFT、TPOT、显存、并发下的尾延迟、启动时间和故障恢复表现。还需核对算子与量化格式覆盖、权重转换、并行配置和版本兼容，框架名称本身不能替代 workload 测试。",
+      "probes": [
+        [
+          "DDP 和 FSDP 的主要差异是什么？",
+          "DDP 每个 rank 复制完整参数并同步梯度，FSDP 分片参数、梯度和优化器状态并在需要时聚合，容量和通信成本不同。"
+        ],
+        [
+          "DeepSpeed 和 Megatron Core 的定位怎样区分？",
+          "DeepSpeed 提供 ZeRO、offload 和训练引擎等优化能力，Megatron Core 提供面向 Transformer 的张量、流水线、上下文等并行组件，实际可按支持矩阵组合。"
+        ],
+        [
+          "Accelerate 本身是否实现了新的并行算法？",
+          "它主要统一启动、设备与配置入口并接入 DDP、FSDP、DeepSpeed 等后端，底层并行语义仍由所选后端决定。"
+        ],
+        [
+          "推理框架的 KV cache 管理为什么关键？",
+          "自回归生成会跨 token 保留 K/V，cache 容量决定可同时服务的序列数，管理策略会影响显存碎片和并发吞吐。"
+        ],
+        [
+          "vLLM、TensorRT-LLM 和 SGLang 应怎样比较？",
+          "在目标模型和请求集上比较调度、cache、量化与 kernel 支持，以及 TTFT、TPOT、吞吐和尾延迟，避免只凭框架特性列表选型。"
+        ],
+        [
+          "训练框架里提到的 `offload` 会有什么代价？",
+          "可把部分状态移到 CPU 或 NVMe 以节省 GPU 显存，但会增加 PCIe、内存带宽和同步开销，应测端到端 step 时间。"
+        ],
+        [
+          "一个 Hugging Face 微调任务何时需要 Megatron？",
+          "当模型规模、序列长度或吞吐目标需要 TP、PP、CP 等细粒度并行且模型实现兼容时评估，不应仅因模型是 Transformer 就引入复杂并行。"
+        ],
+        [
+          "在线推理压测应固定哪些条件？",
+          "固定模型版本、精度、输入和输出长度分布、并发/到达率、硬件和 warmup，再报告吞吐、TTFT、TPOT、P95/P99 延迟与显存。"
+        ],
+        [
+          "推理框架支持某种量化格式就能直接加载任意量化权重吗？",
+          "不能，还要核对权重布局、scale 元数据、kernel 支持、设备架构和转换工具，并用数值质量与性能验证。"
+        ],
+        [
+          "训练框架和推理引擎如何共享模型权重？",
+          "通常需通过 safetensors、checkpoint 转换或框架导出流程映射权重名、分片和量化元数据，不能假设训练 checkpoint 可原样直接服务。"
+        ],
+        [
+          "框架升级后性能突然退化怎么定位？",
+          "固定硬件与请求集，比较依赖版本、算子选择、并行配置和 trace，先确认是否发生 kernel fallback、通信路径变化或调度策略变化。"
+        ]
+      ],
+      "origins": [
+        "infra:IG038-Q09"
+      ]
+    },
+    {
+      "title": "分布式训练框架比较",
+      "prompt": "除 DeepSpeed 外，还能用哪些分布式训练加速方案，它们各自适合什么场景？",
+      "spoken": "除 DeepSpeed 外，可评估 DDP、FSDP、Megatron Core 和 Accelerate。DDP 适合模型可复制时扩展数据吞吐；FSDP 分片训练状态，适合状态显存紧张的 PyTorch 任务；Megatron 面向需要 TP、PP、CP 的大模型；Accelerate 统一启动入口，底层仍由选定后端执行。",
+      "detail": "选择框架时把“显存策略”“模型并行能力”“启动编排”和“模型代码兼容”分开比较。若单卡可容纳完整模型，先建立 DDP 基线；状态复制是瓶颈时测 FSDP；单层或总模型容量要求细粒度切分时评估 Megatron。确认模型层实现、优化器、混合精度、checkpoint、编译和集群调度适配，再做小规模正确性与吞吐测试。\n工程迁移成本常比单项 benchmark 更影响交付。检查现有 checkpoint 是否能分片转换、失败恢复是否完整、调试工具是否覆盖通信和内存问题，以及升级版本时是否能复现。比较时固定 token 数、精度、硬件和全局 batch，报告 tokens/s、峰值显存、通信等待、收敛曲线和恢复时间。",
+      "probes": [
+        [
+          "什么时候选 FSDP 而不是普通 DDP？",
+          "模型参数、梯度或 optimizer state 的副本让每卡显存不足时，FSDP 分片可降低常驻占用，需评估 all-gather 和 reduce-scatter 开销。"
+        ],
+        [
+          "FSDP 与 ZeRO 的关系如何描述？",
+          "两者都通过不同阶段和策略切分模型训练状态，FSDP 是 PyTorch 原生接口体系，ZeRO 是 DeepSpeed 的状态分片方案，具体功能与配置需按版本对照。"
+        ],
+        [
+          "Megatron 的优势在什么情况下更明显？",
+          "模型需要 TP/PP/CP 等结构化切分、规模大且模型实现与其并行层兼容时，能明确控制组布局和计算通信调度。"
+        ],
+        [
+          "只用 DDP 训练一个 70B 模型可能先遇到什么限制？",
+          "每卡复制完整模型、梯度和 optimizer state 会造成显存压力，即使 reduce bucket 优化良好也不能解决状态容量问题。"
+        ],
+        [
+          "Accelerate 配置里的 DeepSpeed stage 改变了什么？",
+          "它会把训练交给 DeepSpeed engine 并应用对应 ZeRO、精度和 offload 配置，需确认脚本未重复包装 DDP 或重复执行 optimizer step。"
+        ],
+        [
+          "不同框架切换后 loss 曲线不一致，怎样判断是数值误差还是语义变化？",
+          "先固定样本顺序和初始化，比对有效 token 归一、梯度缩放、optimizer 状态和更新次数，再看小模型梯度差异与多步曲线。"
+        ],
+        [
+          "框架 benchmark 怎样避免 batch 口径不公平？",
+          "记录每卡 micro-batch、DP 度、梯度累积、有效 token 数和 optimizer step，确保比较的是相同训练数据量及精度。"
+        ],
+        [
+          "ZeRO/FSDP 的 checkpoint 跨框架加载难点是什么？",
+          "参数和 optimizer state 被分片，需重组全局张量、处理命名和 dtype 映射，并确认 scheduler、scaler 与数据位置完整。"
+        ],
+        [
+          "训练框架在多机部署前需要什么最小测试？",
+          "先测 process group 初始化、all-reduce 带宽、一个小模型前反向、checkpoint 保存恢复和单 rank 故障处理。"
+        ],
+        [
+          "若模型使用自定义 attention，选框架时要核对什么？",
+          "确认自定义模块兼容 TP/FSDP 包装、autograd、activation checkpointing、编译及 checkpoint 重分片，并检查是否破坏通信重叠。"
+        ],
+        [
+          "框架性能提升但恢复时间变长，如何评估取舍？",
+          "把训练时长、checkpoint I/O、恢复耗时、故障概率和重算工作量纳入总作业成本，按任务可接受的恢复点间隔决策。"
+        ],
+        [
+          "如何降低迁移框架时的风险？",
+          "先在小模型和固定小数据上完成输出、梯度与 checkpoint 对齐，再扩到单节点、多节点并记录每步配置差异。"
+        ]
+      ],
+      "origins": [
+        "infra:IG056-Q03"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "PyTorch Distributed 文档",
+      "https://docs.pytorch.org/docs/stable/distributed.html"
+    ],
+    [
+      "PyTorch FSDP 文档",
+      "https://docs.pytorch.org/docs/stable/fsdp.html"
+    ],
+    [
+      "DeepSpeed ZeRO 教程",
+      "https://www.deepspeed.ai/tutorials/zero/"
+    ],
+    [
+      "Megatron Core 并行指南",
+      "https://docs.nvidia.com/megatron/nightly/parallelism-guide.md"
+    ],
+    [
+      "Hugging Face Accelerate 文档",
+      "https://huggingface.co/docs/accelerate/en/index"
+    ],
+    [
+      "vLLM 官方文档",
+      "https://docs.vllm.ai/en/latest/"
+    ],
+    [
+      "TensorRT-LLM 官方文档",
+      "https://nvidia.github.io/TensorRT-LLM/"
+    ],
+    [
+      "SGLang 官方文档",
+      "https://docs.sglang.ai/"
+    ]
+  ]
+}

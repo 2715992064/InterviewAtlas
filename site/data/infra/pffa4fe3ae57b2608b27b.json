@@ -1,0 +1,192 @@
+{
+  "id": "point:pffa4fe3ae57b2608b27b",
+  "title": "DeepSpeed",
+  "questions": [
+    {
+      "title": "DeepSpeed 功能定位",
+      "prompt": "DeepSpeed 是什么框架，主要提供哪些训练能力，工程中如何判断该用哪一部分？",
+      "spoken": "DeepSpeed 是面向大规模深度学习训练与推理的系统框架，常见能力包括 ZeRO 状态分片、CPU 或 NVMe offload、混合精度、分布式训练封装、通信与计算重叠、检查点管理，以及推理侧的模型并行和优化组件。实际项目不需要把所有功能都打开，应先确定瓶颈是模型状态、激活、通信、加载还是推理延迟，再选择对应模块。",
+      "detail": "训练接入通常由 DeepSpeed Engine 包装模型、优化器与数据迭代过程，配置文件声明 ZeRO stage、精度、offload、bucket 和累积步数。需要核对每个 rank 的 global batch 计算、梯度归一化、checkpoint 格式和模型算子兼容性。配置文件存在不代表相关 kernel 或分片路径已命中，要用内存统计和 profiler 证实。\nZeRO 主要节省数据并行模型状态冗余，activation checkpointing 以重算换激活，offload 以 CPU 或 NVMe 资源和带宽换 GPU 容量，通信重叠则试图隐藏 collective 等待。它们针对不同账本项，叠加后也可能因同步、拷贝和调度而变慢。上线前应固定代表性形状比较吞吐、峰值显存、loss 和恢复行为。",
+      "probes": [
+        [
+          "DeepSpeed Engine 在训练循环中通常接管哪些操作？",
+          "常见流程由 engine 执行 backward、梯度累积判断和 optimizer step，也管理分布式通信与检查点。具体调用应按所用 DeepSpeed 版本的 API 核对。"
+        ],
+        [
+          "ZeRO Stage 2 后仍然 OOM，下一步如何判断是否需要 Stage 3？",
+          "先分解参数、梯度、优化器和激活峰值。若模型状态副本占主导，评估 Stage 3 的参数聚合成本；若激活占主导，应优先处理序列长度或检查点。"
+        ],
+        [
+          "配置了 CPU offload 但 step time 大幅上涨，如何定位？",
+          "观察 CPU 内存带宽、PCIe/NVLink 传输字节、预取重叠和 GPU 等待区间，分别确认 optimizer 与参数哪类状态被搬运。"
+        ],
+        [
+          "DeepSpeed 配置中的梯度累积步数如何与 global batch 对齐？",
+          "通常按每卡 micro-batch、数据并行度与累积次数计算有效 batch，并明确是否按 token 数归一。流水线等并行维度的定义要以框架配置为准。"
+        ],
+        [
+          "如何验证 ZeRO 的分片配置真实生效？",
+          "比较各 rank 的参数、梯度和 optimizer state 存储量，读取 engine 的分片信息，并在 profiler 中观察对应 reduce-scatter 或 all-gather。"
+        ],
+        [
+          "更换 DeepSpeed 版本后 checkpoint 无法恢复，你会查什么？",
+          "核对模型键名、optimizer state、ZeRO shard 格式、保存时的 world size 和插件版本，先在隔离副本上测试转换与小批次恢复。"
+        ],
+        [
+          "为什么 DeepSpeed 能省模型状态却仍可能被 activation OOM 限制？",
+          "ZeRO 管理参数、梯度和优化器状态，前向保留的中间激活属于另一类内存，长序列和大 micro-batch 仍会让激活达到峰值。"
+        ],
+        [
+          "DeepSpeed 和 DDP 的关系是什么？",
+          "DDP 是 PyTorch 的数据并行封装，DeepSpeed 提供更广的训练系统能力，也可承担数据并行与状态分片。比较时应对齐相同拓扑、batch、精度与优化器。"
+        ],
+        [
+          "启动成功但吞吐没有提高，哪些运行证据最有用？",
+          "记录每步时间、NCCL 通信和等待、GPU 空闲段、内存峰值及 kernel trace，并与同形状基线比较，确认优化是否命中瓶颈。"
+        ],
+        [
+          "训练中断后如何确认 DeepSpeed checkpoint 足以续训？",
+          "恢复模型、optimizer、scheduler、步数、随机数和采样进度后跑同一批数据，检查 loss、学习率、参数更新和数据游标是否连续。"
+        ],
+        [
+          "DeepSpeed 的推理能力与训练 ZeRO 是否是同一功能？",
+          "不是同一个执行目标。推理侧组件针对权重加载、并行和服务执行，训练 ZeRO 针对训练状态与通信，需分开评估版本和支持范围。"
+        ]
+      ],
+      "origins": [
+        "local:Q57056",
+        "infra:IG009-Q03",
+        "infra:IG024-Q03",
+        "infra:IG056-Q01"
+      ]
+    },
+    {
+      "title": "DDP 梯度同步",
+      "prompt": "PyTorch DDP 如何同步梯度，哪些通信细节会影响训练性能？",
+      "spoken": "DDP 在每个进程复制一份模型，前向各自处理本地数据，反向时通过 autograd hook 将梯度按 bucket 组织并执行 all-reduce，使各 rank 得到一致的梯度，再各自执行相同的优化器更新。它不会像 ZeRO 那样默认切分模型状态，所以参数、梯度和优化器状态通常仍在每个 rank 上有副本。",
+      "detail": "bucket 可以在反向过程中逐步就绪并启动通信，与后续层的反向计算重叠。bucket 太小会增加 collective 启动次数，太大则可能等较晚才发起、占用更多缓冲并降低重叠。`no_sync` 可在梯度累积的非边界 micro-step 暂停同步，但所有 rank 必须按一致的同步节奏执行。unused parameter、控制流不一致或 rank 数据量不一致都可能影响同步路径。\n排查时查看 NCCL trace、bucket 大小、各 rank 梯度 ready 时间、通信等待区间和 step time。固定模型、global batch 和精度对比 bucket 或 overlap 配置，确认改进来自通信调度而不是有效 batch 或数值口径变化。若状态容量是瓶颈，DDP 本身并不能替代 FSDP 或 ZeRO。",
+      "probes": [
+        [
+          "DDP 的 all-reduce 后为什么各 rank 得到相同梯度？",
+          "collective 对参与 rank 的梯度做求和或平均，框架按损失归一化约定处理后，各副本执行相同优化器更新，因此参数保持一致。"
+        ],
+        [
+          "梯度 bucket 太小会出现什么性能现象？",
+          "collective 次数和启动开销上升，通信与计算可能更频繁地互相阻塞。应结合 bucket 时间线和总 step time 调大后测量。"
+        ],
+        [
+          "bucket 太大为什么也可能变慢？",
+          "梯度要等更大一组 ready 才能通信，重叠窗口变短且缓冲占用增加。观察首个通信启动时刻和反向尾部等待能定位。"
+        ],
+        [
+          "某个 rank 进入下一步而其他 rank 卡住，优先检查什么？",
+          "对齐各 rank 的 collective 顺序、控制流、unused parameter 处理和数据迭代次数，查找首个没有参与同一 collective 的 rank。"
+        ],
+        [
+          "`no_sync` 应如何与梯度累积配合？",
+          "通常只包住非最后一个 micro-step 的 forward 和 backward，窗口边界各 rank 都执行同步 backward，之后再统一 step。"
+        ],
+        [
+          "DDP 是否会自动把参数和 Adam 状态分片？",
+          "默认不会。每个 rank 通常保留完整参数和本地 optimizer state，需使用 ZeRO 或 FSDP 等状态分片方案降低副本。"
+        ],
+        [
+          "网络标称带宽很高但 DDP 仍通信慢，可能有哪些原因？",
+          "消息过小、启动延迟、拓扑路由、rank 不均衡、bucket ready 太晚或 collective 与计算重叠不足都可能限制端到端时间。"
+        ],
+        [
+          "如何判断 DDP 通信是否被反向计算覆盖？",
+          "在同一 GPU 时间线上对照 backward kernel 和 NCCL 区间，统计通信完全暴露的空洞及尾部等待，并比较关闭重叠的基线。"
+        ],
+        [
+          "最后一个 batch 各 rank 样本数不同会怎样影响梯度？",
+          "若 reduction 直接平均 rank 梯度，各 rank 的样本权重可能不再等于全局样本平均。应处理 drop_last 或按有效样本数做正确加权。"
+        ],
+        [
+          "改变 world size 后怎样保持训练目标一致？",
+          "重新核对每 rank batch、累积步数、全局 token 分母、学习率和采样进度，验证同一数据窗口的梯度归一化。"
+        ]
+      ],
+      "origins": [
+        "infra:IG027-Q05"
+      ]
+    },
+    {
+      "title": "FlashAttention 原理",
+      "prompt": "FlashAttention 的核心原理是什么，它减少了什么开销？",
+      "spoken": "FlashAttention 通过把 Q、K、V 分块并在 GPU 片上存储中计算注意力，避免将完整的 N×N 分数或概率矩阵反复写入和读出高带宽显存。每个 query block 扫描 key/value block，利用在线 softmax 维护稳定的归一化统计量，因此得到与稠密注意力等价的结果。它减少的是中间矩阵的存储和 I/O，稠密注意力的主要 FLOPs 仍随序列长度平方增长。",
+      "detail": "每个查询行维护当前最大值 m、指数和 l 以及加权输出分子 o。读入新块后，用新旧最大值差的指数重标定 l 和 o，再累加当前块的指数概率和概率乘 V，最后输出 o/l。反向时可保存紧凑统计量并重算部分分数，以额外计算换取较少激活内存。\nFlashAttention 与 DDP、ZeRO 处理不同层的问题。DDP 同步梯度，ZeRO 分片模型状态，FlashAttention 优化注意力的片上分块和 HBM 流量。部署要检查实际 kernel 是否命中，以及 dtype、head_dim、mask、layout 和设备兼容性，使用 profiler 和数值对照验证收益。",
+      "probes": [
+        [
+          "FlashAttention 为什么没有把稠密注意力的复杂度变为线性？",
+          "每个 query 仍要与所有 key 计算分数并聚合 value，算术工作量仍约为 N²d，只是避免全局中间矩阵物化和多次 HBM 搬运。"
+        ],
+        [
+          "在线 softmax 的运行最大值有什么作用？",
+          "它让指数计算保持数值稳定。新块的最大值更大时，需要按 exp(m旧-m新) 重标定旧指数和与输出分子。"
+        ],
+        [
+          "FlashAttention 的内存占用为什么仍受序列长度影响？",
+          "块内临时工作集较小，但 Q、K、V、输出和必要统计量仍随 token 数增长，反向重算和其他网络激活也仍需内存。"
+        ],
+        [
+          "怎样确认某个模型真的运行了 FlashAttention kernel？",
+          "用 profiler 查看实际 kernel trace 和参数形状，核对 dtype、mask、head_dim、布局及版本支持，不只看启动配置。"
+        ],
+        [
+          "短序列场景收益不明显的可能原因是什么？",
+          "kernel launch、布局转换和调度开销占比变高，注意力计算本身很小，端到端瓶颈可能在其他层或主机侧。"
+        ],
+        [
+          "因果 mask 的对角线 tile 需要怎样处理？",
+          "完全位于未来的 tile 可跳过，对角线 tile 屏蔽 key 位置大于 query 的分数，并确保无效项不参与 softmax 归约。"
+        ],
+        [
+          "FlashAttention 的 backward 为什么可能重算分数？",
+          "完整概率矩阵没有存到 HBM，反向可用 Q、K 和保存的 log-sum-exp 等统计量重建局部概率，以计算换取存储。"
+        ],
+        [
+          "如何做输出和梯度的数值对照？",
+          "固定输入、dtype、随机种子和 mask，用高精度参考实现比较输出与反向梯度最大误差，覆盖长序列和尾部非整块情况。"
+        ],
+        [
+          "启用后 OOM 应先检查哪些内存？",
+          "attention 中间矩阵可能已经减少，但参数状态、其他激活、workspace、通信缓冲和 allocator 保留块仍可能主导峰值。"
+        ],
+        [
+          "如何评估 FlashAttention 对训练吞吐的真实贡献？",
+          "保持模型、batch、序列、dtype 和并行配置一致，分别测 attention kernel、step time、峰值显存和端到端有效 token 吞吐。"
+        ]
+      ],
+      "origins": [
+        "infra:IG027-Q05"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "DeepSpeed官方文档",
+      "https://www.deepspeed.ai/"
+    ],
+    [
+      "DeepSpeed ZeRO教程",
+      "https://www.deepspeed.ai/tutorials/zero/"
+    ],
+    [
+      "DeepSpeed显存需求说明",
+      "https://deepspeed.readthedocs.io/en/latest/memory.html"
+    ],
+    [
+      "PyTorch DDP文档",
+      "https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html"
+    ],
+    [
+      "FlashAttention原论文",
+      "https://arxiv.org/abs/2205.14135"
+    ],
+    [
+      "FlashAttention官方仓库",
+      "https://github.com/Dao-AILab/flash-attention"
+    ]
+  ]
+}

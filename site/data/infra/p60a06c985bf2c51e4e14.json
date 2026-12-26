@@ -1,0 +1,73 @@
+{
+  "id": "point:p60a06c985bf2c51e4e14",
+  "title": "GPU 显存分配器",
+  "questions": [
+    {
+      "title": "显存池分配器设计",
+      "prompt": "如果要设计一个比频繁调用 `cudaMalloc` 更灵活高效的显存分配器，你会怎样组织内存池？",
+      "spoken": "我会先确认分配粒度、并发流、峰值显存和生命周期，再用大块预留加小块子分配减少频繁向驱动申请。池内可按尺寸分桶，用空闲链表或 buddy 管理，并记录对齐、碎片和复用情况。GPU 操作是异步的，释放必须尊重 stream 顺序。能用 CUDA 原生异步池时优先评估它，再决定是否自建策略。",
+      "detail": "一个实用结构是按设备和内存类型维护多个 arena。小对象进入尺寸类别或 slab，较大请求用 buddy/区间树寻找连续块；空闲块相邻时合并，池不足时按策略向 CUDA 扩容。分配记录需要包含指针、大小、device、stream 使用信息和状态，避免跨设备释放或重复释放。统计 allocated、reserved、active、峰值和碎片率，才能区分真实容量不足与池内碎片。\n`cudaMallocAsync`/`cudaFreeAsync` 提供 stream-ordered allocation，并由 memory pool 管理复用和释放时机，适合减少传统分配造成的同步开销。自建池仍需明确跨 stream 的依赖，可通过事件或显式 stream wait 建立安全边界；不能因 CPU 侧对象析构就立刻回收仍被 GPU kernel 使用的地址。还应验证图捕获、OOM 回收、并发锁竞争以及多卡场景。",
+      "probes": [
+        [
+          "请求 96 KiB 但空闲总量有 2 MiB 仍 OOM，你会如何判断原因？",
+          "查看最大连续可用块、尺寸桶分布、reserved 与 active 差值及碎片统计；总空闲量不能证明存在满足对齐后的连续块。"
+        ],
+        [
+          "一个 buffer 在 stream A 上使用后被 stream B 立即复用，怎样避免竞态？",
+          "用事件记录 A 的最后一次访问，并让 B 等待事件后再复用；若采用 stream-ordered pool，确保分配和释放依赖覆盖全部使用流。"
+        ],
+        [
+          "池的 `reserved` 持续增长但 `allocated` 不高，可能是什么问题？",
+          "可能是缓存保留、尺寸分桶碎片或释放后尚未满足安全复用条件；按尺寸和生命周期记录空闲块，再决定回收阈值。"
+        ],
+        [
+          "为什么把空闲块直接归还 CUDA 会导致性能抖动？",
+          "频繁系统级分配释放可能引入昂贵同步或驱动管理开销；可保留缓存块并设置上限，在内存压力或空闲期批量释放。"
+        ],
+        [
+          "如何处理 4 KiB、96 KiB 和 20 MiB 这类混合请求？",
+          "小块用尺寸类减少元数据成本，中大块用 buddy 或有序区间结构；大请求失败时再检查能否合并或回收缓存块。"
+        ],
+        [
+          "两个线程同时请求同一尺寸桶，如何避免分配器锁成为热点？",
+          "先测量锁竞争，再考虑 per-thread/per-stream cache、分层锁或批量取块；需确保跨池转移和回收不会重复发放同一块。"
+        ],
+        [
+          "CUDA 图捕获期间调用自定义分配器，最容易踩什么限制？",
+          "捕获阶段的宿主分配或不兼容 CUDA API 可能失败；预分配并复用稳定地址，验证对应 CUDA 版本的图捕获支持边界。"
+        ],
+        [
+          "显存池应如何处理设备间的指针误用？",
+          "每个分配记录设备 ordinal 和内存类型，释放或 kernel 提交时校验当前设备；跨卡访问必须确认 peer access 与拓扑支持。"
+        ],
+        [
+          "池达到上限后，什么顺序比直接抛 OOM 更合理？",
+          "先回收可安全释放的缓存块，再尝试满足请求；仍失败时报告请求大小、活跃量、缓存量和碎片数据，避免无限重试。"
+        ],
+        [
+          "如何基准比较 `cudaMalloc`、`cudaMallocAsync` 与自建池？",
+          "固定请求分布、并发流和 GPU 型号，测分配延迟、同步次数、峰值预留、碎片、吞吐及尾延迟，并在相同 kernel 工作负载下重复验证。"
+        ],
+        [
+          "多进程各自建大池导致显存紧张，怎样改进？",
+          "估算每进程峰值并设池上限，按服务角色错峰或复用进程；CUDA MPS 可改善部分并发场景，但不会自动共享任意应用分配池。"
+        ]
+      ],
+      "origins": [
+        "infra:IG081-Q03",
+        "infra:IG094-Q08",
+        "infra:IG119-Q06"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA Stream-Ordered Memory Allocator",
+      "https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#stream-ordered-memory-allocation"
+    ],
+    [
+      "CUDA Memory Pool API",
+      "https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__MEMORY__POOLS.html"
+    ]
+  ]
+}

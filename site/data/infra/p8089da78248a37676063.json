@@ -1,0 +1,389 @@
+{
+  "id": "point:p8089da78248a37676063",
+  "title": "FlashAttention",
+  "questions": [
+    {
+      "title": "FlashAttention 核心机制",
+      "prompt": "FlashAttention 如何在保持稠密注意力结果的同时减少显存占用并加速？",
+      "spoken": "它的关键是把注意力实现做成面向显存访问的分块算法。标准实现会物化 N×N 的分数或概率矩阵，FlashAttention 在片上存储中分块计算 QKᵀ 和加权 V，并用在线 softmax 汇总块结果，因此避免大中间矩阵反复读写显存。稠密注意力的主阶计算量仍是 O(N²d)，但显存流量和中间存储明显减少，具体速度取决于形状、硬件和内核是否适配。",
+      "detail": "设一个查询行当前归一化状态为 (m,l,o)，分别表示运行最大值、指数和以及加权输出分子。读入新块分数 S 后，令 m'=max(m,rowmax(S))，a=exp(m-m')，P=exp(S-m')，更新 l'=a·l+rowsum(P)，o'=a·o+P·V，最终输出 o/l。这个重标定使分块结果与对整行一次 softmax 等价，并保持稳定性。\n标准注意力通常把分数矩阵写到 HBM，再读出做 softmax 和乘 V。FlashAttention 把中间量留在寄存器或共享内存等片上存储，只把必要输入输出穿过 HBM，因此在带宽受限时有优势。反向传播可保存 log-sum-exp 等统计量并重算中间分数，以额外计算换显存；它没有把稠密注意力变成线性计算，稀疏注意力、窗口注意力和 KV cache 解决的是不同问题。",
+      "probes": [
+        [
+          "如果序列长度从 2K 增至 8K，FLOPs、显式中间矩阵规模和 FlashAttention 的主要收益分别怎样变化？",
+          "稠密 QK 与 PV 的计算约按长度平方增长，标准分数矩阵也按 N²增长；FlashAttention 避免物化该矩阵，工作集近似按块线性增长，但总算术仍为平方级。"
+        ],
+        [
+          "为什么在线 softmax 必须维护运行最大值 m 和指数和 l？",
+          "最大值用于稳定指数，l用于不同块间归一化；新最大值改变时用 exp(m-m') 重标定旧和与输出，才能与整行 softmax 等价。"
+        ],
+        [
+          "GPU 利用率不低但长序列注意力仍受限时，你会检查哪些访存证据？",
+          "看 Nsight Compute 的 HBM 吞吐、L2 命中、寄存器和共享内存占用、stall 原因及 kernel 时间，再与理论字节量和基线实现比较。"
+        ],
+        [
+          "模型只拿到少量长序列请求，改用 FlashAttention 后速度提升不明显，可能是什么原因？",
+          "核对形状是否命中支持路径、启动开销、head_dim 与 dtype、因果或变长掩码路径，以及投影和其他层是否已主导端到端延迟。"
+        ],
+        [
+          "为何说 FlashAttention 节省显存却没有把精确稠密注意力的计算复杂度降为线性？",
+          "它省去 N×N 中间分数的物化和搬运，但每个查询仍需与所有键做点积并聚合值，运算量仍随查询数和键数乘积增长。"
+        ],
+        [
+          "反向传播时重计算哪些量，为什么这可能更划算？",
+          "保存每行的 log-sum-exp 等紧凑统计量，反向再由 Q、K 和统计量重建概率或分数；减少大张量存储，代价是重复部分算术。"
+        ],
+        [
+          "把注意力改成滑动窗口后还需要 FlashAttention 吗？",
+          "可以组合，窗口机制缩小参与计算的键范围，FlashAttention 可继续优化窗口内的 I/O；需检查具体内核是否支持该掩码及边界处理。"
+        ],
+        [
+          "怎么验证自定义分块核与参考实现数值一致？",
+          "固定随机种子生成不同长度、head_dim、因果掩码和 dtype 输入，以 FP32 参考计算比较最大绝对误差与相对误差，并测试反向梯度。"
+        ],
+        [
+          "序列很短、batch 很小的时候，融合内核为何可能没有明显收益？",
+          "短行的计算与访存量都小，kernel launch、布局转换和调度开销占比上升；应测端到端延迟并选择更简单的小形状路径。"
+        ],
+        [
+          "如果输出与参考实现只在最后一个 tile 有偏差，优先排查什么？",
+          "检查尾块有效长度掩码、无效 lane 是否参与 max 或 sum、因果偏置索引，以及块间 m、l、o 重标定顺序。"
+        ]
+      ],
+      "origins": [
+        "local:Q25492",
+        "local:Q54630",
+        "infra:IG001-Q05",
+        "infra:IG004-Q01",
+        "infra:IG028-Q03",
+        "infra:IG050-Q03",
+        "infra:IG051-Q03",
+        "infra:IG071-Q15",
+        "infra:IG073-Q03",
+        "infra:IG085-Q04",
+        "infra:IG119-Q01",
+        "infra:IG120-Q09",
+        "infra:IG127-Q01",
+        "infra:IG132-Q09",
+        "infra:IG139-Q06",
+        "infra:IG142-Q05",
+        "infra:IG171-Q03"
+      ]
+    },
+    {
+      "title": "从 FA1 到 FA4",
+      "prompt": "FlashAttention-2 为什么把 Q 放在外层？从第一版到面向 Hopper、Blackwell 的版本，瓶颈发生了哪些变化？",
+      "spoken": "V2 保留 IO-aware 的精确分块思路，重点改进 GPU 并行度和线程间工作划分。把不同查询块分给独立 thread block，可以并行覆盖序列维度，尤其在 batch 和 head 数较小时提高占用率；同时减少非矩阵乘法操作，并重排 warp 对数据的分工。所谓 Q 外层循环要结合算法伪码理解，它让查询块成为可并行调度单元，不代表所有形状都采用同一配置。",
+      "detail": "在前向中，每个查询块维护自己的 softmax 统计量与输出，因而查询块之间不需要同步。V1 的并行度主要来自 batch 和 head，二者较少时可能只有少量 block；V2 再切分查询序列方向，提升长序列小 batch 场景的设备利用率。反向的梯度归约和 warp 分工也经重新设计，减少共享内存通信与同步成本。\nFA3 面向 Hopper，利用异步执行和 warp specialization 等能力重叠数据搬运与计算。FA4 论文针对 Blackwell 的非对称硬件扩展，指出 Tensor Core 吞吐增长快于共享内存带宽和指数单元，因此重新设计异步 MMA 与更大 tile 的流水，采用软件模拟指数和条件 softmax 重标定减少非矩阵乘操作，并用 Tensor Memory 与 2-CTA MMA 降低反向共享内存流量和原子加。论文报告其 B200 BF16 实验相对 cuDNN 9.13 最高 1.3 倍、相对 Triton 最高 2.7 倍，但这是论文配置下的结果；实现用 CuTeDSL，部署仍须核对 GPU、工具链、dtype、head_dim 和版本支持。Flash-Decoding 的 combine kernel 属于另一阶段的拆分合并开销，不能套用固定占比。",
+      "probes": [
+        [
+          "只有 1 个请求、8 个 query heads、序列很长时，V1 与 V2 的并行差异会体现在哪里？",
+          "V1 的 batch×head 并行任务少，可能无法填满 SM；V2 进一步并行查询块，增加独立 CTA，需用 profiler 检查占用和总延迟。"
+        ],
+        [
+          "V2 把 Q 分成多个块后，各块怎样避免跨 CTA 同步？",
+          "每个 CTA 独立处理一个查询块及其键值扫描，维护自己的行级统计和输出；不同查询行的注意力结果互不依赖。"
+        ],
+        [
+          "为什么切得更细并不总能让 V2 更快？",
+          "更细 tile 增加 CTA 和调度、尾块浪费，也可能降低数据复用或提高寄存器压力；应按序列、head_dim 和 batch benchmark。"
+        ],
+        [
+          "你会如何解释 V2 减少非矩阵乘法 FLOPs 的工程意义？",
+          "矩阵乘法可由 Tensor Core 高吞吐执行，而缩放、归一化和重标定吞吐相对较低；减少这些步骤能改善实际时间占比。"
+        ],
+        [
+          "warp 分工调整后，哪些证据能说明共享内存通信下降？",
+          "对比 kernel 的 shared load/store、barrier 数、bank conflict 和耗时，并固定输入形状与编译配置排除其他变化。"
+        ],
+        [
+          "线上升级到 FA3 后不再命中原有 kernel，你会先核验什么？",
+          "核对 GPU 是否为目标 Hopper 架构、CUDA 与依赖版本、输入 dtype、head_dim、layout、掩码和 FA3 beta 支持范围。"
+        ],
+        [
+          "FA4 的定位如何核实，部署时有哪些兼容性风险？",
+          "查官方仓库的 CuTeDSL 与架构说明及对应安装文档，确认 Hopper/Blackwell、工具链、算子形状和运行时版本，再用目标设备做正确性与性能回归。"
+        ],
+        [
+          "Flash-Decoding 的 combine kernel 占整次解码多少时间？",
+          "没有通用比例，随 KV 分块数、batch、head_dim、kernel 启动和 GPU 改变；用 CUDA events 或 profiler 在相同请求分布下量化。"
+        ],
+        [
+          "发现查询块 CTA 很多但吞吐仍低，下一步会检查什么？",
+          "查看寄存器占用、共享内存限制、Tensor Core 活跃度、访存 stall 和 tile 尾部利用率，辨别是资源受限还是映射不匹配。"
+        ],
+        [
+          "如何做公平的 V1/V2 对比，避免测量结论被环境误导？",
+          "保持 GPU、软件栈、输入形状、dtype、mask、预热和同步方式一致，分开报告前向、反向与端到端分位延迟。"
+        ]
+      ],
+      "origins": [
+        "local:GQ0826",
+        "infra:IG003-Q02",
+        "infra:IG079-Q02",
+        "infra:IG097-Q08",
+        "infra:IG120-Q10"
+      ]
+    },
+    {
+      "title": "FA1 分块伪代码",
+      "prompt": "如何写出数值稳定的 FlashAttention v1 前向伪代码，并说明块大小的作用？",
+      "spoken": "如果按第一版论文的算法 1 写，外层先载入一块 K 和 V，内层遍历不同的 Q 块。每一行都保存已处理部分的最大值、指数和以及归一化输出。新块到来时先把两边基准对齐，再合并概率质量和输出。把 Q 放到外层、让不同查询块独立并行，是另一个常见版本，不能把两个循环顺序混为一谈。",
+      "detail": "**以原论文第一版前向为准。** 对每个查询行维护最大值 m、相对 m 的指数和 l，以及当前归一化输出 O。下面把块内计算写成逐行等价形式，行运算在实现中可向量化；先跳过没有合法键的行片，避免负无穷相减。\n```text\nm[:] = -inf; l[:] = 0; O[:] = 0\nfor Kb, Vb in blocks(K, V):\n    for Qb in blocks(Q):\n        S = Qb @ Kb.T * scale + mask_for_this_tile\n        for i in rows_of(Qb):              # i 为全局行号\n            s = local_row(S, i)\n            if no_valid_key(s): continue\n            u = max(m[i], max(s))\n            a = exp(m[i] - u) * l[i]\n            p = exp(s - u)\n            z = a + sum(p)\n            O[i] = (a * O[i] + p @ Vb) / z\n            m[i], l[i] = u, z\n```\n假设未屏蔽分数均有限。若首次见到有效键，旧质量 a 为 0；若整行都被屏蔽，这里采用零输出约定。每个 K/V 块可以服务多个 Q 块，代价是同一行的状态需要跨外层迭代读回、更新和写出。改成独立查询块后，可以把未归一化分子一直留在片上，最终再除一次分母。\n若 Q 块大小为 Bq、K/V 块为 Bk、head_dim 为 d，块内分数临时量约为 Bq×Bk，而不是 N×N。Bq、Bk 加大通常提高矩阵乘效率和复用，但会消耗更多寄存器/共享内存、降低并发度；过小则循环和调度成本上升。反向可保存 log-sum-exp，再按需重算分数。",
+      "probes": [
+        [
+          "一行 softmax 的所有 logits 不能一次装入片上内存时，伪代码怎样保持严格稳定？",
+          "每个 key tile 更新运行最大值 m，并按 exp(m旧-m新) 重标定已有分母与未归一化分子 l×O，再累加新 tile 的指数和与加权值。"
+        ],
+        [
+          "因果掩码跨过对角线的 tile 应如何构造？",
+          "对完全在对角线右侧的 tile 可跳过，对角线 tile 按 query/key 位置屏蔽未来元素；屏蔽值不能进入有效归约。"
+        ],
+        [
+          "尾部 K tile 只有 13 个有效 token 时，剩余 lane 应怎样处理？",
+          "加载时设置有效位，max 归约将无效元素排除或置为负无穷，指数和与 PV 也屏蔽，避免 padding 贡献。"
+        ],
+        [
+          "若对每个 Q tile 使用不同的 m，如何确认最终块间合并正确？",
+          "确保 l、o 与 m 一起用同一 alpha 重标定，最后才除以 l；可与全精度整行 softmax逐行对照。"
+        ],
+        [
+          "head_dim 为 96 时选择 tile 有何额外考量？",
+          "留意 Tensor Core 对维度和布局的要求、尾部填充代价、寄存器使用及 kernel 支持范围，不能只按可整除性选块。"
+        ],
+        [
+          "反向时只存 log-sum-exp 是否足够重建概率？",
+          "结合原始 Q、K 和 softmax scale 重算分数，再用保存的 log-sum-exp 归一化；还需一致应用掩码及 dropout 状态。"
+        ],
+        [
+          "在线 softmax 的 l 很小或为零时会出现什么边界问题？",
+          "全被掩码的行可能导致零分母或负无穷相减；实现应显式定义空行输出并避免产生 NaN。"
+        ],
+        [
+          "调大 Bk 后吞吐下降，你会记录哪些指标定位原因？",
+          "记录寄存器和共享内存每 CTA 用量、active warps、spill、Tensor Core 利用、访存效率及每个形状的 kernel 时间。"
+        ],
+        [
+          "伪代码中的 `P @ Vb` 若累加精度较低，如何验证误差？",
+          "准备高精度参考，覆盖长序列和极端 logits，测输出误差及反向梯度；必要时提升 softmax 统计和累加精度。"
+        ],
+        [
+          "怎样判断一个实现的内存复杂度确实没有物化全局注意力矩阵？",
+          "检查分配和 profiler 的显存峰值随 N 的变化，并审阅 kernel 输出与中间张量，确认只保留块内临时量和必要统计量。"
+        ]
+      ],
+      "origins": [
+        "infra:IG004-Q11",
+        "infra:IG085-Q09",
+        "infra:IG104-Q03",
+        "infra:IG120-Q11"
+      ]
+    },
+    {
+      "title": "分布式训练中的接入",
+      "prompt": "在已经使用分布式训练的模型中，如何单独接入并验证 FlashAttention 的收益？",
+      "spoken": "DDP 负责数据并行训练中各 rank 的梯度同步，DeepSpeed 提供训练与显存管理等系统能力，FlashAttention 是减少注意力中间读写的算子实现。它们作用层次不同，可以在一个模型里组合，例如用 DDP 做多卡数据并行，同时由模型 attention 调用兼容的 FlashAttention kernel。是否兼容要看模型实现和软件栈。",
+      "detail": "工程上先确认模型 attention 实际调用了哪个算子，再分别核验分布式通信、优化器/状态切分和算子 kernel。启用 fused attention 后，训练峰值显存可能下降，但模型参数、激活检查点、通信 buffer 和优化器状态仍存在。不同训练框架可能包装或替换 attention，日志里配置开启并不能证明执行时命中目标 kernel。\n排障时在单卡复现算子，再逐步加 DDP 或 DeepSpeed，固定 batch、序列长度和精度。用 profiler 查看 kernel 名、通信重叠与等待时间，记录吞吐和显存峰值；比较时确保 loss、梯度、全局 batch 和 checkpoint 策略一致，避免把系统层收益错误归因给 FlashAttention。",
+      "probes": [
+        [
+          "DeepSpeed 配置显示启用了 fused attention，但 profiler 里仍出现普通 attention，怎么查？",
+          "沿模型调用栈检查 attention backend、输入 layout 和 mask 支持，确认版本集成路径，并以实际 kernel trace 作为命中证据。"
+        ],
+        [
+          "多卡吞吐下降时如何区分通信与 attention kernel 是瓶颈？",
+          "对照各 rank 时间线，观察 NCCL 通信、计算重叠、GPU 空闲区间和单卡 attention 时间，再做单卡同形状基线。"
+        ],
+        [
+          "启用 FlashAttention 后峰值显存下降，为什么仍可能 OOM？",
+          "它主要减少 attention 中间存储，参数、优化器状态、其他激活、workspace、通信 buffer 和碎片仍可能主导峰值。"
+        ],
+        [
+          "换成 DDP 后梯度不同步的异常与 attention 数值误差怎样区分？",
+          "先固定单卡对比 attention 输出和梯度，再检查多 rank 参数一致性、collective 顺序及 global batch 归一化。"
+        ],
+        [
+          "使用梯度检查点时，FlashAttention 的重计算会带来什么测量影响？",
+          "检查点会重跑前向片段，attention 自身也可能重算概率；分开测训练步时间和峰值显存，并确认 dropout RNG 可复现。"
+        ],
+        [
+          "不同 rank 的序列长度不一致时，哪些地方容易拖慢并行训练？",
+          "需检查 padding 或变长 attention 的 mask/元数据、各 rank 工作量不均及 collective 等待，观察 rank 间 step 时间差。"
+        ],
+        [
+          "如果 DeepSpeed ZeRO 已分片优化器状态，FlashAttention 还能提供什么价值？",
+          "优化器状态分片解决参数训练状态的存储，FlashAttention 仍可减少 attention 中间矩阵 I/O 与激活占用，优化维度不同。"
+        ],
+        [
+          "混合精度训练中如何确认 attention 的 dtype 路径安全？",
+          "核验输入 dtype、softmax 统计累加精度和该 GPU/kernel 支持，再比较 loss、梯度范数与高精度参考。"
+        ],
+        [
+          "上线前应留哪些证据说明组合配置确实生效？",
+          "保存版本与设备信息、算子 trace、分布式拓扑、代表性形状下的显存和吞吐，以及与参考配置的正确性差异。"
+        ],
+        [
+          "遇到动态序列长度后某些 batch 突然退回慢路径，如何定位？",
+          "按长度、head_dim、mask 类型归档 kernel trace，寻找触发不支持形状或编译分支的阈值并单独复测。"
+        ]
+      ],
+      "origins": [
+        "infra:IG027-Q05"
+      ]
+    },
+    {
+      "title": "量化与注意力优化",
+      "prompt": "模型量化和 FlashAttention 各自优化什么，组合部署时如何验证实际收益？",
+      "spoken": "量化通过降低权重或激活表示精度来减少存储和部分计算成本，FlashAttention 通过分块与在线归约减少注意力中间张量的显存流量，两者优化对象不同。组合时必须确认量化算子输出 dtype、attention kernel 支持的输入、反量化位置和布局转换；不能仅凭两项都开启就推断性能收益。",
+      "detail": "例如权重 INT8、激活半精度的模型，线性层可能走量化 GEMM，而注意力仍用 FP16/BF16 输入执行 fused kernel。若量化激活插入频繁的转换或反量化，额外 kernel 可能抵消收益。还应检查量化校准或误差对 Q/K logits 的影响，因为 softmax 会放大某些分布变化。\n评估用相同模型、prompt 长度、batch、采样参数和硬件，分别记录冷启动、稳态 tokens/s、首 token 与后续 token 延迟、峰值显存及任务质量。拆分 prefill 和 decode 测量，并查看实际 kernel trace；若显存节省但端到端延迟未降，应定位转换、带宽或其他层开销。",
+      "probes": [
+        [
+          "量化后 attention kernel 从 BF16 路径退回通用 kernel，你会检查哪些接口条件？",
+          "核对 Q/K/V dtype、张量连续性和 stride、head_dim、mask、量化包装层的输出及安装版本支持表。"
+        ],
+        [
+          "为什么权重 INT8 不一定降低 attention 的主要耗时？",
+          "解码注意力可能受 KV 读带宽约束，且权重量化主要作用于线性层；需按模块 profile 而非看模型整体位宽推断。"
+        ],
+        [
+          "量化误差导致长上下文输出漂移时，如何隔离 attention 贡献？",
+          "固定随机或真实输入，逐层比较 Q/K/V、logits 和输出，与未量化基线按层计算误差，并检查 softmax 分布变化。"
+        ],
+        [
+          "组合优化的基准怎样覆盖不同阶段？",
+          "分别测长 prompt prefill、短输入高并发 decode、不同 batch 和上下文长度，报告 p50/p95 延迟、吞吐与峰值显存。"
+        ],
+        [
+          "反量化融合能否消除额外开销？",
+          "取决于 GEMM 或 attention kernel 的接口是否支持相应量化格式及融合；用 trace 证实转换 kernel 是否消失并复测端到端。"
+        ],
+        [
+          "量化配置提高吞吐却降低任务质量，如何确定可接受点？",
+          "在代表性评测集上比较任务指标和误差，再按层或张量调整精度，避免只用单个 perplexity 或微基准决定。"
+        ],
+        [
+          "部署进程报告显存下降但并发能力没增加，可能的限制是什么？",
+          "检查 KV cache、workspace、权重常驻、碎片和调度批处理上限；attention 中间张量未必是 decode 的主存储项。"
+        ],
+        [
+          "如何避免把 kernel launch 差异误记为量化带来的收益？",
+          "做多轮预热后用 GPU events 或 profiler 分模块测量，保持 batch 和 kernel 数相同，并报告稳态分布而非单次值。"
+        ],
+        [
+          "量化和 fused attention 对数值精度的要求有哪些冲突？",
+          "量化表示可能增加 Q/K 误差，而在线归约要求稳定的 max、sum 累加；检查实现的累加 dtype及极端 logits 误差。"
+        ],
+        [
+          "配置升级后性能回退，哪种回滚证据最有用？",
+          "保存可复现请求集、模型质量基线、kernel trace、软件版本及分阶段延迟和内存数据，以便定位兼容路径变化。"
+        ]
+      ],
+      "origins": [
+        "infra:IG080-Q01"
+      ]
+    },
+    {
+      "title": "KV 缓存与注意力",
+      "prompt": "KV Cache 如何减少自回归解码的重复计算，FlashAttention 又优化了哪部分内存流量？",
+      "spoken": "自回归解码时，KV Cache 保存先前 token 的 K、V，生成新 token 只计算新位置的 Q/K/V，并让新 Q 与历史 K/V 做注意力，不必重新投影整个前缀。FlashAttention 主要减少 attention 计算中间分数和概率矩阵的写回与读取。两者可以配合，但 KV cache 的容量和历史 KV 读取仍是解码的重要成本。",
+      "detail": "每层每个 token 缓存 K 和 V，粗略字节数为 2×层数×batch×序列长度×KV头数×head_dim×每元素字节数。GQA/MQA 通过较少 KV 头降低缓存量。解码单 token 时查询长度很短，注意力常受读取长 KV 的带宽和并行度影响，因此优化重点不同于训练或 prefill 的大矩阵乘。\nPaged KV 管理解决缓存分配、碎片与请求变长问题，Flash-Decoding 可沿 KV 序列切分工作并合并部分结果；FlashAttention 系列关注融合注意力计算的 I/O。评估时分别量化 cache 内存、KV 读带宽、attention kernel、投影和调度延迟，不要把这些机制混为一种“省显存”。",
+      "probes": [
+        [
+          "batch 为 4、每层 32 个 KV heads、head_dim 128、上下文 4096、FP16 时，如何估算单层 KV cache？",
+          "按 2×B×S×Hkv×D×2 bytes 计算，得到约 256 MiB；全模型再乘层数并考虑分配和元数据开销。"
+        ],
+        [
+          "采用 GQA 将 KV heads 从 32 降至 8，缓存量理论上如何变化？",
+          "其他项相同则 KV 元素量约降为四分之一；还要确认模型结构和 kernel 是否按共享 KV heads 执行。"
+        ],
+        [
+          "解码速度随上下文变长而下降，如何判断瓶颈是 KV 带宽？",
+          "测每步 KV 读字节和 kernel 时间，观察 HBM 吞吐、缓存命中与 batch 扩展曲线，再排除调度和投影成本。"
+        ],
+        [
+          "KV Cache 开启后显存占用仍随输出长度增长，是否符合预期？",
+          "符合，新增 token 的 K/V 需要追加保存；若增长异常，检查是否重复保留 beam、跨请求未回收或预留块未复用。"
+        ],
+        [
+          "FlashAttention 可以消除 KV Cache 吗？",
+          "不能，前者优化 attention 中间 I/O 与计算融合，后者保存自回归历史的 K/V 以避免重复计算，目的不同且可共存。"
+        ],
+        [
+          "为什么单 token decode 不能直接照搬大块 prefill kernel 的最优 tile？",
+          "decode 的 Q 长度极短，算术强度和并行形态改变；过大 tile 会浪费计算或资源，需按 KV 长度与 batch 调参。"
+        ],
+        [
+          "Paged KV 与 FlashAttention 分别要如何用 profiler 验证效果？",
+          "分页侧看碎片、分配和可并发请求数，attention 侧看实际 kernel、显存流量与单步延迟，使用同一请求分布对照。"
+        ],
+        [
+          "多租户服务中上下文长度不同会造成什么调度问题？",
+          "长请求占用更多 KV 容量和读取时间，可能产生内存碎片与尾延迟；需结合块分配、批处理策略和长度分桶观察。"
+        ],
+        [
+          "Beam search 使 KV cache 估算发生什么变化？",
+          "缓存通常随有效 beam 数增长，具体可共享前缀或复制部分状态；按实现测量实际分配而非简单套单序列值。"
+        ],
+        [
+          "模型启用 Flash-Decoding 后还需要关注哪些 KV 相关成本？",
+          "KV 仍需从显存读取，分块会增加部分结果和合并开销；检查 split 数、带宽、combine kernel 以及请求吞吐。"
+        ]
+      ],
+      "origins": [
+        "infra:IG181-Q09"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "FlashAttention 原论文",
+      "https://arxiv.org/html/2205.14135"
+    ],
+    [
+      "FlashAttention-2 论文",
+      "https://arxiv.org/html/2307.08691"
+    ],
+    [
+      "FlashAttention-2 论文第3节",
+      "https://arxiv.org/html/2307.08691#S3"
+    ],
+    [
+      "FlashAttention 官方仓库版本与支持说明",
+      "https://github.com/Dao-AILab/flash-attention#flashattention-4-cutedsl"
+    ],
+    [
+      "FlashAttention 原论文算法与 IO 分析",
+      "https://arxiv.org/html/2205.14135#S2"
+    ],
+    [
+      "FlashAttention-4 论文",
+      "https://arxiv.org/html/2603.05451"
+    ],
+    [
+      "PyTorch SDPA 后端说明",
+      "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html"
+    ],
+    [
+      "FlashAttention 官方仓库",
+      "https://github.com/Dao-AILab/flash-attention"
+    ],
+    [
+      "PyTorch DistributedDataParallel 文档",
+      "https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html"
+    ],
+    [
+      "DeepSpeed ZeRO 文档",
+      "https://www.deepspeed.ai/tutorials/zero/"
+    ],
+    [
+      "PyTorch 量化文档",
+      "https://docs.pytorch.org/docs/stable/quantization.html"
+    ],
+    [
+      "Flash-Decoding++ 论文",
+      "https://arxiv.org/abs/2311.01282"
+    ],
+    [
+      "第一版论文 · Algorithm 1",
+      "https://arxiv.org/abs/2205.14135"
+    ]
+  ]
+}

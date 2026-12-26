@@ -1,0 +1,551 @@
+{
+  "id": "point:pa3a7e501a052bbb823d8",
+  "title": "训练并行策略",
+  "questions": [
+    {
+      "title": "训练瓶颈与显存",
+      "prompt": "本地训练一个模型时，如何从 CUDA、显存和通信指标判断主要瓶颈？",
+      "spoken": "我会先固定模型、精度、序列长度和 batch，分别量权重、梯度、优化器状态、激活和临时 workspace 的峰值，再用 profiler 看计算、访存、数据等待和 collective 的时间线。CUDA 侧关注 SM、Tensor Core、HBM 带宽和 kernel 形状，分布式侧检查 GPU 拓扑、NCCL 路径及通信等待，最后再决定是否需要改并行布局。",
+      "detail": "CUDA kernel 由线程块调度到 SM 上执行，warp 以 SIMT 方式运行，矩阵乘可利用 Tensor Core。显存容量和带宽是不同约束，权重能放下不代表训练能放下，激活通常随 micro-batch 和序列长度增长，Adam 状态也可能占据较大空间。Nsight Systems 用于看 CPU、GPU、数据管线与通信时间线，Nsight Compute 可进一步看 kernel 的算术强度和内存吞吐。\n通信优化要先确认实际拓扑。单机可能有 NVLink、PCIe 或不同 NUMA 路径，多机还涉及 IB/RoCE、网卡绑定和 GDR。用独立 all-reduce 基准建立网络上限，再看模型 trace 中 collective 是否与反向计算重叠。只看 GPU 利用率很容易误判，因为 GPU 可能在等数据、同步或显存访问。",
+      "probes": [
+        [
+          "allocator snapshot 显示峰值主要由激活构成，你先试什么？",
+          "先降低 micro-batch 或启用 activation checkpointing，再测同一有效 token 数下显存和吞吐；若序列是主因，再评估 packing、FlashAttention 或上下文切分。"
+        ],
+        [
+          "模型能加载但第一个反向 OOM，差异可能来自哪里？",
+          "反向会创建梯度并保留或生成激活，还会使用临时 workspace；逐步测仅加载、前向、反向和 optimizer step 的峰值可定位增长阶段。"
+        ],
+        [
+          "GPU 利用率很高却吞吐偏低，如何排查？",
+          "看 Nsight 时间线中的 kernel、HBM 流量、同步点和数据等待，确认是否是低效小 kernel、访存受限或通信未重叠。"
+        ],
+        [
+          "不同显卡之间的拓扑怎样影响并行？",
+          "频繁层内通信应优先放在高速互联域，同机也需检查 NVLink 与 PCIe 路径；跨 NUMA 或慢链路会增加 collective 延迟。"
+        ],
+        [
+          "怎么分辨算力瓶颈和显存带宽瓶颈？",
+          "结合 Nsight Compute 的 Tensor Core 利用率、HBM 吞吐、算术强度及 kernel 时间，做 batch 或融合前后的对照，不能靠单一利用率指标。"
+        ],
+        [
+          "CUDA kernel 时间很短但 step 仍慢，下一步看什么？",
+          "把 CPU 调度、DataLoader、同步屏障、NCCL 和 optimizer step 纳入端到端时间线，检查 kernel 之间是否存在空洞或串行等待。"
+        ],
+        [
+          "为什么训练显存估算要给临时 buffer 留余量？",
+          "通信 bucket、attention workspace、allocator 碎片和 CUDA graph 等会带来峰值外的额外分配，理论参数字节数不能代表实际峰值。"
+        ],
+        [
+          "混合精度会不会让显存直接减半？",
+          "不一定，参数、梯度和 optimizer state 可能采用不同精度，框架还会保留 master weight 或临时副本，应按实际 dtype 和分片实现逐项核算。"
+        ],
+        [
+          "怎样验证通信确实走了预期网卡？",
+          "查看 NCCL 初始化与拓扑日志、网卡和 RDMA 设备绑定，再跑同规模 all-reduce 对照基准带宽与延迟。"
+        ],
+        [
+          "本地训练优化后应保留哪些可复现记录？",
+          "保存硬件拓扑、驱动和框架版本、模型与数据配置、精度、随机种子、step 时间分解、峰值显存和 profiler trace。"
+        ]
+      ],
+      "origins": [
+        "local:Q05740"
+      ]
+    },
+    {
+      "title": "跨卡梯度同步",
+      "prompt": "不同 GPU 上算出的梯度怎样汇聚，异构显卡会带来哪些工程问题？",
+      "spoken": "数据并行时每个 rank 处理不同样本，得到本地梯度后在通信组中做 AllReduce，再按全局 batch 语义求和或平均，各 rank 使用一致梯度更新参数。NCCL 会依拓扑和消息形状选 collective 算法。不同型号 GPU 只要框架、通信后端和数据类型兼容，原则上可以参与同组同步，但每步通常受最慢 rank 限制，异构组合的扩展效率可能变差。",
+      "detail": "若每个 rank 的 loss 是本地 batch 平均，要核对框架的归约语义和缩放因子，确保结果对应全局样本或 token 的平均梯度。变长语言模型应按有效 token 归一，不能不加区分地平均各 rank 的局部平均值。混合精度下还需监控溢出、梯度范数和归约 dtype。\n排障时记录各 rank 的 batch 数、梯度范数、step 计数、GPU 型号和 collective 时间。一个 rank 数据更慢或算力更弱会造成 straggler，异构 GPU 也可能触发不兼容的 kernel 或设备能力路径。若支持条件复杂，先做同型号基线，再逐卡加入异构设备验证正确性与吞吐。",
+      "probes": [
+        [
+          "AllReduce 求和与求平均对训练有什么区别？",
+          "求和会使梯度尺度随参与 rank 数增长，若本地 loss 已按 batch 平均，通常还需除以 DP 度数以匹配全局 batch 平均语义。"
+        ],
+        [
+          "AllReduce 后为什么各 rank 可以独立更新？",
+          "每个 rank 获得相同的归约梯度，且初始参数、optimizer 状态和 step 一致时，本地 optimizer 更新会保持副本一致。"
+        ],
+        [
+          "一张慢卡会怎样影响整个训练 step？",
+          "同步训练必须等通信组中的成员完成当前工作，慢卡会拖住 collective 和后续 step，应看 per-rank 计算时间与网络时间定位 straggler。"
+        ],
+        [
+          "混合 GPU 型号时怎样分配 local batch？",
+          "可按实测吞吐分配不同工作量，但标准 DDP 的同步和 loss 权重需保持全局样本语义，不能简单让快卡多算而不调整梯度归一化。"
+        ],
+        [
+          "rank 间梯度范数不一致应该检查什么？",
+          "先核对样本 shard、loss mask、缩放因子、梯度累积和同步时点，再检查未参与反向的参数及 AMP 溢出。"
+        ],
+        [
+          "如何判断通信后梯度值符合预期？",
+          "用小张量或固定 batch 手算局部梯度，比较 AllReduce 结果、平均系数和参数更新，并检查不同 rank 的 checksum。"
+        ],
+        [
+          "数据并行会不会把样本本身发送到其他 GPU？",
+          "常规 DDP 不会，各 rank 各自读取数据，通信主要同步梯度；模型并行和某些 MoE 路由会有激活或 token 通信。"
+        ],
+        [
+          "异构显卡参与 AllReduce 前应做什么测试？",
+          "验证每种 GPU 的 dtype、kernel 和 NCCL 支持，分别测单机与跨机 all-reduce 带宽，再跑固定 batch 的梯度一致性实验。"
+        ],
+        [
+          "某个 rank 掉出通信组后其他 rank 为什么会挂起？",
+          "collective 要求组成员按兼容顺序参与，成员退出后其他进程可能等待；用超时、错误日志和统一作业重启恢复，不要只忽略异常。"
+        ],
+        [
+          "什么时候应拒绝混合 GPU 训练？",
+          "当软件栈不支持设备能力组合、最慢卡严重拖累吞吐、显存差异限制 batch，或通信结果无法稳定复现时，应拆分作业或按能力分组。"
+        ]
+      ],
+      "origins": [
+        "local:Q41739"
+      ]
+    },
+    {
+      "title": "并行切换条件",
+      "prompt": "数据并行和模型并行分别解决什么问题，训练规模增大时怎样判断是否需要改变并行方式？",
+      "spoken": "数据并行复制完整模型、切分样本，主要增加独立样本吞吐；模型并行把参数或计算分到多卡，解决单卡容量或单层计算的限制。没有适用于所有模型的固定参数量阈值，判断依据是每卡训练峰值、单层最大张量、激活长度、拓扑带宽和目标吞吐。模型状态能复制且同步开销可接受时先用 DDP，容量瓶颈再选择分片或模型切分。",
+      "detail": "先分别量化权重、梯度、optimizer state、激活和临时 workspace。若 OOM 主要来自 optimizer state 或参数副本，测试 FSDP/ZeRO；若一个层内矩阵本身放不下，使用 TP 或重构该算子；若每层都能放下但总层数超出单卡容量，PP 才能把连续层分给不同 stage。PP 不能拆开某个本身超卡的单层。\n扩大规模前后都要用相同模型、序列长度和有效 token 数比较峰值显存、tokens/s、通信占比与扩展效率。TP 增大会增加层内通信，PP 会有 stage bubble，DP 会增加同步参与者和全局 batch。若数据加载或 kernel 效率才是瓶颈，增加并行度未必有收益。",
+      "probes": [
+        [
+          "模型权重能放下但反向 OOM，是否立即增加 TP？",
+          "先测激活、梯度和 optimizer state 的峰值；激活主导可降低 micro-batch 或开 checkpoint，状态主导测试 FSDP/ZeRO，只有层内容量或计算要求才增加 TP。"
+        ],
+        [
+          "一个 QKV 投影矩阵本身超过单卡显存，PP 能否解决？",
+          "不能，PP 只把不同层放到不同 stage，单个投影仍完整落在一个 stage，需要 TP 或把该算子明确分片。"
+        ],
+        [
+          "总参数很大但每层都可以单独放下，优先考虑什么？",
+          "按层分 stage 的 PP 可以降低每卡层数和总参数驻留，随后用 micro-batch 及调度平衡 bubble，并确认激活峰值可承受。"
+        ],
+        [
+          "怎样区分优化器状态瓶颈和模型权重瓶颈？",
+          "对比仅加载模型、创建 optimizer、前向、反向和 step 后的显存增量，并用 allocator snapshot 查看实际张量 dtype 和持有者。"
+        ],
+        [
+          "模型已经用 DDP，增加 GPU 后吞吐几乎不变，可能说明什么？",
+          "可能已受梯度通信、数据输入或单卡 kernel 限制，先分解 step 时间与扩展效率，再决定优化通信或改变并行布局。"
+        ],
+        [
+          "长序列导致激活 OOM，是否说明模型必须使用 PP？",
+          "不一定，先评估 FlashAttention、checkpointing、较小 micro-batch 或 CP；PP 主要分摊跨层模型容量，不针对单样本序列的注意力内存。"
+        ],
+        [
+          "何时考虑 FSDP/ZeRO 而不是 PP？",
+          "单层能放下但参数、梯度或 optimizer state 的副本造成 OOM 时，状态分片更直接；PP 主要按层分摊整体模型并引入流水线调度。"
+        ],
+        [
+          "单层放得下但 TP 仍能提升速度吗？",
+          "有可能，但额外 collective 与更小的本地 GEMM 可能抵消计算收益，需比较通信重叠、tokens/s 和扩展效率。"
+        ],
+        [
+          "扩卡后全局 batch 变大，需要同步评估什么？",
+          "检查学习率与 warmup、scheduler 的 step 口径、数据采样、梯度归一和优化稳定性，不能把卡数增加只当作性能变化。"
+        ],
+        [
+          "能不能只按总参数量决定 TP 度？",
+          "不能，需检查每层 hidden/head 维度能否整除、局部 GEMM 形状、单层峰值和节点互联，参数总量相同的模型也可能有不同瓶颈。"
+        ]
+      ],
+      "origins": [
+        "local:Q53886"
+      ]
+    },
+    {
+      "title": "并行策略切分对象",
+      "prompt": "大模型训练常见的并行策略分别切分什么，主要通信发生在哪些环节？",
+      "spoken": "DP/DDP 复制模型并切分样本，在反向时同步梯度；TP 切层内矩阵，PP 切连续层，EP 分配 MoE 专家并路由 token。FSDP/ZeRO 分片训练状态，SP 分摊部分序列激活，CP 分布上下文并协作注意力。它们的通信分别包括梯度归约、层内 collective、stage 边界传输和 token dispatch。",
+      "detail": "这些名字对应不同切分轴和通信语义。Megatron 的 TP 常以 ColumnParallelLinear 和 RowParallelLinear 组合，前者分输出特征，后者归约局部结果。PP 用多个 micro-batch 填充 stage；EP 常需 AllToAll 路由 token。SP 通常与 TP 配合分摊部分序列激活，CP 让多 rank 协同计算长上下文注意力。\n工程中要为每个维度配置正确的 process group。DP 副本之间同步相同模型分片的梯度，TP rank 在每层协作，PP rank 只交换相邻 stage 的张量，EP rank 按专家归属通信。FSDP/ZeRO 与模型并行可以组合，但须避免重复包装、重复同步和 checkpoint shard 解释错误。",
+      "probes": [
+        [
+          "标准 DDP 每张卡保存什么？",
+          "每个 rank 持有完整模型副本、梯度和优化器状态，处理不同数据 shard，再在 DP 组同步梯度。"
+        ],
+        [
+          "Column Parallel Linear 与 Row Parallel Linear 分别切哪个维度？",
+          "Column parallel 沿输出特征切权重，row parallel 沿输入特征切权重并归约局部输出，具体 gather 由下游布局决定。"
+        ],
+        [
+          "PP stage 边界传哪些张量？",
+          "前向把激活传给下一个 stage，反向把对应梯度传回上一个 stage，通常是点对点或框架封装的边界通信。"
+        ],
+        [
+          "EP 的 token dispatch 为什么常走 AllToAll？",
+          "每个 token 按 router 选择的专家分布到不同 rank，AllToAll 让各 rank 把 token 送到专家所在进程并收回专家输出。"
+        ],
+        [
+          "ZeRO-1、ZeRO-2 和 ZeRO-3 的分片范围怎样递进？",
+          "ZeRO-1 分片 optimizer state，ZeRO-2 再分片梯度，ZeRO-3 进一步分片参数，前向按需通信重建参数视图。"
+        ],
+        [
+          "SP 与 CP 分别处理什么？",
+          "SP 通常配合 TP 分摊部分序列激活，CP 将上下文分给多个 rank 并处理跨分片注意力依赖，不能统称为相同序列切分。"
+        ],
+        [
+          "DP 组和 TP 组的集体通信怎样区分？",
+          "DP 组对副本间梯度做同步，TP 组围绕单层矩阵布局传激活或归约结果，检查 rank group 映射可确认通信范围。"
+        ],
+        [
+          "FSDP 能否和 TP 或 PP 同时使用？",
+          "可以，但要明确各维度负责的 shard、聚合时机和 checkpoint 元数据，实测通信叠加与参数生命周期是否符合显存预算。"
+        ],
+        [
+          "哪些错误容易造成并行 collective 死锁？",
+          "各 rank 的控制流或参数使用集合不一致、group membership 错误、某个 rank 提前异常，都会让参与者执行不同通信序列。"
+        ],
+        [
+          "怎样用 trace 区分 TP、DP 和 PP 通信开销？",
+          "按 process group 和 collective 类型标记 TP/DP，同时时间线上识别 PP 的边界 send/recv，再统计等待与重叠比例。"
+        ]
+      ],
+      "origins": [
+        "local:Q54321",
+        "local:GQ0527",
+        "infra:IG015-Q03",
+        "infra:IG024-Q02",
+        "infra:IG033-Q03",
+        "infra:IG054-Q12",
+        "infra:IG071-Q10",
+        "infra:IG090-Q03",
+        "infra:IG107-Q05"
+      ]
+    },
+    {
+      "title": "SFT 并行参数",
+      "prompt": "SFT 训练时怎样配置 micro-batch、梯度累积和并行度并排查常见问题？",
+      "spoken": "我会先固定序列长度和有效 token batch，再按 `global batch = micro batch × gradient accumulation steps × DP degree` 估算配置。模型能复制时用 DDP，状态显存不足时测 FSDP/ZeRO，单层超卡才用 TP，总层数放不下再考虑 PP。变长样本还要按有效 token 数正确归一 loss。",
+      "detail": "SFT 还要正确处理 padding、label shift、loss mask、梯度归一化和 sampler。长样本可用长度分桶或 packing，避免 padding 浪费。梯度累积时前 K-1 个 micro-batch 可在 DDP `no_sync()` 下执行，最后一个同步后统一裁剪梯度并 optimizer step。checkpointing 降激活峰值但增加重算，配置要用固定 token 数测吞吐和显存。\n故障排查按阶段切开。OOM 看 allocator snapshot 和最大样本长度，卡顿看各 rank 最后一个 collective 与数据读取时间，不收敛检查 loss mask、梯度范数、学习率和有效 token 归一。每次只改一个参数，并保存并行组、版本、随机种子和 checkpoint 元数据。",
+      "probes": [
+        [
+          "为什么不能只报告 global batch 而不报告 micro-batch？",
+          "同一 global batch 可由不同 micro-batch 与累积步数组成，激活峰值和通信频率会不同，复现还需记录 DP 度及有效 token 口径。"
+        ],
+        [
+          "变长序列下怎样计算 loss 分母？",
+          "累计所有参与 rank 和 micro-batch 的有效 label token 数，padding 不计入分母，避免短 batch 与长 batch 被错误地等权平均。"
+        ],
+        [
+          "SFT 里 padding 比例很高有什么工程影响？",
+          "无效 token 仍可能消耗 attention 和激活计算，使用长度分桶或 packing 后必须验证 position id、attention mask 和 label mask。"
+        ],
+        [
+          "多机 SFT 在某一步卡住，怎样区分网络与控制流问题？",
+          "收集所有 rank 最后的 collective 名称和 tensor shape，若某些 rank 未进入则查数据或分支，若都进入再查 NCCL 拓扑、网卡和错误计数。"
+        ],
+        [
+          "开启 gradient accumulation 后 loss 尺度变大，可能原因是什么？",
+          "每个 micro-batch 的平均 loss 被直接累加而未按累积次数或全局 token 数缩放，需确认框架归约和 loss reduction 语义。"
+        ],
+        [
+          "换了 TP 度旧 checkpoint 加载失败怎样处理？",
+          "检查 checkpoint 是否保存全量权重或可重分片元数据，按参数全局 shape 和切分维重组，并用 checksum 和小 batch 前向验证。"
+        ],
+        [
+          "一个 rank 的样本长度明显更长时会怎样？",
+          "它可能成为前向、反向和 PP 的 straggler，按长度分桶、控制 batch token 上限并比较各 rank step 时间。"
+        ],
+        [
+          "如何判断 OOM 来自 attention 还是 optimizer state？",
+          "分别观察仅加载、前向、反向和 optimizer step 的峰值，并用 profiler 或 allocator snapshot 看 attention workspace 与状态张量。"
+        ],
+        [
+          "混合精度下出现 NaN，先检查什么？",
+          "核对异常输入、loss mask、GradScaler 和梯度范数，比较 BF16/FP16 及归约精度，所有 rank 应采取一致的跳过更新策略。"
+        ],
+        [
+          "训练吞吐比预期低，哪些计时必须拆分？",
+          "记录 data wait、forward、backward、gradient sync、optimizer step 和 checkpoint I/O，结合 per-rank 最慢时间定位瓶颈。"
+        ]
+      ],
+      "origins": [
+        "local:Q55505"
+      ]
+    },
+    {
+      "title": "超长序列并行",
+      "prompt": "超长序列训练如何组合 SP、CP、checkpointing 和高效注意力？",
+      "spoken": "长序列会放大 attention 计算和激活，单纯扩 DP 不会降低单个样本的序列开销。SP 在 TP 组内分摊部分激活，CP 分布上下文并交换 K/V 来计算跨片注意力。再结合 FlashAttention、checkpointing、长度分桶和合适的 micro-batch，按显存、通信与 tokens/s 验证组合收益。",
+      "detail": "这些方法边界不同。FlashAttention 减少注意力中间矩阵的物化和 HBM 读写，但注意力主要计算仍随长度呈平方增长；checkpointing 用重算换激活内存；SP 改变特定激活布局；CP 分摊上下文计算和存储。选择时必须确认模型实现支持相应 layout、mask、位置编码和并行组。\n先用短序列做输出与梯度对齐，再逐步增加长度，记录每个 rank 的显存、有效 tokens/s、padding 比例、CP 通信和 GPU 空闲时间。跨 rank 交换 K/V 的实现可能是主要瓶颈，因此应验证通信与注意力计算的重叠，避免只看显存下降就判定方案成功。",
+      "probes": [
+        [
+          "Megatron SP 和 CP 的关键区别是什么？",
+          "SP 通常针对 TP 组内部分激活分片，CP 将注意力上下文分布到多个 rank 并处理跨分片依赖，两者通信位置和目标不同。"
+        ],
+        [
+          "开启 FlashAttention 后序列长度复杂度会变成线性吗？",
+          "不会，主要减少中间矩阵的显存读写和物化，标准全注意力的主要 FLOPs 仍随序列长度平方增长。"
+        ],
+        [
+          "CP rank 为什么要交换 K/V？",
+          "局部 query 需要访问其他上下文分片的 key 和 value 才能得到全局注意力，具体通过 ring 或其他分块通信实现。"
+        ],
+        [
+          "长序列 OOM 发生在 attention 前向，先查什么？",
+          "确认是否走到高效 attention kernel、是否物化 score 矩阵、mask 是否导致 fallback，以及最长样本和临时 workspace 的峰值。"
+        ],
+        [
+          "不同 rank 的序列长度不齐怎样处理？",
+          "采用长度分桶或统一 padding，并正确构造全局 position id 与 attention mask，记录有效 token 和 padding token 的占比。"
+        ],
+        [
+          "checkpointing 和 CP 同用要注意什么？",
+          "重算区域若包含通信，可能再次触发 collective，需确认所有 rank 的重算控制流一致并从 trace 检查重复通信。"
+        ],
+        [
+          "长序列下 DP 扩展为什么可能不理想？",
+          "每个 DP 副本承担的单样本计算和激活都更重，梯度同步仍然存在，最慢样本或 rank 会扩大整体等待。"
+        ],
+        [
+          "怎样测试 CP 的数值正确性？",
+          "在小序列上固定权重、位置编码、mask 和随机状态，比较完整注意力与分片注意力的输出和梯度误差。"
+        ],
+        [
+          "RoPE 切分序列时怎样保证位置正确？",
+          "每个分片要使用全局 position offset 或等价位置索引，不能让各 rank 都从零开始编码本地片段。"
+        ],
+        [
+          "CP 通信占比过高如何优化？",
+          "先确认网络拓扑和 chunk 大小，再测通信计算重叠、不同 CP 度和更短 batch token 上限的端到端结果。"
+        ],
+        [
+          "为什么先做短序列对齐再跑目标长度？",
+          "小规模对齐能隔离 mask、位置和切分语义错误，随后逐级扩大长度可识别内存拐点和通信瓶颈。"
+        ]
+      ],
+      "origins": [
+        "infra:IG005-Q13"
+      ]
+    },
+    {
+      "title": "多机训练工作流",
+      "prompt": "多机多卡训练从进程启动到故障恢复有哪些关键步骤？",
+      "spoken": "先确定硬件拓扑、模型与数据版本、精度、全局 token batch 和并行组，再启动每 GPU 一个进程。进程完成 rendezvous、GPU/网卡绑定和通信组初始化后加载模型分片及 sampler 数据，循环执行前向、反向、collective 与 optimizer step。checkpoint 要带模型、优化器、scheduler、数据位置和并行布局元数据。",
+      "detail": "框架职责要区分。PyTorch Distributed 提供进程组和 collective，DDP/FSDP 提供数据并行或状态分片封装，Megatron Core 提供面向大模型的张量、流水线等并行组件，DeepSpeed 可提供 ZeRO、offload 和训练引擎。具体使用应避免多个框架重复接管梯度同步或 optimizer step。\n启动后先用小模型验证 rank 映射、sampler、collective 带宽和 checkpoint 恢复，再扩大规模。运行时记录每 rank 的数据等待、前后向、通信和显存。遇到挂起，比较各 rank 最后进入的 collective；遇到恢复后 loss 跳变，检查 optimizer 状态、scheduler、随机状态、采样位置和分片重组。",
+      "probes": [
+        [
+          "global rank 和 local rank 的用途分别是什么？",
+          "global rank 在整个作业中唯一，用于通信组与日志标识；local rank 是节点内序号，通常用于选择本机 CUDA 设备。"
+        ],
+        [
+          "多机初始化卡住先排查哪些项？",
+          "检查 rendezvous 地址和端口、DNS、防火墙、节点可达性、world size、进程数及所有 rank 是否进入同一初始化调用。"
+        ],
+        [
+          "如何确认 NCCL 使用了训练网卡？",
+          "检查 NCCL topology 与 interface 日志、RDMA 设备和容器权限，并与系统网络拓扑和 all-reduce 基准相互核对。"
+        ],
+        [
+          "DistributedSampler 忘记调用 `set_epoch` 会怎样？",
+          "shuffle 顺序可能在 epoch 间重复，降低随机性并影响数据覆盖，恢复训练时也更难复现采样位置。"
+        ],
+        [
+          "多机任务掉一个节点后其他进程为何常常挂起？",
+          "collective 通常要求全组成员参与，进程消失后其他 rank 会等待；设置合理 timeout 并由作业编排统一重启到可用 checkpoint。"
+        ],
+        [
+          "怎样安全保存多机 checkpoint？",
+          "分片文件按 rank 或 shard 唯一命名，先写临时目录并校验完成状态，再原子提交元数据，避免 rank 0 以外进程覆盖文件。"
+        ],
+        [
+          "扩展到第二个节点后吞吐下降，怎样分层定位？",
+          "先跑独立 all-reduce 基准，再分解模型中的通信等待、GPU 计算和数据 I/O，检查网卡绑定、跨节点 TP 布局与慢 rank。"
+        ],
+        [
+          "怎样验证 checkpoint 能跨重启恢复？",
+          "在独立进程加载模型、optimizer、scheduler 和 sampler 状态，比较恢复前后参数 checksum、step、seen tokens 和一个训练更新。"
+        ],
+        [
+          "容器可以调用 CUDA 但 NCCL 失败，可能原因是什么？",
+          "RDMA 设备或驱动库未暴露、网络权限不足、NCCL 接口选择错误或用户态与内核驱动不匹配，都需要看初始化日志确认。"
+        ],
+        [
+          "数据和模型版本为什么要写入 checkpoint 元数据？",
+          "仅恢复权重无法保证训练语义一致，版本、tokenizer、配置、数据快照和并行布局共同决定样本解释与后续更新。"
+        ]
+      ],
+      "origins": [
+        "infra:IG009-Q02",
+        "infra:IG071-Q09"
+      ]
+    },
+    {
+      "title": "3D 并行布局",
+      "prompt": "3D 并行如何安排 TP、PP、DP 进程组并匹配集群拓扑？",
+      "spoken": "3D 并行将 TP、PP、DP 作为三个独立维度，基础关系为 `world_size = TP × PP × DP`。TP 在层内切分矩阵，PP 将连续层放到不同 stage，DP 在完整 TP 加 PP 副本之间切数据并同步梯度。布局时通常先按节点内高速互联确定 TP 组，再用层数和 bubble 约束选 PP，剩余设备形成 DP。",
+      "detail": "例如 64 张 GPU 可以候选 `TP=8, PP=4, DP=2`，但这只是算术上匹配。还要检查单层参数与 activation 是否能放在 TP stage、每个 PP stage 的计算是否平衡、micro-batch 数是否足够、跨节点链路能否承担 PP 或 DP 通信。TP 过大可能让本地 GEMM 变小，PP 过大会增加 bubble，DP 过大会增加梯度通信。\n实现必须为每个 rank 明确 DP、PP、TP 坐标和 process group，checkpoint 保存 shard 元数据，恢复时根据参数维度重组。若加入 CP 或 EP，需进一步核对其与三维组的嵌套关系，不能仅凭 world size 乘积推断实际通信组。",
+      "probes": [
+        [
+          "为什么算出 TP×PP×DP 等于 GPU 数还不足以确定配置？",
+          "乘积只满足设备数量，还要检查节点拓扑、单层内存、stage 负载、micro-batch、全局 batch 和通信带宽。"
+        ],
+        [
+          "八卡节点配 TP=16 会带来什么问题？",
+          "TP 组需要跨节点，层内 collective 会经过节点间网络，除非互联带宽和延迟足以支撑，否则通常增加同步等待。"
+        ],
+        [
+          "DP 副本在 3D 布局里复制什么？",
+          "一个 DP 副本包含一整套 TP 与 PP 组的模型切分，处理不同数据，再在对应分片参数之间同步梯度。"
+        ],
+        [
+          "如何发现 PP stage 不平衡？",
+          "分别记录各 stage 前向、反向、通信与空闲时间，按 FLOPs、参数、激活和算子耗时调整层边界。"
+        ],
+        [
+          "加入 EP 后能否继续只用三维乘积配置？",
+          "不能仅依赖该式，EP 专家组与 DP、TP 的关系由框架布局定义，需打印实际 group membership 并验证 token 路由。"
+        ],
+        [
+          "3D 并行 checkpoint 为什么要记录坐标？",
+          "参数和 optimizer state 按不同维度切片，恢复需要知道 shard 对应的 TP/PP/DP rank、全局 shape 和切分维。"
+        ],
+        [
+          "如何选 PP 的 micro-batch 数？",
+          "结合全局 batch 公式与 pipeline 调度确定，增加 micro-batch 有助填充 stage，但会提高调度开销或激活驻留。"
+        ],
+        [
+          "升级机器互联后应重新调什么？",
+          "重新映射 TP 组、测试 PP 与 DP 的跨节点路径，并复测 collective 算法、rank 到网卡绑定和整体扩展效率。"
+        ],
+        [
+          "如何判断 3D 配置的主要瓶颈来自哪一维？",
+          "分维度统计 TP collective、PP send/recv 与 idle、DP 梯度同步时间和字节数，再结合每 stage 的计算时间。"
+        ],
+        [
+          "配置中 DP=1 有什么含义？",
+          "没有跨副本的数据并行扩展，所有设备用于模型的 TP/PP 等切分，吞吐提升主要来自模型并行计算而非增加独立样本副本。"
+        ]
+      ],
+      "origins": [
+        "infra:IG033-Q06"
+      ]
+    },
+    {
+      "title": "并行训练一步",
+      "prompt": "TP、PP、DP 同时启用时，一个 micro-batch 的前向和反向如何流动？",
+      "spoken": "一个 DP 副本接收自己的数据，micro-batch 先进入 PP 的首个 stage。每个 stage 内 TP rank 协作完成层内矩阵运算，stage 再把激活发给下一段；反向时梯度沿相反方向返回。pipeline 调度器可让不同 micro-batch 交错执行。梯度累积完成后，DP 组对对应模型分片的梯度同步，再由各 rank 更新自己持有的参数。",
+      "detail": "这里要区分通信语义：相邻 PP stage 通常传激活和反向梯度，TP 在层内按算子布局做 all-reduce、all-gather 或 reduce-scatter，DP 在副本间同步梯度。并行组的 rank 顺序和 collective 顺序必须在所有参与者间一致。初始化和恢复也要保证相同参数分片与 optimizer step。\n调试一轮时在小模型记录 micro-batch、stage、TP rank、tensor shape、DP group 和 collective 名称。若某个 stage 等待，查看上游发送和 TP 同步；若各 rank loss 不同，核对数据 shard、梯度归一和更新次数。性能分析要区分 stage bubble、层内通信和 DP 同步时间。",
+      "probes": [
+        [
+          "PP stage 间发送的是梯度还是激活？",
+          "前向传激活，反向沿相反方向传对应激活梯度，stage 边界通常是点对点通信或框架封装的等价传输。"
+        ],
+        [
+          "TP rank 是否计算完整的 hidden dimension？",
+          "通常按并行线性层布局只算局部特征分片，再在需要的边界通过 collective 组合或归约结果。"
+        ],
+        [
+          "DP 梯度同步要等所有 micro-batch 都完成吗？",
+          "若采用梯度累积，通常先累计该 optimizer step 所有 micro-batch 的梯度，再同步或按框架调度分桶同步，随后统一更新。"
+        ],
+        [
+          "一个 TP rank 在 collective 前报错会怎样？",
+          "该层组无法完成 collective，相关 PP stage 也无法生成下游激活，最终可能让整条 pipeline 停住。"
+        ],
+        [
+          "1F1B 调度如何减少 pipeline 空闲？",
+          "warmup 后交替执行前向和反向 micro-batch，使不同 stage 同时工作，降低 bubble 但增加调度和激活管理复杂度。"
+        ],
+        [
+          "如何核对每个 rank 属于正确的并行组？",
+          "启动时输出 global rank、TP/PP/DP 坐标和组成员，用简单张量 collective 验证组内结果与预期一致。"
+        ],
+        [
+          "跨 stage 的 tensor shape 不匹配怎样排查？",
+          "逐边界记录 batch、sequence、hidden 维、dtype 和布局，确认 TP 输出是否已按下游接口 gather 或保持分片。"
+        ],
+        [
+          "PP 传输激活是否需要 DP AllReduce？",
+          "不需要，激活只在 pipeline 相邻 stage 间流动，DP 归约处理的是副本间参数梯度，两者是不同通信组。"
+        ],
+        [
+          "一个 rank 的 loss 和其他 rank 不同一定是错误吗？",
+          "本地样本不同会导致本地 loss 不同，应该比较归约后的全局 loss、梯度和参数更新，并确认统计口径一致。"
+        ],
+        [
+          "如何分开测量 TP、PP、DP 的时间？",
+          "在 trace 中按 process group 和 collective 类型标记，再结合 stage 计时与点对点事件统计通信和空闲时间。"
+        ]
+      ],
+      "origins": [
+        "infra:IG120-Q01"
+      ]
+    },
+    {
+      "title": "TP 与 PP 通信取舍",
+      "prompt": "如何根据 TP 与 PP 的通信开销选择并行度？",
+      "spoken": "TP 通信发生在层内，次数多且对延迟敏感，通常适合高速互联域；PP 主要在 stage 边界传激活和反向梯度，通信较粗粒度，但会产生 bubble 并受 stage 平衡影响。选择时估算每层 collective 消息量与次数、跨 stage 激活大小、链路带宽和延迟，再用目标模型的 trace 测实际等待。",
+      "detail": "增加 TP 会减小每卡局部矩阵和参数，但矩阵过小会降低 GEMM 效率，通信占比也可能上升。增加 PP 会减少每个 stage 的层数，却增加 stage 数、边界通信和调度空闲。应先在高速互联节点内测试 TP，再根据模型层数和跨节点带宽安排 PP，不能仅凭“PP 通信少”就断定更快。\n比较配置时固定有效 token 数和精度，记录每步 tokens/s、TP collective 时间、PP send/recv、stage idle、峰值显存和 NCCL 实际带宽。若通信没有被计算覆盖，要检查 bucket 或 chunk 粒度、通信流及依赖点。最终以端到端吞吐和容量约束共同决策。",
+      "probes": [
+        [
+          "TP 的消息大小受哪些因素影响？",
+          "受层数、micro-batch、序列长度、hidden size、精度和切分实现影响，行并行归约与列并行输出布局会改变通信量。"
+        ],
+        [
+          "PP 的 bubble 怎样从 trace 判断？",
+          "统计各 stage 的计算、发送接收和空闲区间，观察 warmup 与 drain 空洞及最慢 stage，不能只由 stage 数推断。"
+        ],
+        [
+          "TP 度增加后为什么可能变慢？",
+          "局部 GEMM 变小、通信次数和同步占比上升，且若跨节点会增加链路延迟，需同时比较计算和 collective 时间。"
+        ],
+        [
+          "低速跨节点网络下怎样安排 TP 和 PP？",
+          "通常把高频 TP 放在节点内，把 PP 边界放在节点间，并实测激活传输与 pipeline 空闲是否可接受。"
+        ],
+        [
+          "如何确认 TP collective 与反向计算发生了重叠？",
+          "在 Nsight Systems 时间线上看通信流是否覆盖后续反向 kernel，并检查同步依赖是否提前造成 GPU 等待。"
+        ],
+        [
+          "PP stage 层数相同就能保证负载相同吗？",
+          "不能，层的 FLOPs、attention 长度、专家路由和通信量可能不同，应按实测耗时和显存平衡 stage。"
+        ],
+        [
+          "多个 TP/PP 配置如何公平比较？",
+          "固定有效数据量、精度、warmup 和 checkpoint 状态，测稳定阶段多个 step，并报告 tokens/s、显存、通信和 stage idle。"
+        ],
+        [
+          "消息很多但总字节不大说明什么？",
+          "可能受 collective 启动延迟和同步次数限制，适当融合通信或调整 bucket/chunk 粒度可能比提高链路带宽更有效。"
+        ],
+        [
+          "怎样判断该加 PP 而不是继续加 TP？",
+          "若单层已能装入一个 TP stage、总层数导致总模型放不下，且有足够 micro-batch 降低 bubble，可评估加 PP；单层仍超卡则需 TP。"
+        ],
+        [
+          "最终报告并行选型应包含哪些证据？",
+          "报告硬件拓扑、TP/PP/DP 配置、峰值显存、每维通信与等待、有效 token 吞吐、扩展效率和 checkpoint 恢复结果。"
+        ]
+      ],
+      "origins": [
+        "infra:IG120-Q02"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "NVIDIA Megatron Core 并行指南",
+      "https://docs.nvidia.com/megatron/nightly/parallelism-guide.md"
+    ],
+    [
+      "PyTorch Distributed 文档",
+      "https://docs.pytorch.org/docs/stable/distributed.html"
+    ],
+    [
+      "DeepSpeed Pipeline Parallelism",
+      "https://www.deepspeed.ai/tutorials/pipeline/"
+    ],
+    [
+      "DeepSpeed Automatic Tensor Parallelism",
+      "https://www.deepspeed.ai/tutorials/automatic-tensor-parallelism/"
+    ],
+    [
+      "NVIDIA Megatron-LM 官方仓库",
+      "https://github.com/NVIDIA/Megatron-LM/blob/main/README.md"
+    ]
+  ]
+}

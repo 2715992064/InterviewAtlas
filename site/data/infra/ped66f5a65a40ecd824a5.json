@@ -1,0 +1,83 @@
+{
+  "id": "point:ped66f5a65a40ecd824a5",
+  "title": "MFU",
+  "questions": [
+    {
+      "title": "参数量 FLOPs 与 MFU",
+      "prompt": "如何从模型结构估算参数量、训练与推理开销，并计算 MFU？",
+      "spoken": "我先写清层数、隐藏维度、FFN 宽度、头数、词表、序列长度、batch 和权重是否共享，再逐块核算参数和矩阵 FLOPs。训练、Prefill、Decode 分开建模，显存覆盖权重、梯度、优化器、激活、KV 和临时区。MFU 用实测模型 FLOPs 除以选定硬件峰值，并声明精度、稀疏和 padding 口径。",
+      "detail": "标准 Transformer 单层主要参数约为 Attention 的 Q、K、V、O 投影 `4d²`，加 FFN `2d·d_ff`，再加归一化、bias 和 embedding，若 FFN 是 gated 结构，矩阵项常近似 `3d·d_ff`。总参数应按真实配置逐层累加，检查词嵌入与输出头是否共享，MoE 要区分总专家参数与每 token 激活专家参数。矩阵乘按一次乘加两 FLOPs 计时，前向大致每参数每 token 约 2 FLOPs，训练再计反向常用 `6P` 近似，但 attention 的 QK 与 AV 还随 `B·S²·d` 增长，不能在长序列时忽略。\n训练显存至少拆成权重、梯度、优化器状态、可能的 FP32 master weight、激活、通信 bucket、workspace 和 allocator 碎片。以 Adam 类状态为例，某些混合精度实现每参数可能需要约 2 字节权重、2 字节梯度、8 字节一阶二阶矩和额外 master weight，但框架布局和分片会改变该值。激活显存随 batch、序列长度、层数和是否 checkpoint 变化，不能仅用参数量推算。\n推理权重读取约为每 GPU 分片的参数量乘存储字节数，KV Cache 近似 `2·layers·batch·seq·KV_heads·head_dim·bytes`。Prefill 计算量大，Decode 每步矩阵算量约随 batch 线性增加，权重读取则可在同一批请求中复用，长上下文还增加 KV 读取。MFU 常写为 `模型有效 FLOPs / (峰值 FLOP/s × 实测墙钟时间)`，多卡峰值按参与设备求和。应说明峰值对应 dtype、FMA 口径、活跃 token、重计算、padding 与 MoE 专家稀疏统计，最终用 profiler 和 tokens/s 校准。",
+      "probes": [
+        [
+          "一个 decoder-only Transformer 的单层参数如何快速估？",
+          "无 bias 时 attention 约 `4d²`，普通 FFN 约 `2d·d_ff`，gated FFN 约 `3d·d_ff`，再加 norm 等，需按实际 GQA、bias 和结构核对。"
+        ],
+        [
+          "训练 FLOPs 的 `6P` 近似来自哪里？",
+          "把稠密参数矩阵的前向乘法按约 `2P` FLOPs/token 计，反向传播约再加四倍前向的量级，得到约 `6P`，它不含显著的长序列 attention 额外项和实现差异。"
+        ],
+        [
+          "序列长度翻倍时训练 FLOPs 会翻倍吗？",
+          "线性层项近似随 token 数翻倍，稠密 attention 的 `S²` 项可能接近四倍，实际还取决于 FlashAttention、mask、packing 和是否使用稀疏注意力。"
+        ],
+        [
+          "一个 70B 模型用 BF16 仅权重大约占多少显存？",
+          "若按每参数 2 字节粗算约 140 GB 十进制容量，实际还要考虑分片、对齐、量化元数据和 runtime，这不包含 KV Cache 与 workspace。"
+        ],
+        [
+          "为什么不能用“参数量乘 16 字节”固定估训练显存？",
+          "优化器状态、master weight、梯度 dtype、分片、激活保存与 checkpoint 策略不同，框架还会有通信和临时 buffer，要逐项按真实实现核算。"
+        ],
+        [
+          "KV Cache 公式中为何有系数 2？",
+          "每个缓存位置保存 Key 和 Value 两组张量，还要乘层数、batch、上下文、KV head、head dimension 与每元素字节数。"
+        ],
+        [
+          "GQA 会怎样影响推理显存和带宽估算？",
+          "KV head 数小于 query head 数，可按较少 KV head 估缓存和历史读量，Q 的投影与 query 计算仍按 query head 结构计算。"
+        ],
+        [
+          "MoE 模型的总参数量和每 token FLOPs为何不同？",
+          "总参数包含所有专家权重，但单 token 通常只路由到部分专家，通信、路由和负载不均仍需计入，MFU 要说明使用激活专家 FLOPs 还是稠密等效口径。"
+        ],
+        [
+          "训练中启用 activation checkpointing 会如何改变成本？",
+          "它减少保存激活所需显存，但重算部分前向会增加实际计算时间，标准模型 FLOPs 口径可能不把重算算入分子，需把定义写明。"
+        ],
+        [
+          "MFU 超过 100% 时先检查什么？",
+          "核对 FLOPs 口径、峰值精度、GPU 数、墙钟区间和 token 计数，再检查 FMA 计数是否重复，合理的 MFU 分子不应无故高于对应硬件峰值。"
+        ],
+        [
+          "Padding 会怎样影响 MFU？",
+          "若模型 FLOPs 分子只按有效 token 计而 GPU 仍处理 padding，利用率会下降，若按 padded token 计则数字更高，报告必须声明采用哪种 token 口径。"
+        ],
+        [
+          "如何用实测校准理论估算？",
+          "用 profiler 统计实际 kernel FLOPs、显存流量、通信和 step 时间，和理论线性层及 attention 账本逐项对比，差额可指向 padding、重算、同步或低利用率。"
+        ],
+        [
+          "推理阶段“每 token 访存”是否只包含权重？",
+          "不是。Decode 还要读取历史 KV、激活和 scale 元数据，并有临时与采样访问，权重和 KV 哪个占主导取决于 batch、上下文、KV heads 和量化格式。"
+        ]
+      ],
+      "origins": [
+        "local:GQ0828"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "PaLM Scaling Language Modeling with Pathways",
+      "https://arxiv.org/abs/2204.02311"
+    ],
+    [
+      "Megatron-LM Training Multi-Billion Parameter Language Models Using Model Parallelism",
+      "https://arxiv.org/abs/1909.08053"
+    ],
+    [
+      "NVIDIA Megatron-LM Repository",
+      "https://github.com/NVIDIA/Megatron-LM"
+    ]
+  ]
+}

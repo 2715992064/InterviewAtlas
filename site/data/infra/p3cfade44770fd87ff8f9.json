@@ -1,0 +1,79 @@
+{
+  "id": "point:p3cfade44770fd87ff8f9",
+  "title": "FlashAttention 与 PagedAttention 比较",
+  "questions": [
+    {
+      "title": "FlashAttention 与 PagedAttention",
+      "prompt": "Transformer 中用 FlashAttention 和 PagedAttention 优化时，它们的原理和区别是什么？",
+      "spoken": "FlashAttention 优化的是注意力计算内核，通过 Q、K、V 分块和在线 softmax，避免把完整的注意力分数矩阵写入显存，保持精确 attention 的结果。PagedAttention 优化的是推理服务里的 KV Cache 管理，把逻辑序列切成固定大小的块并映射到非连续物理块，减少长短请求混合时的碎片并支持动态批处理。两者处在不同层次，可以组合使用。",
+      "detail": "FlashAttention 仍要完成稠密 QKᵀ 和 AV，主阶计算量没有从平方变成线性，收益主要来自减少 HBM 读写和中间存储。PagedAttention 不改变参与计算的 token 集合，核心是 block table 加上按物理块取 K/V 的 attention kernel；它让缓存分配、释放、共享和拼批更灵活，代价是间接寻址和可能不连续的访问。\nprefill 中常见 FlashAttention 来处理长 prompt，decode 中常见 paged KV kernel 来逐块读取历史缓存，具体实现也可在两阶段使用不同内核。比较时要把计算复杂度、显存分配、碎片、前缀共享、batch 形状和端到端调度分开测，不能因为两者都含有 Attention 名称就把它们当成同一种优化。",
+      "probes": [
+        [
+          "FlashAttention 把显存峰值降下来了，为什么它没有把稠密 attention 的复杂度变成线性？",
+          "它不再物化 L×L 分数矩阵并减少 I/O，但 QKᵀ 和 AV 仍覆盖同样的稠密位置，主阶 FLOP 仍随序列长度平方增长。"
+        ],
+        [
+          "PagedAttention 的 block table 里通常存什么映射，kernel 如何使用它？",
+          "按请求和逻辑块索引查到物理 KV block，再结合块内 token 偏移计算地址；kernel 循环读取这些块并参与当前 query 的 attention。"
+        ],
+        [
+          "为什么 PagedAttention 能减少碎片，却不能直接减少 KV Cache 的总字节数？",
+          "固定块只让已分配 token 使用接近满块并支持按需增长，K/V 元素本身仍需存储；总字节取决于层数、KV 头数、head_dim、长度和 dtype。"
+        ],
+        [
+          "同一个前缀被多个请求共享时，PagedAttention 需要额外维护哪些状态？",
+          "需要块引用计数或等价生命周期信息，必要时在分叉写入时 copy-on-write；回收前不能覆盖仍被其他请求读取的物理块。"
+        ],
+        [
+          "一批请求做 prefill 时，你会优先用 FlashAttention 还是 PagedAttention，依据是什么？",
+          "看实现是否需要动态非连续 KV 和请求混合；长而规则的 prefill 先看 FlashAttention，服务化变长与分页缓存则需要能处理 block table 的后端，二者可组合。"
+        ],
+        [
+          "decode 的上下文从 2K 增到 32K，为什么 PagedAttention 可能受带宽影响而不是算力影响？",
+          "每步 query 很短，却要读取大量历史 K/V，算术强度低；应观察 DRAM 吞吐、有效带宽和块访问效率，而非只看 Tensor Core 利用率。"
+        ],
+        [
+          "把 block size 从 16 改成 128 后吞吐下降，你会怎样解释并验证？",
+          "大块减少元数据但增加尾部浪费、块内无效 token 与不合适的访问粒度；按长度分布比较实际分配量、块表开销和 kernel memory transaction。"
+        ],
+        [
+          "FlashAttention 和 paged KV 同时启用后性能没有叠加，可能是哪一层成为瓶颈？",
+          "可能已由 attention 计算转为调度、块表 gather、KV 带宽或通信受限；用分阶段 trace 和 kernel profiler 定位，而不是假设两个百分比相加。"
+        ],
+        [
+          "如果把 PagedAttention 换成连续 KV，哪种请求分布最容易暴露问题？",
+          "高并发、长度差异大且频繁结束或增长的请求会造成搬移和内部碎片；压测动态到达、取消、beam 分叉与长短混合场景。"
+        ],
+        [
+          "怎样证明 FlashAttention 的结果仍与参考实现等价到可接受误差？",
+          "在多 dtype、长度、causal mask、非整 tile 和极端 logits 上与 FP32 reference 对照，分别设定 logits、输出和梯度误差阈值。"
+        ]
+      ],
+      "origins": [
+        "local:Q02918"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "FlashAttention 原论文",
+      "https://arxiv.org/abs/2205.14135"
+    ],
+    [
+      "FlashAttention-2 论文",
+      "https://arxiv.org/abs/2307.08691"
+    ],
+    [
+      "PagedAttention 论文",
+      "https://arxiv.org/abs/2309.06180"
+    ],
+    [
+      "vLLM Paged Attention 设计",
+      "https://docs.vllm.ai/en/v0.20.1/design/paged_attention/"
+    ],
+    [
+      "vLLM Automatic Prefix Caching 设计",
+      "https://docs.vllm.ai/en/v0.20.1/design/prefix_caching/"
+    ]
+  ]
+}

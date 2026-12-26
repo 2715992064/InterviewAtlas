@@ -1,0 +1,130 @@
+{
+  "id": "point:pe16207e1673292aae6ed",
+  "title": "GPU 内存层次",
+  "questions": [
+    {
+      "title": "训练推理的显存估算",
+      "prompt": "本地训练或部署模型前，怎样估算显存需求，并判断瓶颈来自容量还是访存？",
+      "spoken": "我先按参数、激活、优化器状态、临时工作区和碎片估容量，再按 batch、序列长度和并行方式估增长。训练时 Adam 状态和激活常比权重更占空间，推理还要算 KV cache。容量够用也不代表快，若带宽或通信饱和，仍要从访存和并行效率优化。",
+      "detail": "推理权重的下界可先用参数量乘每参数字节数估算，例如 7B 参数用 BF16 约需 14 GB 十进制，尚未包含 KV cache、运行时工作区和分配余量。KV cache 可按 2 × 层数 × batch × 序列长度 × KV 头数 × head dimension × 每元素字节数估算，GQA/MQA 要用 KV 头数而非 query 头数。训练还需计入梯度、激活、优化器状态和可能的 FP32 master weights；常见混合精度 Adam 配置下每参数状态可能约十几字节，但具体取决于框架、优化器和分片策略，不能只背一个固定系数。\n我会先固定模型、精度、batch、序列长度和并行配置，用框架的峰值 allocated/reserved 统计与 nvidia-smi 对照，避免把缓存分配误当成真实张量占用。再用 profiler 看 HBM 吞吐、缓存命中、kernel 时间和通信等待。数据并行通常复制模型参数，张量并行或参数/优化器分片才会切分部分状态；通信可通过减少不必要同步、合并小消息和与计算重叠改善，但需要检查拓扑与数值语义。",
+      "probes": [
+        [
+          "7B BF16 权重理论下界约 14 GB，实际启动后明显更高，你会按什么顺序找出差额？",
+          "分别统计权重、KV cache、激活和临时工作区，查看 allocated 与 reserved 峰值，再确认精度、量化元数据、分片和 allocator 保留量。"
+        ],
+        [
+          "训练 batch 增大后只在反向阶段 OOM，先查哪类张量，梯度累积能解决什么？",
+          "先看激活峰值和反向临时张量。梯度累积降低单次 microbatch 激活需求，却不自动减少参数、优化器状态和梯度常驻量。"
+        ],
+        [
+          "长上下文推理在 decode 阶段显存持续增长，怎样验证是不是 KV cache？",
+          "记录每层 KV 形状、dtype、batch 与已生成 token 数，按 KV 头数代入估算式，并观察显存是否随有效上下文近似线性增长。"
+        ],
+        [
+          "两卡数据并行后每卡仍放不下权重，为什么增加 GPU 没有按卡数分摊模型内存？",
+          "普通数据并行保留完整模型副本，只切分样本和梯度工作。要降低单卡权重需采用张量、流水线或参数分片并评估通信成本。"
+        ],
+        [
+          "启用 activation checkpointing 后吞吐下降但 OOM 消失，如何判断是否值得保留？",
+          "比较固定 token 数下的峰值显存、重算时间和端到端步时，确认释放的激活确实是限制项，并检查重算是否重复昂贵算子。"
+        ],
+        [
+          "`nvidia-smi` 显示占用很高而框架 allocated 较低，你会如何区分缓存与泄漏？",
+          "对比框架 allocated/reserved、进程级显存和多次迭代后的基线。若 allocated 稳定但 reserved 较高，多为 allocator 缓存或碎片，需看快照再判断。"
+        ],
+        [
+          "训练卡算力利用率低且 HBM 吞吐也低，哪些证据能排除纯带宽瓶颈？",
+          "检查 kernel 时间线是否被 CPU 提交、同步、短 kernel 或通信等待切碎，再看 Nsight Compute 的内存吞吐、warp stall 和计算利用率。"
+        ],
+        [
+          "张量并行改成更细切分后单卡显存下降但速度变慢，优先核对哪些通信证据？",
+          "查看每层 collective 的字节数、调用次数、拓扑路径和等待时间，判断小消息延迟或跨节点带宽是否抵消了计算与显存收益。"
+        ],
+        [
+          "低精度权重能装进卡却没有明显提速，如何定位是访存、算力还是转换开销？",
+          "用 profiler 对照有效带宽、Tensor Core 利用、转换/反量化 kernel 和端到端时间，检查算子是否融合以及 batch 是否足以摊薄启动成本。"
+        ],
+        [
+          "动态 batch 的峰值显存偶发超限，怎样构造可复现的容量边界？",
+          "固定请求长度分布和并发数，逐步增加 batch 并记录峰值 KV、临时 buffer 与 allocator 保留量，同时覆盖最长序列组合。"
+        ]
+      ],
+      "origins": [
+        "local:Q05740"
+      ]
+    },
+    {
+      "title": "GPU 内存层级与作用域",
+      "prompt": "CUDA GPU 的寄存器、共享内存、缓存和全局内存分别由谁共享，线程局部变量何时会落到 local memory？",
+      "spoken": "寄存器通常是每线程私有且最快的存储；共享内存由同一 block 的线程协作使用。L1 多为 SM 局部缓存，L2 通常由设备上的 SM 共享，全局内存容量最大但延迟高。local memory 名称容易误导，它是线程私有的逻辑地址空间，实际可能落在设备内存；常量和纹理路径也有各自适合的访问模式。",
+      "detail": "CUDA 源码中的变量位置不是只看变量名就能确定。编译器会把可静态分配且活跃范围合适的值放入寄存器，寄存器压力过高或数组难以标量化时可能 spill 到 local memory，可通过编译资源报告和 Nsight Compute 的 local load/store 检查。共享内存需要显式声明和同步，适合 block 内复用或重排。L1/L2 是硬件管理的缓存，命中与否受访问局部性、工作集和架构影响，不能把缓存命中当作正确性保证。\n各层应结合作用域、容量、带宽和访问模式选择。连续 warp 访问全局内存有助于合并事务；重复使用的数据可考虑共享内存分块，但要把同步、bank conflict、占用率下降一并计入。局部标量优先保持寄存器驻留，跨 block 的通信则通常要经由全局可见存储和明确的 kernel/同步边界。",
+      "probes": [
+        [
+          "某个线程私有数组让 kernel 突然变慢，你会怎样确认是否发生 local memory spill？",
+          "查看 nvcc 的 ptxas 寄存器与 spill 报告，再用 Nsight Compute 检查 local load/store 指标，并比较缩小数组或改变布局后的结果。"
+        ],
+        [
+          "编译报告显示寄存器数增加后 occupancy 下降，为什么不能只追求更高 occupancy？",
+          "occupancy 是隐藏延迟的手段之一。需同时比较寄存器 spill、指令并行度、吞吐和实际耗时，过度限寄存器可能把数据溢出到慢内存。"
+        ],
+        [
+          "warp 的相邻 lane 读取连续地址但吞吐仍差，接下来会检查哪些层级证据？",
+          "检查访问宽度、对齐、事务数、L1/L2 命中和有效带宽，并确认没有 stride、掩码尾部或地址计算造成额外事务。"
+        ],
+        [
+          "两个 block 需要交换部分数据，为什么不能把 shared memory 当作跨 block 缓冲区？",
+          "普通 shared memory 的作用域是单个 block，其他 block 不可直接访问。可用全局内存和分阶段 kernel，或采用满足架构约束的协作机制。"
+        ],
+        [
+          "L1 命中率提升但 kernel 变慢，哪些资源冲突可能解释这个现象？",
+          "检查共享内存与 L1 的架构资源划分、bank conflict、寄存器占用和指令数；命中率是局部指标，不能代替总时间与吞吐判断。"
+        ],
+        [
+          "一个访问很少重复的流式读取 kernel 还需要手工搬进 shared memory 吗？",
+          "先验证合并访问与缓存行为。若数据只用一次，显式搬运、同步和额外指令可能没有复用收益，实测常比预设缓存策略可靠。"
+        ],
+        [
+          "常量内存访问在 warp 内有多个不同地址时会怎样影响性能？",
+          "常量缓存适合 warp 内地址一致或少量广播的访问。多个不同地址可能拆成多次请求，应结合地址分布和 profiler 判断。"
+        ],
+        [
+          "动态索引数组导致寄存器数下降而 local 流量上升，如何解释编译器选择？",
+          "动态索引可能让编译器无法把元素拆成独立寄存器，数组于是放入 local address space。尝试静态展开或改成可预测的标量索引并核对代码生成。"
+        ],
+        [
+          "L2 命中率高是否意味着可以忽略全局内存带宽和访问合并？",
+          "不能。L2 仍有带宽与事务粒度限制，未命中部分仍访问显存。还要看请求字节、sector 利用率和端到端时间。"
+        ],
+        [
+          "同一 CUDA kernel 在两代 GPU 上寄存器与缓存表现不同，怎样避免把旧架构结论硬套过去？",
+          "按实际 compute capability 查看资源限制和编译目标，用对应设备重复采样；检查编译器版本、生成的 SASS 及共享内存/L1 配置。"
+        ]
+      ],
+      "origins": [
+        "infra:IG002-Q02",
+        "infra:IG002-Q06",
+        "infra:IG010-Q23",
+        "infra:IG068-Q06",
+        "infra:IG069-Q02",
+        "infra:IG112-Q04",
+        "infra:IG112-Q23",
+        "infra:IG113-Q01",
+        "infra:IG113-Q24",
+        "infra:IG114-Q03",
+        "infra:IG131-Q11",
+        "infra:IG132-Q05",
+        "infra:IG141-Q10"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C++ Programming Guide：Understanding Memory",
+      "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/understanding-memory.html"
+    ],
+    [
+      "CUDA C++ Best Practices Guide：Device Memory Spaces and Local Memory",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#device-memory-spaces"
+    ]
+  ]
+}

@@ -1,0 +1,195 @@
+{
+  "id": "point:p81ef56318ea1ac7db75d",
+  "title": "CUDA Core 与 Tensor Core",
+  "questions": [
+    {
+      "title": "CUDA Core 与 Tensor Core",
+      "prompt": "CUDA Core 和 Tensor Core 有什么区别，矩阵乘法何时适合 Tensor Core？",
+      "spoken": "CUDA Core 是通用标量或向量线程执行的算术单元，适合控制流、逐元素运算、地址计算和各类通用指令。Tensor Core 是面向矩阵乘累加的专用执行单元，一条矩阵指令处理一块输入并累加到输出，吞吐通常更高，但要求数据类型、tile 形状、对齐和指令路径符合硬件支持。实际选型看完整 kernel 的时间、精度和利用率，不能仅比较峰值 TFLOPS。",
+      "detail": "在 CUDA 编程模型中，线程仍由 warp 调度并负责加载、布局转换和同步；Tensor Core 的 MMA 指令对一组矩阵 fragment 执行乘加。常见路径包括 WMMA、PTX `mma`/`wgmma` 以及 CUTLASS 等库封装。具体支持的 dtype、累加类型、tile、稀疏模式和指令形式随 compute capability 变化。输入常用 FP16、BF16、TF32 或架构支持的 FP8，累加通常使用更宽精度，但要按实际 API 和指令核对。\n想有效使用 Tensor Core，通常需要把 GEMM 映射到分层 tile：CTA 负责较大的输出块，warp 或 warp group 再切分，线程协作搬运 A/B tile 到 shared memory，MMA 累加器驻留寄存器，最后 epilogue 写回。维度不整除时要正确处理尾块；leading dimension、对齐、布局转换和 tile 大小可能决定能否走目标指令。小矩阵、很小 batch 或大量边界 padding 时，准备数据与 launch 成本可能盖过矩阵单元收益。\n验证时检查编译产物中是否出现目标 MMA 指令，并用 Nsight Compute 看 Tensor pipe 活跃度、计算吞吐、访存、occupancy、spill 和时间。比较时固定 shape、精度语义、累加类型、workspace 和计时范围，再测相对误差及任务级影响。若库已能选择合适算法，先以 cuBLAS/cuBLASLt 或 CUTLASS 为基线，只有测出稳定缺口才定制 kernel。",
+      "probes": [
+        [
+          "一个 BF16 GEMM 的结果精度可接受但 Tensor Core 利用率很低，你先检查什么？",
+          "检查生成代码是否包含 MMA、leading dimension 和指针对齐、tile/warp 映射、尾部谓词及 profiler 的 Tensor pipe 指标；BF16 dtype 本身不保证执行路径正确。"
+        ],
+        [
+          "把 FP32 输入改成 TF32 后吞吐提升，怎样验证没有违反数值要求？",
+          "明确 TF32 输入舍入和累加语义，与 FP32 reference 比较绝对/相对误差及下游指标，并覆盖病态输入和不同 reduction 长度。"
+        ],
+        [
+          "Tensor Core 的理论峰值很高，小 batch GEMM 仍比 CUDA Core 版本慢，可能原因是什么？",
+          "tile 填充浪费、布局转换、shared-memory 搬运、同步、MMA 启动开销或 CTA 数不足都可能抵消吞吐；比较全流程与不同 batch/shape。"
+        ],
+        [
+          "如何从 profiler 或机器码确认 kernel 真正发出了 Tensor Core 指令？",
+          "检查 SASS/PTX 中 MMA、WMMA 或 WGMMA 对应指令，并结合 Tensor pipe 利用率；只从框架 dtype 或 API 名称推断并不充分。"
+        ],
+        [
+          "Tensor Core 的矩阵累加结果为什么仍可能需要 FP32 accumulator？",
+          "低精度输入乘积反复累加会放大舍入误差，较宽累加可改善数值稳定性；累加精度会影响寄存器、吞吐和结果，需按算法与硬件路径选择。"
+        ],
+        [
+          "输出 tile 的 M、N 维有大量尾部元素时，怎样减少 Tensor Core 路径的浪费？",
+          "选择更合适的 tile 或专门的小矩阵路径，对有效区域做谓词/填充并正确处理 epilogue；按真实 shape 比较 padding 工作量与额外 dispatch 成本。"
+        ],
+        [
+          "为什么不能用 Tensor Core 峰值直接宣称端到端加速比例？",
+          "端到端还包含加载、转换、同步、写回及其他算子，Amdahl 定律限制整体收益；需同时报告 kernel 和完整调用链时间及精度。"
+        ],
+        [
+          "同一 dtype 在不同 GPU 上性能差异很大，优先核对哪些因素？",
+          "核对 compute capability、支持的 MMA 形状/吞吐、时钟、显存带宽、编译目标与库算法选择；不要把数据类型支持等同于相同吞吐。"
+        ],
+        [
+          "使用 CUTLASS 的 GEMM 比自写 CUDA Core kernel 更快，怎样定位收益来源？",
+          "查看生成的 MMA 指令、分层 tile、数据复用、pipeline 和 epilogue，再用 profiler 对照事务与 occupancy；保持 shape、精度和计时条件一致。"
+        ],
+        [
+          "融合 bias 和 activation 到 Tensor Core GEMM 的 epilogue 有哪些限制？",
+          "epilogue 需匹配输出布局、累加类型和激活语义，复杂分支可能增大寄存器或阻碍向量化；比较融合前后的输出误差、spill 和端到端时间。"
+        ],
+        [
+          "一个自定义实现只对对齐 shape 使用 Tensor Core，其他 shape 如何安排？",
+          "用明确的 dtype、维度、stride 和对齐条件 dispatch，其他组合回退到通用库或 CUDA Core 路径；为阈值边界和尾块做数值、性能回归。"
+        ]
+      ],
+      "origins": [
+        "infra:IG026-Q15",
+        "infra:IG119-Q14",
+        "infra:IG161-Q12"
+      ]
+    },
+    {
+      "title": "Tensor Core 工作机制与调用",
+      "prompt": "Tensor Core 的工作原理是什么，CUDA 程序如何实际调用它？",
+      "spoken": "Tensor Core 执行矩阵乘加，也就是把输入 tile 的乘积累加进输出 tile。程序不是由某个线程独自算完整矩阵，而是线程组按规定布局准备 fragment 和 operand，发出 warp 级或 warp-group 级矩阵指令，再把 accumulator 写回。实践中通常优先用 cuBLASLt 或 CUTLASS；手写时用与目标架构匹配的 WMMA、`mma` 或 `wgmma` 路径，并处理数据搬运和同步。",
+      "detail": "经典 WMMA 接口把矩阵块封装为 fragment，由 warp 协同 load、执行 `mma_sync` 并 store。PTX MMA 提供更直接的指令级控制，Hopper 的 WGMMA 可由 warp group 协同执行，常与异步 shared-memory/TMA pipeline 配合。具体接口和 fragment 约束随 CUDA 版本、架构和元素类型演进，不能把一个代际的代码形状泛化到所有设备。编译时需设置匹配的 `-arch`，运行时也要有 capability dispatch。\n实用实现通常建立 CTA、warp、thread 多层 tile。global memory 上的 A/B 以合并方式搬入 shared memory，必要时做 swizzle 或布局转换；MMA 从合规的 fragment/shared-memory 描述中取操作数，累加器片段保持在寄存器。双缓冲或多级 pipeline 可以在当前 MMA 期间预取后续 tile，但 barrier、warp group arrive/wait、buffer 阶段和尾部 drain 必须正确。最后 epilogue 可融合 bias、scale 或 activation，再协作写回。\n开发顺序是先用库建立数学与性能基线，再做最小 WMMA/MMA 程序验证 dtype、布局、leading dimension 和结果；随后加分块、pipeline 和 epilogue。对随机和边界 shape 与高精度 reference 比较，检查 sanitizer、目标指令、寄存器、shared-memory 资源和 Tensor pipe 使用。若 kernel 受 DRAM、launch 或小规模调度限制，Tensor Core 指令更快也未必使总延迟下降。",
+      "probes": [
+        [
+          "用 WMMA 时 fragment 是普通的逐线程 row-major 数组吗？",
+          "不是。fragment 是 warp 协作的抽象，元素到 lane 的映射依赖实现与目标架构；应通过 WMMA API 加载和存储，不能假设线程内布局可随意索引。"
+        ],
+        [
+          "Hopper 的 WGMMA 路径在 MMA 发出后，consumer 何时能复用 accumulator 或共享 operand？",
+          "按目标 API/PTX 的异步完成与 warp-group fence/barrier 语义等待；operand buffer 要等矩阵操作不再读取后才复用，不能只等 TMA load 完成。"
+        ],
+        [
+          "加载 A/B tile 时出现非对齐地址，可能影响哪些阶段？",
+          "可能无法满足向量化或矩阵指令约束，导致拆分加载、额外转换或无法选择预期 MMA；检查 base、leading dimension、tile 起点和生成指令。"
+        ],
+        [
+          "Tensor Core kernel 的 K 维循环需要处理 K 尾块，常用什么办法？",
+          "用掩码加载并把无效元素置为乘法中性值，或采用专门尾部路径；保证 accumulator 只累加有效数据，并测试 K 小于和不整除 tile 的场景。"
+        ],
+        [
+          "为什么 MMA 内层循环常把 accumulator 留在寄存器？",
+          "这样可避免每个 K tile 都把部分 C 写回全局内存，降低通信并保留累加；但 accumulator tile 过大增加寄存器压力，可能造成 spill 或 occupancy 下降。"
+        ],
+        [
+          "TMA 搬运的 tile 已完成，WGMMA 仍使用旧数据，应该排查哪类屏障？",
+          "区分 TMA 写入 shared 的完成屏障与 WGMMA 对 operand 的消费完成屏障，检查 barrier phase、warp-group fence 和 buffer 所有权顺序。"
+        ],
+        [
+          "如何验证一个 CUTLASS kernel 选中了预期 Tensor Core 算法？",
+          "查看 profiler 的指令/管线指标与编译信息，记录 cuBLASLt/CUTLASS 的算法、tile 和 workspace 选择；可用限制算法配置的对照实验确认。"
+        ],
+        [
+          "矩阵很窄但 K 很长，Tensor Core tile 利用率差时有哪些备选？",
+          "考虑更窄输出 tile、多个独立小矩阵打包、split-K 或库的 grouped GEMM；评估归约、padding 与调度开销，按 shape 分桶比较。"
+        ],
+        [
+          "把 MMA tile 加大后吞吐上升但整体延迟下降不明显，为什么？",
+          "更大 tile 可能增加搬运和 epilogue 时间、减少并行 CTA 或造成资源瓶颈；用 kernel 分段时间和 occupancy 找到新增成本。"
+        ],
+        [
+          "使用 FP8 Tensor Core 时，除了输入和输出 dtype 还要验证什么？",
+          "核对 scale 粒度、转换/饱和策略、累加精度、动态范围与异常值，并对 logits/模型输出做误差和任务回归；硬件支持也因代际而异。"
+        ],
+        [
+          "同一个 CUDA binary 在不支持目标 MMA 的设备上如何避免非法指令？",
+          "用编译期架构分支或独立 cubin/PTX 路径配合运行时 capability 检查，提供兼容 kernel；在目标设备矩阵上测试 dispatch 和 fallback。"
+        ]
+      ],
+      "origins": [
+        "infra:IG041-Q10"
+      ]
+    },
+    {
+      "title": "Tensor Core 与 GPU 规格对照",
+      "prompt": "CUDA Core 与 Tensor Core 有什么区别？列举常见 GPU 的显存容量和带宽时要注意什么？",
+      "spoken": "CUDA Core 承担通用算术和控制，Tensor Core 专门执行矩阵乘累加，合适的矩阵 tile 与 dtype 下通常吞吐更高。举例可说 A100 80GB 的显存带宽超过 2TB/s，H100 最高 80GB、约 3TB/s，L40S 为 48GB、864GB/s。还要注明具体 SKU、精度和理论峰值口径，避免把带宽或整卡算力等同于实际 Tensor Core 性能。",
+      "detail": "同一型号也可能有不同显存容量、功耗档位或服务器形态，规格应引用制造商对应 SKU 页面，不混用同系列数值。Tensor Core 峰值常按 dtype 分列，并可能区分普通与结构化稀疏吞吐；报告时注明这是理论峰值，不等同于可持续应用吞吐。显存带宽标称也不等于任意 kernel 能达到的有效带宽。\n选卡和解释性能需要对应工作负载。训练或 prefill 的大 GEMM 可能更接近 Tensor Core 上界，decode 小矩阵则可能受权重/KV 读取、batch 和调度影响。显存容量不足会迫使切分或 offload，互连带宽影响多卡扩展，软件库和支持的 dtype 决定能否走加速路径。比较时统一 GPU 数量、精度、batch、序列长度、功耗和软件版本。\n工程上先用官方规格确认容量、带宽、compute capability 与受支持数据类型，再用 cuBLASLt 或实际模型基准测延迟、吞吐、显存峰值和误差。说明测量设备的完整 SKU 与配置，不能把数据中心卡和桌面卡的同代架构当成规格等价。涉及 MIG、功耗限制或虚拟化时，也要记录可见资源和运行模式。",
+      "probes": [
+        [
+          "两张卡的 FP16 Tensor Core 峰值接近，某模型吞吐差距很大，先核对哪些非峰值因素？",
+          "核对显存带宽/容量、实际 dtype 路径、batch 与矩阵形状、互连、时钟功耗状态、库算法和多卡通信；保持 workload 与软件条件一致再比较。"
+        ],
+        [
+          "产品页列出的 Tensor Core 数值比另一个来源高一倍，可能遗漏了什么定义？",
+          "检查是否按结构化稀疏计算、是否使用不同精度、是否把乘加 FLOP 口径或 boost 时钟算入；引用数字时明确条件和理论属性。"
+        ],
+        [
+          "为什么显存容量相同的 GPU 仍可能承载不同规模的推理服务？",
+          "模型之外还要容纳 KV cache、workspace、图捕获池、碎片和并发请求；有效可用显存及带宽、量化路径也会改变容量边界。"
+        ],
+        [
+          "显存带宽高但 GEMM 达不到预期，怎样判断它是否本来就不受带宽限制？",
+          "用 Roofline 和计数器比较算术强度、DRAM 流量及 Tensor pipe 利用率；若矩阵计算接近计算上限，继续追带宽规格可能无助益。"
+        ],
+        [
+          "跨卡比较 benchmark 时，为什么要固定功耗和时钟状态？",
+          "频率、温度和功耗限制会改变持续吞吐，短峰值与稳态结果可能不同；记录时钟策略并用稳定热态重复测量。"
+        ],
+        [
+          "只报 GPU 型号和 tokens/s，为什么不足以复现实验？",
+          "还缺模型版本、精度、输入/输出长度、并发、batch 策略、软件版本、GPU 数、功耗和计时口径；把这些条件一并记录。"
+        ],
+        [
+          "带 MIG 的实例如何影响对 Tensor Core 规格的解释？",
+          "可见 SM、缓存和显存资源被切分后，整卡峰值不代表实例可用峰值；说明 MIG profile、实例资源与调度限制。"
+        ],
+        [
+          "单卡显存更大的型号未必吞吐最高，哪些场景仍可能优先选它？",
+          "超大模型或长上下文 KV 工作集可能避免分片和 offload，降低通信与调度成本；应比较满足容量约束后的端到端吞吐和成本。"
+        ],
+        [
+          "Tensor Core 稀疏峰值适用于任意 50% 零值权重吗？",
+          "通常要求硬件支持的特定结构化稀疏模式和元数据格式，任意稀疏不自动获得峰值；验证压缩格式、kernel 路径与精度损失。"
+        ],
+        [
+          "为什么桌面游戏卡的显存带宽和数据中心卡不应只按架构代际推断？",
+          "显存类型、总线宽度、容量、功耗和 SKU 设计不同，同代核心不代表相同内存子系统；查各产品官方规格并以实际工作负载测量。"
+        ]
+      ],
+      "origins": [
+        "infra:IG135-Q03"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C++ Programming Guide：Warp Matrix Functions",
+      "https://docs.nvidia.com/cuda/archive/12.8.1/cuda-c-programming-guide/index.html#wmma"
+    ],
+    [
+      "PTX ISA：矩阵乘加指令",
+      "https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#warp-level-matrix-instructions-mma"
+    ],
+    [
+      "CUTLASS Efficient GEMM",
+      "https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_gemm.html"
+    ],
+    [
+      "NVIDIA A100 Tensor Core GPU 官方规格",
+      "https://www.nvidia.com/en-us/data-center/a100/"
+    ],
+    [
+      "NVIDIA H100 Tensor Core GPU 官方规格",
+      "https://www.nvidia.com/en-us/data-center/h100/"
+    ],
+    [
+      "NVIDIA L40S GPU 官方规格",
+      "https://www.nvidia.com/en-us/data-center/l40s/"
+    ]
+  ]
+}

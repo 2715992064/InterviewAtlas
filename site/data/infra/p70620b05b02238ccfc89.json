@@ -1,0 +1,249 @@
+{
+  "id": "point:p70620b05b02238ccfc89",
+  "title": "GQA 与 MQA",
+  "questions": [
+    {
+      "title": "GQA 在 Transformer 中的位置",
+      "prompt": "请系统说明 MHA、MQA 和 GQA 的区别，以及 GQA 为什么能降低大模型解码成本？",
+      "spoken": "MHA 为每个 query head 配一组独立的 K、V，MQA 让所有 query head 共享一组 K、V，GQA 则把 query heads 划成若干组，每组共享一组 K、V。设 query head 数为 Hq、KV head 数为 Hkv，GQA 要求 Hq 能被 Hkv 整除，每组大小是 Hq/Hkv。KV cache 每个 token 的元素数从 MHA 的 2Hqdh 降为 GQA 的 2Hkvdh，读取量和缓存容量随 KV head 数下降。",
+      "detail": "GQA 仍保留 Hq 组独立的 Q 投影，因此查询方向的表达能力接近 MHA，K、V 的独立性按组减少。实现时可以把 K、V 在 head 轴重复到 Hq，也可以在 kernel 内用 q_head 除以 group_size 找到 kv_head，后者避免真实复制。它主要改善 decode 阶段的 KV 读取和并发容量，prefill 的收益取决于内核和投影规模。\n模型质量和速度要一起测。MQA 的共享压力最大，GQA 是缓存开销与 KV 表达能力之间的折中。若只把 checkpoint 的 head 数改掉而不转换 K、V 投影或权重，形状可能能运行，语义却已经改变。实际部署还要检查张量并行切分、KV cache 布局、量化格式和 kernel 是否支持指定的 Hq、Hkv。",
+      "probes": [
+        [
+          "Hq=32、Hkv=8、head_dim=128 时，每个 query head 应映射到哪个 KV head？",
+          "group_size=4，q_head 0 到 3 映射 kv_head 0，4 到 7 映射 1，通常可写成 floor(q_head/4)。"
+        ],
+        [
+          "MHA 改成 GQA 后，单层每个 token 的 KV cache 元素数如何变化？",
+          "MHA 是 2×Hq×dh，GQA 是 2×Hkv×dh，比例为 Hkv/Hq，暂不计 block 元数据和对齐填充。"
+        ],
+        [
+          "为什么 GQA 仍保留多个 Q head？",
+          "不同 Q head 可以从不同查询子空间发出请求，同组的 K、V 只共享被检索的表示，因此保留部分 MHA 的查询多样性。"
+        ],
+        [
+          "把 K、V 用 repeat_interleave 实际复制到 Hq 会有哪些代价？",
+          "会额外占用临时显存和带宽，可能抵消缓存节省。更好的融合 kernel 通过 head 到 KV head 的索引映射读取共享数据。"
+        ],
+        [
+          "Hq 不能被 Hkv 整除时，如何设计映射？",
+          "优先让模型配置满足整除约束。若实现支持不等组，必须明确每个 query head 的映射表，不能用整数除法产生未覆盖或越界 head。"
+        ],
+        [
+          "GQA 对 prefill 和 decode 的收益为什么可能不同？",
+          "decode 每步重复读取长 KV cache，KV head 减少通常直接降低带宽压力。prefill 主要是大矩阵计算，收益取决于投影和 attention kernel 的实现。"
+        ],
+        [
+          "MQA 的 Hkv=1 是否总比 GQA 快？",
+          "理论缓存更小，但单组 KV 可能损失质量，且小矩阵、kernel 形状和并行度可能让真实速度收益变小，应做端到端测量。"
+        ],
+        [
+          "如果 q_head 的输出顺序错了，最容易观察到什么现象？",
+          "形状仍可能正确，但不同 head 的结果被错误共享，长文本质量和对拍误差异常。用带唯一 head 标记的 K、V 做映射单测能快速发现。"
+        ],
+        [
+          "KV cache 量化后还可以直接按 Hkv 计算显存吗？",
+          "元素数量仍按 Hkv 计算，但还要加入量化 scale、zero point、对齐和页管理元数据，不能只乘数据 dtype 字节数。"
+        ],
+        [
+          "GQA 的 group_size 是否等同于 batch size？",
+          "不是。group_size 是 query head 到 KV head 的映射关系，batch 是独立请求维度，两者在张量布局中不能混用。"
+        ],
+        [
+          "如何证明 GQA 的缓存确实减少而不是只减少了配置数字？",
+          "检查实际 cache tensor 的 KV head 维、每层每 token 字节数和 kernel 读取地址，再用固定长度、batch 和 dtype 对比显存与带宽计数。"
+        ]
+      ],
+      "origins": [
+        "local:Q53146",
+        "local:Q55649"
+      ]
+    },
+    {
+      "title": "手写 GQA 注意力",
+      "prompt": "请手写一个支持 GQA 的 Attention 模块，并说明 K、V 广播和完整计算流程？",
+      "spoken": "我会让输入形状为 [B,Tq,D]，Q 投影输出 Hq×dh，K、V 投影输出 Hkv×dh，并检查 Hq 能被 Hkv 整除。分头后 Q 为 [B,Hq,Tq,dh]，K、V 为 [B,Hkv,Tk,dh]。可以把 K、V 按每个 KV head 重复 group_size 次得到 [B,Hq,Tk,dh]，再计算 softmax(QKᵀ/√dh)V。生产实现更倾向在 kernel 中通过 q_head//group_size 读取共享 KV，避免物理复制。",
+      "detail": "forward 里要区分 self-attention 和 cross-attention。self-attention 的 Tq、Tk 通常相同，decode 使用 cache 后 Tq 可能为 1，而 Tk 是历史长度。mask 要沿 key 轴广播到 [B,Hq,Tq,Tk]，合头后回到 [B,Tq,Hqdh]，再做输出投影。测试至少包括 Hkv=Hq 的 MHA 退化情况、Hkv=1 的 MQA 情况、不同 query 和 context 长度、padding、causal mask、非连续输入和梯度。\n实现广播时，expand 可能产生 stride 为 0 的视图，repeat 会真实复制，手写代码不能只凭 shape 认为两者代价相同。若用 fused attention，先确认后端是否接受 GQA 形状或是否需要 enable_gqa，布尔 mask 语义也要按当前 API 核对。对拍应使用同一组投影权重，把显式 repeat 版本作为参考，逐项比较输出和反向梯度。\n以下是显式广播的校验版，约定 head 连续分组、输入等长无填充；真实内核可以直接按头索引取数，不必构造重复张量。\n```python\nimport torch\nfrom torch import nn\nfrom torch.nn.functional import scaled_dot_product_attention as sdpa\n\nclass GQA(nn.Module):\n    def __init__(self, width, hq, hk):\n        super().__init__()\n        assert width % hq == 0 and hq % hk == 0\n        self.hq, self.hk, self.d = hq, hk, width // hq\n        self.q = nn.Linear(width, width, bias=False)\n        self.kv = nn.Linear(width, 2 * hk * self.d, bias=False)\n        self.out = nn.Linear(width, width, bias=False)\n\n    def forward(self, x):\n        b, t, w = x.shape\n        q = self.q(x).view(b, t, self.hq, self.d).transpose(1, 2)\n        kv = self.kv(x).view(b, t, 2, self.hk, self.d)\n        k, v = kv.permute(2, 0, 3, 1, 4).unbind(0)\n        repeat = self.hq // self.hk\n        y = sdpa(q, k.repeat_interleave(repeat, 1),\n                 v.repeat_interleave(repeat, 1), is_causal=True)\n        return self.out(y.transpose(1, 2).reshape(b, t, w))\n```",
+      "probes": [
+        [
+          "输入 [B, T, D]=[2, 5, 4096]，Hq=32、Hkv=8、dh=128，Q、K、V 的分头形状是什么？",
+          "Q 为 [2,32,5,128]，K 和 V 为 [2,8,5,128]。显式广播后 K、V 才是 [2,32,5,128]。"
+        ],
+        [
+          "显式重复 K、V 后，为什么分数形状仍然是 [B,Hq,Tq,Tk]？",
+          "每个 Q head 都要形成一行对 Tk 个 key 的分布，KV 共享只改变数据来源，不改变输出 head 数。"
+        ],
+        [
+          "怎样在不复制 K、V 的情况下实现 head 映射？",
+          "kernel 处理 q_head 时计算 kv_head=floor(q_head/group_size)，从对应 KV head 读取，输出仍按 q_head 写回。"
+        ],
+        [
+          "用 PyTorch 的 expand 广播 K、V 后，matmul 一定高效吗？",
+          "不一定，stride 为零的广播视图是否被后端高效支持取决于算子。要看 profiler，并与融合 GQA kernel 比较实际复制和读取。"
+        ],
+        [
+          "如何写测试验证 GQA 在 Hkv=Hq 时退化为 MHA？",
+          "让两者使用相同 Q、K、V 投影和 mask，逐元素比较输出与梯度。此时 group_size=1，不应发生 KV 重排。"
+        ],
+        [
+          "如何写测试验证 GQA 在 Hkv=1 时映射到 MQA？",
+          "令所有 q_head 都映射 0，给唯一 KV head 注入可识别值，检查每个 query head 读取的 K、V 地址和参考输出。"
+        ],
+        [
+          "Cross-Attention 的 Tq 与 Tk 不同，哪一个长度参与 KV 广播？",
+          "广播只发生在 KV head 维，K、V 的序列长度 Tk 保持不变，分数和 mask 形状为 [B,Hq,Tq,Tk]。"
+        ],
+        [
+          "causal mask 能否直接用于 GQA 的 decode？",
+          "可以表达因果约束，但要按 query 的全局位置和缓存 key 位置构造。单 token decode 不能把每个块都当作从位置零开始的三角矩阵。"
+        ],
+        [
+          "为什么 group_size 错一位会产生很难定位的质量问题？",
+          "张量形状通常仍合法，只有不同 query head 读取了错误的共享 KV，随机短样本可能不明显，固定 head 标记的单测更可靠。"
+        ],
+        [
+          "使用 fused SDPA 时怎样确认它真的走了 GQA 路径？",
+          "检查 API 的 GQA 参数和输入 head 形状，结合 profiler 查看 kernel 名称、是否发生 repeat 或额外 copy，并用显存峰值交叉验证。"
+        ],
+        [
+          "训练 GQA 模块时，哪些参数的梯度会因共享而累加？",
+          "同一 KV head 被多个 query head 使用，对应 K、V 投影收到多个组的梯度累加。实现和参考模型对拍时要同时比较这些梯度。"
+        ]
+      ],
+      "origins": [
+        "infra:IG001-Q07",
+        "infra:IG027-Q11",
+        "infra:IG074-Q01",
+        "infra:IG074-Q02",
+        "infra:IG176-Q06"
+      ]
+    },
+    {
+      "title": "GQA 与 MLA 的对应",
+      "prompt": "MHA、MQA、GQA 的 KV 广播方式分别是什么，MLA 与 GQA 能否直接按 head 数一一对应？",
+      "spoken": "MHA 的每个 Q head 都有自己的 K、V，通常无需广播。MQA 把一组 K、V 广播给全部 Q heads，GQA 把 K、V 广播给固定大小的 Q head 组。MLA 的核心是把每个 token 的 K、V 内容压缩到共享的低秩 latent，再通过上投影恢复参与注意力的内容，并额外保留解耦的 RoPE key latent。它的缓存单元是压缩 latent，不是普通 GQA 的若干完整 K、V head，所以不存在只靠 head 数的普适一一对应。",
+      "detail": "做缓存预算时，若 GQA 的每 token cache 元素近似为 2Hkvdh，MLA 的 cache 元素近似为 d_c+d_r，其中 d_c 是 KV 压缩维度，d_r 是解耦 RoPE 维度。把两者相除只能得到等效元素预算 Hkv≈(d_c+d_r)/(2dh)，这个值可能不是整数，也没有说明表达能力相同。仅给 hidden_size 和 RoPE 维度还不足以推出对应的 GQA head 数，还需要 MLA 的 latent rank、GQA 的 head_dim、KV head 数以及具体缓存格式。\n工程上比较时要同时记录完整 K、V 是否物化、RoPE 部分是否独立缓存、量化和对齐开销。GQA 通过减少 KV head 数保留显式多头结构，MLA 通过低秩联合压缩改变缓存表示和计算路径。把 MLA 的 latent 直接 repeat 成 GQA 的 K、V 会丢掉权重吸收等优化，也不能据此声称两者等价。",
+      "probes": [
+        [
+          "给定 hidden_size=4096 和 RoPE 维度 64，能否直接算出 MLA 对应多少个 GQA head？",
+          "不能。还缺少 MLA 的 KV latent rank、GQA head_dim、KV head 数和是否把 K、V 分开计数，最多只能先写预算公式。"
+        ],
+        [
+          "为什么 MLA 的 cKV 不能简单当成一个 GQA 的 K head？",
+          "cKV 是联合压缩的 latent，经过不同上投影参与多个 head 的 key content 与 value。它的维度和语义都不等于一组完整 K、V。"
+        ],
+        [
+          "GQA 的 KV 广播和 MLA 的低秩恢复分别发生在什么位置？",
+          "GQA 通常在 head 维共享或映射 K、V，MLA 在缓存读取后通过权重吸收或上投影参与每个 head 的打分和输出聚合。"
+        ],
+        [
+          "如果 MLA cache 只有 cKV 和 cR，为什么还要保留 cR？",
+          "cR 承担解耦 RoPE 的位置信息，直接压缩或吸收它会破坏位置相关的 QK 计算，因此通常单独缓存。"
+        ],
+        [
+          "等效 GQA head 数算出 2.25 时应如何解释？",
+          "它是元素预算比，不是可配置的 head 数。实际 head 数必须是整数并满足模型并行与形状约束，不能四舍五入后宣称等价。"
+        ],
+        [
+          "如何公平比较 MLA 与 GQA 的缓存容量？",
+          "固定层数、并发、序列长度、dtype、量化和 block 对齐，测每层每 token 的实际字节，再加 scale、页表和临时 workspace。"
+        ],
+        [
+          "MLA 的 latent rank 增大通常带来什么取舍？",
+          "缓存表示能力和潜在质量会上升，但 cache 读写、上投影计算和带宽也增加，需要在相同质量或相同显存预算下评测。"
+        ],
+        [
+          "如果把 MLA 的 K、V 完整物化，哪些优化会失去？",
+          "会失去低秩缓存节省，可能重新引入较大的 KV 读写。完整物化可作为正确性参考，但不能代表 MLA 部署路径。"
+        ],
+        [
+          "模型并行切分时，GQA 的 KV head 应如何分配？",
+          "按实现的张量并行布局切分并保证每个 rank 知道 query 到 KV 的映射，若 KV head 少于并行度还要处理复制或分片约束。"
+        ],
+        [
+          "如何验证所谓等效映射没有混淆缓存大小和模型质量？",
+          "分别报告字节预算、端到端性能和任务指标，并用相同训练或蒸馏条件比较。元素数量相近不代表注意力函数相同。"
+        ]
+      ],
+      "origins": [
+        "infra:IG082-Q02"
+      ]
+    },
+    {
+      "title": "GQA 的设计动机",
+      "prompt": "Group Query Attention 的设计动机是什么，应该如何选择 KV head 数？",
+      "spoken": "自回归解码时，每生成一个 token 都要读取历史 K、V，MHA 的 KV head 数等于 query head 数，缓存容量和内存带宽压力很大。GQA 让一组 query heads 共享一组 K、V，在保持多路 Q 的同时减少缓存读写。选择 Hkv 是质量、显存、带宽和 kernel 效率的折中，常见约束是 Hq 能被 Hkv 整除，实际值需要用验证集和服务负载测出来。",
+      "detail": "如果只是为了省显存把 Hkv 降到 1，可能出现 KV 表示能力下降、质量回退或并行形状不理想。更稳妥的工程流程是先确认原模型的 Hq 和 dh，再选若干整除的 Hkv，转换或重新训练 K、V 相关权重，分别测困惑度、任务质量、prefill、decode、长上下文和并发。还要确认 cache 后端不会把共享 KV 又扩展成完整 Hq。\nGQA 的收益集中在 decode 的历史缓存访问。端到端延迟仍可能由 FFN、Q 投影、输出 logits、通信或调度主导，因此需要从 token latency、KV bytes、GPU kernel 时间和显存峰值一起判断。若使用连续 batching，Hkv 较小还可能增加单个 kernel 处理的并发空间，但也要防止过窄维度触发低效 kernel。",
+      "probes": [
+        [
+          "Hq=64 时，候选 Hkv 为什么通常选 1、2、4、8、16、32 或 64？",
+          "这些值能整除 Hq，group_size 为整数，映射和张量并行更容易实现。最终仍需检查具体 head_dim 与并行分片约束。"
+        ],
+        [
+          "如何根据显存预算反推 Hkv 上限？",
+          "先用层数、并发、最大缓存长度、head_dim、dtype 和实际对齐计算每层 cache 字节，再把可用预算扣除权重、workspace 和碎片，得到可行的 KV head 范围。"
+        ],
+        [
+          "质量下降时如何区分是 Hkv 太小还是权重转换错误？",
+          "先用原权重和同一输入做 MHA 对拍，再检查转换后 K、V 投影和 head 映射。确认数值路径后再比较不同 Hkv 的质量曲线。"
+        ],
+        [
+          "只测 batch=1 得出的 GQA 结论有什么局限？",
+          "batch=1 可能突出单请求带宽和启动开销，无法代表连续 batching 下的并发、cache 复用和调度行为，应覆盖线上 batch 分布。"
+        ],
+        [
+          "为什么 KV head 减少会降低每步 cache 读取量？",
+          "每个历史 token 需要的 K、V 向量组从 Hq 组降为 Hkv 组，读取元素数近似按 Hkv/Hq 缩放，具体还受对齐和 kernel 访问模式影响。"
+        ],
+        [
+          "GQA 是否减少 QKV 投影的全部计算？",
+          "主要减少 K、V 投影的输出宽度，Q 投影仍按 Hq 产生。若实现把完整 QKV 合并投影，需确认后端是否真的跳过多余的 KV 输出。"
+        ],
+        [
+          "长上下文下 Hkv 变小但速度没有变化，先查哪些证据？",
+          "查 attention kernel 的 HBM bytes、FFN 时间、QKV 投影时间、GPU 利用率和同步点，确认瓶颈是否仍在 KV 读取。"
+        ],
+        [
+          "KV cache 采用 block 分配时，Hkv 变化会影响哪些布局？",
+          "每个 block 的 token、KV head 和 head_dim 乘积变化，可能触发不同的对齐和 kernel 选择，需检查实际 stride 和 block 字节数。"
+        ],
+        [
+          "怎样选择一个能上线的 Hkv，而不是只看离线指标？",
+          "先筛掉质量不达标配置，再在真实 prompt 长度、并发、输出长度和量化条件下测 p50、p99、吞吐与显存，选择满足服务目标的配置。"
+        ],
+        [
+          "GQA 训练时是否可以只冻结 Q 投影？",
+          "可以作为实验设计，但会限制模型适应共享 KV 的能力。若要公平比较架构，通常需要明确哪些参数重训、训练预算和收敛状态。"
+        ],
+        [
+          "官方 fused attention 不支持当前 GQA 形状时有什么替代路线？",
+          "先用显式映射版本验证正确性，再选择支持 GQA 的后端、调整 head 配置，或开发按 q_head 映射的 kernel，并比较复制和融合的真实成本。"
+        ]
+      ],
+      "origins": [
+        "infra:IG166-Q01"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "GQA 原论文",
+      "https://arxiv.org/abs/2305.13245"
+    ],
+    [
+      "Fast Transformer Decoding",
+      "https://arxiv.org/abs/1911.02150"
+    ],
+    [
+      "DeepSeek-V2 MLA",
+      "https://arxiv.org/abs/2405.04434"
+    ],
+    [
+      "PyTorch MultiheadAttention",
+      "https://docs.pytorch.org/docs/2.16/generated/torch.nn.MultiheadAttention.html"
+    ],
+    [
+      "PyTorch · SDPA",
+      "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html"
+    ]
+  ]
+}
