@@ -5,66 +5,66 @@
     {
       "title": "Graph 捕获边界",
       "prompt": "CUDA Graph 与启动开销：Graph 捕获边界时，怎样把机制落到可验证的实现？",
-      "spoken": "在《Graph 捕获边界》这题里，我先给判断：CUDA Graph 与启动开销 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。",
-      "detail": "### 本章定位\n本章围绕《Graph 捕获边界》展开。\n### 结论先说\n我先给判断：CUDA Graph 与启动开销 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
+      "spoken": "《Graph 捕获边界》Graph 捕获边界 的核心是让线程按照硬件擅长的方式取数和计算。先看数据布局，再看线程映射、同步和资源占用。",
+      "detail": "### 本章定位\n### 结论先说\n《Graph 捕获边界》Graph 捕获边界 的核心是让线程按照硬件擅长的方式取数和计算。先看数据布局，再看线程映射、同步和资源占用。\n### 原理链路\n相邻线程访问相邻地址时更容易合并访存。shared memory、L2、寄存器和 Tensor Core 分别承担不同层次的复用。\n### 工程落地\n实现上先保留正确的参考路径，再针对常见 shape 选择 tile、warp、向量化或异步拷贝。\n### 性能证据\n优化是否有效，取决于实际 kernel 的访存、指令吞吐和 launch 开销，而不是某个配置看起来更高。\n### 故障边界\n尾块、非对齐 shape、bank conflict、寄存器溢出和隐式同步是常见问题。\n### 取舍判断\n专门化能换来常见 shape 的速度，通用路径能覆盖长尾。两者需要明确回退边界。",
       "probes": [
         {
           "question": "《Graph 捕获边界》 的线程块、warp 和 tile 怎样映射到输入输出？【本章第1问·追问1】",
-          "answer": "我会先写出线程到元素的索引，再说明哪个维度连续、哪个维度做归约，以及一个 block 处理多少输出。这样才能判断 coalescing、复用和尾块浪费。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先写出线程到元素的索引，再说明哪个维度连续、哪个维度做归约，以及一个 block 处理多少输出。这样才能判断 coalescing、复用和尾块浪费。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《Graph 捕获边界》 的 kernel 怎样决定寄存器、shared memory 和 occupancy 的取舍？【本章第1问·追问2】",
-          "answer": "tile 变大通常提高复用，却会增加寄存器和 shared memory。先看 spill、eligible warps、stall reason 和实际吞吐，再用 sweep 选配置，不把 occupancy 当成唯一目标。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "tile 变大通常提高复用，却会增加寄存器和 shared memory。先看 spill、eligible warps、stall reason 和实际吞吐，再用 sweep 选配置，不把 occupancy 当成唯一目标。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《Graph 捕获边界》 的边界 shape 怎样避免走一条完全不同的慢路径？【本章第1问·追问3】",
-          "answer": "常见 shape 做专门化，尾块用 mask，长尾走通用 kernel。用真实 shape 分布决定专门化数量，并把 fallback 计数接到监控。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "常见 shape 做专门化，尾块用 mask，长尾走通用 kernel。用真实 shape 分布决定专门化数量，并把 fallback 计数接到监控。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《Graph 捕获边界》 的 fusion 具体省掉了哪一次读写或同步？【本章第1问·追问4】",
-          "answer": "先列中间张量 bytes 和生命周期，再看融合后寄存器、shared memory、launch 数和同步点。只有关键路径缩短，融合才有价值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先列中间张量 bytes 和生命周期，再看融合后寄存器、shared memory、launch 数和同步点。只有关键路径缩短，融合才有价值。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《Graph 捕获边界》 的 CUDA/Triton 实现怎样和参考结果对齐？【本章第1问·追问5】",
-          "answer": "用同一输入、dtype、shape 和随机种子对比输出与梯度，覆盖非对齐、极值、空输入和不同硬件，再用 tolerance 记录误差。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "用同一输入、dtype、shape 和随机种子对比输出与梯度，覆盖非对齐、极值、空输入和不同硬件，再用 tolerance 记录误差。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《Graph 捕获边界》 的 kernel 运行慢，怎样判断是算术指令还是访存指令？【本章第1问·追问6】",
-          "answer": "看指令吞吐、memory throughput、stall reason、L2/DRAM 命中和有效 FLOPs，配合 roofline 和时间线判断，不凭 kernel 名称猜。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "看指令吞吐、memory throughput、stall reason、L2/DRAM 命中和有效 FLOPs，配合 roofline 和时间线判断，不凭 kernel 名称猜。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《Graph 捕获边界》 的异步执行怎样处理 stream 和 event 依赖？【本章第1问·追问7】",
-          "answer": "每一段数据只在对应 event 完成后消费，copy/compute 分 stream，检查隐式同步和 allocator 复用。时间线里要看到重叠而不是排队。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "每一段数据只在对应 event 完成后消费，copy/compute 分 stream，检查隐式同步和 allocator 复用。时间线里要看到重叠而不是排队。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《Graph 捕获边界》 的 autotune 结果怎样避免只对一个 batch 有效？【本章第1问·追问8】",
-          "answer": "把常见 shape、dtype、batch 和硬件 arch 分桶，缓存配置并设回退。评估用真实 workload 加长尾，而不是只用一个最大矩阵。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "把常见 shape、dtype、batch 和硬件 arch 分桶，缓存配置并设回退。评估用真实 workload 加长尾，而不是只用一个最大矩阵。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《Graph 捕获边界》 的 kernel 升级怎样做回归？【本章第1问·追问9】",
-          "answer": "保存生成代码、编译 flags、GPU arch、正确性样例和 profiler 摘要，比较 kernel 时间、P99、显存、错误率和 fallback。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "保存生成代码、编译 flags、GPU arch、正确性样例和 profiler 摘要，比较 kernel 时间、P99、显存、错误率和 fallback。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "面试官问 《Graph 捕获边界》 的优化经验，你会给哪条证据链？【本章第1问·追问10】",
-          "answer": "从索引和数据布局出发，落到硬件计数器，再用真实模型的吞吐、尾延迟和误差对照证明改动。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "从索引和数据布局出发，落到硬件计数器，再用真实模型的吞吐、尾延迟和误差对照证明改动。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
@@ -85,97 +85,97 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：CUDA Graph 与启动开销 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。"
+            "body": "《Graph 捕获边界》Graph 捕获边界 的核心是让线程按照硬件擅长的方式取数和计算。先看数据布局，再看线程映射、同步和资源占用。"
           },
           {
             "label": "原理链路",
-            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+            "body": "相邻线程访问相邻地址时更容易合并访存。shared memory、L2、寄存器和 Tensor Core 分别承担不同层次的复用。"
           },
           {
             "label": "工程落地",
-            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+            "body": "实现上先保留正确的参考路径，再针对常见 shape 选择 tile、warp、向量化或异步拷贝。"
           },
           {
             "label": "性能证据",
-            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+            "body": "优化是否有效，取决于实际 kernel 的访存、指令吞吐和 launch 开销，而不是某个配置看起来更高。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+            "body": "尾块、非对齐 shape、bank conflict、寄存器溢出和隐式同步是常见问题。"
           },
           {
             "label": "取舍判断",
-            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+            "body": "专门化能换来常见 shape 的速度，通用路径能覆盖长尾。两者需要明确回退边界。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "gpu",
       "probe_subtype": "cuda"
     },
     {
       "title": "动态 shape 与内存地址",
       "prompt": "CUDA Graph 与启动开销：动态 shape 与内存地址时，怎样把机制落到可验证的实现？",
-      "spoken": "在《动态 shape 与内存地址》这题里，我先给判断：CUDA Graph 与启动开销 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。部署落地时我会先说明它改变了哪一段执行路径。",
-      "detail": "### 本章定位\n本章围绕《动态 shape 与内存地址》展开。\n### 结论先说\n我先给判断：CUDA Graph 与启动开销 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。部署落地时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
+      "spoken": "《动态 shape 与内存地址》动态 shape 与内存地址 的核心是让线程按照硬件擅长的方式取数和计算。先看数据布局，再看线程映射、同步和资源占用。",
+      "detail": "### 本章定位\n### 结论先说\n《动态 shape 与内存地址》动态 shape 与内存地址 的核心是让线程按照硬件擅长的方式取数和计算。先看数据布局，再看线程映射、同步和资源占用。\n### 原理链路\n相邻线程访问相邻地址时更容易合并访存。shared memory、L2、寄存器和 Tensor Core 分别承担不同层次的复用。\n### 工程落地\n实现上先保留正确的参考路径，再针对常见 shape 选择 tile、warp、向量化或异步拷贝。\n### 性能证据\n优化是否有效，取决于实际 kernel 的访存、指令吞吐和 launch 开销，而不是某个配置看起来更高。\n### 故障边界\n尾块、非对齐 shape、bank conflict、寄存器溢出和隐式同步是常见问题。\n### 取舍判断\n专门化能换来常见 shape 的速度，通用路径能覆盖长尾。两者需要明确回退边界。",
       "probes": [
         {
           "question": "《动态 shape 与内存地址》 的访问是 coalesced 还是被 stride 拆散，怎么当场判断？【本章第2问·追问1】",
-          "answer": "我会先写出线程到元素的索引公式，看相邻 lane 是否访问相邻地址，再用 global load efficiency、sector 数和 L2 命中验证。矩阵转置、KV cache 和 gather 场景要分别看读和写，不能只看一个平均带宽。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先写出线程到元素的索引公式，看相邻 lane 是否访问相邻地址，再用 global load efficiency、sector 数和 L2 命中验证。矩阵转置、KV cache 和 gather 场景要分别看读和写，不能只看一个平均带宽。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《动态 shape 与内存地址》 的 roofline 位置怎样估，算术强度取哪段数据？【本章第2问·追问2】",
-          "answer": "用实际 tile 的 FLOPs 除以从 DRAM 读写的字节数，权重、激活、临时张量和重用分别算。再把测到的算力和带宽画回 roofline，才能知道下一步该改 tile、融合还是减少数据搬运。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "用实际 tile 的 FLOPs 除以从 DRAM 读写的字节数，权重、激活、临时张量和重用分别算。再把测到的算力和带宽画回 roofline，才能知道下一步该改 tile、融合还是减少数据搬运。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《动态 shape 与内存地址》 里 shared memory bank conflict 怎样被制造出来？【本章第2问·追问3】",
-          "answer": "当同一 warp 的地址映射到同一个 bank，访问就会串行。常见修复是 padding、改变 layout 或让线程沿连续维度访问，但我会先用 shared transaction 和 stall 指标确认它是主因，再决定是否值得改数据布局。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "当同一 warp 的地址映射到同一个 bank，访问就会串行。常见修复是 padding、改变 layout 或让线程沿连续维度访问，但我会先用 shared transaction 和 stall 指标确认它是主因，再决定是否值得改数据布局。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《动态 shape 与内存地址》 引入异步拷贝后，怎样证明计算真的和搬运重叠？【本章第2问·追问4】",
-          "answer": "看 Nsight Systems 的 copy/compute 时间线和每个 stage 的 barrier，再比较没有 overlap 时的总时间。只有搬运等待从关键路径消失、而不是把等待挪到另一个同步点，才算真正重叠。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "看 Nsight Systems 的 copy/compute 时间线和每个 stage 的 barrier，再比较没有 overlap 时的总时间。只有搬运等待从关键路径消失、而不是把等待挪到另一个同步点，才算真正重叠。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《动态 shape 与内存地址》 的 tile 变大后为什么可能更慢？【本章第2问·追问5】",
-          "answer": "tile 变大能提高复用，但会吃掉寄存器和 shared memory，降低并发 block 数，还可能让尾块浪费更多线程。我会扫 tile、num_warps 和 stages，记录 occupancy、spill、带宽和端到端时间。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "tile 变大能提高复用，但会吃掉寄存器和 shared memory，降低并发 block 数，还可能让尾块浪费更多线程。我会扫 tile、num_warps 和 stages，记录 occupancy、spill、带宽和端到端时间。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《动态 shape 与内存地址》 的显存峰值怎样拆给权重、激活和临时 buffer？【本章第2问·追问6】",
-          "answer": "按生命周期画内存时间线，分别计算常驻权重、KV/激活、workspace 和 allocator 碎片。峰值往往出现在两个算子交叠或 batch 扩大时，不能只拿模型参数乘 dtype bytes。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "按生命周期画内存时间线，分别计算常驻权重、KV/激活、workspace 和 allocator 碎片。峰值往往出现在两个算子交叠或 batch 扩大时，不能只拿模型参数乘 dtype bytes。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《动态 shape 与内存地址》 在跨 GPU 或跨 NUMA 时，哪条链路会先成为瓶颈？【本章第2问·追问7】",
-          "answer": "先看 PCIe/NVLink/IB 拓扑和 CPU-NIC-GPU 亲和，再用带宽测试和 trace 对齐传输时间。数据如果先落到错误 NUMA 节点，GPU kernel 再快也会被 host staging 拖住。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先看 PCIe/NVLink/IB 拓扑和 CPU-NIC-GPU 亲和，再用带宽测试和 trace 对齐传输时间。数据如果先落到错误 NUMA 节点，GPU kernel 再快也会被 host staging 拖住。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《动态 shape 与内存地址》 的 allocator 碎片怎样影响线上稳定性？【本章第2问·追问8】",
-          "answer": "看 reserved、allocated、inactive split 和分配失败的时间点，区分真实容量不足与碎片。长短请求混合时要观察 block 生命周期，必要时改 block size、预留池或回收策略，而不是盲目加显存。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "看 reserved、allocated、inactive split 和分配失败的时间点，区分真实容量不足与碎片。长短请求混合时要观察 block 生命周期，必要时改 block size、预留池或回收策略，而不是盲目加显存。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《动态 shape 与内存地址》 的带宽优化怎样避免改变结果？【本章第2问·追问9】",
-          "answer": "所有 layout 和向量化读写都保留同一参考路径，用随机 shape、非对齐地址、不同 dtype 和极值对比误差。性能回归同时看吞吐和 P99，避免某个 shape 变快、其他 shape 出现错误。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "所有 layout 和向量化读写都保留同一参考路径，用随机 shape、非对齐地址、不同 dtype 和极值对比误差。性能回归同时看吞吐和 P99，避免某个 shape 变快、其他 shape 出现错误。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "面试官问 《动态 shape 与内存地址》 的经验，你会给哪个 profiling 结论？【本章第2问·追问10】",
-          "answer": "我会把问题说成一条证据链：某段访问导致 L2 miss 上升，DRAM 事务变多，warp stall 变成 memory dependency，最终 TPOT 增长。然后给出改 layout、tile 或融合后的对照数字。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "把问题说成一条证据链：某段访问导致 L2 miss 上升，DRAM 事务变多，warp stall 变成 memory dependency，最终 TPOT 增长。然后给出改 layout、tile 或融合后的对照数字。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
@@ -196,97 +196,97 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：CUDA Graph 与启动开销 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。部署落地时我会先说明它改变了哪一段执行路径。"
+            "body": "《动态 shape 与内存地址》动态 shape 与内存地址 的核心是让线程按照硬件擅长的方式取数和计算。先看数据布局，再看线程映射、同步和资源占用。"
           },
           {
             "label": "原理链路",
-            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+            "body": "相邻线程访问相邻地址时更容易合并访存。shared memory、L2、寄存器和 Tensor Core 分别承担不同层次的复用。"
           },
           {
             "label": "工程落地",
-            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+            "body": "实现上先保留正确的参考路径，再针对常见 shape 选择 tile、warp、向量化或异步拷贝。"
           },
           {
             "label": "性能证据",
-            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+            "body": "优化是否有效，取决于实际 kernel 的访存、指令吞吐和 launch 开销，而不是某个配置看起来更高。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+            "body": "尾块、非对齐 shape、bank conflict、寄存器溢出和隐式同步是常见问题。"
           },
           {
             "label": "取舍判断",
-            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+            "body": "专门化能换来常见 shape 的速度，通用路径能覆盖长尾。两者需要明确回退边界。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "gpu",
       "probe_subtype": "memory"
     },
     {
       "title": "上线收益与回退",
       "prompt": "CUDA Graph 与启动开销：上线收益与回退时，怎样把机制落到可验证的实现？",
-      "spoken": "在《上线收益与回退》这题里，我先给判断：CUDA Graph 与启动开销 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。框架适配时我会先说明它改变了哪一段执行路径。",
-      "detail": "### 本章定位\n本章围绕《上线收益与回退》展开。\n### 结论先说\n我先给判断：CUDA Graph 与启动开销 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。框架适配时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
+      "spoken": "《上线收益与回退》上线收益与回退 的核心是让线程按照硬件擅长的方式取数和计算。先看数据布局，再看线程映射、同步和资源占用。",
+      "detail": "### 本章定位\n### 结论先说\n《上线收益与回退》上线收益与回退 的核心是让线程按照硬件擅长的方式取数和计算。先看数据布局，再看线程映射、同步和资源占用。\n### 原理链路\n相邻线程访问相邻地址时更容易合并访存。shared memory、L2、寄存器和 Tensor Core 分别承担不同层次的复用。\n### 工程落地\n实现上先保留正确的参考路径，再针对常见 shape 选择 tile、warp、向量化或异步拷贝。\n### 性能证据\n优化是否有效，取决于实际 kernel 的访存、指令吞吐和 launch 开销，而不是某个配置看起来更高。\n### 故障边界\n尾块、非对齐 shape、bank conflict、寄存器溢出和隐式同步是常见问题。\n### 取舍判断\n专门化能换来常见 shape 的速度，通用路径能覆盖长尾。两者需要明确回退边界。",
       "probes": [
         {
           "question": "《上线收益与回退》 的线程块、warp 和 tile 怎样映射到输入输出？【本章第3问·追问1】",
-          "answer": "我会先写出线程到元素的索引，再说明哪个维度连续、哪个维度做归约，以及一个 block 处理多少输出。这样才能判断 coalescing、复用和尾块浪费。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先写出线程到元素的索引，再说明哪个维度连续、哪个维度做归约，以及一个 block 处理多少输出。这样才能判断 coalescing、复用和尾块浪费。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《上线收益与回退》 的 kernel 怎样决定寄存器、shared memory 和 occupancy 的取舍？【本章第3问·追问2】",
-          "answer": "tile 变大通常提高复用，却会增加寄存器和 shared memory。先看 spill、eligible warps、stall reason 和实际吞吐，再用 sweep 选配置，不把 occupancy 当成唯一目标。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "tile 变大通常提高复用，却会增加寄存器和 shared memory。先看 spill、eligible warps、stall reason 和实际吞吐，再用 sweep 选配置，不把 occupancy 当成唯一目标。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《上线收益与回退》 的边界 shape 怎样避免走一条完全不同的慢路径？【本章第3问·追问3】",
-          "answer": "常见 shape 做专门化，尾块用 mask，长尾走通用 kernel。用真实 shape 分布决定专门化数量，并把 fallback 计数接到监控。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "常见 shape 做专门化，尾块用 mask，长尾走通用 kernel。用真实 shape 分布决定专门化数量，并把 fallback 计数接到监控。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《上线收益与回退》 的 fusion 具体省掉了哪一次读写或同步？【本章第3问·追问4】",
-          "answer": "先列中间张量 bytes 和生命周期，再看融合后寄存器、shared memory、launch 数和同步点。只有关键路径缩短，融合才有价值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先列中间张量 bytes 和生命周期，再看融合后寄存器、shared memory、launch 数和同步点。只有关键路径缩短，融合才有价值。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《上线收益与回退》 的 CUDA/Triton 实现怎样和参考结果对齐？【本章第3问·追问5】",
-          "answer": "用同一输入、dtype、shape 和随机种子对比输出与梯度，覆盖非对齐、极值、空输入和不同硬件，再用 tolerance 记录误差。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "用同一输入、dtype、shape 和随机种子对比输出与梯度，覆盖非对齐、极值、空输入和不同硬件，再用 tolerance 记录误差。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《上线收益与回退》 的 kernel 运行慢，怎样判断是算术指令还是访存指令？【本章第3问·追问6】",
-          "answer": "看指令吞吐、memory throughput、stall reason、L2/DRAM 命中和有效 FLOPs，配合 roofline 和时间线判断，不凭 kernel 名称猜。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "看指令吞吐、memory throughput、stall reason、L2/DRAM 命中和有效 FLOPs，配合 roofline 和时间线判断，不凭 kernel 名称猜。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《上线收益与回退》 的异步执行怎样处理 stream 和 event 依赖？【本章第3问·追问7】",
-          "answer": "每一段数据只在对应 event 完成后消费，copy/compute 分 stream，检查隐式同步和 allocator 复用。时间线里要看到重叠而不是排队。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "每一段数据只在对应 event 完成后消费，copy/compute 分 stream，检查隐式同步和 allocator 复用。时间线里要看到重叠而不是排队。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《上线收益与回退》 的 autotune 结果怎样避免只对一个 batch 有效？【本章第3问·追问8】",
-          "answer": "把常见 shape、dtype、batch 和硬件 arch 分桶，缓存配置并设回退。评估用真实 workload 加长尾，而不是只用一个最大矩阵。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "把常见 shape、dtype、batch 和硬件 arch 分桶，缓存配置并设回退。评估用真实 workload 加长尾，而不是只用一个最大矩阵。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《上线收益与回退》 的 kernel 升级怎样做回归？【本章第3问·追问9】",
-          "answer": "保存生成代码、编译 flags、GPU arch、正确性样例和 profiler 摘要，比较 kernel 时间、P99、显存、错误率和 fallback。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "保存生成代码、编译 flags、GPU arch、正确性样例和 profiler 摘要，比较 kernel 时间、P99、显存、错误率和 fallback。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "面试官问 《上线收益与回退》 的优化经验，你会给哪条证据链？【本章第3问·追问10】",
-          "answer": "从索引和数据布局出发，落到硬件计数器，再用真实模型的吞吐、尾延迟和误差对照证明改动。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "从索引和数据布局出发，落到硬件计数器，再用真实模型的吞吐、尾延迟和误差对照证明改动。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
@@ -307,97 +307,97 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：CUDA Graph 与启动开销 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。框架适配时我会先说明它改变了哪一段执行路径。"
+            "body": "《上线收益与回退》上线收益与回退 的核心是让线程按照硬件擅长的方式取数和计算。先看数据布局，再看线程映射、同步和资源占用。"
           },
           {
             "label": "原理链路",
-            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+            "body": "相邻线程访问相邻地址时更容易合并访存。shared memory、L2、寄存器和 Tensor Core 分别承担不同层次的复用。"
           },
           {
             "label": "工程落地",
-            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+            "body": "实现上先保留正确的参考路径，再针对常见 shape 选择 tile、warp、向量化或异步拷贝。"
           },
           {
             "label": "性能证据",
-            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+            "body": "优化是否有效，取决于实际 kernel 的访存、指令吞吐和 launch 开销，而不是某个配置看起来更高。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+            "body": "尾块、非对齐 shape、bank conflict、寄存器溢出和隐式同步是常见问题。"
           },
           {
             "label": "取舍判断",
-            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+            "body": "专门化能换来常见 shape 的速度，通用路径能覆盖长尾。两者需要明确回退边界。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "gpu",
       "probe_subtype": "cuda"
     },
     {
       "title": "专家深挖 · CUDA Graph 与启动开销 · 故障排查",
       "prompt": "面试官围绕 CUDA Graph 与启动开销 的故障排查会怎么拷问？",
-      "spoken": "在《专家深挖 · CUDA Graph 与启动开销 · 故障排查》这题里，我先给判断：CUDA Graph 与启动开销 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。故障排查时我会先说明它改变了哪一段执行路径。",
-      "detail": "### 本章定位\n本章围绕《专家深挖 · CUDA Graph 与启动开销 · 故障排查》展开。\n### 结论先说\n我先给判断：CUDA Graph 与启动开销 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。故障排查时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
+      "spoken": "《专家深挖 · CUDA Graph 与启动开销 · 故障排查》专家深挖 · CUDA Graph 与启动开销 · 故障排查 的核心是让线程按照硬件擅长的方式取数和计算。先看数据布局，再看线程映射、同步和资源占用。",
+      "detail": "### 本章定位\n### 结论先说\n《专家深挖 · CUDA Graph 与启动开销 · 故障排查》专家深挖 · CUDA Graph 与启动开销 · 故障排查 的核心是让线程按照硬件擅长的方式取数和计算。先看数据布局，再看线程映射、同步和资源占用。\n### 原理链路\n相邻线程访问相邻地址时更容易合并访存。shared memory、L2、寄存器和 Tensor Core 分别承担不同层次的复用。\n### 工程落地\n实现上先保留正确的参考路径，再针对常见 shape 选择 tile、warp、向量化或异步拷贝。\n### 性能证据\n优化是否有效，取决于实际 kernel 的访存、指令吞吐和 launch 开销，而不是某个配置看起来更高。\n### 故障边界\n尾块、非对齐 shape、bank conflict、寄存器溢出和隐式同步是常见问题。\n### 取舍判断\n专门化能换来常见 shape 的速度，通用路径能覆盖长尾。两者需要明确回退边界。",
       "probes": [
         {
           "question": "《专家深挖 · CUDA Graph 与启动开销 · 故障排查》 的线程块、warp 和 tile 怎样映射到输入输出？【本章第4问·追问1】",
-          "answer": "我会先写出线程到元素的索引，再说明哪个维度连续、哪个维度做归约，以及一个 block 处理多少输出。这样才能判断 coalescing、复用和尾块浪费。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先写出线程到元素的索引，再说明哪个维度连续、哪个维度做归约，以及一个 block 处理多少输出。这样才能判断 coalescing、复用和尾块浪费。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《专家深挖 · CUDA Graph 与启动开销 · 故障排查》 的 kernel 怎样决定寄存器、shared memory 和 occupancy 的取舍？【本章第4问·追问2】",
-          "answer": "tile 变大通常提高复用，却会增加寄存器和 shared memory。先看 spill、eligible warps、stall reason 和实际吞吐，再用 sweep 选配置，不把 occupancy 当成唯一目标。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "tile 变大通常提高复用，却会增加寄存器和 shared memory。先看 spill、eligible warps、stall reason 和实际吞吐，再用 sweep 选配置，不把 occupancy 当成唯一目标。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《专家深挖 · CUDA Graph 与启动开销 · 故障排查》 的边界 shape 怎样避免走一条完全不同的慢路径？【本章第4问·追问3】",
-          "answer": "常见 shape 做专门化，尾块用 mask，长尾走通用 kernel。用真实 shape 分布决定专门化数量，并把 fallback 计数接到监控。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "常见 shape 做专门化，尾块用 mask，长尾走通用 kernel。用真实 shape 分布决定专门化数量，并把 fallback 计数接到监控。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《专家深挖 · CUDA Graph 与启动开销 · 故障排查》 的 fusion 具体省掉了哪一次读写或同步？【本章第4问·追问4】",
-          "answer": "先列中间张量 bytes 和生命周期，再看融合后寄存器、shared memory、launch 数和同步点。只有关键路径缩短，融合才有价值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先列中间张量 bytes 和生命周期，再看融合后寄存器、shared memory、launch 数和同步点。只有关键路径缩短，融合才有价值。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《专家深挖 · CUDA Graph 与启动开销 · 故障排查》 的 CUDA/Triton 实现怎样和参考结果对齐？【本章第4问·追问5】",
-          "answer": "用同一输入、dtype、shape 和随机种子对比输出与梯度，覆盖非对齐、极值、空输入和不同硬件，再用 tolerance 记录误差。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "用同一输入、dtype、shape 和随机种子对比输出与梯度，覆盖非对齐、极值、空输入和不同硬件，再用 tolerance 记录误差。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《专家深挖 · CUDA Graph 与启动开销 · 故障排查》 的 kernel 运行慢，怎样判断是算术指令还是访存指令？【本章第4问·追问6】",
-          "answer": "看指令吞吐、memory throughput、stall reason、L2/DRAM 命中和有效 FLOPs，配合 roofline 和时间线判断，不凭 kernel 名称猜。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "看指令吞吐、memory throughput、stall reason、L2/DRAM 命中和有效 FLOPs，配合 roofline 和时间线判断，不凭 kernel 名称猜。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《专家深挖 · CUDA Graph 与启动开销 · 故障排查》 的异步执行怎样处理 stream 和 event 依赖？【本章第4问·追问7】",
-          "answer": "每一段数据只在对应 event 完成后消费，copy/compute 分 stream，检查隐式同步和 allocator 复用。时间线里要看到重叠而不是排队。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "每一段数据只在对应 event 完成后消费，copy/compute 分 stream，检查隐式同步和 allocator 复用。时间线里要看到重叠而不是排队。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《专家深挖 · CUDA Graph 与启动开销 · 故障排查》 的 autotune 结果怎样避免只对一个 batch 有效？【本章第4问·追问8】",
-          "answer": "把常见 shape、dtype、batch 和硬件 arch 分桶，缓存配置并设回退。评估用真实 workload 加长尾，而不是只用一个最大矩阵。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "把常见 shape、dtype、batch 和硬件 arch 分桶，缓存配置并设回退。评估用真实 workload 加长尾，而不是只用一个最大矩阵。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《专家深挖 · CUDA Graph 与启动开销 · 故障排查》 的 kernel 升级怎样做回归？【本章第4问·追问9】",
-          "answer": "保存生成代码、编译 flags、GPU arch、正确性样例和 profiler 摘要，比较 kernel 时间、P99、显存、错误率和 fallback。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "保存生成代码、编译 flags、GPU arch、正确性样例和 profiler 摘要，比较 kernel 时间、P99、显存、错误率和 fallback。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "面试官问 《专家深挖 · CUDA Graph 与启动开销 · 故障排查》 的优化经验，你会给哪条证据链？【本章第4问·追问10】",
-          "answer": "从索引和数据布局出发，落到硬件计数器，再用真实模型的吞吐、尾延迟和误差对照证明改动。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "从索引和数据布局出发，落到硬件计数器，再用真实模型的吞吐、尾延迟和误差对照证明改动。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
@@ -418,31 +418,31 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：CUDA Graph 与启动开销 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。故障排查时我会先说明它改变了哪一段执行路径。"
+            "body": "《专家深挖 · CUDA Graph 与启动开销 · 故障排查》专家深挖 · CUDA Graph 与启动开销 · 故障排查 的核心是让线程按照硬件擅长的方式取数和计算。先看数据布局，再看线程映射、同步和资源占用。"
           },
           {
             "label": "原理链路",
-            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+            "body": "相邻线程访问相邻地址时更容易合并访存。shared memory、L2、寄存器和 Tensor Core 分别承担不同层次的复用。"
           },
           {
             "label": "工程落地",
-            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+            "body": "实现上先保留正确的参考路径，再针对常见 shape 选择 tile、warp、向量化或异步拷贝。"
           },
           {
             "label": "性能证据",
-            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+            "body": "优化是否有效，取决于实际 kernel 的访存、指令吞吐和 launch 开销，而不是某个配置看起来更高。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+            "body": "尾块、非对齐 shape、bank conflict、寄存器溢出和隐式同步是常见问题。"
           },
           {
             "label": "取舍判断",
-            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+            "body": "专门化能换来常见 shape 的速度，通用路径能覆盖长尾。两者需要明确回退边界。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "gpu",
       "probe_subtype": "cuda"
     }

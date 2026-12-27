@@ -5,66 +5,66 @@
     {
       "title": "FlashAttention 与 PagedAttention",
       "prompt": "Transformer 中用 FlashAttention 和 PagedAttention 优化时，它们的原理和区别是什么？",
-      "spoken": "在《FlashAttention 与 PagedAttention》这题里，我先给判断：FlashAttention 与 PagedAttention 比较 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。",
-      "detail": "### 本章定位\n本章围绕《FlashAttention 与 PagedAttention》展开。\n### 结论先说\n我先给判断：FlashAttention 与 PagedAttention 比较 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
+      "spoken": "《FlashAttention 与 PagedAttention》Prompt Cache 保存的是模型处理前缀后得到的 KV Cache，不是原始 Prompt。相同前缀命中后，公共部分不用重新做 prefill。",
+      "detail": "### 本章定位\n### 结论先说\n《FlashAttention 与 PagedAttention》Prompt Cache 保存的是模型处理前缀后得到的 KV Cache，不是原始 Prompt。相同前缀命中后，公共部分不用重新做 prefill。\n### 原理链路\nTransformer 每层都会为前缀 token 计算 Key 和 Value。后面的请求直接复用这些 K/V，只计算新增 token，所以首 token 更快。\n### 工程落地\nCache key 要绑定 token 序列、模型、Tokenizer、LoRA、量化和 KV layout。任何一项不一致，都不能直接复用。\n### 性能证据\n它主要缩短 prefill 和首 token 等待。后续 decode 仍要逐 token 计算，并读取已有 KV，所以生成速度不一定明显变化。\n### 故障边界\n前缀只要改了一个 token，后面的 block 可能全部失去命中。模型版本或缓存格式错配，还可能直接复用错误状态。\n### 取舍判断\n长 system prompt、固定模板和大量共享前缀最适合 Prompt Cache。随机短 Prompt 的命中率低，收益也有限。",
       "probes": [
         {
           "question": "《FlashAttention 与 PagedAttention》 的 KV block key 由哪些信息组成，漏掉一个会怎样？【本章第1问·追问1】",
-          "answer": "至少要包含模型版本、token 前缀、位置、量化/LoRA 配置和安全域。漏掉模型或适配器版本会复用错误状态，漏掉位置或 tokenizer 会让同样的字符串得到不同语义。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "至少要包含模型版本、token 前缀、位置、量化/LoRA 配置和安全域。漏掉模型或适配器版本会复用错误状态，漏掉位置或 tokenizer 会让同样的字符串得到不同语义。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "《FlashAttention 与 PagedAttention》 的 prefix cache 命中率低，你先按什么维度切？【本章第1问·追问2】",
-          "answer": "按租户、模型、system prompt、tokenizer、请求长度和时间段拆命中率，再看最长公共前缀和 block 边界。一个 token 的差异会让后面的 block 全部失去复用，所以要先检查 prompt 拼接和动态字段。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "按租户、模型、system prompt、tokenizer、请求长度和时间段拆命中率，再看最长公共前缀和 block 边界。一个 token 的差异会让后面的 block 全部失去复用，所以要先检查 prompt 拼接和动态字段。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
           "question": "《FlashAttention 与 PagedAttention》 的 cache eviction 怎样兼顾长请求和热点短前缀？【本章第1问·追问3】",
-          "answer": "把正在运行的 block、可重算 block、热点前缀和租户配额分开管理。LRU 只是起点，生产里要结合重算成本、命中概率、请求优先级和显存水位，避免长请求把所有热点都挤掉。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "把正在运行的 block、可重算 block、热点前缀和租户配额分开管理。LRU 只是起点，生产里要结合重算成本、命中概率、请求优先级和显存水位，避免长请求把所有热点都挤掉。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "《FlashAttention 与 PagedAttention》 的 KV offload 什么时候值得做，什么时候只会增加延迟？【本章第1问·追问4】",
-          "answer": "先测 GPU 到 CPU/NVMe/远端的有效带宽和往返延迟，再和重算 prefill 的代价比较。长上下文、高复用、GPU 紧张时更有价值，随机 prompt 或短请求通常会被搬运成本吃掉。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先测 GPU 到 CPU/NVMe/远端的有效带宽和往返延迟，再和重算 prefill 的代价比较。长上下文、高复用、GPU 紧张时更有价值，随机 prompt 或短请求通常会被搬运成本吃掉。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
           "question": "《FlashAttention 与 PagedAttention》 的 cache 命中后仍然 TTFT 很高，可能卡在哪里？【本章第1问·追问5】",
-          "answer": "命中只跳过部分 prefill，仍可能卡在 admission、block 迁移、GPU allocator、batch 等待、网络和首 token kernel。要把 hit、load、compute、queue 分段打点，不能用命中率解释全部 TTFT。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "命中只跳过部分 prefill，仍可能卡在 admission、block 迁移、GPU allocator、batch 等待、网络和首 token kernel。要把 hit、load、compute、queue 分段打点，不能用命中率解释全部 TTFT。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "《FlashAttention 与 PagedAttention》 遇到取消请求，KV block 怎样回收才不会泄漏？【本章第1问·追问6】",
-          "answer": "请求状态机要把取消传播到 scheduler、stream、cache manager 和传输层，block 只能由 owner 释放。回收要幂等，重试和客户端断连都不能留下孤儿 block。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "请求状态机要把取消传播到 scheduler、stream、cache manager 和传输层，block 只能由 owner 释放。回收要幂等，重试和客户端断连都不能留下孤儿 block。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
           "question": "《FlashAttention 与 PagedAttention》 多租户共享 cache 时怎样做隔离？【本章第1问·追问7】",
-          "answer": "key 里带租户安全域，缓存容量、命中收益和淘汰都按租户计量。跨租户复用需要明确数据是否可共享，默认把安全边界放在 cache manager 而不是业务约定里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "key 里带租户安全域，缓存容量、命中收益和淘汰都按租户计量。跨租户复用需要明确数据是否可共享，默认把安全边界放在 cache manager 而不是业务约定里。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "《FlashAttention 与 PagedAttention》 的 block size 怎样选？【本章第1问·追问8】",
-          "answer": "block 小能减少尾部浪费和碎片，block 大能降低 metadata、hash 和调度开销。要用真实 prompt 长度、batch、命中率和 allocator 碎片扫一遍，别只按单请求显存算。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "block 小能减少尾部浪费和碎片，block 大能降低 metadata、hash 和调度开销。要用真实 prompt 长度、batch、命中率和 allocator 碎片扫一遍，别只按单请求显存算。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
           "question": "《FlashAttention 与 PagedAttention》 cache 版本升级怎样避免脏复用？【本章第1问·追问9】",
-          "answer": "把模型、tokenizer、kernel layout、dtype、LoRA 和 cache schema 写入 namespace 或 manifest，升级时切新 namespace，旧 cache 异步淘汰。热更新不能让新旧 worker 共享同一套不兼容 block。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "把模型、tokenizer、kernel layout、dtype、LoRA 和 cache schema 写入 namespace 或 manifest，升级时切新 namespace，旧 cache 异步淘汰。热更新不能让新旧 worker 共享同一套不兼容 block。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "面试官追问 《FlashAttention 与 PagedAttention》 的收益，你会报哪些数字？【本章第1问·追问10】",
-          "answer": "我会报 prefix hit、复用 token、cache load 时间、重算比例、TTFT、显存占用、网络流量和单位 token 成本，按请求长度和租户分桶。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "核心是报 prefix hit、复用 token、cache load 时间、重算比例、TTFT、显存占用、网络流量和单位 token 成本，按请求长度和租户分桶。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         }
@@ -85,97 +85,97 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：FlashAttention 与 PagedAttention 比较 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。"
+            "body": "《FlashAttention 与 PagedAttention》Prompt Cache 保存的是模型处理前缀后得到的 KV Cache，不是原始 Prompt。相同前缀命中后，公共部分不用重新做 prefill。"
           },
           {
             "label": "原理链路",
-            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+            "body": "Transformer 每层都会为前缀 token 计算 Key 和 Value。后面的请求直接复用这些 K/V，只计算新增 token，所以首 token 更快。"
           },
           {
             "label": "工程落地",
-            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+            "body": "Cache key 要绑定 token 序列、模型、Tokenizer、LoRA、量化和 KV layout。任何一项不一致，都不能直接复用。"
           },
           {
             "label": "性能证据",
-            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+            "body": "它主要缩短 prefill 和首 token 等待。后续 decode 仍要逐 token 计算，并读取已有 KV，所以生成速度不一定明显变化。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+            "body": "前缀只要改了一个 token，后面的 block 可能全部失去命中。模型版本或缓存格式错配，还可能直接复用错误状态。"
           },
           {
             "label": "取舍判断",
-            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+            "body": "长 system prompt、固定模板和大量共享前缀最适合 Prompt Cache。随机短 Prompt 的命中率低，收益也有限。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "inference",
       "probe_subtype": "cache"
     },
     {
       "title": "专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级",
       "prompt": "面试官围绕 FlashAttention 与 PagedAttention 比较 的版本升级会怎么拷问？",
-      "spoken": "在《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》这题里，我先给判断：FlashAttention 与 PagedAttention 比较 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。版本升级时我会先说明它改变了哪一段执行路径。",
-      "detail": "### 本章定位\n本章围绕《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》展开。\n### 结论先说\n我先给判断：FlashAttention 与 PagedAttention 比较 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。版本升级时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
+      "spoken": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》Prompt Cache 保存的是模型处理前缀后得到的 KV Cache，不是原始 Prompt。相同前缀命中后，公共部分不用重新做 prefill。",
+      "detail": "### 本章定位\n### 结论先说\n《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》Prompt Cache 保存的是模型处理前缀后得到的 KV Cache，不是原始 Prompt。相同前缀命中后，公共部分不用重新做 prefill。\n### 原理链路\nTransformer 每层都会为前缀 token 计算 Key 和 Value。后面的请求直接复用这些 K/V，只计算新增 token，所以首 token 更快。\n### 工程落地\nCache key 要绑定 token 序列、模型、Tokenizer、LoRA、量化和 KV layout。任何一项不一致，都不能直接复用。\n### 性能证据\n它主要缩短 prefill 和首 token 等待。后续 decode 仍要逐 token 计算，并读取已有 KV，所以生成速度不一定明显变化。\n### 故障边界\n前缀只要改了一个 token，后面的 block 可能全部失去命中。模型版本或缓存格式错配，还可能直接复用错误状态。\n### 取舍判断\n长 system prompt、固定模板和大量共享前缀最适合 Prompt Cache。随机短 Prompt 的命中率低，收益也有限。",
       "probes": [
         {
           "question": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 的 KV block key 由哪些信息组成，漏掉一个会怎样？【本章第2问·追问1】",
-          "answer": "至少要包含模型版本、token 前缀、位置、量化/LoRA 配置和安全域。漏掉模型或适配器版本会复用错误状态，漏掉位置或 tokenizer 会让同样的字符串得到不同语义。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "至少要包含模型版本、token 前缀、位置、量化/LoRA 配置和安全域。漏掉模型或适配器版本会复用错误状态，漏掉位置或 tokenizer 会让同样的字符串得到不同语义。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 的 prefix cache 命中率低，你先按什么维度切？【本章第2问·追问2】",
-          "answer": "按租户、模型、system prompt、tokenizer、请求长度和时间段拆命中率，再看最长公共前缀和 block 边界。一个 token 的差异会让后面的 block 全部失去复用，所以要先检查 prompt 拼接和动态字段。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "按租户、模型、system prompt、tokenizer、请求长度和时间段拆命中率，再看最长公共前缀和 block 边界。一个 token 的差异会让后面的 block 全部失去复用，所以要先检查 prompt 拼接和动态字段。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
           "question": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 的 cache eviction 怎样兼顾长请求和热点短前缀？【本章第2问·追问3】",
-          "answer": "把正在运行的 block、可重算 block、热点前缀和租户配额分开管理。LRU 只是起点，生产里要结合重算成本、命中概率、请求优先级和显存水位，避免长请求把所有热点都挤掉。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "把正在运行的 block、可重算 block、热点前缀和租户配额分开管理。LRU 只是起点，生产里要结合重算成本、命中概率、请求优先级和显存水位，避免长请求把所有热点都挤掉。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 的 KV offload 什么时候值得做，什么时候只会增加延迟？【本章第2问·追问4】",
-          "answer": "先测 GPU 到 CPU/NVMe/远端的有效带宽和往返延迟，再和重算 prefill 的代价比较。长上下文、高复用、GPU 紧张时更有价值，随机 prompt 或短请求通常会被搬运成本吃掉。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先测 GPU 到 CPU/NVMe/远端的有效带宽和往返延迟，再和重算 prefill 的代价比较。长上下文、高复用、GPU 紧张时更有价值，随机 prompt 或短请求通常会被搬运成本吃掉。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
           "question": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 的 cache 命中后仍然 TTFT 很高，可能卡在哪里？【本章第2问·追问5】",
-          "answer": "命中只跳过部分 prefill，仍可能卡在 admission、block 迁移、GPU allocator、batch 等待、网络和首 token kernel。要把 hit、load、compute、queue 分段打点，不能用命中率解释全部 TTFT。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "命中只跳过部分 prefill，仍可能卡在 admission、block 迁移、GPU allocator、batch 等待、网络和首 token kernel。要把 hit、load、compute、queue 分段打点，不能用命中率解释全部 TTFT。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 遇到取消请求，KV block 怎样回收才不会泄漏？【本章第2问·追问6】",
-          "answer": "请求状态机要把取消传播到 scheduler、stream、cache manager 和传输层，block 只能由 owner 释放。回收要幂等，重试和客户端断连都不能留下孤儿 block。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "请求状态机要把取消传播到 scheduler、stream、cache manager 和传输层，block 只能由 owner 释放。回收要幂等，重试和客户端断连都不能留下孤儿 block。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
           "question": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 多租户共享 cache 时怎样做隔离？【本章第2问·追问7】",
-          "answer": "key 里带租户安全域，缓存容量、命中收益和淘汰都按租户计量。跨租户复用需要明确数据是否可共享，默认把安全边界放在 cache manager 而不是业务约定里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "key 里带租户安全域，缓存容量、命中收益和淘汰都按租户计量。跨租户复用需要明确数据是否可共享，默认把安全边界放在 cache manager 而不是业务约定里。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 的 block size 怎样选？【本章第2问·追问8】",
-          "answer": "block 小能减少尾部浪费和碎片，block 大能降低 metadata、hash 和调度开销。要用真实 prompt 长度、batch、命中率和 allocator 碎片扫一遍，别只按单请求显存算。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "block 小能减少尾部浪费和碎片，block 大能降低 metadata、hash 和调度开销。要用真实 prompt 长度、batch、命中率和 allocator 碎片扫一遍，别只按单请求显存算。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
           "question": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 cache 版本升级怎样避免脏复用？【本章第2问·追问9】",
-          "answer": "把模型、tokenizer、kernel layout、dtype、LoRA 和 cache schema 写入 namespace 或 manifest，升级时切新 namespace，旧 cache 异步淘汰。热更新不能让新旧 worker 共享同一套不兼容 block。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "把模型、tokenizer、kernel layout、dtype、LoRA 和 cache schema 写入 namespace 或 manifest，升级时切新 namespace，旧 cache 异步淘汰。热更新不能让新旧 worker 共享同一套不兼容 block。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "面试官追问 《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》 的收益，你会报哪些数字？【本章第2问·追问10】",
-          "answer": "我会报 prefix hit、复用 token、cache load 时间、重算比例、TTFT、显存占用、网络流量和单位 token 成本，按请求长度和租户分桶。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "核心是报 prefix hit、复用 token、cache load 时间、重算比例、TTFT、显存占用、网络流量和单位 token 成本，按请求长度和租户分桶。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         }
@@ -196,31 +196,31 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：FlashAttention 与 PagedAttention 比较 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。版本升级时我会先说明它改变了哪一段执行路径。"
+            "body": "《专家深挖 · FlashAttention 与 PagedAttention 比较 · 版本升级》Prompt Cache 保存的是模型处理前缀后得到的 KV Cache，不是原始 Prompt。相同前缀命中后，公共部分不用重新做 prefill。"
           },
           {
             "label": "原理链路",
-            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+            "body": "Transformer 每层都会为前缀 token 计算 Key 和 Value。后面的请求直接复用这些 K/V，只计算新增 token，所以首 token 更快。"
           },
           {
             "label": "工程落地",
-            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+            "body": "Cache key 要绑定 token 序列、模型、Tokenizer、LoRA、量化和 KV layout。任何一项不一致，都不能直接复用。"
           },
           {
             "label": "性能证据",
-            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+            "body": "它主要缩短 prefill 和首 token 等待。后续 decode 仍要逐 token 计算，并读取已有 KV，所以生成速度不一定明显变化。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+            "body": "前缀只要改了一个 token，后面的 block 可能全部失去命中。模型版本或缓存格式错配，还可能直接复用错误状态。"
           },
           {
             "label": "取舍判断",
-            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+            "body": "长 system prompt、固定模板和大量共享前缀最适合 Prompt Cache。随机短 Prompt 的命中率低，收益也有限。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "inference",
       "probe_subtype": "cache"
     }

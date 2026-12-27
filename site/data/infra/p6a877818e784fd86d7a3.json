@@ -5,78 +5,66 @@
     {
       "title": "torchrun 启动与清理",
       "prompt": "torchrun 常用启动参数有哪些，Linux 上怎样批量终止由 torchrun 启动的训练进程？",
-      "spoken": "在《torchrun 启动与清理》这题里，我先给判断：torchrun 启动 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。机制拆解时先给这条链路的判断。",
-      "detail": "### 本章定位\n本章围绕《torchrun 启动与清理》展开。\n### 结论先说\n我先给判断：torchrun 启动 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。机制拆解时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
+      "spoken": "《torchrun 启动与清理》torchrun 启动与清理 的核心是把模型、数据或流水线工作分到多个 rank，并处理由此产生的通信和同步。",
+      "detail": "### 本章定位\n### 结论先说\n《torchrun 启动与清理》torchrun 启动与清理 的核心是把模型、数据或流水线工作分到多个 rank，并处理由此产生的通信和同步。\n### 原理链路\n张量并行切分单层计算，流水线并行切分层，数据并行复制模型后切分 batch。不同切法对应不同 collective。\n### 工程落地\n并行度选择要同时看显存、通信、拓扑和负载均衡。GPU 数量整除模型并不等于方案合理。\n### 性能证据\n扩展到更多 rank 后，通信和 pipeline bubble 会逐渐抵消新增计算资源的收益。\n### 故障边界\nshape、调用顺序、rank 状态或拓扑不一致时，通常会表现为 hang、timeout 或结果漂移。\n### 取舍判断\n小规模易于调试，大规模才说明扩展性。方案必须带有清晰的 checkpoint 和恢复边界。",
       "probes": [
         {
           "question": "《torchrun 启动与清理》 的 rank state 怎样定义，哪些状态能重建？【本章第1问·追问1】",
-          "answer": "把模型分片、通信 epoch、请求/step、随机状态和数据游标列出来。能从权重或输入重算的状态可以重建，正在 collective 中的中间状态不能靠猜。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "把模型分片、通信 epoch、请求/step、随机状态和数据游标列出来。能从权重或输入重算的状态可以重建，正在 collective 中的中间状态不能靠猜。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《torchrun 启动与清理》 的超时是网络问题还是调用顺序问题，怎么区分？【本章第1问·追问2】",
-          "answer": "先对齐所有 rank 的进入日志和调用参数，再看链路带宽、重传、GPU error 和进程存活。调用顺序不一致时通常某个 rank 根本没进 collective，网络问题则会有链路侧证据。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先对齐所有 rank 的进入日志和调用参数，再看链路带宽、重传、GPU error 和进程存活。调用顺序不一致时通常某个 rank 根本没进 collective，网络问题则会有链路侧证据。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《torchrun 启动与清理》 的通信和计算怎样一起做容量规划？【本章第1问·追问3】",
-          "answer": "把每 step 的 FLOPs、通信字节、链路带宽、buffer、stream 和同步点列成 critical path，按最慢 rank 计算容量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "把每 step 的 FLOPs、通信字节、链路带宽、buffer、stream 和同步点列成 critical path，按最慢 rank 计算容量。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《torchrun 启动与清理》 的重试为什么容易把故障放大？【本章第1问·追问4】",
-          "answer": "collective 不是普通 RPC，部分 rank 重试会让其他 rank 卡在旧 communicator。要用 epoch、幂等和全局取消，重建一致的通信域后再重试。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "collective 不是普通 RPC，部分 rank 重试会让其他 rank 卡在旧 communicator。要用 epoch、幂等和全局取消，重建一致的通信域后再重试。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《torchrun 启动与清理》 的混部怎样影响稳定性？【本章第1问·追问5】",
-          "answer": "CPU 抢占、网卡共享、GPU 时钟和存储抖动都会让一个 rank 变慢。调度要绑定资源和拓扑，监控要按节点、rank 和租户分桶。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "CPU 抢占、网卡共享、GPU 时钟和存储抖动都会让一个 rank 变慢。调度要绑定资源和拓扑，监控要按节点、rank 和租户分桶。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《torchrun 启动与清理》 的 debug 日志怎样控制成本？【本章第1问·追问6】",
-          "answer": "正常运行只留请求/step、rank、耗时和错误摘要，问题窗口临时提升 NCCL、CUDA 和框架日志，并用采样和 trace ID 收敛范围。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "正常运行只留请求/step、rank、耗时和错误摘要，问题窗口临时提升 NCCL、CUDA 和框架日志，并用采样和 trace ID 收敛范围。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《torchrun 启动与清理》 如何做小规模到大规模的验证阶梯？【本章第1问·追问7】",
-          "answer": "先验证单机语义，再验证跨节点 topology、通信和恢复，最后用目标模型、真实 batch 和长时间稳定性跑 scaling。每一级保留可比较的基线。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先验证单机语义，再验证跨节点 topology、通信和恢复，最后用目标模型、真实 batch 和长时间稳定性跑 scaling。每一级保留可比较的基线。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《torchrun 启动与清理》 的一致性和性能发生冲突时，保留哪条边界？【本章第1问·追问8】",
-          "answer": "先保证参数、token、结果和状态的一致性，性能优化只能在明确的精度容差和恢复语义内做。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先保证参数、token、结果和状态的一致性，性能优化只能在明确的精度容差和恢复语义内做。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《torchrun 启动与清理》 的故障注入会覆盖哪些 rank 和链路？【本章第1问·追问9】",
-          "answer": "进程退出、GPU error、网卡抖动、慢节点、消息丢失和半写 checkpoint 都要覆盖，观察全局取消、重建和恢复时间。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "进程退出、GPU error、网卡抖动、慢节点、消息丢失和半写 checkpoint 都要覆盖，观察全局取消、重建和恢复时间。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "面试官问 《torchrun 启动与清理》 最难的点，你会怎么答？【本章第1问·追问10】",
-          "answer": "难点通常在状态和同步边界。先把谁在等谁、谁持有什么数据、失败后怎样回到一致状态讲清楚，再谈性能。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
-          "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
-          "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
-        },
-        {
-          "question": "《torchrun 启动与清理》 的 rank state 怎样定义，哪些状态能重建？【本章第1问·追问11】",
-          "answer": "把模型分片、通信 epoch、请求/step、随机状态和数据游标列出来。能从权重或输入重算的状态可以重建，正在 collective 中的中间状态不能靠猜。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
-          "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
-          "answer_route": "rank 拓扑 → collective → overlap → 故障"
-        },
-        {
-          "question": "《torchrun 启动与清理》 的超时是网络问题还是调用顺序问题，怎么区分？【本章第1问·追问12】",
-          "answer": "先对齐所有 rank 的进入日志和调用参数，再看链路带宽、重传、GPU error 和进程存活。调用顺序不一致时通常某个 rank 根本没进 collective，网络问题则会有链路侧证据。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "难点通常在状态和同步边界。先把谁在等谁、谁持有什么数据、失败后怎样回到一致状态讲清楚，再谈性能。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         }
@@ -97,97 +85,97 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：torchrun 启动 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。机制拆解时先给这条链路的判断。"
+            "body": "《torchrun 启动与清理》torchrun 启动与清理 的核心是把模型、数据或流水线工作分到多个 rank，并处理由此产生的通信和同步。"
           },
           {
             "label": "原理链路",
-            "body": "先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。"
+            "body": "张量并行切分单层计算，流水线并行切分层，数据并行复制模型后切分 batch。不同切法对应不同 collective。"
           },
           {
             "label": "工程落地",
-            "body": "先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。"
+            "body": "并行度选择要同时看显存、通信、拓扑和负载均衡。GPU 数量整除模型并不等于方案合理。"
           },
           {
             "label": "性能证据",
-            "body": "我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。"
+            "body": "扩展到更多 rank 后，通信和 pipeline bubble 会逐渐抵消新增计算资源的收益。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。"
+            "body": "shape、调用顺序、rank 状态或拓扑不一致时，通常会表现为 hang、timeout 或结果漂移。"
           },
           {
             "label": "取舍判断",
-            "body": "我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。"
+            "body": "小规模易于调试，大规模才说明扩展性。方案必须带有清晰的 checkpoint 和恢复边界。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "distributed",
       "probe_subtype": "distributed"
     },
     {
       "title": "专家深挖 · torchrun 启动 · 部署落地",
       "prompt": "面试官围绕 torchrun 启动 的部署落地会怎么拷问？",
-      "spoken": "在《专家深挖 · torchrun 启动 · 部署落地》这题里，我先给判断：torchrun 启动 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。部署落地时先给这条链路的判断。",
-      "detail": "### 本章定位\n本章围绕《专家深挖 · torchrun 启动 · 部署落地》展开。\n### 结论先说\n我先给判断：torchrun 启动 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。部署落地时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
+      "spoken": "《专家深挖 · torchrun 启动 · 部署落地》专家深挖 · torchrun 启动 · 部署落地 的核心是把 token 路由到不同专家，再把结果合并回来。性能和质量都受专家负载分布影响。",
+      "detail": "### 本章定位\n### 结论先说\n《专家深挖 · torchrun 启动 · 部署落地》专家深挖 · torchrun 启动 · 部署落地 的核心是把 token 路由到不同专家，再把结果合并回来。性能和质量都受专家负载分布影响。\n### 原理链路\nRouter 为每个 token 选择 top-k 专家，dispatch 把 token 发到对应 rank，expert 计算后再 combine。\n### 工程落地\ncapacity factor 决定每个专家能接收多少 token。太小会丢 token，太大则浪费显存和通信。\n### 性能证据\n专家热点会让少数 rank 变慢，all-to-all 也可能成为关键路径。\n### 故障边界\n路由版本、专家 placement、未完成 token 和权重版本需要一起管理，恢复时不能只重启进程。\n### 取舍判断\nMoE 适合用更多参数换取较低的单 token 计算量，但通信和负载均衡成本必须算进去。",
       "probes": [
         {
           "question": "《专家深挖 · torchrun 启动 · 部署落地》 的 token dispatch 为什么会把 all-to-all 变成尾延迟问题？【本章第2问·追问1】",
-          "answer": "路由把 token 按专家重新分布，热点专家会让某些 rank 收到更多 token，其他 rank 在 combine 前等待。要同时看专家 token 方差、dispatch/combine 字节、链路拥塞和专家 kernel 时间。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "路由把 token 按专家重新分布，热点专家会让某些 rank 收到更多 token，其他 rank 在 combine 前等待。要同时看专家 token 方差、dispatch/combine 字节、链路拥塞和专家 kernel 时间。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《专家深挖 · torchrun 启动 · 部署落地》 的 capacity factor 怎样和 token 丢弃做取舍？【本章第2问·追问2】",
-          "answer": "capacity factor 大能减少溢出和质量损失，但会增加 padding、显存和通信。训练看 loss 与专家负载，推理看 P99 和容量，不能只追求专家利用率。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "capacity factor 大能减少溢出和质量损失，但会增加 padding、显存和通信。训练看 loss 与专家负载，推理看 P99 和容量，不能只追求专家利用率。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《专家深挖 · torchrun 启动 · 部署落地》 的专家热点怎样判断是 router 还是硬件拓扑？【本章第2问·追问3】",
-          "answer": "先按专家统计 token 分布，再按 rank、节点和链路统计通信。如果 token 本身均匀但某条链路拥塞，重点看 placement；如果 token 集中在少数专家，先处理 router 和容量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先按专家统计 token 分布，再按 rank、节点和链路统计通信。如果 token 本身均匀但某条链路拥塞，重点看 placement；如果 token 集中在少数专家，先处理 router 和容量。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《专家深挖 · torchrun 启动 · 部署落地》 的 expert parallel 和 tensor parallel 怎样组合？【本章第2问·追问4】",
-          "answer": "注意力、专家 MLP、权重和 KV 的切分目标不同。先把每层的通信集合、显存和拓扑列出来，再选择 attention DP/TP 与 expert EP 的组合，避免两套并行在同一个链路上互相打架。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "注意力、专家 MLP、权重和 KV 的切分目标不同。先把每层的通信集合、显存和拓扑列出来，再选择 attention DP/TP 与 expert EP 的组合，避免两套并行在同一个链路上互相打架。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《专家深挖 · torchrun 启动 · 部署落地》 的专家迁移或复制怎样避免状态不一致？【本章第2问·追问5】",
-          "answer": "迁移前冻结路由版本和权重版本，传输完成后做 checksum、容量注册和小流量探测，再切换路由。正在运行的 token 要有旧 placement 的完成路径。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "迁移前冻结路由版本和权重版本，传输完成后做 checksum、容量注册和小流量探测，再切换路由。正在运行的 token 要有旧 placement 的完成路径。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《专家深挖 · torchrun 启动 · 部署落地》 的 all-to-all overlap 怎样落到 kernel 和 stream？【本章第2问·追问6】",
-          "answer": "dispatch 先按 bucket 组织，通信和本地 expert GEMM 分 stream 运行，用 event 只等待实际依赖。profile 要看链路是否被填满、专家是否空等、combine 是否重新串行。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "dispatch 先按 bucket 组织，通信和本地 expert GEMM 分 stream 运行，用 event 只等待实际依赖。profile 要看链路是否被填满、专家是否空等、combine 是否重新串行。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《专家深挖 · torchrun 启动 · 部署落地》 的 MoE 质量回归怎样定位到专家路由？【本章第2问·追问7】",
-          "answer": "记录 router logits、top-k、专家 token、溢出和 combine 权重，对比同一输入的 dense/reference 输出。先确认 token 丢失和权重精度，再看 kernel 或通信。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "记录 router logits、top-k、专家 token、溢出和 combine 权重，对比同一输入的 dense/reference 输出。先确认 token 丢失和权重精度，再看 kernel 或通信。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《专家深挖 · torchrun 启动 · 部署落地》 的多租户 MoE 服务怎样防止一个租户制造热点？【本章第2问·追问8】",
-          "answer": "按租户限制 token budget、专家容量和优先级，统计租户到专家的分布。热点租户可以限流、复制专家或切独立池，不能让全局 scheduler 盲目吸收。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "按租户限制 token budget、专家容量和优先级，统计租户到专家的分布。热点租户可以限流、复制专家或切独立池，不能让全局 scheduler 盲目吸收。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《专家深挖 · torchrun 启动 · 部署落地》 的故障恢复要保存什么状态？【本章第2问·追问9】",
-          "answer": "至少保存路由版本、专家 placement、权重版本、未完成 token 和通信 epoch。恢复后先重建一致的 expert map，再让请求继续，避免同一 token 在两个 rank 重复合并。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "至少保存路由版本、专家 placement、权重版本、未完成 token 和通信 epoch。恢复后先重建一致的 expert map，再让请求继续，避免同一 token 在两个 rank 重复合并。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "面试官问 《专家深挖 · torchrun 启动 · 部署落地》 的核心指标，你会报什么？【本章第2问·追问10】",
-          "answer": "专家 token 方差、溢出率、dispatch/combine 时间、all-to-all 有效带宽、专家 GEMM 利用率、P99、质量指标和单位 token 成本。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "专家 token 方差、溢出率、dispatch/combine 时间、all-to-all 有效带宽、专家 GEMM 利用率、P99、质量指标和单位 token 成本。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         }
@@ -208,31 +196,31 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：torchrun 启动 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。部署落地时先给这条链路的判断。"
+            "body": "《专家深挖 · torchrun 启动 · 部署落地》专家深挖 · torchrun 启动 · 部署落地 的核心是把 token 路由到不同专家，再把结果合并回来。性能和质量都受专家负载分布影响。"
           },
           {
             "label": "原理链路",
-            "body": "先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。"
+            "body": "Router 为每个 token 选择 top-k 专家，dispatch 把 token 发到对应 rank，expert 计算后再 combine。"
           },
           {
             "label": "工程落地",
-            "body": "先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。"
+            "body": "capacity factor 决定每个专家能接收多少 token。太小会丢 token，太大则浪费显存和通信。"
           },
           {
             "label": "性能证据",
-            "body": "我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。"
+            "body": "专家热点会让少数 rank 变慢，all-to-all 也可能成为关键路径。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。"
+            "body": "路由版本、专家 placement、未完成 token 和权重版本需要一起管理，恢复时不能只重启进程。"
           },
           {
             "label": "取舍判断",
-            "body": "我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。"
+            "body": "MoE 适合用更多参数换取较低的单 token 计算量，但通信和负载均衡成本必须算进去。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "distributed",
       "probe_subtype": "moe"
     }

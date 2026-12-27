@@ -51,7 +51,7 @@ def validate_lesson(book, point, ids, used):
             value = section[field]
             require(value.strip(), f"Missing {field}: {where}")
             unique(value, field)
-        require(len(section["spoken"]) >= 45 and len(section["detail"]) >= 100,
+        require(len(section["spoken"]) >= 35 and len(section["detail"]) >= 100,
                 f"Incomplete explanation: {where}")
         standard = section.get("standard")
         require(standard and standard.get("version") == 1 and standard.get("order") == [

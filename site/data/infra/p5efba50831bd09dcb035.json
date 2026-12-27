@@ -5,66 +5,66 @@
     {
       "title": "列并行与行并行切分",
       "prompt": "张量并行切分与通信：列并行与行并行切分时，怎样把机制落到可验证的实现？",
-      "spoken": "在《列并行与行并行切分》这题里，我先给判断：张量并行切分与通信 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。机制拆解时先给这条链路的判断。",
-      "detail": "### 本章定位\n本章围绕《列并行与行并行切分》展开。\n### 结论先说\n我先给判断：张量并行切分与通信 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。机制拆解时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
+      "spoken": "《列并行与行并行切分》列并行与行并行切分 讨论的是多个 rank 如何交换数据并保持同步。核心是 collective 的语义、消息大小和硬件拓扑。",
+      "detail": "### 本章定位\n### 结论先说\n《列并行与行并行切分》列并行与行并行切分 讨论的是多个 rank 如何交换数据并保持同步。核心是 collective 的语义、消息大小和硬件拓扑。\n### 原理链路\nAll-reduce、all-gather、all-to-all 等操作对应不同的数据流。ring、tree 或分层算法的差异主要体现在延迟和带宽利用。\n### 工程落地\n调用时所有 rank 必须在相同顺序、相同 shape 上进入 collective。拓扑和 GPU-NIC 亲和会直接影响速度。\n### 性能证据\n通信能和计算重叠时，整体 step 才可能变快。只看通信本身的带宽不代表端到端有效。\n### 故障边界\n调用次数不一致、网卡配置错误、慢 rank 和错误重试都可能造成 timeout。\n### 取舍判断\n小消息更看重延迟，大消息更看重带宽。节点内和跨节点通常要采用不同的拓扑策略。",
       "probes": [
         {
           "question": "《列并行与行并行切分》 的 collective 选 ring、tree 还是 hierarchical，依据是什么？【本章第1问·追问1】",
-          "answer": "看消息大小、GPU/NIC 拓扑、跨节点比例和同步频率。小消息更在意 latency，大消息看链路带宽；跨节点要把节点内 NVLink 和节点间 IB/RoCE 分层，不能只背 ring 的公式。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "看消息大小、GPU/NIC 拓扑、跨节点比例和同步频率。小消息更在意 latency，大消息看链路带宽；跨节点要把节点内 NVLink 和节点间 IB/RoCE 分层，不能只背 ring 的公式。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《列并行与行并行切分》 的 all-reduce 时间怎样拆成算法和硬件两部分？【本章第1问·追问2】",
-          "answer": "先用数据量和 rank 数算理论通信量，再用 nccl-tests 看实际带宽，最后用 trace 对齐上游 kernel、collective 和下游同步。差距大时检查拓扑、网卡亲和、P2P、协议和消息切分。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先用数据量和 rank 数算理论通信量，再用 nccl-tests 看实际带宽，最后用 trace 对齐上游 kernel、collective 和下游同步。差距大时检查拓扑、网卡亲和、P2P、协议和消息切分。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《列并行与行并行切分》 的 rank 只慢一个，为什么全局 step 都慢？【本章第1问·追问3】",
-          "answer": "collective 要求所有 rank 在同一调用点会合，慢 rank 会让其他 rank 在同步处等待。我要比较每个 rank 的进入/离开时间、上游 kernel、输入 shape、CPU 调度和网卡流量，先找最慢的源头。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "collective 要求所有 rank 在同一调用点会合，慢 rank 会让其他 rank 在同步处等待。我要比较每个 rank 的进入/离开时间、上游 kernel、输入 shape、CPU 调度和网卡流量，先找最慢的源头。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《列并行与行并行切分》 怎样证明通信和计算真的 overlap？【本章第1问·追问4】",
-          "answer": "看不同 stream 的时间线、event 依赖和通信占用，比较 overlap 前后的 critical path，而不是只看两个总时长相加。若通信提前发起却在 barrier 等待，不能算有效重叠。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "看不同 stream 的时间线、event 依赖和通信占用，比较 overlap 前后的 critical path，而不是只看两个总时长相加。若通信提前发起却在 barrier 等待，不能算有效重叠。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《列并行与行并行切分》 遇到 NCCL timeout，你会按什么顺序排查？【本章第1问·追问5】",
-          "answer": "先确认所有 rank 的调用次数、shape 和进程存活，再看 CUDA error、拓扑、网卡、IB/RoCE、共享内存和启动参数。NCCL_DEBUG 只用来收证据，修复后要用小消息、大消息和真实模型复现。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先确认所有 rank 的调用次数、shape 和进程存活，再看 CUDA error、拓扑、网卡、IB/RoCE、共享内存和启动参数。NCCL_DEBUG 只用来收证据，修复后要用小消息、大消息和真实模型复现。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《列并行与行并行切分》 的 socket/interface 配错会表现成什么？【本章第1问·追问6】",
-          "answer": "可能表现为带宽异常、连接失败、超时或跨节点 P99 大幅抬升。把 NCCL_SOCKET_IFNAME、路由、网卡速率、NUMA 和 GPU-NIC 亲和一起检查，不要只改一个环境变量碰运气。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "可能表现为带宽异常、连接失败、超时或跨节点 P99 大幅抬升。把 NCCL_SOCKET_IFNAME、路由、网卡速率、NUMA 和 GPU-NIC 亲和一起检查，不要只改一个环境变量碰运气。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《列并行与行并行切分》 的通信 buffer 怎样做容量规划？【本章第1问·追问7】",
-          "answer": "按 collective 类型、bucket、并发 stream、pipeline stage 和是否 overlap 计算峰值，留出 allocator 和 checkpoint 的余量。buffer 过大挤压 KV/激活，过小又会增加调用次数。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "按 collective 类型、bucket、并发 stream、pipeline stage 和是否 overlap 计算峰值，留出 allocator 和 checkpoint 的余量。buffer 过大挤压 KV/激活，过小又会增加调用次数。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《列并行与行并行切分》 的通信故障如何做到可恢复？【本章第1问·追问8】",
-          "answer": "把 step 或请求边界作为恢复点，记录 rank、拓扑、数据分片和状态版本。遇到 timeout 先终止不一致的 collective，再重建 communicator 或回退副本，不能让一部分 rank 继续写共享状态。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "把 step 或请求边界作为恢复点，记录 rank、拓扑、数据分片和状态版本。遇到 timeout 先终止不一致的 collective，再重建 communicator 或回退副本，不能让一部分 rank 继续写共享状态。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《列并行与行并行切分》 的 benchmark 怎样避免只测到理想拓扑？【本章第1问·追问9】",
-          "answer": "覆盖单机、多机、不同 rank 排布、不同消息大小、节点混部和真实 stream 并发，记录有效带宽、P99、失败率和 CPU 开销。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "覆盖单机、多机、不同 rank 排布、不同消息大小、节点混部和真实 stream 并发，记录有效带宽、P99、失败率和 CPU 开销。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "面试官要求你总结 《列并行与行并行切分》，你会给哪个判断？【本章第1问·追问10】",
-          "answer": "先看调用语义和拓扑，再用 trace 证明通信是否在关键路径，最后按消息大小、故障域和恢复成本选实现。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先看调用语义和拓扑，再用 trace 证明通信是否在关键路径，最后按消息大小、故障域和恢复成本选实现。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         }
@@ -87,97 +87,97 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：张量并行切分与通信 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。机制拆解时先给这条链路的判断。"
+            "body": "《列并行与行并行切分》列并行与行并行切分 讨论的是多个 rank 如何交换数据并保持同步。核心是 collective 的语义、消息大小和硬件拓扑。"
           },
           {
             "label": "原理链路",
-            "body": "先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。"
+            "body": "All-reduce、all-gather、all-to-all 等操作对应不同的数据流。ring、tree 或分层算法的差异主要体现在延迟和带宽利用。"
           },
           {
             "label": "工程落地",
-            "body": "先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。"
+            "body": "调用时所有 rank 必须在相同顺序、相同 shape 上进入 collective。拓扑和 GPU-NIC 亲和会直接影响速度。"
           },
           {
             "label": "性能证据",
-            "body": "我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。"
+            "body": "通信能和计算重叠时，整体 step 才可能变快。只看通信本身的带宽不代表端到端有效。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。"
+            "body": "调用次数不一致、网卡配置错误、慢 rank 和错误重试都可能造成 timeout。"
           },
           {
             "label": "取舍判断",
-            "body": "我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。"
+            "body": "小消息更看重延迟，大消息更看重带宽。节点内和跨节点通常要采用不同的拓扑策略。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "distributed",
       "probe_subtype": "collective"
     },
     {
       "title": "通信发生在哪里",
       "prompt": "张量并行切分与通信：通信发生在哪里时，怎样把机制落到可验证的实现？",
-      "spoken": "在《通信发生在哪里》这题里，我先给判断：张量并行切分与通信 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。部署落地时先给这条链路的判断。",
-      "detail": "### 本章定位\n本章围绕《通信发生在哪里》展开。\n### 结论先说\n我先给判断：张量并行切分与通信 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。部署落地时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
+      "spoken": "《通信发生在哪里》通信发生在哪里 讨论的是多个 rank 如何交换数据并保持同步。核心是 collective 的语义、消息大小和硬件拓扑。",
+      "detail": "### 本章定位\n### 结论先说\n《通信发生在哪里》通信发生在哪里 讨论的是多个 rank 如何交换数据并保持同步。核心是 collective 的语义、消息大小和硬件拓扑。\n### 原理链路\nAll-reduce、all-gather、all-to-all 等操作对应不同的数据流。ring、tree 或分层算法的差异主要体现在延迟和带宽利用。\n### 工程落地\n调用时所有 rank 必须在相同顺序、相同 shape 上进入 collective。拓扑和 GPU-NIC 亲和会直接影响速度。\n### 性能证据\n通信能和计算重叠时，整体 step 才可能变快。只看通信本身的带宽不代表端到端有效。\n### 故障边界\n调用次数不一致、网卡配置错误、慢 rank 和错误重试都可能造成 timeout。\n### 取舍判断\n小消息更看重延迟，大消息更看重带宽。节点内和跨节点通常要采用不同的拓扑策略。",
       "probes": [
         {
           "question": "《通信发生在哪里》 的 collective 选 ring、tree 还是 hierarchical，依据是什么？【本章第2问·追问1】",
-          "answer": "看消息大小、GPU/NIC 拓扑、跨节点比例和同步频率。小消息更在意 latency，大消息看链路带宽；跨节点要把节点内 NVLink 和节点间 IB/RoCE 分层，不能只背 ring 的公式。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "看消息大小、GPU/NIC 拓扑、跨节点比例和同步频率。小消息更在意 latency，大消息看链路带宽；跨节点要把节点内 NVLink 和节点间 IB/RoCE 分层，不能只背 ring 的公式。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《通信发生在哪里》 的 all-reduce 时间怎样拆成算法和硬件两部分？【本章第2问·追问2】",
-          "answer": "先用数据量和 rank 数算理论通信量，再用 nccl-tests 看实际带宽，最后用 trace 对齐上游 kernel、collective 和下游同步。差距大时检查拓扑、网卡亲和、P2P、协议和消息切分。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先用数据量和 rank 数算理论通信量，再用 nccl-tests 看实际带宽，最后用 trace 对齐上游 kernel、collective 和下游同步。差距大时检查拓扑、网卡亲和、P2P、协议和消息切分。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《通信发生在哪里》 的 rank 只慢一个，为什么全局 step 都慢？【本章第2问·追问3】",
-          "answer": "collective 要求所有 rank 在同一调用点会合，慢 rank 会让其他 rank 在同步处等待。我要比较每个 rank 的进入/离开时间、上游 kernel、输入 shape、CPU 调度和网卡流量，先找最慢的源头。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "collective 要求所有 rank 在同一调用点会合，慢 rank 会让其他 rank 在同步处等待。我要比较每个 rank 的进入/离开时间、上游 kernel、输入 shape、CPU 调度和网卡流量，先找最慢的源头。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《通信发生在哪里》 怎样证明通信和计算真的 overlap？【本章第2问·追问4】",
-          "answer": "看不同 stream 的时间线、event 依赖和通信占用，比较 overlap 前后的 critical path，而不是只看两个总时长相加。若通信提前发起却在 barrier 等待，不能算有效重叠。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "看不同 stream 的时间线、event 依赖和通信占用，比较 overlap 前后的 critical path，而不是只看两个总时长相加。若通信提前发起却在 barrier 等待，不能算有效重叠。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《通信发生在哪里》 遇到 NCCL timeout，你会按什么顺序排查？【本章第2问·追问5】",
-          "answer": "先确认所有 rank 的调用次数、shape 和进程存活，再看 CUDA error、拓扑、网卡、IB/RoCE、共享内存和启动参数。NCCL_DEBUG 只用来收证据，修复后要用小消息、大消息和真实模型复现。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先确认所有 rank 的调用次数、shape 和进程存活，再看 CUDA error、拓扑、网卡、IB/RoCE、共享内存和启动参数。NCCL_DEBUG 只用来收证据，修复后要用小消息、大消息和真实模型复现。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《通信发生在哪里》 的 socket/interface 配错会表现成什么？【本章第2问·追问6】",
-          "answer": "可能表现为带宽异常、连接失败、超时或跨节点 P99 大幅抬升。把 NCCL_SOCKET_IFNAME、路由、网卡速率、NUMA 和 GPU-NIC 亲和一起检查，不要只改一个环境变量碰运气。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "可能表现为带宽异常、连接失败、超时或跨节点 P99 大幅抬升。把 NCCL_SOCKET_IFNAME、路由、网卡速率、NUMA 和 GPU-NIC 亲和一起检查，不要只改一个环境变量碰运气。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《通信发生在哪里》 的通信 buffer 怎样做容量规划？【本章第2问·追问7】",
-          "answer": "按 collective 类型、bucket、并发 stream、pipeline stage 和是否 overlap 计算峰值，留出 allocator 和 checkpoint 的余量。buffer 过大挤压 KV/激活，过小又会增加调用次数。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "按 collective 类型、bucket、并发 stream、pipeline stage 和是否 overlap 计算峰值，留出 allocator 和 checkpoint 的余量。buffer 过大挤压 KV/激活，过小又会增加调用次数。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《通信发生在哪里》 的通信故障如何做到可恢复？【本章第2问·追问8】",
-          "answer": "把 step 或请求边界作为恢复点，记录 rank、拓扑、数据分片和状态版本。遇到 timeout 先终止不一致的 collective，再重建 communicator 或回退副本，不能让一部分 rank 继续写共享状态。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "把 step 或请求边界作为恢复点，记录 rank、拓扑、数据分片和状态版本。遇到 timeout 先终止不一致的 collective，再重建 communicator 或回退副本，不能让一部分 rank 继续写共享状态。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《通信发生在哪里》 的 benchmark 怎样避免只测到理想拓扑？【本章第2问·追问9】",
-          "answer": "覆盖单机、多机、不同 rank 排布、不同消息大小、节点混部和真实 stream 并发，记录有效带宽、P99、失败率和 CPU 开销。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "覆盖单机、多机、不同 rank 排布、不同消息大小、节点混部和真实 stream 并发，记录有效带宽、P99、失败率和 CPU 开销。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "面试官要求你总结 《通信发生在哪里》，你会给哪个判断？【本章第2问·追问10】",
-          "answer": "先看调用语义和拓扑，再用 trace 证明通信是否在关键路径，最后按消息大小、故障域和恢复成本选实现。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先看调用语义和拓扑，再用 trace 证明通信是否在关键路径，最后按消息大小、故障域和恢复成本选实现。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         }
@@ -200,97 +200,97 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：张量并行切分与通信 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。部署落地时先给这条链路的判断。"
+            "body": "《通信发生在哪里》通信发生在哪里 讨论的是多个 rank 如何交换数据并保持同步。核心是 collective 的语义、消息大小和硬件拓扑。"
           },
           {
             "label": "原理链路",
-            "body": "先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。"
+            "body": "All-reduce、all-gather、all-to-all 等操作对应不同的数据流。ring、tree 或分层算法的差异主要体现在延迟和带宽利用。"
           },
           {
             "label": "工程落地",
-            "body": "先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。"
+            "body": "调用时所有 rank 必须在相同顺序、相同 shape 上进入 collective。拓扑和 GPU-NIC 亲和会直接影响速度。"
           },
           {
             "label": "性能证据",
-            "body": "我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。"
+            "body": "通信能和计算重叠时，整体 step 才可能变快。只看通信本身的带宽不代表端到端有效。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。"
+            "body": "调用次数不一致、网卡配置错误、慢 rank 和错误重试都可能造成 timeout。"
           },
           {
             "label": "取舍判断",
-            "body": "我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。"
+            "body": "小消息更看重延迟，大消息更看重带宽。节点内和跨节点通常要采用不同的拓扑策略。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "distributed",
       "probe_subtype": "collective"
     },
     {
       "title": "TP 度数与部署边界",
       "prompt": "张量并行切分与通信：TP 度数与部署边界时，怎样把机制落到可验证的实现？",
-      "spoken": "在《TP 度数与部署边界》这题里，我先给判断：张量并行切分与通信 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。框架适配时先给这条链路的判断。",
-      "detail": "### 本章定位\n本章围绕《TP 度数与部署边界》展开。\n### 结论先说\n我先给判断：张量并行切分与通信 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。框架适配时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
+      "spoken": "《TP 度数与部署边界》TP 度数与部署边界 的核心是把模型、数据或流水线工作分到多个 rank，并处理由此产生的通信和同步。",
+      "detail": "### 本章定位\n### 结论先说\n《TP 度数与部署边界》TP 度数与部署边界 的核心是把模型、数据或流水线工作分到多个 rank，并处理由此产生的通信和同步。\n### 原理链路\n张量并行切分单层计算，流水线并行切分层，数据并行复制模型后切分 batch。不同切法对应不同 collective。\n### 工程落地\n并行度选择要同时看显存、通信、拓扑和负载均衡。GPU 数量整除模型并不等于方案合理。\n### 性能证据\n扩展到更多 rank 后，通信和 pipeline bubble 会逐渐抵消新增计算资源的收益。\n### 故障边界\nshape、调用顺序、rank 状态或拓扑不一致时，通常会表现为 hang、timeout 或结果漂移。\n### 取舍判断\n小规模易于调试，大规模才说明扩展性。方案必须带有清晰的 checkpoint 和恢复边界。",
       "probes": [
         {
           "question": "《TP 度数与部署边界》 的 TP 切分点在哪里，为什么要在这里做 collective？【本章第3问·追问1】",
-          "answer": "看线性层的列/行切分和下一层是否需要完整 hidden。列切分可以局部算，行切分后通常需要 all-reduce；我要把 tensor shape 和 collective 放在同一张图里讲。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "看线性层的列/行切分和下一层是否需要完整 hidden。列切分可以局部算，行切分后通常需要 all-reduce；我要把 tensor shape 和 collective 放在同一张图里讲。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《TP 度数与部署边界》 的 PP bubble 怎样估，microbatch 增加会带来什么代价？【本章第3问·追问2】",
-          "answer": "bubble 由 stage 数、microbatch 数和调度策略决定，microbatch 增加能提高填充率，却会增加激活、调度和通信。用 stage time 方差和实际空闲区间验证公式。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "bubble 由 stage 数、microbatch 数和调度策略决定，microbatch 增加能提高填充率，却会增加激活、调度和通信。用 stage time 方差和实际空闲区间验证公式。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《TP 度数与部署边界》 的并行度怎样和 GPU 拓扑对齐？【本章第3问·追问3】",
-          "answer": "单机内优先把高频 TP collective 放在 NVLink，跨节点再考虑 PP/DP/EP。GPU 数量能整除不是充分条件，必须看网卡、NUMA、stage balance 和故障域。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "单机内优先把高频 TP collective 放在 NVLink，跨节点再考虑 PP/DP/EP。GPU 数量能整除不是充分条件，必须看网卡、NUMA、stage balance 和故障域。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《TP 度数与部署边界》 的 DP 副本怎样做负载均衡？【本章第3问·追问4】",
-          "answer": "按 token、序列长度和 KV 使用量分发，不要只按请求数。记录每副本的 queue、running、GPU、cache 和 P99，必要时让路由器做容量感知。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "按 token、序列长度和 KV 使用量分发，不要只按请求数。记录每副本的 queue、running、GPU、cache 和 P99，必要时让路由器做容量感知。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《TP 度数与部署边界》 的 sequence/context parallel 改变了哪些内存和通信？【本章第3问·追问5】",
-          "answer": "它把序列维度的激活或 attention 工作分到 rank，能降低单卡 activation，但会引入额外 gather/scatter 或上下文通信。要把序列长度、通信量和激活峰值一起算。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "它把序列维度的激活或 attention 工作分到 rank，能降低单卡 activation，但会引入额外 gather/scatter 或上下文通信。要把序列长度、通信量和激活峰值一起算。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《TP 度数与部署边界》 的并行 checkpoint 怎样保存和恢复？【本章第3问·追问6】",
-          "answer": "保存 global shape、mesh、rank mapping、shard placement 和 optimizer state version。恢复时先验证拓扑和分片能否重映射，再加载，不能只把文件按 rank 顺序读回来。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "保存 global shape、mesh、rank mapping、shard placement 和 optimizer state version。恢复时先验证拓扑和分片能否重映射，再加载，不能只把文件按 rank 顺序读回来。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《TP 度数与部署边界》 的 rank 数从 8 扩到 16，哪些结论不能直接复制？【本章第3问·追问7】",
-          "answer": "通信量、拓扑、stage bubble、batch 组成和数值规约都变了。重新跑小规模基线、collective benchmark 和质量回归，再决定并行度，而不是按线性比例估算。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "通信量、拓扑、stage bubble、batch 组成和数值规约都变了。重新跑小规模基线、collective benchmark 和质量回归，再决定并行度，而不是按线性比例估算。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《TP 度数与部署边界》 的 overlap 失败通常是哪里插入了同步？【本章第3问·追问8】",
-          "answer": "常见是 tensor materialize、stream wait、allocator、Python 控制流或下游算子需要完整结果。trace 找到第一个 wait，再看能否改 bucket、分块或依赖关系。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "常见是 tensor materialize、stream wait、allocator、Python 控制流或下游算子需要完整结果。trace 找到第一个 wait，再看能否改 bucket、分块或依赖关系。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《TP 度数与部署边界》 的某个 stage 负载不均怎样处理？【本章第3问·追问9】",
-          "answer": "按 layer FLOPs、参数、激活和通信分别估计，调整 layer partition、microbatch 或 stage placement。最后看实际 stage idle 和端到端 step time。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "按 layer FLOPs、参数、激活和通信分别估计，调整 layer partition、microbatch 或 stage placement。最后看实际 stage idle 和端到端 step time。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "面试官追问 《TP 度数与部署边界》 的扩展性，你怎样回答？【本章第3问·追问10】",
-          "answer": "给出通信/计算随 rank 的变化、拓扑约束、负载方差、bubble 和故障恢复成本，再用实测 scaling curve 说明拐点。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "给出通信/计算随 rank 的变化、拓扑约束、负载方差、bubble 和故障恢复成本，再用实测 scaling curve 说明拐点。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         }
@@ -312,97 +312,97 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：张量并行切分与通信 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。框架适配时先给这条链路的判断。"
+            "body": "《TP 度数与部署边界》TP 度数与部署边界 的核心是把模型、数据或流水线工作分到多个 rank，并处理由此产生的通信和同步。"
           },
           {
             "label": "原理链路",
-            "body": "先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。"
+            "body": "张量并行切分单层计算，流水线并行切分层，数据并行复制模型后切分 batch。不同切法对应不同 collective。"
           },
           {
             "label": "工程落地",
-            "body": "先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。"
+            "body": "并行度选择要同时看显存、通信、拓扑和负载均衡。GPU 数量整除模型并不等于方案合理。"
           },
           {
             "label": "性能证据",
-            "body": "我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。"
+            "body": "扩展到更多 rank 后，通信和 pipeline bubble 会逐渐抵消新增计算资源的收益。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。"
+            "body": "shape、调用顺序、rank 状态或拓扑不一致时，通常会表现为 hang、timeout 或结果漂移。"
           },
           {
             "label": "取舍判断",
-            "body": "我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。"
+            "body": "小规模易于调试，大规模才说明扩展性。方案必须带有清晰的 checkpoint 和恢复边界。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "distributed",
       "probe_subtype": "parallel"
     },
     {
       "title": "vLLM TP/PP/MoE 组合部署",
       "prompt": "模型放不进单机时，怎样组合 Tensor Parallel、Pipeline Parallel、Data Parallel 和 Expert Parallel？",
-      "spoken": "在《vLLM TP/PP/MoE 组合部署》这题里，我先给判断：张量并行切分与通信 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。Kernel 实现时先给这条链路的判断。",
-      "detail": "### 本章定位\n本章围绕《vLLM TP/PP/MoE 组合部署》展开。\n### 结论先说\n我先给判断：张量并行切分与通信 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。Kernel 实现时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
+      "spoken": "《vLLM TP/PP/MoE 组合部署》vLLM TP/PP/MoE 组合部署 的核心是把 token 路由到不同专家，再把结果合并回来。性能和质量都受专家负载分布影响。",
+      "detail": "### 本章定位\n### 结论先说\n《vLLM TP/PP/MoE 组合部署》vLLM TP/PP/MoE 组合部署 的核心是把 token 路由到不同专家，再把结果合并回来。性能和质量都受专家负载分布影响。\n### 原理链路\nRouter 为每个 token 选择 top-k 专家，dispatch 把 token 发到对应 rank，expert 计算后再 combine。\n### 工程落地\ncapacity factor 决定每个专家能接收多少 token。太小会丢 token，太大则浪费显存和通信。\n### 性能证据\n专家热点会让少数 rank 变慢，all-to-all 也可能成为关键路径。\n### 故障边界\n路由版本、专家 placement、未完成 token 和权重版本需要一起管理，恢复时不能只重启进程。\n### 取舍判断\nMoE 适合用更多参数换取较低的单 token 计算量，但通信和负载均衡成本必须算进去。",
       "probes": [
         {
           "question": "《vLLM TP/PP/MoE 组合部署》 的 token dispatch 为什么会把 all-to-all 变成尾延迟问题？【本章第4问·追问1】",
-          "answer": "路由把 token 按专家重新分布，热点专家会让某些 rank 收到更多 token，其他 rank 在 combine 前等待。要同时看专家 token 方差、dispatch/combine 字节、链路拥塞和专家 kernel 时间。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "路由把 token 按专家重新分布，热点专家会让某些 rank 收到更多 token，其他 rank 在 combine 前等待。要同时看专家 token 方差、dispatch/combine 字节、链路拥塞和专家 kernel 时间。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《vLLM TP/PP/MoE 组合部署》 的 capacity factor 怎样和 token 丢弃做取舍？【本章第4问·追问2】",
-          "answer": "capacity factor 大能减少溢出和质量损失，但会增加 padding、显存和通信。训练看 loss 与专家负载，推理看 P99 和容量，不能只追求专家利用率。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "capacity factor 大能减少溢出和质量损失，但会增加 padding、显存和通信。训练看 loss 与专家负载，推理看 P99 和容量，不能只追求专家利用率。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《vLLM TP/PP/MoE 组合部署》 的专家热点怎样判断是 router 还是硬件拓扑？【本章第4问·追问3】",
-          "answer": "先按专家统计 token 分布，再按 rank、节点和链路统计通信。如果 token 本身均匀但某条链路拥塞，重点看 placement；如果 token 集中在少数专家，先处理 router 和容量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先按专家统计 token 分布，再按 rank、节点和链路统计通信。如果 token 本身均匀但某条链路拥塞，重点看 placement；如果 token 集中在少数专家，先处理 router 和容量。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《vLLM TP/PP/MoE 组合部署》 的 expert parallel 和 tensor parallel 怎样组合？【本章第4问·追问4】",
-          "answer": "注意力、专家 MLP、权重和 KV 的切分目标不同。先把每层的通信集合、显存和拓扑列出来，再选择 attention DP/TP 与 expert EP 的组合，避免两套并行在同一个链路上互相打架。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "注意力、专家 MLP、权重和 KV 的切分目标不同。先把每层的通信集合、显存和拓扑列出来，再选择 attention DP/TP 与 expert EP 的组合，避免两套并行在同一个链路上互相打架。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《vLLM TP/PP/MoE 组合部署》 的专家迁移或复制怎样避免状态不一致？【本章第4问·追问5】",
-          "answer": "迁移前冻结路由版本和权重版本，传输完成后做 checksum、容量注册和小流量探测，再切换路由。正在运行的 token 要有旧 placement 的完成路径。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "迁移前冻结路由版本和权重版本，传输完成后做 checksum、容量注册和小流量探测，再切换路由。正在运行的 token 要有旧 placement 的完成路径。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《vLLM TP/PP/MoE 组合部署》 的 all-to-all overlap 怎样落到 kernel 和 stream？【本章第4问·追问6】",
-          "answer": "dispatch 先按 bucket 组织，通信和本地 expert GEMM 分 stream 运行，用 event 只等待实际依赖。profile 要看链路是否被填满、专家是否空等、combine 是否重新串行。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "dispatch 先按 bucket 组织，通信和本地 expert GEMM 分 stream 运行，用 event 只等待实际依赖。profile 要看链路是否被填满、专家是否空等、combine 是否重新串行。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《vLLM TP/PP/MoE 组合部署》 的 MoE 质量回归怎样定位到专家路由？【本章第4问·追问7】",
-          "answer": "记录 router logits、top-k、专家 token、溢出和 combine 权重，对比同一输入的 dense/reference 输出。先确认 token 丢失和权重精度，再看 kernel 或通信。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "记录 router logits、top-k、专家 token、溢出和 combine 权重，对比同一输入的 dense/reference 输出。先确认 token 丢失和权重精度，再看 kernel 或通信。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《vLLM TP/PP/MoE 组合部署》 的多租户 MoE 服务怎样防止一个租户制造热点？【本章第4问·追问8】",
-          "answer": "按租户限制 token budget、专家容量和优先级，统计租户到专家的分布。热点租户可以限流、复制专家或切独立池，不能让全局 scheduler 盲目吸收。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "按租户限制 token budget、专家容量和优先级，统计租户到专家的分布。热点租户可以限流、复制专家或切独立池，不能让全局 scheduler 盲目吸收。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《vLLM TP/PP/MoE 组合部署》 的故障恢复要保存什么状态？【本章第4问·追问9】",
-          "answer": "至少保存路由版本、专家 placement、权重版本、未完成 token 和通信 epoch。恢复后先重建一致的 expert map，再让请求继续，避免同一 token 在两个 rank 重复合并。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "至少保存路由版本、专家 placement、权重版本、未完成 token 和通信 epoch。恢复后先重建一致的 expert map，再让请求继续，避免同一 token 在两个 rank 重复合并。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "面试官问 《vLLM TP/PP/MoE 组合部署》 的核心指标，你会报什么？【本章第4问·追问10】",
-          "answer": "专家 token 方差、溢出率、dispatch/combine 时间、all-to-all 有效带宽、专家 GEMM 利用率、P99、质量指标和单位 token 成本。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "专家 token 方差、溢出率、dispatch/combine 时间、all-to-all 有效带宽、专家 GEMM 利用率、P99、质量指标和单位 token 成本。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         }
@@ -423,97 +423,97 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：张量并行切分与通信 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。Kernel 实现时先给这条链路的判断。"
+            "body": "《vLLM TP/PP/MoE 组合部署》vLLM TP/PP/MoE 组合部署 的核心是把 token 路由到不同专家，再把结果合并回来。性能和质量都受专家负载分布影响。"
           },
           {
             "label": "原理链路",
-            "body": "先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。"
+            "body": "Router 为每个 token 选择 top-k 专家，dispatch 把 token 发到对应 rank，expert 计算后再 combine。"
           },
           {
             "label": "工程落地",
-            "body": "先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。"
+            "body": "capacity factor 决定每个专家能接收多少 token。太小会丢 token，太大则浪费显存和通信。"
           },
           {
             "label": "性能证据",
-            "body": "我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。"
+            "body": "专家热点会让少数 rank 变慢，all-to-all 也可能成为关键路径。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。"
+            "body": "路由版本、专家 placement、未完成 token 和权重版本需要一起管理，恢复时不能只重启进程。"
           },
           {
             "label": "取舍判断",
-            "body": "我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。"
+            "body": "MoE 适合用更多参数换取较低的单 token 计算量，但通信和负载均衡成本必须算进去。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "distributed",
       "probe_subtype": "moe"
     },
     {
       "title": "专家深挖 · 张量并行切分与通信 · 版本升级",
       "prompt": "面试官围绕 张量并行切分与通信 的版本升级会怎么拷问？",
-      "spoken": "在《专家深挖 · 张量并行切分与通信 · 版本升级》这题里，我先给判断：张量并行切分与通信 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。版本升级时先给这条链路的判断。",
-      "detail": "### 本章定位\n本章围绕《专家深挖 · 张量并行切分与通信 · 版本升级》展开。\n### 结论先说\n我先给判断：张量并行切分与通信 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。版本升级时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
+      "spoken": "《专家深挖 · 张量并行切分与通信 · 版本升级》专家深挖 · 张量并行切分与通信 · 版本升级 讨论的是多个 rank 如何交换数据并保持同步。核心是 collective 的语义、消息大小和硬件拓扑。",
+      "detail": "### 本章定位\n### 结论先说\n《专家深挖 · 张量并行切分与通信 · 版本升级》专家深挖 · 张量并行切分与通信 · 版本升级 讨论的是多个 rank 如何交换数据并保持同步。核心是 collective 的语义、消息大小和硬件拓扑。\n### 原理链路\nAll-reduce、all-gather、all-to-all 等操作对应不同的数据流。ring、tree 或分层算法的差异主要体现在延迟和带宽利用。\n### 工程落地\n调用时所有 rank 必须在相同顺序、相同 shape 上进入 collective。拓扑和 GPU-NIC 亲和会直接影响速度。\n### 性能证据\n通信能和计算重叠时，整体 step 才可能变快。只看通信本身的带宽不代表端到端有效。\n### 故障边界\n调用次数不一致、网卡配置错误、慢 rank 和错误重试都可能造成 timeout。\n### 取舍判断\n小消息更看重延迟，大消息更看重带宽。节点内和跨节点通常要采用不同的拓扑策略。",
       "probes": [
         {
           "question": "《专家深挖 · 张量并行切分与通信 · 版本升级》 的 collective 选 ring、tree 还是 hierarchical，依据是什么？【本章第5问·追问1】",
-          "answer": "看消息大小、GPU/NIC 拓扑、跨节点比例和同步频率。小消息更在意 latency，大消息看链路带宽；跨节点要把节点内 NVLink 和节点间 IB/RoCE 分层，不能只背 ring 的公式。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "看消息大小、GPU/NIC 拓扑、跨节点比例和同步频率。小消息更在意 latency，大消息看链路带宽；跨节点要把节点内 NVLink 和节点间 IB/RoCE 分层，不能只背 ring 的公式。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《专家深挖 · 张量并行切分与通信 · 版本升级》 的 all-reduce 时间怎样拆成算法和硬件两部分？【本章第5问·追问2】",
-          "answer": "先用数据量和 rank 数算理论通信量，再用 nccl-tests 看实际带宽，最后用 trace 对齐上游 kernel、collective 和下游同步。差距大时检查拓扑、网卡亲和、P2P、协议和消息切分。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先用数据量和 rank 数算理论通信量，再用 nccl-tests 看实际带宽，最后用 trace 对齐上游 kernel、collective 和下游同步。差距大时检查拓扑、网卡亲和、P2P、协议和消息切分。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《专家深挖 · 张量并行切分与通信 · 版本升级》 的 rank 只慢一个，为什么全局 step 都慢？【本章第5问·追问3】",
-          "answer": "collective 要求所有 rank 在同一调用点会合，慢 rank 会让其他 rank 在同步处等待。我要比较每个 rank 的进入/离开时间、上游 kernel、输入 shape、CPU 调度和网卡流量，先找最慢的源头。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "collective 要求所有 rank 在同一调用点会合，慢 rank 会让其他 rank 在同步处等待。我要比较每个 rank 的进入/离开时间、上游 kernel、输入 shape、CPU 调度和网卡流量，先找最慢的源头。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《专家深挖 · 张量并行切分与通信 · 版本升级》 怎样证明通信和计算真的 overlap？【本章第5问·追问4】",
-          "answer": "看不同 stream 的时间线、event 依赖和通信占用，比较 overlap 前后的 critical path，而不是只看两个总时长相加。若通信提前发起却在 barrier 等待，不能算有效重叠。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "看不同 stream 的时间线、event 依赖和通信占用，比较 overlap 前后的 critical path，而不是只看两个总时长相加。若通信提前发起却在 barrier 等待，不能算有效重叠。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《专家深挖 · 张量并行切分与通信 · 版本升级》 遇到 NCCL timeout，你会按什么顺序排查？【本章第5问·追问5】",
-          "answer": "先确认所有 rank 的调用次数、shape 和进程存活，再看 CUDA error、拓扑、网卡、IB/RoCE、共享内存和启动参数。NCCL_DEBUG 只用来收证据，修复后要用小消息、大消息和真实模型复现。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先确认所有 rank 的调用次数、shape 和进程存活，再看 CUDA error、拓扑、网卡、IB/RoCE、共享内存和启动参数。NCCL_DEBUG 只用来收证据，修复后要用小消息、大消息和真实模型复现。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《专家深挖 · 张量并行切分与通信 · 版本升级》 的 socket/interface 配错会表现成什么？【本章第5问·追问6】",
-          "answer": "可能表现为带宽异常、连接失败、超时或跨节点 P99 大幅抬升。把 NCCL_SOCKET_IFNAME、路由、网卡速率、NUMA 和 GPU-NIC 亲和一起检查，不要只改一个环境变量碰运气。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "可能表现为带宽异常、连接失败、超时或跨节点 P99 大幅抬升。把 NCCL_SOCKET_IFNAME、路由、网卡速率、NUMA 和 GPU-NIC 亲和一起检查，不要只改一个环境变量碰运气。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《专家深挖 · 张量并行切分与通信 · 版本升级》 的通信 buffer 怎样做容量规划？【本章第5问·追问7】",
-          "answer": "按 collective 类型、bucket、并发 stream、pipeline stage 和是否 overlap 计算峰值，留出 allocator 和 checkpoint 的余量。buffer 过大挤压 KV/激活，过小又会增加调用次数。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "按 collective 类型、bucket、并发 stream、pipeline stage 和是否 overlap 计算峰值，留出 allocator 和 checkpoint 的余量。buffer 过大挤压 KV/激活，过小又会增加调用次数。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《专家深挖 · 张量并行切分与通信 · 版本升级》 的通信故障如何做到可恢复？【本章第5问·追问8】",
-          "answer": "把 step 或请求边界作为恢复点，记录 rank、拓扑、数据分片和状态版本。遇到 timeout 先终止不一致的 collective，再重建 communicator 或回退副本，不能让一部分 rank 继续写共享状态。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "把 step 或请求边界作为恢复点，记录 rank、拓扑、数据分片和状态版本。遇到 timeout 先终止不一致的 collective，再重建 communicator 或回退副本，不能让一部分 rank 继续写共享状态。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《专家深挖 · 张量并行切分与通信 · 版本升级》 的 benchmark 怎样避免只测到理想拓扑？【本章第5问·追问9】",
-          "answer": "覆盖单机、多机、不同 rank 排布、不同消息大小、节点混部和真实 stream 并发，记录有效带宽、P99、失败率和 CPU 开销。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "覆盖单机、多机、不同 rank 排布、不同消息大小、节点混部和真实 stream 并发，记录有效带宽、P99、失败率和 CPU 开销。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "面试官要求你总结 《专家深挖 · 张量并行切分与通信 · 版本升级》，你会给哪个判断？【本章第5问·追问10】",
-          "answer": "先看调用语义和拓扑，再用 trace 证明通信是否在关键路径，最后按消息大小、故障域和恢复成本选实现。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先看调用语义和拓扑，再用 trace 证明通信是否在关键路径，最后按消息大小、故障域和恢复成本选实现。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         }
@@ -534,97 +534,97 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：张量并行切分与通信 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。版本升级时先给这条链路的判断。"
+            "body": "《专家深挖 · 张量并行切分与通信 · 版本升级》专家深挖 · 张量并行切分与通信 · 版本升级 讨论的是多个 rank 如何交换数据并保持同步。核心是 collective 的语义、消息大小和硬件拓扑。"
           },
           {
             "label": "原理链路",
-            "body": "先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。"
+            "body": "All-reduce、all-gather、all-to-all 等操作对应不同的数据流。ring、tree 或分层算法的差异主要体现在延迟和带宽利用。"
           },
           {
             "label": "工程落地",
-            "body": "先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。"
+            "body": "调用时所有 rank 必须在相同顺序、相同 shape 上进入 collective。拓扑和 GPU-NIC 亲和会直接影响速度。"
           },
           {
             "label": "性能证据",
-            "body": "我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。"
+            "body": "通信能和计算重叠时，整体 step 才可能变快。只看通信本身的带宽不代表端到端有效。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。"
+            "body": "调用次数不一致、网卡配置错误、慢 rank 和错误重试都可能造成 timeout。"
           },
           {
             "label": "取舍判断",
-            "body": "我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。"
+            "body": "小消息更看重延迟，大消息更看重带宽。节点内和跨节点通常要采用不同的拓扑策略。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "distributed",
       "probe_subtype": "collective"
     },
     {
       "title": "专家深挖 · 张量并行切分与通信 · 机制拆解",
       "prompt": "面试官围绕 张量并行切分与通信 的机制拆解会怎么拷问？",
-      "spoken": "在《专家深挖 · 张量并行切分与通信 · 机制拆解》这题里，我先给判断：张量并行切分与通信 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。机制拆解时先给这条链路的判断。",
-      "detail": "### 本章定位\n本章围绕《专家深挖 · 张量并行切分与通信 · 机制拆解》展开。\n### 结论先说\n我先给判断：张量并行切分与通信 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。机制拆解时先给这条链路的判断。\n### 原理链路\n先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。\n### 工程落地\n先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。\n### 性能证据\n我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。\n### 故障边界\n最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。\n### 取舍判断\n我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。",
+      "spoken": "《专家深挖 · 张量并行切分与通信 · 机制拆解》专家深挖 · 张量并行切分与通信 · 机制拆解 讨论的是多个 rank 如何交换数据并保持同步。核心是 collective 的语义、消息大小和硬件拓扑。",
+      "detail": "### 本章定位\n### 结论先说\n《专家深挖 · 张量并行切分与通信 · 机制拆解》专家深挖 · 张量并行切分与通信 · 机制拆解 讨论的是多个 rank 如何交换数据并保持同步。核心是 collective 的语义、消息大小和硬件拓扑。\n### 原理链路\nAll-reduce、all-gather、all-to-all 等操作对应不同的数据流。ring、tree 或分层算法的差异主要体现在延迟和带宽利用。\n### 工程落地\n调用时所有 rank 必须在相同顺序、相同 shape 上进入 collective。拓扑和 GPU-NIC 亲和会直接影响速度。\n### 性能证据\n通信能和计算重叠时，整体 step 才可能变快。只看通信本身的带宽不代表端到端有效。\n### 故障边界\n调用次数不一致、网卡配置错误、慢 rank 和错误重试都可能造成 timeout。\n### 取舍判断\n小消息更看重延迟，大消息更看重带宽。节点内和跨节点通常要采用不同的拓扑策略。",
       "probes": [
         {
           "question": "《专家深挖 · 张量并行切分与通信 · 机制拆解》 的 collective 选 ring、tree 还是 hierarchical，依据是什么？【本章第6问·追问1】",
-          "answer": "看消息大小、GPU/NIC 拓扑、跨节点比例和同步频率。小消息更在意 latency，大消息看链路带宽；跨节点要把节点内 NVLink 和节点间 IB/RoCE 分层，不能只背 ring 的公式。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "看消息大小、GPU/NIC 拓扑、跨节点比例和同步频率。小消息更在意 latency，大消息看链路带宽；跨节点要把节点内 NVLink 和节点间 IB/RoCE 分层，不能只背 ring 的公式。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《专家深挖 · 张量并行切分与通信 · 机制拆解》 的 all-reduce 时间怎样拆成算法和硬件两部分？【本章第6问·追问2】",
-          "answer": "先用数据量和 rank 数算理论通信量，再用 nccl-tests 看实际带宽，最后用 trace 对齐上游 kernel、collective 和下游同步。差距大时检查拓扑、网卡亲和、P2P、协议和消息切分。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先用数据量和 rank 数算理论通信量，再用 nccl-tests 看实际带宽，最后用 trace 对齐上游 kernel、collective 和下游同步。差距大时检查拓扑、网卡亲和、P2P、协议和消息切分。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《专家深挖 · 张量并行切分与通信 · 机制拆解》 的 rank 只慢一个，为什么全局 step 都慢？【本章第6问·追问3】",
-          "answer": "collective 要求所有 rank 在同一调用点会合，慢 rank 会让其他 rank 在同步处等待。我要比较每个 rank 的进入/离开时间、上游 kernel、输入 shape、CPU 调度和网卡流量，先找最慢的源头。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "collective 要求所有 rank 在同一调用点会合，慢 rank 会让其他 rank 在同步处等待。我要比较每个 rank 的进入/离开时间、上游 kernel、输入 shape、CPU 调度和网卡流量，先找最慢的源头。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《专家深挖 · 张量并行切分与通信 · 机制拆解》 怎样证明通信和计算真的 overlap？【本章第6问·追问4】",
-          "answer": "看不同 stream 的时间线、event 依赖和通信占用，比较 overlap 前后的 critical path，而不是只看两个总时长相加。若通信提前发起却在 barrier 等待，不能算有效重叠。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "看不同 stream 的时间线、event 依赖和通信占用，比较 overlap 前后的 critical path，而不是只看两个总时长相加。若通信提前发起却在 barrier 等待，不能算有效重叠。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《专家深挖 · 张量并行切分与通信 · 机制拆解》 遇到 NCCL timeout，你会按什么顺序排查？【本章第6问·追问5】",
-          "answer": "先确认所有 rank 的调用次数、shape 和进程存活，再看 CUDA error、拓扑、网卡、IB/RoCE、共享内存和启动参数。NCCL_DEBUG 只用来收证据，修复后要用小消息、大消息和真实模型复现。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先确认所有 rank 的调用次数、shape 和进程存活，再看 CUDA error、拓扑、网卡、IB/RoCE、共享内存和启动参数。NCCL_DEBUG 只用来收证据，修复后要用小消息、大消息和真实模型复现。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《专家深挖 · 张量并行切分与通信 · 机制拆解》 的 socket/interface 配错会表现成什么？【本章第6问·追问6】",
-          "answer": "可能表现为带宽异常、连接失败、超时或跨节点 P99 大幅抬升。把 NCCL_SOCKET_IFNAME、路由、网卡速率、NUMA 和 GPU-NIC 亲和一起检查，不要只改一个环境变量碰运气。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "可能表现为带宽异常、连接失败、超时或跨节点 P99 大幅抬升。把 NCCL_SOCKET_IFNAME、路由、网卡速率、NUMA 和 GPU-NIC 亲和一起检查，不要只改一个环境变量碰运气。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《专家深挖 · 张量并行切分与通信 · 机制拆解》 的通信 buffer 怎样做容量规划？【本章第6问·追问7】",
-          "answer": "按 collective 类型、bucket、并发 stream、pipeline stage 和是否 overlap 计算峰值，留出 allocator 和 checkpoint 的余量。buffer 过大挤压 KV/激活，过小又会增加调用次数。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "按 collective 类型、bucket、并发 stream、pipeline stage 和是否 overlap 计算峰值，留出 allocator 和 checkpoint 的余量。buffer 过大挤压 KV/激活，过小又会增加调用次数。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "《专家深挖 · 张量并行切分与通信 · 机制拆解》 的通信故障如何做到可恢复？【本章第6问·追问8】",
-          "answer": "把 step 或请求边界作为恢复点，记录 rank、拓扑、数据分片和状态版本。遇到 timeout 先终止不一致的 collective，再重建 communicator 或回退副本，不能让一部分 rank 继续写共享状态。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "把 step 或请求边界作为恢复点，记录 rank、拓扑、数据分片和状态版本。遇到 timeout 先终止不一致的 collective，再重建 communicator 或回退副本，不能让一部分 rank 继续写共享状态。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         },
         {
           "question": "《专家深挖 · 张量并行切分与通信 · 机制拆解》 的 benchmark 怎样避免只测到理想拓扑？【本章第6问·追问9】",
-          "answer": "覆盖单机、多机、不同 rank 排布、不同消息大小、节点混部和真实 stream 并发，记录有效带宽、P99、失败率和 CPU 开销。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "覆盖单机、多机、不同 rank 排布、不同消息大小、节点混部和真实 stream 并发，记录有效带宽、P99、失败率和 CPU 开销。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "rank 拓扑 → collective → overlap → 故障"
         },
         {
           "question": "面试官要求你总结 《专家深挖 · 张量并行切分与通信 · 机制拆解》，你会给哪个判断？【本章第6问·追问10】",
-          "answer": "先看调用语义和拓扑，再用 trace 证明通信是否在关键路径，最后按消息大小、故障域和恢复成本选实现。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先看调用语义和拓扑，再用 trace 证明通信是否在关键路径，最后按消息大小、故障域和恢复成本选实现。",
           "interviewer_checks": "rank、collective、拓扑、通信重叠和恢复",
           "answer_route": "通信预算 → trace → 扩展曲线 → 恢复"
         }
@@ -645,31 +645,31 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：张量并行切分与通信 的核心不是背并行名词，而是把 rank、数据分片、collective、同步边界和故障域说成一条可运行的链路。机制拆解时先给这条链路的判断。"
+            "body": "《专家深挖 · 张量并行切分与通信 · 机制拆解》专家深挖 · 张量并行切分与通信 · 机制拆解 讨论的是多个 rank 如何交换数据并保持同步。核心是 collective 的语义、消息大小和硬件拓扑。"
           },
           {
             "label": "原理链路",
-            "body": "先画出数据在 rank 之间怎样切、怎样聚合、在哪个 stream 上同步，以及某个 rank 变慢后如何传播。把显存、通信量、pipeline bubble、负载方差和数值状态分别列预算，避免只报一个理论并行度。"
+            "body": "All-reduce、all-gather、all-to-all 等操作对应不同的数据流。ring、tree 或分层算法的差异主要体现在延迟和带宽利用。"
           },
           {
             "label": "工程落地",
-            "body": "先用小规模配置验证 shape、调用顺序、拓扑和结果，再扩大到目标规模。NCCL/通信配置、进程启动、checkpoint、随机状态、数据游标和重试策略都要进入部署清单，实验必须保留 rank 日志和版本信息。"
+            "body": "调用时所有 rank 必须在相同顺序、相同 shape 上进入 collective。拓扑和 GPU-NIC 亲和会直接影响速度。"
           },
           {
             "label": "性能证据",
-            "body": "我会用 nccl-tests、trace 和框架 profiler 对齐计算与通信，记录 collective 带宽、通信占比、overlap、最慢 rank、step time、MFU、loss 曲线和恢复时间。只有真实规模的关键路径变短，才把配置设为默认。"
+            "body": "通信能和计算重叠时，整体 step 才可能变快。只看通信本身的带宽不代表端到端有效。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 rank 调用次数不一致、shape 不一致、网卡或 NUMA 亲和错误、某个 stage 负载倾斜、超时重试放大和 checkpoint 半写。处理时先确定状态边界，再做幂等恢复和资源清理。"
+            "body": "调用次数不一致、网卡配置错误、慢 rank 和错误重试都可能造成 timeout。"
           },
           {
             "label": "取舍判断",
-            "body": "我会选择能解释、能回退的并行方案。显存节省、通信代价、实现复杂度、质量变化和故障恢复放在同一个决策表里，规模变了就重新测，而不是把小规模结论直接外推。"
+            "body": "小消息更看重延迟，大消息更看重带宽。节点内和跨节点通常要采用不同的拓扑策略。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "distributed",
       "probe_subtype": "collective"
     }

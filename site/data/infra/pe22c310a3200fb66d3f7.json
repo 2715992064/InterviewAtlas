@@ -5,66 +5,66 @@
     {
       "title": "Attention 量化",
       "prompt": "Attention 量化：如何理解 Attention 机制？为什么 Attention 相关的量化比权重量化更难实现？",
-      "spoken": "在《Attention 量化》这题里，我先给判断：Attention 量化 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。",
-      "detail": "### 本章定位\n本章围绕《Attention 量化》展开。\n### 结论先说\n我先给判断：Attention 量化 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
+      "spoken": "《Attention 量化》Attention 量化 的核心是用更低 bit 数表示权重或激活，减少显存和带宽占用。代价是量化误差和额外的 scale 处理。",
+      "detail": "### 本章定位\n### 结论先说\n《Attention 量化》Attention 量化 的核心是用更低 bit 数表示权重或激活，减少显存和带宽占用。代价是量化误差和额外的 scale 处理。\n### 原理链路\n量化会把浮点值映射到有限整数范围，推理时再按 scale 恢复到计算精度。scale 的粒度决定误差和开销。\n### 工程落地\n权重、激活和 KV Cache 的量化要分别设计，因为它们的分布、敏感层和访问方式不同。\n### 性能证据\n只有硬件和 kernel 真正走低精度路径，量化才会带来速度收益。单纯把 dtype 改小不够。\n### 故障边界\n离群值、饱和、累加精度和少数敏感层最容易导致质量突然下降。需要保留局部高精度或混合精度路径。\n### 取舍判断\n量化适合显存或带宽受限的场景。质量门槛较高时，应优先选择误差可控的层和粒度。",
       "probes": [
         {
           "question": "《Attention 量化》 的 scale 是按 tensor、channel 还是 group，依据是什么？【本章第1问·追问1】",
-          "answer": "看权重和激活的离群值、硬件 kernel 支持和误差预算。per-channel 保护精度，group 量化平衡 metadata 和吞吐，选择要和实际 GEMM layout、反量化位置一起决定。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "看权重和激活的离群值、硬件 kernel 支持和误差预算。per-channel 保护精度，group 量化平衡 metadata 和吞吐，选择要和实际 GEMM layout、反量化位置一起决定。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "《Attention 量化》 的校准集为什么会决定线上质量？【本章第1问·追问2】",
-          "answer": "校准集决定 scale 是否覆盖真实激活分布。要按任务、长度、语言、稀疏模式和异常 prompt 采样，记录离群值和饱和比例，不能只拿少量通用文本校准所有业务。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "校准集决定 scale 是否覆盖真实激活分布。要按任务、长度、语言、稀疏模式和异常 prompt 采样，记录离群值和饱和比例，不能只拿少量通用文本校准所有业务。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
           "question": "《Attention 量化》 量化后速度没有提升，你先看权重还是 kernel？【本章第1问·追问3】",
-          "answer": "先看 profile 是否真的走了低精度 GEMM，权重是否在运行时反量化，scale 是否造成额外读写，batch/shape 是否命中 kernel 支持。只换 dtype 而数据流没变，通常不会得到收益。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先看 profile 是否真的走了低精度 GEMM，权重是否在运行时反量化，scale 是否造成额外读写，batch/shape 是否命中 kernel 支持。只换 dtype 而数据流没变，通常不会得到收益。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "《Attention 量化》 的低 bit 权重如何和 KV cache 精度分开管理？【本章第1问·追问4】",
-          "answer": "权重和 KV 的误差来源不同，显存预算也不同。权重可以用 group quant，KV 要结合 attention sensitivity、序列长度和重算成本单独选择 dtype，并分别做质量和 SLO 回归。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "权重和 KV 的误差来源不同，显存预算也不同。权重可以用 group quant，KV 要结合 attention sensitivity、序列长度和重算成本单独选择 dtype，并分别做质量和 SLO 回归。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
           "question": "《Attention 量化》 出现少数请求质量崩溃，怎样定位离群值？【本章第1问·追问5】",
-          "answer": "按层、channel、token position、语言和输入长度分桶，对比 activation range、scale 饱和、kernel 累加精度和输出 logits。少数 outlier 往往需要 mixed precision 或局部保留高精度。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "按层、channel、token position、语言和输入长度分桶，对比 activation range、scale 饱和、kernel 累加精度和输出 logits。少数 outlier 往往需要 mixed precision 或局部保留高精度。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "《Attention 量化》 的量化 kernel 适配新 GPU 要重做哪些东西？【本章第1问·追问6】",
-          "answer": "检查 Tensor Core 指令、tile、alignment、scale layout、accumulator dtype 和编译目标。基准不只测 GEMM，还要测权重加载、融合、cache、端到端 TTFT/TPOT。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "检查 Tensor Core 指令、tile、alignment、scale layout、accumulator dtype 和编译目标。基准不只测 GEMM，还要测权重加载、融合、cache、端到端 TTFT/TPOT。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
           "question": "《Attention 量化》 的 AWQ/GPTQ/SmoothQuant 取舍怎样说得像工程师？【本章第1问·追问7】",
-          "answer": "先说明它改的是权重、激活还是两者的分布，再说校准成本、kernel 支持、显存收益、质量风险和部署复杂度。最后给出业务 workload 上的实际测量，而不是背算法名字。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先说明它改的是权重、激活还是两者的分布，再说校准成本、kernel 支持、显存收益、质量风险和部署复杂度。最后给出业务 workload 上的实际测量，而不是背算法名字。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "《Attention 量化》 量化后显存下降了，为什么吞吐可能反而下降？【本章第1问·追问8】",
-          "answer": "低 bit 可能引入反量化、scale 读取、非对齐访问和 kernel fallback，减少的权重 bytes 不一定转成更高算力。用 trace 拆权重搬运、反量化和 GEMM，才能找到真正代价。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "低 bit 可能引入反量化、scale 读取、非对齐访问和 kernel fallback，减少的权重 bytes 不一定转成更高算力。用 trace 拆权重搬运、反量化和 GEMM，才能找到真正代价。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
           "question": "《Attention 量化》 的校准和线上推理怎样做版本绑定？【本章第1问·追问9】",
-          "answer": "把模型 commit、校准集 hash、量化配置、scale 文件、kernel 版本和 tokenizer 写入 manifest。任何一个变化都生成新 artifact，避免服务拿到旧 scale 继续跑新权重。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "把模型 commit、校准集 hash、量化配置、scale 文件、kernel 版本和 tokenizer 写入 manifest。任何一个变化都生成新 artifact，避免服务拿到旧 scale 继续跑新权重。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "面试官问 《Attention 量化》 的上线门槛，你会怎么定？【本章第1问·追问10】",
-          "answer": "质量看任务指标和关键样本，性能看 TTFT/TPOT、吞吐和显存，稳定性看 OOM、kernel fallback、长尾和回滚时间。三类门槛一起过才进入默认路径。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "质量看任务指标和关键样本，性能看 TTFT/TPOT、吞吐和显存，稳定性看 OOM、kernel fallback、长尾和回滚时间。三类门槛一起过才进入默认路径。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         }
@@ -85,97 +85,97 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：Attention 量化 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。"
+            "body": "《Attention 量化》Attention 量化 的核心是用更低 bit 数表示权重或激活，减少显存和带宽占用。代价是量化误差和额外的 scale 处理。"
           },
           {
             "label": "原理链路",
-            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+            "body": "量化会把浮点值映射到有限整数范围，推理时再按 scale 恢复到计算精度。scale 的粒度决定误差和开销。"
           },
           {
             "label": "工程落地",
-            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+            "body": "权重、激活和 KV Cache 的量化要分别设计，因为它们的分布、敏感层和访问方式不同。"
           },
           {
             "label": "性能证据",
-            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+            "body": "只有硬件和 kernel 真正走低精度路径，量化才会带来速度收益。单纯把 dtype 改小不够。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+            "body": "离群值、饱和、累加精度和少数敏感层最容易导致质量突然下降。需要保留局部高精度或混合精度路径。"
           },
           {
             "label": "取舍判断",
-            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+            "body": "量化适合显存或带宽受限的场景。质量门槛较高时，应优先选择误差可控的层和粒度。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "inference",
       "probe_subtype": "quant"
     },
     {
       "title": "专家深挖 · Attention 量化 · 显存与带宽",
       "prompt": "面试官围绕 Attention 量化 的显存与带宽会怎么拷问？",
-      "spoken": "在《专家深挖 · Attention 量化 · 显存与带宽》这题里，我先给判断：Attention 量化 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。显存与带宽时我会先说明它改变了哪一段执行路径。",
-      "detail": "### 本章定位\n本章围绕《专家深挖 · Attention 量化 · 显存与带宽》展开。\n### 结论先说\n我先给判断：Attention 量化 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。显存与带宽时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
+      "spoken": "《专家深挖 · Attention 量化 · 显存与带宽》专家深挖 · Attention 量化 · 显存与带宽 的核心是用更低 bit 数表示权重或激活，减少显存和带宽占用。代价是量化误差和额外的 scale 处理。",
+      "detail": "### 本章定位\n### 结论先说\n《专家深挖 · Attention 量化 · 显存与带宽》专家深挖 · Attention 量化 · 显存与带宽 的核心是用更低 bit 数表示权重或激活，减少显存和带宽占用。代价是量化误差和额外的 scale 处理。\n### 原理链路\n量化会把浮点值映射到有限整数范围，推理时再按 scale 恢复到计算精度。scale 的粒度决定误差和开销。\n### 工程落地\n权重、激活和 KV Cache 的量化要分别设计，因为它们的分布、敏感层和访问方式不同。\n### 性能证据\n只有硬件和 kernel 真正走低精度路径，量化才会带来速度收益。单纯把 dtype 改小不够。\n### 故障边界\n离群值、饱和、累加精度和少数敏感层最容易导致质量突然下降。需要保留局部高精度或混合精度路径。\n### 取舍判断\n量化适合显存或带宽受限的场景。质量门槛较高时，应优先选择误差可控的层和粒度。",
       "probes": [
         {
           "question": "《专家深挖 · Attention 量化 · 显存与带宽》 的 scale 是按 tensor、channel 还是 group，依据是什么？【本章第2问·追问1】",
-          "answer": "看权重和激活的离群值、硬件 kernel 支持和误差预算。per-channel 保护精度，group 量化平衡 metadata 和吞吐，选择要和实际 GEMM layout、反量化位置一起决定。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "看权重和激活的离群值、硬件 kernel 支持和误差预算。per-channel 保护精度，group 量化平衡 metadata 和吞吐，选择要和实际 GEMM layout、反量化位置一起决定。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "《专家深挖 · Attention 量化 · 显存与带宽》 的校准集为什么会决定线上质量？【本章第2问·追问2】",
-          "answer": "校准集决定 scale 是否覆盖真实激活分布。要按任务、长度、语言、稀疏模式和异常 prompt 采样，记录离群值和饱和比例，不能只拿少量通用文本校准所有业务。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "校准集决定 scale 是否覆盖真实激活分布。要按任务、长度、语言、稀疏模式和异常 prompt 采样，记录离群值和饱和比例，不能只拿少量通用文本校准所有业务。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
           "question": "《专家深挖 · Attention 量化 · 显存与带宽》 量化后速度没有提升，你先看权重还是 kernel？【本章第2问·追问3】",
-          "answer": "先看 profile 是否真的走了低精度 GEMM，权重是否在运行时反量化，scale 是否造成额外读写，batch/shape 是否命中 kernel 支持。只换 dtype 而数据流没变，通常不会得到收益。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先看 profile 是否真的走了低精度 GEMM，权重是否在运行时反量化，scale 是否造成额外读写，batch/shape 是否命中 kernel 支持。只换 dtype 而数据流没变，通常不会得到收益。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "《专家深挖 · Attention 量化 · 显存与带宽》 的低 bit 权重如何和 KV cache 精度分开管理？【本章第2问·追问4】",
-          "answer": "权重和 KV 的误差来源不同，显存预算也不同。权重可以用 group quant，KV 要结合 attention sensitivity、序列长度和重算成本单独选择 dtype，并分别做质量和 SLO 回归。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "权重和 KV 的误差来源不同，显存预算也不同。权重可以用 group quant，KV 要结合 attention sensitivity、序列长度和重算成本单独选择 dtype，并分别做质量和 SLO 回归。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
           "question": "《专家深挖 · Attention 量化 · 显存与带宽》 出现少数请求质量崩溃，怎样定位离群值？【本章第2问·追问5】",
-          "answer": "按层、channel、token position、语言和输入长度分桶，对比 activation range、scale 饱和、kernel 累加精度和输出 logits。少数 outlier 往往需要 mixed precision 或局部保留高精度。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "按层、channel、token position、语言和输入长度分桶，对比 activation range、scale 饱和、kernel 累加精度和输出 logits。少数 outlier 往往需要 mixed precision 或局部保留高精度。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "《专家深挖 · Attention 量化 · 显存与带宽》 的量化 kernel 适配新 GPU 要重做哪些东西？【本章第2问·追问6】",
-          "answer": "检查 Tensor Core 指令、tile、alignment、scale layout、accumulator dtype 和编译目标。基准不只测 GEMM，还要测权重加载、融合、cache、端到端 TTFT/TPOT。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "检查 Tensor Core 指令、tile、alignment、scale layout、accumulator dtype 和编译目标。基准不只测 GEMM，还要测权重加载、融合、cache、端到端 TTFT/TPOT。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
           "question": "《专家深挖 · Attention 量化 · 显存与带宽》 的 AWQ/GPTQ/SmoothQuant 取舍怎样说得像工程师？【本章第2问·追问7】",
-          "answer": "先说明它改的是权重、激活还是两者的分布，再说校准成本、kernel 支持、显存收益、质量风险和部署复杂度。最后给出业务 workload 上的实际测量，而不是背算法名字。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先说明它改的是权重、激活还是两者的分布，再说校准成本、kernel 支持、显存收益、质量风险和部署复杂度。最后给出业务 workload 上的实际测量，而不是背算法名字。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "《专家深挖 · Attention 量化 · 显存与带宽》 量化后显存下降了，为什么吞吐可能反而下降？【本章第2问·追问8】",
-          "answer": "低 bit 可能引入反量化、scale 读取、非对齐访问和 kernel fallback，减少的权重 bytes 不一定转成更高算力。用 trace 拆权重搬运、反量化和 GEMM，才能找到真正代价。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "低 bit 可能引入反量化、scale 读取、非对齐访问和 kernel fallback，减少的权重 bytes 不一定转成更高算力。用 trace 拆权重搬运、反量化和 GEMM，才能找到真正代价。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         },
         {
           "question": "《专家深挖 · Attention 量化 · 显存与带宽》 的校准和线上推理怎样做版本绑定？【本章第2问·追问9】",
-          "answer": "把模型 commit、校准集 hash、量化配置、scale 文件、kernel 版本和 tokenizer 写入 manifest。任何一个变化都生成新 artifact，避免服务拿到旧 scale 继续跑新权重。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "把模型 commit、校准集 hash、量化配置、scale 文件、kernel 版本和 tokenizer 写入 manifest。任何一个变化都生成新 artifact，避免服务拿到旧 scale 继续跑新权重。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "请求状态机 → token/KV 预算 → SLO → 回退"
         },
         {
           "question": "面试官问 《专家深挖 · Attention 量化 · 显存与带宽》 的上线门槛，你会怎么定？【本章第2问·追问10】",
-          "answer": "质量看任务指标和关键样本，性能看 TTFT/TPOT、吞吐和显存，稳定性看 OOM、kernel fallback、长尾和回滚时间。三类门槛一起过才进入默认路径。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "质量看任务指标和关键样本，性能看 TTFT/TPOT、吞吐和显存，稳定性看 OOM、kernel fallback、长尾和回滚时间。三类门槛一起过才进入默认路径。",
           "interviewer_checks": "请求状态机、KV/cache、SLO、调度和端到端 trace",
           "answer_route": "trace 分段 → 调度改动 → 压测 → 成本"
         }
@@ -196,31 +196,31 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：Attention 量化 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。显存与带宽时我会先说明它改变了哪一段执行路径。"
+            "body": "《专家深挖 · Attention 量化 · 显存与带宽》专家深挖 · Attention 量化 · 显存与带宽 的核心是用更低 bit 数表示权重或激活，减少显存和带宽占用。代价是量化误差和额外的 scale 处理。"
           },
           {
             "label": "原理链路",
-            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+            "body": "量化会把浮点值映射到有限整数范围，推理时再按 scale 恢复到计算精度。scale 的粒度决定误差和开销。"
           },
           {
             "label": "工程落地",
-            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+            "body": "权重、激活和 KV Cache 的量化要分别设计，因为它们的分布、敏感层和访问方式不同。"
           },
           {
             "label": "性能证据",
-            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+            "body": "只有硬件和 kernel 真正走低精度路径，量化才会带来速度收益。单纯把 dtype 改小不够。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+            "body": "离群值、饱和、累加精度和少数敏感层最容易导致质量突然下降。需要保留局部高精度或混合精度路径。"
           },
           {
             "label": "取舍判断",
-            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+            "body": "量化适合显存或带宽受限的场景。质量门槛较高时，应优先选择误差可控的层和粒度。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "inference",
       "probe_subtype": "quant"
     }

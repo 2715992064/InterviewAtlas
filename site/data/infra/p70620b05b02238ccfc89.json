@@ -5,74 +5,68 @@
     {
       "title": "GQA 在 Transformer 中的位置",
       "prompt": "请系统说明 MHA、MQA 和 GQA 的区别，以及 GQA 为什么能降低大模型解码成本？",
-      "spoken": "在《GQA 在 Transformer 中的位置》这题里，我先给判断：GQA 与 MQA 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。",
-      "detail": "### 本章定位\n本章围绕《GQA 在 Transformer 中的位置》展开。\n### 结论先说\n我先给判断：GQA 与 MQA 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
+      "spoken": "《GQA 在 Transformer 中的位置》GQA 在 Transformer 中的位置 的关键是 Q、K、V 的矩阵计算和访存布局。性能通常取决于 tile、复用和是否把中间结果落回显存。",
+      "detail": "### 本章定位\n### 结论先说\n《GQA 在 Transformer 中的位置》GQA 在 Transformer 中的位置 的关键是 Q、K、V 的矩阵计算和访存布局。性能通常取决于 tile、复用和是否把中间结果落回显存。\n### 原理链路\nAttention 先用 Q 和 K 做相似度，再经过 mask、softmax 和 V 得到输出。FlashAttention 通过分块和 online softmax 避免完整保存 score 矩阵。\n### 工程落地\n实现时要对齐 head 数、head_dim、stride、mask 和 dtype，GQA/MQA 还会改变 KV head 的广播方式。\n### 性能证据\n融合的主要收益是减少中间张量的读写和 kernel launch。寄存器压力过高时，融合也可能变慢。\n### 故障边界\n长序列、尾块、全 mask 行、极值和不同 head_dim 是常见边界。数值误差要和参考实现对比。\n### 取舍判断\n大批量 prefill 更偏算力利用，小批量 decode 更偏访存和 launch。两段不能用同一套结论。",
       "probes": [
         {
           "question": "《GQA 在 Transformer 中的位置》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第1问·追问1】",
-          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《GQA 在 Transformer 中的位置》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第1问·追问2】",
-          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《GQA 在 Transformer 中的位置》 做 fusion 时，哪一个中间张量最值得消掉？【本章第1问·追问3】",
-          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《GQA 在 Transformer 中的位置》 的 online softmax 怎样保证数值稳定？【本章第1问·追问4】",
-          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《GQA 在 Transformer 中的位置》 的长上下文性能掉下来时，你先查哪一类证据？【本章第1问·追问5】",
-          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《GQA 在 Transformer 中的位置》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第1问·追问6】",
-          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《GQA 在 Transformer 中的位置》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第1问·追问7】",
-          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "核心是比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《GQA 在 Transformer 中的位置》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第1问·追问8】",
-          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《GQA 在 Transformer 中的位置》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第1问·追问9】",
-          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "面试官继续拷打 《GQA 在 Transformer 中的位置》，你会报哪些硬指标？【本章第1问·追问10】",
-          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "核心是报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
-        },
-        {
-          "question": "《GQA 在 Transformer 中的位置》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第1问·追问11】",
-          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
-          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
-          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         }
       ],
       "origins": [
@@ -92,105 +86,99 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：GQA 与 MQA 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。机制拆解时我会先说明它改变了哪一段执行路径。"
+            "body": "《GQA 在 Transformer 中的位置》GQA 在 Transformer 中的位置 的关键是 Q、K、V 的矩阵计算和访存布局。性能通常取决于 tile、复用和是否把中间结果落回显存。"
           },
           {
             "label": "原理链路",
-            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+            "body": "Attention 先用 Q 和 K 做相似度，再经过 mask、softmax 和 V 得到输出。FlashAttention 通过分块和 online softmax 避免完整保存 score 矩阵。"
           },
           {
             "label": "工程落地",
-            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+            "body": "实现时要对齐 head 数、head_dim、stride、mask 和 dtype，GQA/MQA 还会改变 KV head 的广播方式。"
           },
           {
             "label": "性能证据",
-            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+            "body": "融合的主要收益是减少中间张量的读写和 kernel launch。寄存器压力过高时，融合也可能变慢。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+            "body": "长序列、尾块、全 mask 行、极值和不同 head_dim 是常见边界。数值误差要和参考实现对比。"
           },
           {
             "label": "取舍判断",
-            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+            "body": "大批量 prefill 更偏算力利用，小批量 decode 更偏访存和 launch。两段不能用同一套结论。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "gpu",
       "probe_subtype": "attention"
     },
     {
       "title": "手写 GQA 注意力",
       "prompt": "请手写一个支持 GQA 的 Attention 模块，并说明 K、V 广播和完整计算流程？",
-      "spoken": "在《手写 GQA 注意力》这题里，我先给判断：GQA 与 MQA 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。部署落地时我会先说明它改变了哪一段执行路径。",
-      "detail": "### 本章定位\n本章围绕《手写 GQA 注意力》展开。\n### 结论先说\n我先给判断：GQA 与 MQA 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。部署落地时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
+      "spoken": "《手写 GQA 注意力》手写 GQA 注意力 的关键是 Q、K、V 的矩阵计算和访存布局。性能通常取决于 tile、复用和是否把中间结果落回显存。",
+      "detail": "### 本章定位\n### 结论先说\n《手写 GQA 注意力》手写 GQA 注意力 的关键是 Q、K、V 的矩阵计算和访存布局。性能通常取决于 tile、复用和是否把中间结果落回显存。\n### 原理链路\nAttention 先用 Q 和 K 做相似度，再经过 mask、softmax 和 V 得到输出。FlashAttention 通过分块和 online softmax 避免完整保存 score 矩阵。\n### 工程落地\n实现时要对齐 head 数、head_dim、stride、mask 和 dtype，GQA/MQA 还会改变 KV head 的广播方式。\n### 性能证据\n融合的主要收益是减少中间张量的读写和 kernel launch。寄存器压力过高时，融合也可能变慢。\n### 故障边界\n长序列、尾块、全 mask 行、极值和不同 head_dim 是常见边界。数值误差要和参考实现对比。\n### 取舍判断\n大批量 prefill 更偏算力利用，小批量 decode 更偏访存和 launch。两段不能用同一套结论。",
       "probes": [
         {
           "question": "《手写 GQA 注意力》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第2问·追问1】",
-          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《手写 GQA 注意力》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第2问·追问2】",
-          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《手写 GQA 注意力》 做 fusion 时，哪一个中间张量最值得消掉？【本章第2问·追问3】",
-          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《手写 GQA 注意力》 的 online softmax 怎样保证数值稳定？【本章第2问·追问4】",
-          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《手写 GQA 注意力》 的长上下文性能掉下来时，你先查哪一类证据？【本章第2问·追问5】",
-          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《手写 GQA 注意力》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第2问·追问6】",
-          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《手写 GQA 注意力》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第2问·追问7】",
-          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "核心是比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《手写 GQA 注意力》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第2问·追问8】",
-          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《手写 GQA 注意力》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第2问·追问9】",
-          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "面试官继续拷打 《手写 GQA 注意力》，你会报哪些硬指标？【本章第2问·追问10】",
-          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "核心是报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
-        },
-        {
-          "question": "《手写 GQA 注意力》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第2问·追问11】",
-          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
-          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
-          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         }
       ],
       "origins": [
@@ -213,97 +201,97 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：GQA 与 MQA 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。部署落地时我会先说明它改变了哪一段执行路径。"
+            "body": "《手写 GQA 注意力》手写 GQA 注意力 的关键是 Q、K、V 的矩阵计算和访存布局。性能通常取决于 tile、复用和是否把中间结果落回显存。"
           },
           {
             "label": "原理链路",
-            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+            "body": "Attention 先用 Q 和 K 做相似度，再经过 mask、softmax 和 V 得到输出。FlashAttention 通过分块和 online softmax 避免完整保存 score 矩阵。"
           },
           {
             "label": "工程落地",
-            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+            "body": "实现时要对齐 head 数、head_dim、stride、mask 和 dtype，GQA/MQA 还会改变 KV head 的广播方式。"
           },
           {
             "label": "性能证据",
-            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+            "body": "融合的主要收益是减少中间张量的读写和 kernel launch。寄存器压力过高时，融合也可能变慢。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+            "body": "长序列、尾块、全 mask 行、极值和不同 head_dim 是常见边界。数值误差要和参考实现对比。"
           },
           {
             "label": "取舍判断",
-            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+            "body": "大批量 prefill 更偏算力利用，小批量 decode 更偏访存和 launch。两段不能用同一套结论。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "gpu",
       "probe_subtype": "attention"
     },
     {
       "title": "GQA 与 MLA 的对应",
       "prompt": "MHA、MQA、GQA 的 KV 广播方式分别是什么，MLA 与 GQA 能否直接按 head 数一一对应？",
-      "spoken": "在《GQA 与 MLA 的对应》这题里，我先给判断：GQA 与 MQA 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。框架适配时我会先说明它改变了哪一段执行路径。",
-      "detail": "### 本章定位\n本章围绕《GQA 与 MLA 的对应》展开。\n### 结论先说\n我先给判断：GQA 与 MQA 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。框架适配时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
+      "spoken": "《GQA 与 MLA 的对应》GQA 与 MLA 的对应 的关键是 Q、K、V 的矩阵计算和访存布局。性能通常取决于 tile、复用和是否把中间结果落回显存。",
+      "detail": "### 本章定位\n### 结论先说\n《GQA 与 MLA 的对应》GQA 与 MLA 的对应 的关键是 Q、K、V 的矩阵计算和访存布局。性能通常取决于 tile、复用和是否把中间结果落回显存。\n### 原理链路\nAttention 先用 Q 和 K 做相似度，再经过 mask、softmax 和 V 得到输出。FlashAttention 通过分块和 online softmax 避免完整保存 score 矩阵。\n### 工程落地\n实现时要对齐 head 数、head_dim、stride、mask 和 dtype，GQA/MQA 还会改变 KV head 的广播方式。\n### 性能证据\n融合的主要收益是减少中间张量的读写和 kernel launch。寄存器压力过高时，融合也可能变慢。\n### 故障边界\n长序列、尾块、全 mask 行、极值和不同 head_dim 是常见边界。数值误差要和参考实现对比。\n### 取舍判断\n大批量 prefill 更偏算力利用，小批量 decode 更偏访存和 launch。两段不能用同一套结论。",
       "probes": [
         {
           "question": "《GQA 与 MLA 的对应》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第3问·追问1】",
-          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《GQA 与 MLA 的对应》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第3问·追问2】",
-          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《GQA 与 MLA 的对应》 做 fusion 时，哪一个中间张量最值得消掉？【本章第3问·追问3】",
-          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《GQA 与 MLA 的对应》 的 online softmax 怎样保证数值稳定？【本章第3问·追问4】",
-          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《GQA 与 MLA 的对应》 的长上下文性能掉下来时，你先查哪一类证据？【本章第3问·追问5】",
-          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《GQA 与 MLA 的对应》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第3问·追问6】",
-          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《GQA 与 MLA 的对应》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第3问·追问7】",
-          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "核心是比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《GQA 与 MLA 的对应》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第3问·追问8】",
-          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《GQA 与 MLA 的对应》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第3问·追问9】",
-          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "面试官继续拷打 《GQA 与 MLA 的对应》，你会报哪些硬指标？【本章第3问·追问10】",
-          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "核心是报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
@@ -324,105 +312,99 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：GQA 与 MQA 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。框架适配时我会先说明它改变了哪一段执行路径。"
+            "body": "《GQA 与 MLA 的对应》GQA 与 MLA 的对应 的关键是 Q、K、V 的矩阵计算和访存布局。性能通常取决于 tile、复用和是否把中间结果落回显存。"
           },
           {
             "label": "原理链路",
-            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+            "body": "Attention 先用 Q 和 K 做相似度，再经过 mask、softmax 和 V 得到输出。FlashAttention 通过分块和 online softmax 避免完整保存 score 矩阵。"
           },
           {
             "label": "工程落地",
-            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+            "body": "实现时要对齐 head 数、head_dim、stride、mask 和 dtype，GQA/MQA 还会改变 KV head 的广播方式。"
           },
           {
             "label": "性能证据",
-            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+            "body": "融合的主要收益是减少中间张量的读写和 kernel launch。寄存器压力过高时，融合也可能变慢。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+            "body": "长序列、尾块、全 mask 行、极值和不同 head_dim 是常见边界。数值误差要和参考实现对比。"
           },
           {
             "label": "取舍判断",
-            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+            "body": "大批量 prefill 更偏算力利用，小批量 decode 更偏访存和 launch。两段不能用同一套结论。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "gpu",
       "probe_subtype": "attention"
     },
     {
       "title": "GQA 的设计动机",
       "prompt": "Group Query Attention 的设计动机是什么，应该如何选择 KV head 数？",
-      "spoken": "在《GQA 的设计动机》这题里，我先给判断：GQA 与 MQA 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。Kernel 实现时我会先说明它改变了哪一段执行路径。",
-      "detail": "### 本章定位\n本章围绕《GQA 的设计动机》展开。\n### 结论先说\n我先给判断：GQA 与 MQA 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。Kernel 实现时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
+      "spoken": "《GQA 的设计动机》GQA 的设计动机 的关键是 Q、K、V 的矩阵计算和访存布局。性能通常取决于 tile、复用和是否把中间结果落回显存。",
+      "detail": "### 本章定位\n### 结论先说\n《GQA 的设计动机》GQA 的设计动机 的关键是 Q、K、V 的矩阵计算和访存布局。性能通常取决于 tile、复用和是否把中间结果落回显存。\n### 原理链路\nAttention 先用 Q 和 K 做相似度，再经过 mask、softmax 和 V 得到输出。FlashAttention 通过分块和 online softmax 避免完整保存 score 矩阵。\n### 工程落地\n实现时要对齐 head 数、head_dim、stride、mask 和 dtype，GQA/MQA 还会改变 KV head 的广播方式。\n### 性能证据\n融合的主要收益是减少中间张量的读写和 kernel launch。寄存器压力过高时，融合也可能变慢。\n### 故障边界\n长序列、尾块、全 mask 行、极值和不同 head_dim 是常见边界。数值误差要和参考实现对比。\n### 取舍判断\n大批量 prefill 更偏算力利用，小批量 decode 更偏访存和 launch。两段不能用同一套结论。",
       "probes": [
         {
           "question": "《GQA 的设计动机》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第4问·追问1】",
-          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《GQA 的设计动机》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第4问·追问2】",
-          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《GQA 的设计动机》 做 fusion 时，哪一个中间张量最值得消掉？【本章第4问·追问3】",
-          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《GQA 的设计动机》 的 online softmax 怎样保证数值稳定？【本章第4问·追问4】",
-          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《GQA 的设计动机》 的长上下文性能掉下来时，你先查哪一类证据？【本章第4问·追问5】",
-          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《GQA 的设计动机》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第4问·追问6】",
-          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《GQA 的设计动机》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第4问·追问7】",
-          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "核心是比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《GQA 的设计动机》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第4问·追问8】",
-          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《GQA 的设计动机》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第4问·追问9】",
-          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "面试官继续拷打 《GQA 的设计动机》，你会报哪些硬指标？【本章第4问·追问10】",
-          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "核心是报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
-        },
-        {
-          "question": "《GQA 的设计动机》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第4问·追问11】",
-          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
-          "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
-          "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         }
       ],
       "origins": [
@@ -441,97 +423,97 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：GQA 与 MQA 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。Kernel 实现时我会先说明它改变了哪一段执行路径。"
+            "body": "《GQA 的设计动机》GQA 的设计动机 的关键是 Q、K、V 的矩阵计算和访存布局。性能通常取决于 tile、复用和是否把中间结果落回显存。"
           },
           {
             "label": "原理链路",
-            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+            "body": "Attention 先用 Q 和 K 做相似度，再经过 mask、softmax 和 V 得到输出。FlashAttention 通过分块和 online softmax 避免完整保存 score 矩阵。"
           },
           {
             "label": "工程落地",
-            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+            "body": "实现时要对齐 head 数、head_dim、stride、mask 和 dtype，GQA/MQA 还会改变 KV head 的广播方式。"
           },
           {
             "label": "性能证据",
-            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+            "body": "融合的主要收益是减少中间张量的读写和 kernel launch。寄存器压力过高时，融合也可能变慢。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+            "body": "长序列、尾块、全 mask 行、极值和不同 head_dim 是常见边界。数值误差要和参考实现对比。"
           },
           {
             "label": "取舍判断",
-            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+            "body": "大批量 prefill 更偏算力利用，小批量 decode 更偏访存和 launch。两段不能用同一套结论。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "gpu",
       "probe_subtype": "attention"
     },
     {
       "title": "专家深挖 · GQA 与 MQA · 并发与调度",
       "prompt": "面试官围绕 GQA 与 MQA 的并发与调度会怎么拷问？",
-      "spoken": "在《专家深挖 · GQA 与 MQA · 并发与调度》这题里，我先给判断：GQA 与 MQA 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。并发与调度时我会先说明它改变了哪一段执行路径。",
-      "detail": "### 本章定位\n本章围绕《专家深挖 · GQA 与 MQA · 并发与调度》展开。\n### 结论先说\n我先给判断：GQA 与 MQA 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。并发与调度时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
+      "spoken": "《专家深挖 · GQA 与 MQA · 并发与调度》专家深挖 · GQA 与 MQA · 并发与调度 的关键是 Q、K、V 的矩阵计算和访存布局。性能通常取决于 tile、复用和是否把中间结果落回显存。",
+      "detail": "### 本章定位\n### 结论先说\n《专家深挖 · GQA 与 MQA · 并发与调度》专家深挖 · GQA 与 MQA · 并发与调度 的关键是 Q、K、V 的矩阵计算和访存布局。性能通常取决于 tile、复用和是否把中间结果落回显存。\n### 原理链路\nAttention 先用 Q 和 K 做相似度，再经过 mask、softmax 和 V 得到输出。FlashAttention 通过分块和 online softmax 避免完整保存 score 矩阵。\n### 工程落地\n实现时要对齐 head 数、head_dim、stride、mask 和 dtype，GQA/MQA 还会改变 KV head 的广播方式。\n### 性能证据\n融合的主要收益是减少中间张量的读写和 kernel launch。寄存器压力过高时，融合也可能变慢。\n### 故障边界\n长序列、尾块、全 mask 行、极值和不同 head_dim 是常见边界。数值误差要和参考实现对比。\n### 取舍判断\n大批量 prefill 更偏算力利用，小批量 decode 更偏访存和 launch。两段不能用同一套结论。",
       "probes": [
         {
           "question": "《专家深挖 · GQA 与 MQA · 并发与调度》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第5问·追问1】",
-          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《专家深挖 · GQA 与 MQA · 并发与调度》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第5问·追问2】",
-          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《专家深挖 · GQA 与 MQA · 并发与调度》 做 fusion 时，哪一个中间张量最值得消掉？【本章第5问·追问3】",
-          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《专家深挖 · GQA 与 MQA · 并发与调度》 的 online softmax 怎样保证数值稳定？【本章第5问·追问4】",
-          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《专家深挖 · GQA 与 MQA · 并发与调度》 的长上下文性能掉下来时，你先查哪一类证据？【本章第5问·追问5】",
-          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《专家深挖 · GQA 与 MQA · 并发与调度》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第5问·追问6】",
-          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《专家深挖 · GQA 与 MQA · 并发与调度》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第5问·追问7】",
-          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "核心是比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《专家深挖 · GQA 与 MQA · 并发与调度》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第5问·追问8】",
-          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《专家深挖 · GQA 与 MQA · 并发与调度》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第5问·追问9】",
-          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "面试官继续拷打 《专家深挖 · GQA 与 MQA · 并发与调度》，你会报哪些硬指标？【本章第5问·追问10】",
-          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "核心是报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
@@ -552,97 +534,97 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：GQA 与 MQA 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。并发与调度时我会先说明它改变了哪一段执行路径。"
+            "body": "《专家深挖 · GQA 与 MQA · 并发与调度》专家深挖 · GQA 与 MQA · 并发与调度 的关键是 Q、K、V 的矩阵计算和访存布局。性能通常取决于 tile、复用和是否把中间结果落回显存。"
           },
           {
             "label": "原理链路",
-            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+            "body": "Attention 先用 Q 和 K 做相似度，再经过 mask、softmax 和 V 得到输出。FlashAttention 通过分块和 online softmax 避免完整保存 score 矩阵。"
           },
           {
             "label": "工程落地",
-            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+            "body": "实现时要对齐 head 数、head_dim、stride、mask 和 dtype，GQA/MQA 还会改变 KV head 的广播方式。"
           },
           {
             "label": "性能证据",
-            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+            "body": "融合的主要收益是减少中间张量的读写和 kernel launch。寄存器压力过高时，融合也可能变慢。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+            "body": "长序列、尾块、全 mask 行、极值和不同 head_dim 是常见边界。数值误差要和参考实现对比。"
           },
           {
             "label": "取舍判断",
-            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+            "body": "大批量 prefill 更偏算力利用，小批量 decode 更偏访存和 launch。两段不能用同一套结论。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "gpu",
       "probe_subtype": "attention"
     },
     {
       "title": "专家深挖 · GQA 与 MQA · 数值与正确性",
       "prompt": "面试官围绕 GQA 与 MQA 的数值与正确性会怎么拷问？",
-      "spoken": "在《专家深挖 · GQA 与 MQA · 数值与正确性》这题里，我先给判断：GQA 与 MQA 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。数值与正确性时我会先说明它改变了哪一段执行路径。",
-      "detail": "### 本章定位\n本章围绕《专家深挖 · GQA 与 MQA · 数值与正确性》展开。\n### 结论先说\n我先给判断：GQA 与 MQA 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。数值与正确性时我会先说明它改变了哪一段执行路径。\n### 原理链路\n把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。\n### 工程落地\n先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。\n### 性能证据\n我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。\n### 故障边界\n最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。\n### 取舍判断\n我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。",
+      "spoken": "《专家深挖 · GQA 与 MQA · 数值与正确性》专家深挖 · GQA 与 MQA · 数值与正确性 的关键是 Q、K、V 的矩阵计算和访存布局。性能通常取决于 tile、复用和是否把中间结果落回显存。",
+      "detail": "### 本章定位\n### 结论先说\n《专家深挖 · GQA 与 MQA · 数值与正确性》专家深挖 · GQA 与 MQA · 数值与正确性 的关键是 Q、K、V 的矩阵计算和访存布局。性能通常取决于 tile、复用和是否把中间结果落回显存。\n### 原理链路\nAttention 先用 Q 和 K 做相似度，再经过 mask、softmax 和 V 得到输出。FlashAttention 通过分块和 online softmax 避免完整保存 score 矩阵。\n### 工程落地\n实现时要对齐 head 数、head_dim、stride、mask 和 dtype，GQA/MQA 还会改变 KV head 的广播方式。\n### 性能证据\n融合的主要收益是减少中间张量的读写和 kernel launch。寄存器压力过高时，融合也可能变慢。\n### 故障边界\n长序列、尾块、全 mask 行、极值和不同 head_dim 是常见边界。数值误差要和参考实现对比。\n### 取舍判断\n大批量 prefill 更偏算力利用，小批量 decode 更偏访存和 launch。两段不能用同一套结论。",
       "probes": [
         {
           "question": "《专家深挖 · GQA 与 MQA · 数值与正确性》 里 Q/K/V 的 shape、stride 和 mask 怎样决定实际访存？【本章第6问·追问1】",
-          "answer": "我会先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先把 batch、head、sequence、head_dim 展开，说明 Q/K/V 是按哪个维度连续，mask 是否让 tile 产生无效计算。然后看 score 矩阵有没有落地、softmax 统计量是否在寄存器里复用，以及 decode 时 KV cache 的 layout 是否和 kernel 访问方向一致。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《专家深挖 · GQA 与 MQA · 数值与正确性》 在 prefill 和 decode 两个阶段为什么会呈现不同瓶颈？【本章第6问·追问2】",
-          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。我会分别测两段时间线，不把 prefill 的结论直接套到 decode。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "prefill 一次处理很多 token，矩阵乘和 attention tile 更容易把 Tensor Core 喂满，通常看算力和融合。decode 每步只有少量 query，主要扫 KV cache，访存、launch 和 batch 形态更关键。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《专家深挖 · GQA 与 MQA · 数值与正确性》 做 fusion 时，哪一个中间张量最值得消掉？【本章第6问·追问3】",
-          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先算中间张量的字节数和生命周期，再看它是否被下一算子完整消费。attention 里常见收益来自减少 score、softmax 或 mask 的 global memory 往返，但要把寄存器压力、数值稳定和异常 mask 处理一起算进去。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《专家深挖 · GQA 与 MQA · 数值与正确性》 的 online softmax 怎样保证数值稳定？【本章第6问·追问4】",
-          "answer": "我会用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "用 running max 和 running sum，把每个 tile 的局部统计量合并，避免直接对大范围 logits 做 exp。测试要覆盖长序列、极值、全 mask 行和不同 dtype，并对比高精度参考的最大误差和下游生成差异。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《专家深挖 · GQA 与 MQA · 数值与正确性》 的长上下文性能掉下来时，你先查哪一类证据？【本章第6问·追问5】",
-          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先看序列长度变化后每个 kernel 的访存字节、L2 命中、DRAM 吞吐、有效 token 数和 launch 次数，再看是否发生 cache layout 不匹配或 tile 退化。用 Nsight Systems 对齐 TTFT/TPOT 和单 kernel 时间，能区分算法复杂度和实现退化。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《专家深挖 · GQA 与 MQA · 数值与正确性》 的 kernel 怎样处理不规则 head_dim 和尾块？【本章第6问·追问6】",
-          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "主路径用对齐的 tile，尾块用 mask 保护读写，不能让越界分支污染整块线程。编译时把常见 head_dim 专门化，长尾 shape 走通用 kernel，并用真实请求分布决定专门化数量。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《专家深挖 · GQA 与 MQA · 数值与正确性》 的并行度怎样选，才不会让 reduction 反而变慢？【本章第6问·追问7】",
-          "answer": "我会比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "核心是比较每个 warp 负责的行数、shared memory 归约次数、寄存器占用和 occupancy。小 batch 重点压低 launch 和同步，大 batch 才扩大 tile；最后看端到端而不是只看 attention kernel 的峰值。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "《专家深挖 · GQA 与 MQA · 数值与正确性》 改成 GQA/MQA 后，部署侧要同步改哪些地方？【本章第6问·追问8】",
-          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "除了权重 shape，还要改 KV cache 的 head 数、广播方式、kernel 的索引和显存预算。最容易漏的是 checkpoint 转换和跨 TP shard 的映射，必须用同一 prompt 对比 logits、生成结果和 cache 读写。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         },
         {
           "question": "《专家深挖 · GQA 与 MQA · 数值与正确性》 出现 NaN 或生成质量突然变化，你怎样定位？【本章第6问·追问9】",
-          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "先固定随机种子和输入，分别对比 Q/K/V、attention score、softmax 输出和 residual 的统计量，再按 dtype、mask、缩放因子和 kernel 分支二分。性能优化先回退到参考路径，确认数值边界后再恢复单个优化。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "索引公式 → 硬件路径 → profiler → 边界"
         },
         {
           "question": "面试官继续拷打 《专家深挖 · GQA 与 MQA · 数值与正确性》，你会报哪些硬指标？【本章第6问·追问10】",
-          "answer": "我会报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。 面试时我会把这个判断落到一条真实 trace 或一个最小复现上，报出基线、改动和结果，再说明哪个开关负责回退。",
+          "answer": "核心是报 prefill/decode 分开后的 TTFT、TPOT、tokens/s、显存占用、L2/DRAM 吞吐、kernel 时间、有效 FLOPs 和数值误差。这样能证明优化改善的是哪一段，也能说明代价落在哪里。",
           "interviewer_checks": "线程映射、访存、同步、硬件计数器、边界 shape",
           "answer_route": "参考实现 → kernel → 计数器 → 回归"
         }
@@ -663,31 +645,31 @@
         "sections": [
           {
             "label": "结论先说",
-            "body": "我先给判断：GQA 与 MQA 的价值要落到真实 kernel 的数据流上，线程组织、访存路径和同步点决定最终速度。数值与正确性时我会先说明它改变了哪一段执行路径。"
+            "body": "《专家深挖 · GQA 与 MQA · 数值与正确性》专家深挖 · GQA 与 MQA · 数值与正确性 的关键是 Q、K、V 的矩阵计算和访存布局。性能通常取决于 tile、复用和是否把中间结果落回显存。"
           },
           {
             "label": "原理链路",
-            "body": "把输入从 HBM、L2、shared memory 到寄存器的移动画出来，再对齐 warp、线程块、指令吞吐和 barrier。重点看 layout 是否连续、是否发生 bank conflict、寄存器是否把 occupancy 压低，以及边界 shape 是否走了另一条分支。"
+            "body": "Attention 先用 Q 和 K 做相似度，再经过 mask、softmax 和 V 得到输出。FlashAttention 通过分块和 online softmax 避免完整保存 score 矩阵。"
           },
           {
             "label": "工程落地",
-            "body": "先保留一个 PyTorch 或 CPU 参考实现，固定 dtype、shape、硬件和编译参数，再实现 CUDA/Triton 路径。上线前把配置、编译产物、回退开关和随机种子写进实验记录，边界尺寸、空输入、极值和异常 dtype 都跑一遍。"
+            "body": "实现时要对齐 head 数、head_dim、stride、mask 和 dtype，GQA/MQA 还会改变 KV head 的广播方式。"
           },
           {
             "label": "性能证据",
-            "body": "我会同时看 Nsight Systems 的端到端时间线和 Nsight Compute 的 kernel 指标，至少记录 dram/L2 throughput、memory efficiency、stall reason、寄存器、shared memory、occupancy 和 launch 次数。最终以真实模型的 P50/P99、吞吐和显存峰值验收。"
+            "body": "融合的主要收益是减少中间张量的读写和 kernel launch。寄存器压力过高时，融合也可能变慢。"
           },
           {
             "label": "故障边界",
-            "body": "最常见的故障是 shape 变化触发慢 kernel、异步拷贝没有正确等待、同步遗漏、精度误差积累和临时内存把显存顶满。排查时先保留最小复现，再二分关闭融合、异步搬运或 autotune，确认结果和资源都能回到基线。"
+            "body": "长序列、尾块、全 mask 行、极值和不同 head_dim 是常见边界。数值误差要和参考实现对比。"
           },
           {
             "label": "取舍判断",
-            "body": "我会接受一个小的 kernel 变慢来换取更低的 launch 数或更稳定的尾延迟，也会拒绝只在单一 shape 上好看的优化。决定默认开启前，要有真实 workload 的收益、回退成本和版本兼容结论。"
+            "body": "大批量 prefill 更偏算力利用，小批量 decode 更偏访存和 launch。两段不能用同一套结论。"
           }
         ]
       },
-      "format": "ai-infra-standard-v1",
+      "format": "ai-infra-standard-v2-concise",
       "probe_domain": "gpu",
       "probe_subtype": "attention"
     }
