@@ -112,10 +112,27 @@ def validate_general_standards(visible_points):
                         f"Invalid general follow-up: {point_id}")
 
 
+def validate_merged_questions(data, visible_points):
+    path = DATA / "merged_questions.json"
+    require(path.exists(), "Missing merged question index")
+    payload = read(path)
+    expected = {p["id"] for p in visible_points}
+    merged = payload.get("points", {})
+    require(set(merged) == expected, "Merged question points mismatch")
+    source_ids = {q["id"] for q in data["questions"]}
+    for point_id, rows in merged.items():
+        require(isinstance(rows, list) and len(rows) <= 20, f"Too many merged questions: {point_id}")
+        for row in rows:
+            require(row.get("question", "").strip() and row.get("sourceIds"),
+                    f"Invalid merged question: {point_id}")
+            require(set(row["sourceIds"]) <= source_ids, f"Unknown merged source: {point_id}")
+
+
 def build(preview=False):
     data = read(DATA / "corpus.json")
     visible_points = [p for p in data["points"] if p["category"].split("/", 1)[0] not in HIDDEN_CATEGORIES]
     validate_general_standards(visible_points)
+    validate_merged_questions(data, visible_points)
     point_ids = {p["id"] for p in visible_points if p["category"].startswith(INFRA + "/")}
     expected = {key.split(":")[1] for key in point_ids}
     files = {f.stem: f for f in (DATA / "infra").glob("*.json")}
@@ -127,12 +144,15 @@ def build(preview=False):
         for pid in q["pointIds"]:
             source_ids[pid].add(q["id"])
     topics, used = [], defaultdict(dict)
+    merged_payload = read(DATA / "merged_questions.json").get("points", {})
     linked_ids, totals = set(), Counter()
     for p in visible_points:
         key, title = p["id"], p["title"]
         category, group = p["category"].split("/")[:2]
+        raw_count = len(source_ids[key])
+        display_count = raw_count if key in point_ids else len(merged_payload.get(key, []))
         topic = dict(id=key, title=title, category=category, group=group,
-                     frequency=p["frequency"], count=len(source_ids[key]))
+                     frequency=p["frequency"], count=display_count, sourceCount=raw_count)
         if key in point_ids and key.split(":")[1] in files:
             path = files[key.split(":")[1]]
             book = read(path)

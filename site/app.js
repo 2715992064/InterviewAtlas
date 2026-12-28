@@ -32,6 +32,8 @@ let catalog;
 let changelog = [];
 let originals;
 let originalRequest;
+let mergedQuestions;
+let mergedRequest;
 let standardIndex;
 let standardIndexRequest;
 let current;
@@ -72,6 +74,20 @@ function loadOriginals() {
     }).catch(error => { originalRequest = null; throw error; });
   }
   return originalRequest;
+}
+
+function loadMergedQuestions() {
+  if (!mergedRequest) {
+    mergedRequest = json('./data/merged_questions.json').then(data => {
+      mergedQuestions = new Map(Object.entries(data.points || {}));
+      return mergedQuestions;
+    }).catch(error => { mergedRequest = null; throw error; });
+  }
+  return mergedRequest;
+}
+
+function mergedQuestionHref(pointId, index) {
+  return '#mq/' + enc(pointId) + '/' + index;
 }
 
 const standardBundles = new Map();
@@ -354,29 +370,30 @@ function studyPage(point, book) {
     ${pager(neighbor(siblings[position - 1]), neighbor(siblings[position + 1]), '个知识点')}`, contents);
 }
 
-function originalPointPage(point, pointStandard) {
-  const questions = originals.byPoint.get(point.id) || [];
+function originalPointPage(point, pointStandard, mergedList) {
+  const questions = mergedList || originals.byPoint.get(point.id) || [];
   const preview = pointStandard?.chapter
     ? chapter(pointStandard.chapter, 0, point, true)
     : '';
   return frame(`${titleLine(point, fmt(questions.length) + ' 题')}
     ${preview}
-    <div class="section-heading"><span>原始面经题目</span><small>${fmt(questions.length)} 题</small></div>
+    <div class="section-heading"><span>合并后的面经题目</span><small>${fmt(questions.length)} 题</small></div>
     <div class="index-list">${questions.map((q, i) => `
-      <a class="index-row" href="${questionHref(q.id, point.id)}">
-        <div><h2>${esc(q.question)}</h2><p>${number(i)}${q.answer ? ' · 含答案' : ''}</p></div>
+      <a class="index-row" href="${q.mergedCount ? mergedQuestionHref(point.id, i) : questionHref(q.id, point.id)}">
+        <div><h2>${esc(q.question)}</h2><p>${number(i)}${q.mergedCount > 1 ? ` · 合并 ${fmt(q.mergedCount)} 道相近题` : (q.answer ? ' · 含答案' : '')}</p></div>
         <small>${fmt(q.frequency)} 次出现</small>${icon('arrow')}
       </a>`).join('')}
     </div>`);
 }
 
-function originalQuestionPage(question, point, standardChapter) {
-  const list = originals.byPoint.get(point?.id) || [question];
+function originalQuestionPage(question, point, standardChapter, mergedList) {
+  const list = mergedList || originals.byPoint.get(point?.id) || [question];
   const index = Math.max(0, list.indexOf(question));
   const links = list.map(q => ({
-    href: questionHref(q.id, point?.id), title: q.question, active: q.id === question.id
+    href: q.mergedCount ? mergedQuestionHref(point.id, list.indexOf(q)) : questionHref(q.id, point?.id),
+    title: q.question, active: q.id === question.id
   }));
-  const units = question.unitIds.map(id => originals.units.get(id))
+  const units = originals ? (question.unitIds || []).map(id => originals.units.get(id)) : []
     .filter(unit => unit && unit.point_id === point?.id);
   const otherLessons = (legacyRoutes.get(question.id) || []).map(({ point, index }) =>
     `<a href="${pointHref(point.id, index)}">${esc(point.title)} · ${esc(point.chapters[index].title)} ${icon('arrow')}</a>`);
@@ -389,9 +406,10 @@ function originalQuestionPage(question, point, standardChapter) {
   return frame(`${titleLine(point, point ? (index + 1) + ' / ' + list.length : '')}
     ${standardView}
     <section class="chapter original">
-      <div class="chapter-kicker">原始面经记录</div>
-      <p class="meta">出现 ${fmt(question.frequency)} 次</p>
+      <div class="chapter-kicker">${question.mergedCount ? '合并后的面经记录' : '原始面经记录'}</div>
+      <p class="meta">出现 ${fmt(question.frequency)} 次${question.mergedCount > 1 ? ` · 合并 ${fmt(question.mergedCount)} 道相近题` : ''}</p>
       <div class="prose">${question.answer ? prose(question.answer) : '<p class="empty">这条原始面经没有附带答案，建议直接按上面的标准回答准备。</p>'}</div>
+      ${question.sourceIds?.length ? `<div class="units"><h3>合并来源</h3><span>${fmt(question.sourceIds.length)} 条原始题目</span></div>` : ''}
       ${units.length ? `<div class="units"><h3>追问维度</h3>${units.map(u => `<span>${esc(u.title)}</span>`).join('')}</div>` : ''}
       ${otherLessons.length ? `<div class="units"><h3>AI Infra 解析</h3>${otherLessons.join('')}</div>` : ''}
     </section>
@@ -403,7 +421,7 @@ function originalQuestionPage(question, point, standardChapter) {
 async function resolvePage(hash) {
   const [kind, value, suffix] = hash.slice(1).split('/').map(dec);
   if (kind === 'path' && directions.has(value)) return { category: value };
-  let point, index, question;
+  let point, index, question, mergedList;
   if (kind === 'point') {
     point = topics.get(value);
     if (point?.chapters && /^\d+$/.test(suffix)) index = Number(suffix) - 1;
@@ -419,17 +437,29 @@ async function resolvePage(hash) {
       }
     }
   }
+  if (kind === 'mq') {
+    point = topics.get(value);
+    const allMerged = await loadMergedQuestions();
+    mergedList = allMerged.get(value) || [];
+    index = /^\d+$/.test(suffix) ? Number(suffix) : 0;
+    question = mergedList[index] || mergedList[0];
+  }
   if (point?.chapters) {
     const book = await loadBook(point);
     return { point, category: point.category, book, index: book.questions[index] ? index : 0 };
   }
   if (point || question) {
-    await loadOriginals();
+    if (kind === 'q') await loadOriginals();
+    if (point && !question && !mergedList) {
+      const allMerged = await loadMergedQuestions();
+      mergedList = allMerged.get(point.id) || null;
+    }
     const pointStandard = point ? await loadPointStandard(point) : null;
     return {
       point,
       category: point?.category || '未分类',
       question,
+      mergedList,
       pointStandard,
       standardChapter: pointStandard?.chapter || null,
     };
@@ -502,13 +532,13 @@ async function route() {
     const previousPosition = current?.category === page.category ? lastTree?.scrollTop : 0;
     rememberTree();
     current = page;
-    const { category, point, question, book, pointStandard, standardChapter } = page;
+    const { category, point, question, book, pointStandard, standardChapter, mergedList } = page;
     header(category);
     const title = point?.title || category;
     document.title = title ? title + ' · 面经题库' : '面经题库';
     if (book) app.innerHTML = studyPage(point, book);
-    else if (question) app.innerHTML = originalQuestionPage(question, point, standardChapter);
-    else if (point) app.innerHTML = originalPointPage(point, pointStandard);
+    else if (question) app.innerHTML = originalQuestionPage(question, point, standardChapter, mergedList);
+    else if (point) app.innerHTML = originalPointPage(point, pointStandard, mergedList);
     else if (category) app.innerHTML = categoryPage(category);
     else app.innerHTML = home();
     const tree = $('.knowledge-tree', app);
