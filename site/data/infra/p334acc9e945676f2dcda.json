@@ -1,1 +1,915 @@
-@site/data/infra/p334acc9e945676f2dcda.json
+{
+  "id": "point:p334acc9e945676f2dcda",
+  "title": "MoE 专家通信与负载均衡",
+  "questions": [
+    {
+      "prompt": "能用一个具体模型解释 MoE 的“稀疏”体现在哪里吗？它比同等总参数量的稠密模型省了什么，部署起来又难在哪儿？",
+      "title": "用 Mixtral 8×7B 解释稀疏模型的收益和代价",
+      "probes": [
+        {
+          "question": "名字叫 8×7B，为什么总参数量不是 560 亿，激活量也不是 140 亿？能按配置把两个数推出来吗？",
+          "answer": "每个专家只包含前馈部分。Mixtral 的隐藏宽度为 4,096，前馈中间宽度为 14,336，每个专家有两块上投影和一块下投影，所以每层每个专家有 `3×4096×14336=176160768` 个权重。32 层都放 8 个专家，专家部分约 450.97 亿。只选两个时，这部分约 112.74 亿。\n\n另外还有共用的注意力、归一化、路由器、词嵌入和输出头。按 32 个查询头、8 个 KV 头、词表 32,000 且输入输出权重不绑定来算，共用部分约 16.06 亿。两种口径都加上这一份，就分别得到约 467.03 亿和 128.80 亿。模型名里的 7B 描述的是对应稠密模型的规模，不能把共用的层重复八遍。",
+          "research_query": "site:huggingface.co mistralai Mixtral-8x7B-v0.1 config.json hidden_size intermediate_size num_local_experts num_key_value_heads vocab_size",
+          "references": [
+            {
+              "title": "config.json · mistralai/Mixtral-8x7B-v0.1 at main",
+              "url": "https://huggingface.co/mistralai/Mixtral-8x7B-v0.1/blob/main/config.json"
+            }
+          ]
+        },
+        {
+          "question": "是不是可以把八个专家理解成各自擅长数学、代码、翻译等八个领域？如果服务只做代码补全，能不能固定只装两个专家？",
+          "answer": "这种解释过于直观了。Mixtral 论文专门比较过不同语料里各专家被选中的分布，在所分析的层和样本上，没有观察到清晰的按主题分工。更明显的一些规律和语法形式有关，比如代码里的缩进、重复出现的特定词片段，可能更常走相同的专家。路由器看到的是当前层的上下文表示，同一段代码里的不同位置仍然会有不同选择。\n\n我会在代表性代码请求上逐层统计专家覆盖率和门控权重。如果某层经常用到第三、第四个专家，固定留下两个就已经改变了模型。即使只是很少被调用的专家，也可能恰好处理重要的边界情况。要删掉它们，需要重新评估路由和代码任务质量。",
+          "research_query": "site:arxiv.org Mixtral of experts routing analysis expert specialization domains adjacent tokens routing assignments layers 2401.04088",
+          "references": [
+            {
+              "title": "Mixtral of Experts 论文第 5 节，路由行为分析",
+              "url": "https://arxiv.org/pdf/2401.04088"
+            }
+          ]
+        },
+        {
+          "question": "既然每个 token 只选两个专家，那同时解码 8 条序列，这一层平均要碰到几个不同的专家？",
+          "answer": "可以先做一个便于心算的假设，各 token 独立地从八个专家里等概率选两个不同的专家。对指定的专家，一个 token 没选中它的概率是 `6/8=0.75`，连续八个都没选中的概率是 `0.75⁸`。所以不同专家的期望数是 `8×(1−0.75⁸)≈7.20`。这批总共发生 16 次专家调用，分摊到约七个不同的专家上。\n\n这个结果说明单 token 的稀疏和整批需要读取的权重集合是两个问题。真实请求会有重复前缀、领域偏好和相邻 token 的路由相关性，期望值不能当作实测。我会逐层记录每步被选中的去重专家数和每个专家收到的行数，分别估计权重读取量和矩阵乘规模。",
+          "research_query": "site:arxiv.org Mixtral MoE expert cache locality batch sizes number of experts activated all experts inference memory bandwidth",
+          "references": [
+            {
+              "title": "Not All Models Suit Expert Offloading: On Local Routing Consistency of Mixture-of-Expert Models",
+              "url": "https://arxiv.org/abs/2505.16056"
+            }
+          ]
+        },
+        {
+          "question": "显存只装得下一部分专家。路由选完再从 CPU 把缺的权重搬上来，能不能维持正常的逐字输出速度？",
+          "answer": "先算一次未命中的代价。Mixtral 单层单个专家约有 1.76 亿参数，按 BF16 算约 352 MB。如果实测主机到设备的有效带宽为 25 GB/s，单次完整搬运就要约 `352 MB / 25 GB/s≈14 ms`，还没有开始计算。同一步如果多层都等传输，这些等待会直接拖长输出间隔。\n\n可以把常用专家保留在设备上，根据近期路由或更早层的表示提前预测下一层可能用到的专家，用独立拷贝流预取。预测失败时仍要加载实际选中的专家，不能拿预测结果直接替代路由。评估时我会同时量命中率、错误预取搬了多少字节，以及真正暴露在解码路径上的等待，避免命中率上升却挤占更多带宽。",
+          "research_query": "site:arxiv.org Mixtral of experts decoding offloading CPU expert caching speculative loading mixtral fast inference 2312.17238",
+          "references": [
+            {
+              "title": "Fast Inference of Mixture-of-Experts Language Models with Offloading",
+              "url": "https://arxiv.org/abs/2312.17238"
+            }
+          ]
+        },
+        {
+          "question": "专家内部还有一次门控，它和选专家的路由器是一回事吗？为什么每个专家要算三块权重矩阵？",
+          "answer": "路由器决定当前 token 交给哪两个专家，输出的是专家编号和对应的混合权重。专家内部的门控则决定扩展后的各个特征通道保留多少。以列向量表示，单个专家可以写为 `E(x)=W₂[SiLU(W₁x)⊙(W₃x)]`，其中 `⊙` 是逐元素乘法。这里并没有再从八个专家里选一次。\n\n在 Mixtral 里，W₁ 和 W₃ 都把 4,096 维输入投到 14,336 维，一路经过 SiLU，另一路提供被调制的内容。两路相乘后，W₂ 把它投回 4,096 维。两个专家都返回与隐藏状态等宽的向量，路由器给出的两个标量权重才可以分别乘到向量上再相加。",
+          "research_query": "site:github.com huggingface transformers mixtral modeling_mixtral MixtralBlockSparseTop2MLP w1 w2 w3 silu hidden_states",
+          "references": [
+            {
+              "title": "Transformers 4.46.3 中 Mixtral 前馈专家的三层投影",
+              "url": "https://raw.githubusercontent.com/huggingface/transformers/v4.46.3/src/transformers/models/mixtral/modeling_mixtral.py"
+            }
+          ]
+        },
+        {
+          "question": "前馈专家只激活四分之一，推理时的 KV Cache 会不会也跟着缩成四分之一？一条 32K 的序列大概要多少？",
+          "answer": "KV Cache 保存的是注意力层的历史键和值，前馈专家没有各自再保存一套。Mixtral 8×7B 有 32 层、32 个查询头和 8 个 KV 头，每头宽度 `4096/32=128`。用 BF16 存储时，每个 token 的 K 和 V 共需要 `32×2×8×128×2=131072` 字节，也就是 128 KiB。\n\n一条 32,768 token 的序列保留全部历史，逻辑缓存就是 4 GiB，尚未计入分页取整或跨卡复制。和每个查询头都有独立 K/V 的 32 头注意力相比，确实只有四分之一。但这里省空间的原因是分组查询注意力让四个查询头共用一组 K/V，和专家从八选二没有直接关系。",
+          "research_query": "site:arxiv.org Mixtral 8x7B GQA number of KV heads context length 32k grouped query attention 8 heads head dim table config | site:huggingface.co mistralai Mixtral-8x7B-v0.1 config num_key_value_heads 8 32 sliding_window hidden_size",
+          "references": [
+            {
+              "title": "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints",
+              "url": "https://arxiv.org/abs/2305.13245"
+            },
+            {
+              "title": "config.json · mistralai/Mixtral-8x7B-v0.1 at main",
+              "url": "https://huggingface.co/mistralai/Mixtral-8x7B-v0.1/blob/main/config.json"
+            }
+          ]
+        },
+        {
+          "question": "相同的模型，预填充跑得很快，小批量解码却发挥不出稀疏计算的优势。只看专家矩阵乘，两个阶段有什么差别？",
+          "answer": "假设一次预填充处理 8 条、每条 2,048 个 token，选两个专家就有 32,768 个待处理的专家输入。若路由均匀，八个专家各分到约 4,096 行。单步解码如果还是八条序列，每条只增加一个位置，专家输入总数就只有 16，平均每个专家两行。同样一块大权重矩阵，前者可以同时为几千行复用，后者可能只为一两行服务。\n\n对小批量我会看各专家实际收到的行数。可以把多个不同 M 值的矩阵乘交给 grouped GEMM，减少逐个发射小内核的开销。它能让不同专家的工作一起调度，却不能把各自独立的权重变成一块共享矩阵，因此权重读取成本仍然可能占主导。",
+          "research_query": "site:docs.nvidia.com grouped GEMM mixture of experts varying token counts prefill decode MoE small matrix expert performance",
+          "references": [
+            {
+              "title": "Mixture of Experts — Transformer Engine 2.22.0",
+              "url": "https://docs.nvidia.com/deeplearning/transformer-engine/features/mixture_of_experts/mixture_of_experts.html"
+            }
+          ]
+        },
+        {
+          "question": "DeepSeekMoE 里又有细粒度专家，又有共享专家。和 Mixtral 的八选二相比，这两处改动各自解决什么问题？",
+          "answer": "细粒度划分把原来较宽的前馈专家切成多个更窄的专家，让路由器能组合更小的功能单元。比如把八个专家各切成两份，再从 16 个里激活 4 个。假设每份中间宽度减半，激活的总宽度仍和原来选两个大专家相同，但可选组合从 `C(8,2)=28` 增至 `C(16,4)=1820`。这是说明机制的算例。\n\n共享专家则把一部分容量固定为所有 token 都会经过的路径，给普遍需要的能力一个公共位置，减少不同路由专家各自重复学习这些内容的压力。若要维持同等计算预算，就要把共享路径也算进激活宽度，适当减少动态选择的份数。专家越细，每次路由和小矩阵调度的成本也越值得关注。",
+          "research_query": "site:arxiv.org DeepSeekMoE shared expert isolation fine-grained expert segmentation routing vs Mixtral comparison",
+          "references": [
+            {
+              "title": "DeepSeekMoE: Towards Ultimate Expert Specialization in Mixture-of-Experts Language Models",
+              "url": "https://arxiv.org/abs/2401.06066"
+            }
+          ]
+        },
+        {
+          "question": "把专家权重量化到 4 bit，路由器保留高精度，就能保证每个 token 仍走原来的两个专家吗？",
+          "answer": "只能保证在输入表示相同、路由器参数和运算也相同的条件下，这一层的路由打分保持一致。前面某一层的专家输出经过量化已经发生变化，下一层拿到的隐藏状态就可能不同，哪怕路由器仍然用高精度，选出的专家也可能改变。\n\n例如原来第二名和第三名的分数分别是 1.02 和 1.00。若两个分数分别受到 −0.015 和 +0.015 的扰动，排名就交换了。一般地，若每个分数的绝对误差不超过 ε，第二名与第三名之差大于 `2ε` 就足以保持入选集合不变。我会用相同输入逐层比较入选集合、混合权重和最终任务表现，路由改变本身并不能说明模型质量一定下降。",
+          "research_query": "site:arxiv.org quantization Mixtral MoE router precision experts sensitivity quantization mixed precision expert usage frequency inference | site:arxiv.org MoE quantization routing flipping top-k gate router perturbation Mixtral outlier route stability",
+          "references": [
+            {
+              "title": "Detecting a Route Flip Is Easier Than Knowing Whether to Fix It: Causal Route-Mediated Damage in Quantized Mixture-of-Experts",
+              "url": "https://arxiv.org/abs/2608.11212"
+            }
+          ]
+        },
+        {
+          "question": "两个专家最后反正要按比例相加，能不能先按这个比例把它们的权重矩阵合并，只跑一次前馈网络？",
+          "answer": "一般不能。Mixtral 需要计算的是 `g₁E₁(x)+g₂E₂(x)`，每个专家都有自己的两路上投影、非线性门控和下投影。把两套投影矩阵分别加权再送进非线性函数，得到的表达式已经变了。即使只有一个简单的 ReLU，两个专家的预激活分别为 2 和 −2，权重各一半，先激活再混合得到 1，先混合再激活得到 0。\n\n如果两个分支都只有单一线性映射，代数上才有 `g₁W₁x+g₂W₂x=(g₁W₁+g₂W₂)x`。即便如此，门控系数随 token 改变，为每个 token 构造一整块合并矩阵会破坏权重复用。真正可行的优化通常是一起调度多个专家的乘法，同时保留独立的计算路径。",
+          "research_query": "site:arxiv.org mixtral sparse experts topk combine weights softmax outputs router formula evaluate compare dense masked exact reference",
+          "references": [
+            {
+              "title": "Mixtral of Experts",
+              "url": "https://arxiv.org/abs/2401.04088"
+            },
+            {
+              "title": "Transformers 4.46.3 的 Top-2 权重归一化和输出合并",
+              "url": "https://raw.githubusercontent.com/huggingface/transformers/v4.46.3/src/transformers/models/mixtral/modeling_mixtral.py"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org Mixtral of Experts 46.7B 12.9B active parameters top 2 layers hidden dimension router sparse language models | site:mistral.ai news mixtral of experts 46.7B 12.9B 8x7B parameters inference | site:arxiv.org MoE inference systems weight memory bandwidth batch size communication expert parallel bottleneck mixture inference",
+      "references": [
+        {
+          "title": "Mixtral of Experts",
+          "url": "https://arxiv.org/abs/2401.04088"
+        },
+        {
+          "title": "Mixtral of experts | Mistral AI",
+          "url": "https://mistral.ai/news/mixtral-of-experts/"
+        },
+        {
+          "title": "Accelerating Distributed MoE Training and Inference with Lina",
+          "url": "https://arxiv.org/abs/2210.17223"
+        }
+      ],
+      "spoken": "以 Mixtral 8×7B 为例，稀疏发生在每层的前馈网络。一个 token 先经过共用的注意力模块，再由路由器从本层 8 个前馈专家中选出 2 个，分别计算后按权重相加。这个模型总参数约 467 亿，单个 token 经过的参数约 129 亿。它能增加可供选择的参数量，同时限制一次前向实际执行的专家计算。",
+      "detail": "部署时最容易把这两个数混用。单个 token 在一层只用两个专家，但下一个 token 可能选另外两个，一批请求甚至能把八个专家全用上。若希望随时能在设备上执行，就得为全部权重安排存储。按每参数 2 字节粗估，光是权重就要约 93.4 GB，还没有计入 KV 缓存和临时空间。\n\n当专家分散在不同 GPU 上，路由结果还决定要发哪些激活、每张卡要算多少行。少量 token 分给很多专家时，矩阵乘太小，通信和调度时间会很显眼。所以单个 token 省下的乘加量不能直接换算成端到端加速倍数。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q54951"
+      ]
+    },
+    {
+      "prompt": "Dense 模型换成 MoE 再做专家并行后，一个 token 从路由、跨卡分发到合并输出，具体经历了哪些步骤？",
+      "title": "一次 Top-2 路由如何跨卡执行",
+      "probes": [
+        {
+          "question": "一句话里的 token 是一起分给同一组专家，还是每个位置自己选？下一个解码步能复用这次的选择吗？",
+          "answer": "以 Mixtral 为例，路由的基本单位是某一层中某个 token 的隐藏向量。预填充时可以把批次和位置展成很多行，一次矩阵乘算出所有行的专家分数，但 Top-K 是沿每一行的专家维分别取的。即使输入属于同一句话，相邻位置也可以选到完全不同的专家，换到下一层还会重新选择。\n\n逐步解码时历史位置通常无需重做前向，新 token 仍会经过当前层的路由器。前一步的选择可以用于预测或预取，但直接拿来当作新位置的选择会改变计算。确实也有专门训练成按句子或任务路由的模型，它们的分配粒度要以训练时规定的路由方式为准。",
+          "research_query": "site:arxiv.org MoE token routing per sequence per token sentence level routing sequence task mixture expert sparse multilingual | site:arxiv.org Task Level Mixture of Experts routing sentence level routes trained MoE task level multilingual translation token | site:arxiv.org Mixtral of Experts for every token at each layer router",
+          "references": [
+            {
+              "title": "Beyond Distillation: Task-level Mixture-of-Experts for Efficient Inference",
+              "url": "https://arxiv.org/abs/2110.03742"
+            },
+            {
+              "title": "Mixtral of Experts",
+              "url": "https://arxiv.org/abs/2401.04088"
+            }
+          ]
+        },
+        {
+          "question": "路由器对四个专家给出的概率是 `[0.1,0.5,0.1,0.3]`。Top-2 的两个输出到底乘 0.5 和 0.3，还是还要除一次？",
+          "answer": "要看训练时的门控定义。以 Mixtral 的实现为例，保留专家 1 和 3 后，再除以入选概率之和 0.8，所以两个系数应为 0.625 和 0.375。若两个专家某一维分别输出 4 和 12，合并结果就是 `0.625×4+0.375×12=7`，直接乘原概率则只得到 5.6。\n\n设打分为 z，选中集合为 S。对全体做 softmax 再在 S 内归一化，全体分母会消掉，得到 `gᵢ=exp(zᵢ)/Σⱼ∈S exp(zⱼ)`。因此在精确算术下，可以先取分数最高的两个，再仅对这两个分数做 softmax。若模型保留原始门控幅度或另有缩放因子，就不能擅自沿用这个化简。",
+          "research_query": "site:github.com huggingface transformers Mixtral topk routing_weights softmax renormalize probabilities top_k modeling_mixtral.py",
+          "references": [
+            {
+              "title": "Transformers 4.46.3 的 Mixtral 路由权重实现",
+              "url": "https://raw.githubusercontent.com/huggingface/transformers/v4.46.3/src/transformers/models/mixtral/modeling_mixtral.py"
+            }
+          ]
+        },
+        {
+          "question": "两张卡用 `all_to_all_single` 分发。卡 0 分别给两卡发 3 行和 1 行，卡 1 分别发 2 行和 4 行。每边的 split 参数应该怎么填？",
+          "answer": "先把发送数量写成一张矩阵 `S=[[3,1],[2,4]]`，行号是来源，列号是目的地。卡 0 的 `input_split_sizes` 为 `[3,1]`，输出按来源接收本地 3 行和远端 2 行，所以 `output_split_sizes=[3,2]`，输出张量形状为 `[5,H]`。卡 1 的发送切分是 `[2,4]`，接收切分是 `[1,4]`，也得到 5 行。\n\n每一对卡都要满足发送端给对方的行数等于对方预留给自己的行数。动态路由时往往先交换计数，再分配接收空间。计算结束后，如果按原来的展开行逐条返回，并先恢复接收时的顺序，就可以把本卡发送和接收的切分互换，完成反向交换。",
+          "research_query": "site:docs.pytorch.org torch distributed all_to_all_single uneven splits input_split_sizes output_split_sizes examples",
+          "references": [
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed"
+            }
+          ]
+        },
+        {
+          "question": "通信已经按目标卡把行分好了，为什么收到以后还要再排一次？这两次排序该怎么还原？",
+          "answer": "按卡打包只保证每条记录到了持有该专家的设备。假设一张卡上有专家 2 和 3，来自卡 0 的行要去 `[2,3]`，来自卡 1 的行也要去 `[2,3]`。接收缓冲通常按来源拼接，得到 `[2,3,2,3]`。为了让每个专家读到连续的矩阵，需要再按本地专家重排，取行号 `[0,2,1,3]` 才能得到 `[2,2,3,3]`。\n\n我会分别保留源端打包映射和接收端专家分组映射。专家算完后先还原到接收顺序，再按来源送回。回到源卡后，用打包时保存的原 token 行号和第几个路由分支取对应权重，累加到最终输出。只恢复卡间顺序却漏掉本地重排，会把形状完全正确的向量发给错误的 token。",
+          "research_query": "site:docs.nvidia.com transformer engine MoE permute unpermute token mapping sorted_indices inverse permutation grouped expert output probabilities combine",
+          "references": [
+            {
+              "title": "PyTorch — Transformer Engine 2.22.0",
+              "url": "https://docs.nvidia.com/deeplearning/transformer-engine/api/pytorch.html"
+            }
+          ]
+        },
+        {
+          "question": "如果两个入选专家恰好都在同一张远端卡上，同一个隐藏向量一定要通过网络发两遍吗？",
+          "answer": "可以只发一份。以 DeepEP 的参考分发逻辑为例，对一个目标 rank，先检查当前 token 的入选列表里是否至少有一个专家属于该 rank。只要命中，就把对应隐藏向量打包一次，附带专家编号、权重和来源位置。目标卡收到后，再把同一行展开到两个本地专家的输入中。\n\n这种方式减少的是跨卡数据，两个专家的前馈计算仍然各做一遍。如果返回前在目标卡上按门控系数合并两个结果，回程也可以只发一个部分和。源卡这时只能把来自各卡的部分和相加，不能再乘一次权重。统计通信量时，实际发送的向量数取决于每个 token 命中的不同目标卡数量。",
+          "research_query": "site:github.com deepseek-ai DeepEP num_tokens_per_rank unique token multiple experts same rank dispatch duplicate packed x",
+          "references": [
+            {
+              "title": "DeepEP/deep_ep/utils/refs.py at main · deepseek-ai/DeepEP · GitHub",
+              "url": "https://github.com/deepseek-ai/DeepEP/blob/main/deep_ep/utils/refs.py"
+            }
+          ]
+        },
+        {
+          "question": "一层本地有 1,024 个 token，隐藏维度 4,096。用 FP8 发、BF16 收，怎么估算每步的跨节点流量？",
+          "answer": "还需要知道每个 token 要访问多少个远端节点，以及是否在节点内合并。假定平均访问两个远端节点，同一节点只接收一份输入，也只返回一份已经加权的结果。每个 FP8 元素 1 字节，去程就是 `1024×2×4096×1=8 MiB`。回程按 BF16 每元素 2 字节计算，是 16 MiB，合计 24 MiB。\n\n这只是为本地这些 token 服务的有效向量字节数，没算量化缩放因子、路由元数据、对齐填充和协议开销。本节点作为专家所在节点替其他节点服务的流量也要单独算。如果实现只按卡去重，同一节点上的两张目标卡也可能各收一份，这时就不能把远端节点数直接当成发送份数。",
+          "research_query": "site:arxiv.org DeepSeek V3 node limited routing token cross node network traffic hidden size FP8 dispatch BF16 combine bandwidth",
+          "references": [
+            {
+              "title": "DeepEP 支持的分发精度与合并操作",
+              "url": "https://github.com/deepseek-ai/DeepEP"
+            },
+            {
+              "title": "DeepSeek-V3 技术报告中的节点限制路由",
+              "url": "https://arxiv.org/pdf/2412.19437"
+            }
+          ]
+        },
+        {
+          "question": "这一步某张卡上的专家一个 token 都没分到，能直接从 MoE 层返回、跳过两次集合通信吗？",
+          "answer": "本地专家没有收到输入，只说明它不需要做本地专家矩阵乘。这张卡作为请求来源，仍可能有 token 被分到其他卡，必须把向量发出去，并在合并时取回结果。即便本卡恰好既不发也不收，其他 rank 仍在相同通信组里执行这一轮集合操作，单方面跳过可能令调用序列错位或让对端一直等。\n\n我会把无本地计算的分支放在分发和合并之间。对支持不等长切分和空切分的接口，给相应方向填零长度，保留全组一致的通信顺序。若底层通信实现要求固定大小，就按它的约定做占位和屏蔽。只有全组已一致决定这一轮都不需要通信，才一起跳过。",
+          "research_query": "site:docs.nvidia.com NCCL collective operations all ranks participate same order distributed MoE all to all zero tokens case hang | site:docs.pytorch.org distributed all_to_all_single uneven tensors split size support distributed communication",
+          "references": [
+            {
+              "title": "Collective Operations — NCCL 2.27.5 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2277/user-guide/docs/usage/collectives.html"
+            },
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed.html"
+            }
+          ]
+        },
+        {
+          "question": "训练时已经让专家总体使用率接近均匀，线上解码怎么还是会有某张卡突然特别忙？",
+          "answer": "长时间平均均匀，并不保证每一步都均匀。假设四个专家、每个 token 等概率选两个，当前只有八个解码位置。某个专家收到的行数期望是 `8×0.5=4`，标准差是 `√(8×0.5×0.5)≈1.41`。即使选择完全没有系统性偏好，单步收到 6 行也不稀奇。若请求又共享前缀、来自同一类任务，路由选择相关，波动还可能更大。\n\n还要把专家分布映射到物理卡上。如果经常同时变热的两个专家恰好放在一起，这张卡就会反复拖慢其他卡。我会对比单步和长窗口里的每专家输入行数，再把同卡的行数相加，区分小样本波动、持续路由偏好和专家放置导致的集中。",
+          "research_query": "site:arxiv.org MoE router expert load imbalance token distribution bias mini batch DeepSeek loss free balancing training expert popularity",
+          "references": [
+            {
+              "title": "Auxiliary-Loss-Free Load Balancing Strategy for Mixture-of-Experts",
+              "url": "https://arxiv.org/abs/2408.15664"
+            }
+          ]
+        },
+        {
+          "question": "专家并行已经把一个模型分到多张卡上了，为什么还要给单个专家做张量并行？两种通信分别在传什么？",
+          "answer": "专家并行切的是专家编号。比如四个专家分给两组设备，选中专家 3 的 token 必须先送到持有它的那组。张量并行切的是同一个专家内部的权重矩阵。假如这个专家太宽，单卡放不下或算不完，可以让两张卡各自保存一半前馈中间维度，协作算出这个专家的结果。\n\n以先列并行上投影、再行并行下投影为例，两张卡各自完成局部的激活和乘法，下投影得到的只是同一个输出向量的部分和，还需要在张量并行组内求和。若使用序列并行，还涉及激活的聚集与归约分散。专家并行负责决定哪些行到哪组，张量并行负责组内怎样共同完成一行的线性变换，两个维度可以同时存在。",
+          "research_query": "site:docs.nvidia.com megatron expert parallelism tensor parallelism expert tensor parallel token dispatcher allgather reduce scatter sequence parallel",
+          "references": [
+            {
+              "title": "Mixture of Experts | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/nightly/moe"
+            }
+          ]
+        },
+        {
+          "question": "如果把这套推理路径拿去训练，反向传播也要跨卡吗？路由权重和专家输入的梯度分别从哪来？",
+          "answer": "令某个 token 的输出为 `y=Σᵢ gᵢzᵢ`，其中 `zᵢ=Eᵢ(x)`，上游传来向量 `u=∂L/∂y`。那么每个专家输出收到的梯度为 `gᵢu`，每个门控权重的梯度为内积 `u·zᵢ`。这些权重的梯度再通过入选分数的归一化传回路由器。离散地选择哪几个索引本身通常不直接求导。\n\n分布式反向要沿前向对应关系，把输出梯度送到原来负责计算的专家。各专家完成局部反向后，再把同一 token 的各路输入梯度送回并相加，还要计入路由器对 x 的梯度。保留前向的分发映射很重要，若重新路由选出了另一组专家，梯度就会落到错误的位置。",
+          "research_query": "site:github.com deepseek-ai DeepEP dispatch backward combine backward dispatch grad expert hidden routing weights example",
+          "references": [
+            {
+              "title": "DeepEP/README.md at main · deepseek-ai/DeepEP · GitHub",
+              "url": "https://github.com/deepseek-ai/DeepEP/blob/main/README.md"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com transformer engine MoE permutation sorted indices token dispatch all to all combine weights expert rank example | site:github.com deepseek-ai DeepEP EPLB dispatch combine expert parallel low latency placement deepseek",
+      "references": [
+        {
+          "title": "Mixture of Experts — Transformer Engine 2.21.0",
+          "url": "https://docs.nvidia.com/deeplearning/transformer-engine-releases/release-2.21/features/mixture_of_experts/mixture_of_experts.html"
+        },
+        {
+          "title": "GitHub - deepseek-ai/EPLB: Expert Parallelism Load Balancer · GitHub",
+          "url": "https://github.com/deepseek-ai/EPLB"
+        },
+        {
+          "title": "DeepEP 的专家分发与合并通信实现",
+          "url": "https://github.com/deepseek-ai/DeepEP"
+        }
+      ],
+      "spoken": "Dense 层里所有 token 经过同一套前馈权重。MoE 层先把每个 token 的隐藏向量送进路由器，得到入选专家和权重。专家并行把不同专家放在不同 GPU 上，所以运行时要按专家所在的卡整理输入，发到目标卡计算，再把专家结果送回原位置，按路由权重相加。",
+      "detail": "假设卡 0 有专家 0、1，卡 1 有专家 2、3。卡 0 上的向量 x 选中专家 1 和 3，权重是 0.7 和 0.3。分发时一份留在本卡，一份发往卡 1。各卡把来自不同来源、要送入同一专家的行放在一起做前馈计算。返回后靠原行号和路由分支把结果对齐，得到 `y=0.7E₁(x)+0.3E₃(x)`。\n\n每次输入决定了实际的收发量。若很多 token 都选到卡 1 上的专家，卡 0 就可能在等卡 1。DeepEP 提供高效的分发和合并通信，EPLB 可以根据专家负载安排副本和位置，分别处理搬运成本和分工不均。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0839",
+        "infra:IG014-Q06",
+        "infra:IG106-Q03",
+        "infra:IG166-Q02",
+        "infra:IG176-Q01"
+      ]
+    },
+    {
+      "prompt": "训练 MoE 时，为什么少数专家越来越忙，其他专家几乎得不到训练？路由、容量和损失函数分别能怎样改？",
+      "title": "MoE 路由失衡、容量和训练稳定性",
+      "probes": [
+        {
+          "question": "Top-1 是离散选择，梯度传不过 argmax。Switch Transformer 的负载均衡损失为什么还能训练路由器？",
+          "answer": "设一个路由组有 T 个有效 token、E 个专家。`fᵢ` 是硬选择落到专家 i 的 token 比例，`Pᵢ=(1/T)Σₜ pₜᵢ` 是路由器分给它的平均软概率。Switch 的辅助项写作 `L=αEΣᵢ fᵢPᵢ`。反向传播把这次统计出的 f 当作常数，梯度通过可微的 P 回到 softmax 和路由器权重，并不要求对 argmax 求导。\n\n例如两个专家的硬分配为 `[0.8,0.2]`，平均软概率为 `[0.7,0.3]`，损失是 `1.24α`。在硬分配暂时不变时，把 0.1 的平均概率从第一个移到第二个，损失降到 `1.12α`。持续调整打分，部分 token 的第一名才会随之改变。",
+          "research_query": "site:jmlr.org Switch transformers balancing loss f_i P_i auxiliary loss router number experts fraction tokens differentiable",
+          "references": [
+            {
+              "title": "Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity",
+              "url": "https://www.jmlr.org/beta/papers/v23/21-0998.html"
+            },
+            {
+              "title": "Switch Transformers 论文及路由器伪代码",
+              "url": "https://arxiv.org/pdf/2101.03961"
+            }
+          ]
+        },
+        {
+          "question": "把 Top-1 改成 Top-2，负载均衡损失突然大约翻倍。是路由更不均匀了，还是统计口径出了问题？",
+          "answer": "我会先检查硬分配的分母。按 Megatron Core 这套定义，T 个有效 token、每个选择 K 个不同专家，一共有 `T×K` 条分配，因此 `fᵢ=countᵢ/(T×K)`。软概率 `Pᵢ` 则是对每个 token 的整组路由概率按 T 求平均。全体专家的 f 与 P 分别加起来都应该为 1。\n\n例如 4 个 token、4 个专家，Top-2 恰好让每个专家都被选两次。正确的 f 是四个 0.25，均衡时 `EΣ fᵢPᵢ=1`。若仍按 T 去除，每个 f 会变成 0.5，结果正好是 2。不同实现可能把 K 吸收到损失系数里，所以迁移配置时也要对齐系数和有效 token 掩码。",
+          "research_query": "site:docs.nvidia.com megatron core Switch load balancing loss TopK tokens_per_expert num_tokens topk aux loss probabilities formula",
+          "references": [
+            {
+              "title": "core.transformer.moe.moe_utils — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.19.0/apidocs/core/core.transformer.moe.moe_utils.html"
+            }
+          ]
+        },
+        {
+          "question": "专家容量满了以后，所谓“丢 token”是把这个词从序列里删掉吗？Top-2 只溢出一路会怎样？",
+          "answer": "通常被删掉的是本层通往某个专家的分支。比如某个位置原来要合并 `0.7E₁(x)+0.3E₂(x)`，专家 2 容量不足，这条分配被屏蔽。如果直接把溢出分支权重置零，剩下 `0.7E₁(x)`。如果实现对保留的权重重新归一化，结果就是 `E₁(x)`，两者的幅度不同。\n\n在带残差连接的结构里，即便两条分配都被丢掉，这个位置仍可沿残差路径往后传，后续序列不会因此缩短一位。统计时我会同时报告丢掉的分配占比，以及完全没得到专家输出的 token 占比。按到达位置截断和优先保留高分输入，也会让不同样本受到的影响不同。",
+          "research_query": "site:docs.nvidia.com megatron core MoE token drop policy probs position capacity factor dropless probability padding tokens expert overflow",
+          "references": [
+            {
+              "title": "core.transformer.moe.moe_utils — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.16.1/apidocs/core/core.transformer.moe.moe_utils.html"
+            }
+          ]
+        },
+        {
+          "question": "容量系数直接开到足够大，保证所有专家都不溢出，和 MegaBlocks 这种不丢 token 的实现还有什么区别？",
+          "answer": "关键在于实际按多少行分配和计算。前例中总共只有 2,048 条分配，最忙的专家却需要 430 行。如果为了做定长批量矩阵乘，八个专家都填充到 430 行，就要处理 3,440 个位置，其中 1,392 个是填充。换一批数据，最忙的专家可能需要更多，之前选的容量也未必够。\n\nMegaBlocks 把不同专家的工作表示成块稀疏计算，根据实际路由组织有效块，让长专家用更多块、短专家用更少块。这样无需为了全局统一的固定容量丢弃分配。它仍需要块边界对齐、索引生成和动态调度，若一张卡接到的总工作量最大，这张卡的等待问题也不会凭空消失。",
+          "research_query": "site:arxiv.org MegaBlocks dropless mixture of experts block sparse padding expert capacity token dropping efficiency",
+          "references": [
+            {
+              "title": "MegaBlocks: Efficient Sparse Training with Mixture-of-Experts",
+              "url": "https://arxiv.org/abs/2211.15841"
+            }
+          ]
+        },
+        {
+          "question": "DeepSeek-V3 说不靠辅助损失也能调专家负载。偏置怎么更新？它会不会直接把某个专家的输出放大？",
+          "answer": "给每个路由专家维护一个偏置 `bᵢ`。挑选专家时用 `sᵢ+bᵢ` 排名，训练步结束后按整批负载调整。如果某个专家过载，就把它的偏置减去步长 γ，负载太少的则加上 γ。这样下一步在原始分数接近时，空闲专家更容易进入候选集合。这个更新依据负载统计进行，不需要从均衡目标向路由器反传梯度。\n\n偏置只影响谁能入选。真正给入选专家输出加权时，DeepSeek-V3 使用原始亲和分数计算门控值。比如一个专家原分 0.6，加偏置后靠 0.7 入选，计算混合权重的依据仍是 0.6。若 γ 太大，热点可能在几组专家之间来回切换，需要看连续多步的负载变化。",
+          "research_query": "site:arxiv.org auxiliary-loss-free balancing bias update speed expert load routing scores before top-k original affinity weights DeepSeek",
+          "references": [
+            {
+              "title": "Auxiliary-Loss-Free Load Balancing Strategy for Mixture-of-Experts",
+              "url": "https://arxiv.org/abs/2408.15664"
+            },
+            {
+              "title": "DeepSeek-V3 技术报告，专家偏置的更新与使用",
+              "url": "https://arxiv.org/pdf/2412.19437"
+            }
+          ]
+        },
+        {
+          "question": "既然有了负载偏置，为什么 DeepSeek-V3 的论文里还有一个序列级均衡损失？整批均衡和每条序列均衡差在哪？",
+          "answer": "设只有两个专家，批次里有两条等长序列。第一条的分配有 95% 落到专家 A，第二条只有 5% 落到 A。把两条合在一起看，两个专家各占 50%，完全平衡。可如果这两条序列分别处在不同的微批里，某一次执行仍可能几乎全压在同一个专家上。\n\n整批均衡允许不同样本偏好不同专家，给专业分工留下空间。非常强的逐序列约束会要求每条样本都接近均匀，可能削弱这种分工。DeepSeek-V3 主要依靠按整批负载调偏置，同时保留较弱的序列级辅助项，限制单条序列极端倾斜。因此说它完全取消了所有与均衡相关的损失并不准确。",
+          "research_query": "site:arxiv.org global load balancing vs sequence auxiliary loss specialization sequence wise batch wise balancing MoE 2501.11873",
+          "references": [
+            {
+              "title": "路由均衡的统计范围与专家分工研究",
+              "url": "https://arxiv.org/abs/2501.11873"
+            },
+            {
+              "title": "DeepSeek-V3 技术报告，公式 17 到 19",
+              "url": "https://arxiv.org/pdf/2412.19437"
+            }
+          ]
+        },
+        {
+          "question": "日志里有一个 router z-loss。它和前面说的负载均衡损失有什么关系，能拿它判断专家是否平均分工吗？",
+          "answer": "z-loss 主要约束路由打分的数值尺度。设第 t 个 token 的路由 logits 是 `zₜᵢ`，典型形式是 `L_z=(1/T)Σₜ[log Σᵢ exp(zₜᵢ)]²`。计算时用稳定的 `logsumexp`。ST-MoE 引入这一项是为了缓解过大的路由数值引发的训练不稳定。\n\n把同一个 token 的所有 logits 都加 100，softmax 概率和 Top-K 排名在精确算术下完全不变，专家收到的 token 数也不变，但 `logsumexp` 会平移 100，z-loss 可以大幅改变。相反，打分尺度不大也可能一直由同一个专家排第一。因此诊断路由偏斜要看分配统计，诊断数值稳定性再联合看 z-loss、打分范围和非有限值。",
+          "research_query": "site:arxiv.org ST MoE router z loss logsumexp logits training stability sparse expert training overflow router precision",
+          "references": [
+            {
+              "title": "ST-MoE 论文第 3.1 节的 Router z-loss",
+              "url": "https://arxiv.org/pdf/2202.08906"
+            }
+          ]
+        },
+        {
+          "question": "把选择权反过来，给每个专家规定只挑最适合自己的 256 个 token，不就天然均衡了吗？这样做有什么代价？",
+          "answer": "这就是 Expert Choice 的核心思路。每个专家沿 token 维选固定数量的输入，只要候选足够，每个专家处理的行数就能相同。但每个 token 得到的专家数会变化，某些位置可能被多个专家同时选中，另一些位置可能一个专家也没选上。总计算量相同，分配给每个位置的能力却不同。\n\n自回归训练还要处理因果性。假如某个专家只留 1 个名额，第一个位置原本被选中，加入后面的高分位置后它就被挤掉了。这样前面位置的输出会依赖未来输入，即使注意力掩码完全正确也有问题。要用于因果模型，就必须限制候选范围或重新设计分配机制，不能直接对整条训练序列做全局竞争。",
+          "research_query": "site:arxiv.org Expert Choice routing fixed number tokens variable number experts per token zero experts capacity factor arxiv 2202.09368 | site:arxiv.org expert choice routing causal violation future information autoregressive language model tokens",
+          "references": [
+            {
+              "title": "Mixture-of-Experts with Expert Choice Routing",
+              "url": "https://arxiv.org/abs/2202.09368"
+            },
+            {
+              "title": "Expert-Choice Routing Enables Adaptive Computation in Diffusion Language Models",
+              "url": "https://arxiv.org/abs/2604.01622"
+            }
+          ]
+        },
+        {
+          "question": "有个专家从训练开始就基本没被选中过。给路由输入加噪声能把它救回来吗，噪声应该加在哪里？",
+          "answer": "先排除实现问题，确认它的分数是有限值、专家掩码没有屏蔽它，还要区分从未入选和入选后被容量裁掉。如果它经常只差一点就能进入 Top-K，训练时可以在送入路由器的隐藏向量上施加轻微的乘性扰动，例如每个分量乘 `U(1−ε,1+ε)`，让接近边界的样本有机会走另一条路径。Switch Transformer 比较过这种输入扰动和其他探索方法。\n\n如果该专家的打分长期低很多，微小扰动很难改变排名，盲目增大噪声又会破坏已有的有效分工。这种情况我会检查初始化和持续的负载反馈，观察它真正收到的样本及参数梯度。正常推理时关闭这类训练探索噪声，保证同一输入的路由不被额外随机打乱。",
+          "research_query": "site:arxiv.org Switch transformers selective precision router float32 bfloat16 training stability router jitter exploration balancing",
+          "references": [
+            {
+              "title": "Switch Transformers 附录中的路由探索实验",
+              "url": "https://arxiv.org/pdf/2101.03961"
+            }
+          ]
+        },
+        {
+          "question": "做梯度累积时，把八个微批各自的均衡损失取平均，和合成一个大批次再算一次等价吗？",
+          "answer": "通常不等价。局部计算后平均得到的是 `EΣᵢ mean(fᵢPᵢ)`，先合并等长微批再计算得到的是 `EΣᵢ mean(fᵢ)mean(Pᵢ)`。乘积的平均和平均的乘积相差一个协方差项。比如两个等长微批、两个专家，各自的 f 和 P 都接近 `[1,0]` 和 `[0,1]`，忽略系数，局部损失平均接近 2，全局损失却接近 1。\n\n如果目标是全局均衡，需要在目标统计范围内合并实际分配计数、概率总和和有效 token 数。不同微批的长度不同时按 token 数加权，还得保留软概率那条梯度路径。逐微批反向已经完成后，再把日志里的两个标量平均，无法把训练目标改成全局损失。",
+          "research_query": "site:docs.nvidia.com megatron core global load balancing loss gradient accumulation micro batch tokens per expert global batch moe router auxiliary loss",
+          "references": [
+            {
+              "title": "core.transformer.moe.moe_utils — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.19.0/apidocs/core/core.transformer.moe.moe_utils.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org Switch transformers load balancing loss f_i P_i expert capacity factor token dropping training router instability | site:arxiv.org MoE routing collapse rich get richer experts under trained router loss auxiliary expert balancing token assignments | site:arxiv.org mixture of experts expert choice routing under-trained undertrained over specialization unbalanced expert load training",
+      "references": [
+        {
+          "title": "Switch Transformers 的专家容量与辅助损失",
+          "url": "https://arxiv.org/pdf/2101.03961"
+        },
+        {
+          "title": "Mixture-of-Experts with Expert Choice Routing",
+          "url": "https://arxiv.org/abs/2202.09368"
+        }
+      ],
+      "spoken": "路由器给每个 token 选分数最高的几个专家，只有实际接到输入的专家才从这些样本里得到任务梯度。训练初期一点打分偏差，遇上大量相似样本，就可能使少数专家反复被选中。这些专家获得更多更新，其他专家缺少学习机会，原来的偏好可能进一步强化。",
+      "detail": "我会先统计每一层在容量截断前各专家被选中的次数，再看截断后真正处理了多少。比如 8 个专家、1,024 个 token、每个选两个，平均每个专家有 256 条分配。容量系数是 1.25 时，每个专家可接 320 条。某个专家如果被选中 430 次，就有 110 条分配需要额外处理，即便别的专家还很空。\n\n训练时可以用负载均衡损失抑制长期偏好，也可以根据近期负载调节选择分数。增大容量能暂时少丢分配，但会增加预留空间。要判断路由是否真的改善，还得同时看冷门专家收到的样本量和主任务在验证集上的表现。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q56242",
+        "infra:IG013-Q03",
+        "infra:IG014-Q07"
+      ]
+    },
+    {
+      "prompt": "MoE 的训练损失还在正常下降，怎么发现某些专家已经失活，或者路由已经塌缩？怎样判断问题出在路由还是专家本身？",
+      "title": "训练损失下降时排查路由塌缩和专家失活",
+      "probes": [
+        {
+          "question": "一层 64 个专家，每步只有 16 个有效 token，Top-2。某个专家这一步一次都没被选上，可以把它记作死专家吗？",
+          "answer": "先算一个没有任何偏好的参照。如果每个 token 独立、等概率地选两个不同专家，指定专家本步完全没被选中的概率是 `(1−2/64)¹⁶≈60.2%`。按期望算，64 个专家里大约有 39 个这一步都会闲着。只把每步零负载的专家数当成死亡计数，会把正常稀疏性也报成异常。\n\n我会累计这层实际参与路由的有效 token 数，再看连续未入选长度、历史平均使用率和最高分与入选门槛的差距。多步重复同一个前缀时，观测并不独立，要再换一批覆盖不同领域的输入。只有长期没有获得有效训练机会，才值得进一步追查。",
+          "research_query": "site:arxiv.org MoE routing load imbalance small batch random routing uniform expected expert load variance expert choice",
+          "references": [
+            {
+              "title": "Mixture-of-Experts with Expert Choice Routing",
+              "url": "https://arxiv.org/abs/2202.09368"
+            }
+          ]
+        },
+        {
+          "question": "有人说“路由熵太低了，所以专家塌缩”。这里到底应该算哪个分布的熵？",
+          "answer": "我会先区分每个 token 自己的软概率和整批 token 的分配分布。前者先对每行算 `H(p)=−Σ pᵢ log pᵢ`，再取平均，反映单次选择有多犹豫。后者先汇总专家使用份额 f，再算 `H(f)`，反映任务是否集中在少数专家。把 `exp(H(f))` 写成有效专家数，更容易和模型的实际专家总数比较。\n\n例如有四个专家，每个 token 都很确定自己的首选，但四分之一的 token 各自偏好不同专家。逐行熵接近零，Top-1 使用份额却是均匀的，有效专家数为四。若所有 token 都确定地选择同一个专家，逐行熵同样很低，全局有效专家数却只有一。还要说明用的是硬计数还是软概率平均值，两者不能混报。",
+          "research_query": "site:arxiv.org MoE expert routing entropy marginal conditional per token expert assignment collapse mutual information specialization | site:arxiv.org \"conditional entropy\" \"marginal entropy\" MoE routing entropy mixture of experts multimodal LIMoE",
+          "references": [
+            {
+              "title": "LIMoE 论文中单个 token 和全局路由分布的熵",
+              "url": "https://arxiv.org/pdf/2206.02770"
+            }
+          ]
+        },
+        {
+          "question": "每个专家的平均软概率都接近 0.25，实际 Top-1 却几乎总选同一个。怎么排查是不是精度或者并列分数造成的？",
+          "answer": "我会把进入 Top-K 前的分数保存下来，比较原精度与 FP32 的前两名分差、并列比例和实际索引。举个复现实验，把 `[1.003,1.002,1.001,1.000]` 调换顺序组成四行，让最大值依次落在四列。PyTorch 2.8 的 CPU 实验里，FP32 首选依次是 0、1、2、3。转成 BF16 后这四个数都变成 1，softmax 完全均匀，这次运行却四行都选了 0。\n\nPyTorch 不保证并列项的索引稳定，不能把“必选第零个”当成规则。定位时应从产生分数的矩阵乘就提高精度。如果先把分数舍入成完全相等，再转 FP32 做 softmax，已经丢掉的大小关系不会回来。",
+          "research_query": "site:docs.pytorch.org torch.topk tied elements indices not guaranteed stable mixed precision bfloat16 rouTing tie softmax",
+          "references": [
+            {
+              "title": "torch.topk — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.topk.html"
+            }
+          ]
+        },
+        {
+          "question": "训练数据从等长切片换成左填充以后，一个专家的命中率突然翻倍。怎样判断它真的变成热点，还是统计被 padding 带偏了？",
+          "answer": "我会对相同的有效序列做两次重放，保持有效位置的编号一致，一次紧密排列，一次加入左填充。分别统计全体位置和有效位置的路由直方图。假设 100 个有效 token 里有 25 个走专家 0，又加了 100 个都路由到专家 0 的填充位置，全体命中率会变成 `125/200=62.5%`，有效样本里的份额仍然只有 25%。\n\n检查辅助损失时，要确保硬分配计数和软概率求和都使用正确展开的有效掩码，分母也只算有效位置。若掩掉之后任务分布恢复正常，但硬件时间线上专家 0 的矩阵仍然变大，就说明执行路径真的处理了填充输入。统计偏差和实际浪费可能一起发生。",
+          "research_query": "site:github.com huggingface transformers mixtral load_balancing_loss_func attention_mask padding mask expert tokens router logits",
+          "references": [
+            {
+              "title": "Mixtral 负载损失实现中的有效位置掩码",
+              "url": "https://raw.githubusercontent.com/huggingface/transformers/v4.46.3/src/transformers/models/mixtral/modeling_mixtral.py"
+            }
+          ]
+        },
+        {
+          "question": "每个专家分到的 token 数都差不多，为什么某个专家的参数几乎不更新？除了次数还要看什么？",
+          "answer": "先看它在 Top-K 里扮演的角色。假设两名专家每次都一起入选，权重分别是 0.99 和 0.01，它们的调用次数完全相等，传到各自输出端的梯度却分别是 `0.99u` 和 `0.01u`，相差 99 倍。参数梯度还要经过各自的雅可比矩阵，所以不能把这个比例直接当成最终更新量。\n\n我会把每个专家的入选次数、权重总和、加权输出范数 `‖gᵢEᵢ(x)‖` 和参数梯度放在同一组样本上对照。若总是以极低权重入选，先查路由打分和归一化。权重正常但输出很小，就看激活有没有被截断。梯度也正常而参数不变，才继续查优化器参数组和更新步骤。",
+          "research_query": "site:arxiv.org MoE expert contribution gate score weighted output norm token routing expert importance pruning weighted activation norm",
+          "references": [
+            {
+              "title": "How to Score Experts for One-Shot MoE Expert Pruning: A Unified Formulation and Selection Principle",
+              "url": "https://arxiv.org/abs/2606.15716"
+            }
+          ]
+        },
+        {
+          "question": "某个专家这一轮根本没接到 token，权重怎么还在变？`grad=None` 和全零梯度到底差在哪？",
+          "answer": "PyTorch 优化器通常跳过 `grad is None` 的参数，而全零张量仍然是一份有效梯度。即使当前任务梯度为零，AdamW 的历史动量或解耦权重衰减也可能继续改变参数。若多个专家被合成同一个大参数，即使某个专家对应的切片全零，整个参数也可能照常执行更新。\n\n可以用两个初始值为 1 的独立标量复现。新建 AdamW，学习率和权重衰减都设为 0.1，先 `zero_grad(set_to_none=True)`，只对 `0*a` 反传。a 的梯度为零，b 的梯度为空。实测一步后 a 变为 `1×(1−0.1×0.1)=0.99`，b 仍然是 1。判断专家是否得到了任务信号，要在更新前检查梯度来源。",
+          "research_query": "site:docs.pytorch.org optimizer zero_grad set_to_none zero versus None different behavior skip step optimizer weight decay gradients",
+          "references": [
+            {
+              "title": "torch.optim.Optimizer.zero_grad — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.optim.Optimizer.zero_grad.html"
+            }
+          ]
+        },
+        {
+          "question": "论文里讲的 representation collapse，和所有 token 都挤向一个专家的 routing collapse 是同一个现象吗？",
+          "answer": "关注的对象不同。路由塌缩看的是选择结果，大部分输入挤到极少数专家，其他专家缺少训练机会。表示塌缩看的是隐藏向量本身。路由训练可能把许多 token 表示拉向少数专家中心，使同一个专家接收的表示越来越相似。即使每个中心都分到同样多的 token，中心内部仍可能失去有效区分度。\n\n我会保留一组固定输入，在多个检查点比较每层专家使用份额，同时看路由前隐藏向量的组内余弦相似度和中心化后的奇异值分布。若使用率平稳，而表示越来越集中且下游区分能力下降，可以参考 X-MoE 的做法，把路由相似度放到低维、归一化的投影空间里计算，再对照主干表示和任务效果。",
+          "research_query": "site:arxiv.org MoE representation collapse expert centroids hypersphere low dimensional routing expert similarity X-MoE 2204",
+          "references": [
+            {
+              "title": "On the Representation Collapse of Sparse Mixture of Experts",
+              "url": "https://arxiv.org/abs/2204.09179"
+            }
+          ]
+        },
+        {
+          "question": "两个专家经常一起被选中，输出的余弦相似度也接近 1。怎么确认它们有没有学成重复功能？",
+          "answer": "先让两个专家处理完全相同的一组隐藏向量，避免把“它们碰巧收到了相似输入”误判成函数相同。样本要覆盖二者共同入选、只有一个入选和各自擅长的长尾场景。除了方向，还要比较输出范数和差值。若 `E₂(x)=10E₁(x)`，余弦相似度也是 1，替换后残差的幅度却会大变。\n\n接下来固定原来的门控和其他专家输出，只把专家 1 的输出换成专家 2 的结果。对这一层的改变量恰好是 `g₁[E₂(x)−E₁(x)]`。分别测双向替换后的输出偏差、验证损失和分任务表现。即便样本上的替换影响很小，也只能说明在这些输入上近似可替代，不能据此认定两套权重可以直接平均。",
+          "research_query": "site:arxiv.org MoE experts functional similarity same inputs outputs redundancy expert merging hidden states cosine similarity pruning interchangeable experts | site:arxiv.org expert merging MoE expert outputs similarity functional output similarity REAP merging experts pruning",
+          "references": [
+            {
+              "title": "The Myth of Expert Specialization in MoEs: Why Routing Reflects Geometry, Not Necessarily Domain Expertise",
+              "url": "https://arxiv.org/abs/2604.09780"
+            },
+            {
+              "title": "REAP the Experts: Why Pruning Prevails for One-Shot MoE compression",
+              "url": "https://arxiv.org/abs/2510.13999"
+            }
+          ]
+        },
+        {
+          "question": "一个专家只在 0.1% 的位置出现，屏蔽后平均 loss 几乎没变，这算不算它已经没用了？",
+          "answer": "要看平均值把影响稀释了多少。假设它只影响千分之一的位置，这些位置平均多损失 2 个自然对数单位，其余位置都不变，全局平均也只会上升 `0.001×2=0.002`。如果受影响的恰好是少数语言的关键词、数字或工具调用参数，用户看到的错误可能比这个平均值明显得多。\n\n我会在相同验证输入上记录原来选择它的位置，单独比较这部分和各任务子集的损失变化。再做两种干预，一种保留其余门控不变，仅去掉这条贡献，另一种允许路由改选下一名并重新归一化。前者回答它当前贡献了什么，后者回答其他专家能否补位。样本很少时还得补齐相应场景再作结论。",
+          "research_query": "site:arxiv.org mixture of experts pruning remove rare expert influence on validation loss rare tokens load importance long tail ablation",
+          "references": [
+            {
+              "title": "From Observation to Intervention: A Causal Audit of Expert Importance in Mixture-of-Experts Models",
+              "url": "https://arxiv.org/abs/2606.10703"
+            }
+          ]
+        },
+        {
+          "question": "已经确定是微调后发生的路由塌缩。你会直接把冷门专家重新初始化，还是先改训练过程？",
+          "answer": "我会先保留塌缩前的检查点，在相同的通用样本和微调样本上分别重放。如果只有狭窄的微调数据偏向几个专家，先检查领域分布和组批方式。如果连原先多样化的输入也集中到同一组专家，再固定这层的输入向量，分别送进新旧路由器，看偏移来自路由器参数还是上游表示。\n\n干预也按定位结果来做。若路由器更新过快，我会从较早检查点单独降低它的学习率或短暂冻结，做一条对照。若是持续负载偏移，就比较小幅路由偏置调整或温和均衡约束的效果。回看冷门专家重新收到的梯度、原任务保持和新任务收益。直接重置会抹掉已有知识，而且路由器继续绕开它时，新权重也得不到训练。",
+          "research_query": "site:arxiv.org expert router collapse MoE finetuning load balancing bias sparsification recovery routing diversity frozen router pretrained long tail experts | site:arxiv.org expert load balancing MoE supervised fine tuning auxiliary loss routing collapse bias update expert specialization token imbalance 2604.23036",
+          "references": [
+            {
+              "title": "The Myth of Expert Specialization in MoEs: Why Routing Reflects Geometry, Not Necessarily Domain Expertise",
+              "url": "https://arxiv.org/abs/2604.09780"
+            },
+            {
+              "title": "Preserving Long-Tailed Expert Information in Mixture-of-Experts Tuning",
+              "url": "https://arxiv.org/abs/2604.23036"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org MoE expert collapse dead experts router collapse token assignments under trained expert specialization gradient norms expert redundancy | site:arxiv.org representation collapse sparse mixture experts X-MoE routing hypersphere 2204.09179 | site:arxiv.org detecting dead experts inactivity mixture experts underutilization token routing gradients sparse expert undertraining",
+      "references": [
+        {
+          "title": "The Myth of Expert Specialization in MoEs: Why Routing Reflects Geometry, Not Necessarily Domain Expertise",
+          "url": "https://arxiv.org/abs/2604.09780"
+        },
+        {
+          "title": "On the Representation Collapse of Sparse Mixture of Experts",
+          "url": "https://arxiv.org/abs/2204.09179"
+        },
+        {
+          "title": "Preserving Long-Tailed Expert Information in Mixture-of-Experts Tuning",
+          "url": "https://arxiv.org/abs/2604.23036"
+        }
+      ],
+      "spoken": "总损失是所有样本的平均值，只要常见样本靠少数专家就能越做越好，它仍然可以下降。我会在每一层跟踪四件事，路由器选了谁、截断后谁真的收到了输入、每个专家拿到了多少门控权重，以及专家参数有没有收到任务梯度。要连续看多个训练窗口，单个小批次没人选很常见。",
+      "detail": "比如一个专家连续几百步都没有入选，先查它的分数排名、掩码和路由偏置。若被选了却没有实际输入，查容量截断和分发映射。如果它经常入选，输出贡献和梯度却接近零，就要检查门控权重、反向连接和优化器。多个专家处理量差不多，也可能学成几乎相同的函数。\n\n最后我会在固定验证样本上按领域比较干预前后的损失。某个低频专家被屏蔽后，少数任务明显变差，说明它有自己的作用。此时一味强求使用频率相同，反而可能破坏已经学到的分工。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q56244",
+        "infra:IG013-Q04",
+        "infra:IG139-Q03"
+      ]
+    },
+    {
+      "prompt": "DeepSeek-V3 的专家并行推理里，DeepEP 和 EPLB 分别解决什么问题？从一份路由结果到实际的跨节点执行，两者怎样配合？",
+      "title": "DeepEP 的通信路径和 EPLB 的专家布局",
+      "probes": [
+        {
+          "question": "四个专家的历史负载是 `[900,600,350,150]`，另外还有两个空槽位。EPLB 会把两份额外副本都留给最忙的专家吗？",
+          "answer": "按公开实现里 `replicate_experts` 的局部决策，初始每个专家有一份。每次新增一份，都重新比较 `逻辑专家总负载/已有份数`，选择当前单份预期负载最大的专家。第一个槽先给 900，此时预计单份负载变成 `[450,600,350,150]`，所以下一个槽给 600。最终份数为 `[2,2,1,1]`。\n\n在均匀分流的假设下，最热的单份负载降到 450。如果把两个新增槽全部给 900，第二个专家仍会单独承担 600。这里解决的是给定一组专家如何分配副本名额。多份权重最后放在哪些 GPU 上，还要看每张卡的槽数、同卡其他专家的负载和节点边界。",
+          "research_query": "site:github.com/deepseek-ai/EPLB eplb.py replicate_experts weight num_replicas logical physical max greedy placement",
+          "references": [
+            {
+              "title": "EPLB/eplb.py at main · deepseek-ai/EPLB · GitHub",
+              "url": "https://github.com/deepseek-ai/EPLB/blob/main/eplb.py"
+            }
+          ]
+        },
+        {
+          "question": "既然知道每个专家的负载，为什么不直接把所有副本按从忙到闲全局排一遍，再分给各张卡？",
+          "answer": "全局分得很均匀，跨节点通信却可能增加。例如路由一次经常共同选择同组的几个专家，原来这组都在一台机器上，一份激活跨机到达以后就能在节点内转发。把同一组拆到四台机器，单个 token 可能需要跨越更多节点，省下的计算等待又变成网络等待。\n\n公开的 EPLB 实现在专家组数能被节点数整除时，先按各组总负载把组分配给节点，随后在节点内决定副本，再把物理实例分给各 GPU。若组数无法这样整分，它会切到全局策略，把整体视作一个更大的分配范围。前者利用了模型路由分组和硬件拓扑的对应关系，后者给负载分摊更多自由度。",
+          "research_query": "site:github.com/deepseek-ai/EPLB hierarchical load balancing global groups nodes divisible balanced packing policies GPUs algorithm",
+          "references": [
+            {
+              "title": "DeepSeek EPLB 源码，分层策略和全局策略的切换",
+              "url": "https://raw.githubusercontent.com/deepseek-ai/EPLB/main/eplb.py"
+            }
+          ]
+        },
+        {
+          "question": "EPLB 返回好几张映射表。比如物理槽到逻辑专家是 `[2,0,1,2]`，运行时拿到逻辑专家 2 后到底发去哪儿？",
+          "answer": "按这份布局，物理槽 0 和 3 存的都是逻辑专家 2，槽 1 是专家 0，槽 2 是专家 1。反向表里专家 2 的有效列表就是 `[0,3]`，对应份数为 2。若每卡连续放两个槽，候选位置分别是卡 0 的本地槽 0 和卡 1 的本地槽 1。选择副本时必须只看有效的两项，不能把填充用的负编号当成地址。\n\n实际发送前，运行时可以根据均匀分流、局部性或当前负载从候选位置选一个。逻辑路由权重保持原值，不能同时发两份再把两个结果相加。反过来，统计长期的逻辑专家负载时，需要把物理槽 0 和 3 的计数合回专家 2，否则会低估这个热点。",
+          "research_query": "site:github.com/deepseek-ai/EPLB logical_to_physical_map physical_to_logical_map replica count selection runtime map example",
+          "references": [
+            {
+              "title": "EPLB 的物理到逻辑映射、反向映射和副本计数",
+              "url": "https://raw.githubusercontent.com/deepseek-ai/EPLB/main/eplb.py"
+            }
+          ]
+        },
+        {
+          "question": "为什么远端节点上专家明明在 5 号卡，数据却可以先送到那边的 2 号卡再转发？多绕一次怎么还可能更快？",
+          "answer": "假设输入在本节点 2 号卡，目标节点有两个专家，分别在 5 号卡和 6 号卡。如果直接给两个目的地各发一次，跨机链路要传两份相同的向量。DeepSeek-V3 报告描述的做法是先经 IB 发一份到远端同编号的 2 号卡，再通过节点内 NVLink 分别转发。多出的复制发生在带宽更高的节点内。\n\n报告所用集群的示例带宽是 NVLink 约 160 GB/s、IB 约 50 GB/s。通过让已经抵达的数据立即转发，可以把上一批向量的节点内搬运与下一批的跨机接收重叠。若每个目标节点只有一张卡需要数据，或者消息很小，节省的跨机字节很少，额外转发延迟就可能占上风。",
+          "research_query": "site:arxiv.org DeepSeek V3 technical report training all to all forwarding same in-node index GPU NVLink IB node limited tokens 4 nodes SM channels",
+          "references": [
+            {
+              "title": "DeepSeek-V3 技术报告第 3.2.2 节的跨节点通信实现",
+              "url": "https://arxiv.org/pdf/2412.19437"
+            }
+          ]
+        },
+        {
+          "question": "为什么同一份 DeepSeek-V3 报告里，预填充用 32 卡专家并行，解码却用了 320 卡？两边连通信方法都不同吗？",
+          "answer": "预填充有大量位置能一起算，同一专家能凑出较大的矩阵乘。报告里的预填充方案让每张卡放多个专家，用分级转发提高大批通信的有效带宽。解码每个位置只前进一个 token，更在意一轮要加载几套权重、消息要经过几次中转。让每张卡只放一个专家，可以减少单卡每步需要读入的专家参数量。\n\n报告给出的解码部署把共享专家当作始终入选的高负载专家，256 个路由专家之外，另有 64 张卡承载共享专家和冗余实例。分发与合并采用 IB 点对点直传，并使用 IBGDA 降低提交成本。这是特定 H800 集群上的取舍，卡数有限或互联拓扑变化时，需要重新比较单卡权重读取和跨卡消息开销。",
+          "research_query": "site:github.com/deepseek-ai/DeepEP low latency hook IBGDA decode RDMA pure normal prefill throughput latency readme legacy",
+          "references": [
+            {
+              "title": "DeepSeek-V3 技术报告第 3.4.2 节的解码部署",
+              "url": "https://arxiv.org/pdf/2412.19437"
+            },
+            {
+              "title": "Why does low latency dispatch only use IBGDA? · Issue #95 · deepseek-ai/DeepEP · GitHub",
+              "url": "https://github.com/deepseek-ai/DeepEP/issues/95"
+            }
+          ]
+        },
+        {
+          "question": "已经有 GPUDirect RDMA，为什么还需要 IBGDA？这两件事都叫“绕过 CPU”，到底绕过了哪一步？",
+          "answer": "先分清数据走哪条路，以及谁发起这次传输。GPUDirect RDMA 让网卡可以直接访问已注册的 GPU 显存，数据不必先搬到主机内存再发出。但在一些实现里，决定“现在把哪段数据发到哪里”、向网卡提交请求的工作仍由 CPU 或代理线程推进。\n\nIBGDA 让 GPU 上执行的代码也能准备网络工作项、通知网卡有新任务，并检查进度。MoE 的目的地和长度往往要等本层路由算完才知道，设备侧直接发起就能省掉向主机交接这批细粒度决策的等待。它仍需要传输初始化、显存注册和收发完成协议，发送方提交了请求也不等于接收方已经可以安全使用数据。",
+          "research_query": "site:docs.nvidia.com NVSHMEM IBGDA GPU initiated doorbell NIC CPU proxy GPUDirect RDMA communication posts WQE | site:developer.nvidia.com GPU Initiated network GPU IBGDA control plane doorbell work queue element notification",
+          "references": [
+            {
+              "title": "Device APIs — NVSHMEM",
+              "url": "https://docs.nvidia.com/nvshmem/release-notes-install-guide/best-practice-guide/apis.html"
+            },
+            {
+              "title": "How DOCA GPUNetIO Unifies GPU-Initiated Networking Across the NVIDIA Software Stack | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/doca-gpunetio-gda-ki-unified-gpu-networking/"
+            }
+          ]
+        },
+        {
+          "question": "把分发的数据改成 FP8 之后，专家偶尔输出特别大的值。除了量化精度本身，你会先检查哪个数据结构？",
+          "answer": "我会先检查每一行激活和对应的缩放因子有没有在分发、重排时一起移动。以每个 token 沿隐藏维每 128 项共用一个缩放因子的方案为例，隐藏宽度 4,096 就有 32 个分组。若约定反量化是 `x≈q×s`，同一个 FP8 值 2，配上 0.01 得到 0.02，错配成另一行的 10 就变成 20，误差远大于正常舍入。\n\n可以给相邻输入行设置很不一样的幅值，保存发送前的量化值和 scale，接收后按原行号逐组还原，对照分发前后的结果。还要核对消费内核需要的是 scale 还是它的倒数、是否对列分组做了对齐或转置。若单卡也错，再去查极值截断和量化格式。",
+          "research_query": "site:github.com/deepseek-ai/DeepEP FP8 scales hidden dimension 128 float32 scales combine BF16 per token size dispatch FP8",
+          "references": [
+            {
+              "title": "DeepEP 参考实现中激活和缩放因子的对应关系",
+              "url": "https://raw.githubusercontent.com/deepseek-ai/DeepEP/main/deep_ep/utils/refs.py"
+            },
+            {
+              "title": "DeepSeek-V3 技术报告中的细粒度激活量化",
+              "url": "https://arxiv.org/pdf/2412.19437"
+            }
+          ]
+        },
+        {
+          "question": "调用了异步 dispatch，马上就要用收到的向量做专家计算。这里到底有什么工作能和通信并行？",
+          "answer": "同一批里依赖远端输入的那次专家乘法必须等数据就绪。若刚提交分发就立刻等待，就没有多少可重叠的工作。可以把本地已有权重、直接使用原隐藏状态的共享专家计算放进中间，或者让另一个独立微批执行注意力。等真正要读远端激活时，再在消费流上接好事件依赖，或按接口完成延后的接收步骤。\n\n例如分发耗时 60 微秒，独立计算 45 微秒，后续专家计算 90 微秒。完全串行用 195 微秒，前两段理想重叠后用 `max(60,45)+90=150` 微秒。如果通信内核占用了计算所需的 SM 或显存带宽，前两段都可能变长，所以要比较下一次专家乘法实际能提前多久启动。",
+          "research_query": "site:github.com/deepseek-ai/DeepEP overlap dispatch async event deferred epilogue communication independent compute callback receive hook",
+          "references": [
+            {
+              "title": "DeepEP/README.md at main · deepseek-ai/DeepEP · GitHub",
+              "url": "https://github.com/deepseek-ai/DeepEP/blob/main/README.md"
+            }
+          ]
+        },
+        {
+          "question": "既然要尽快把通信做完，多给通信内核分一些 SM 不就行了？为什么还要让不同 warp 负责不同的收发环节？",
+          "answer": "通信的上限可能在网卡或节点内链路，已经接近上限时多开线程只会占走专家计算的资源。分发还有不同阶段，跨机发送要准备数据和提交传输，远端收到后要转发，目标卡还要接收和整理布局。若同一批线程做完一个阶段再去做下一个，某个阶段等待时另外的链路也可能闲着。\n\nDeepSeek-V3 报告在它的集群上把 20 个 SM 组织成 10 条通信通道，由不同 warp 分担 IB 发送、IB 到 NVLink 转发和 NVLink 接收，合并阶段则反向传递并累加。这些数字是一次具体配置。换机器时我会逐步增加通信资源，找出带宽趋稳而并发矩阵乘还没有明显变慢的区间。",
+          "research_query": "site:arxiv.org deepseek v3 cross node 20 SM warp specialization communication channels dispatch forwarding receive communication resources reduce SM",
+          "references": [
+            {
+              "title": "DeepSeek-V3 技术报告第 3.2.2 节的 warp 分工",
+              "url": "https://arxiv.org/pdf/2412.19437"
+            }
+          ]
+        },
+        {
+          "question": "连续两个解码步的 token 数完全相同，各卡收发总行数也没变。能复用上一次 dispatch 留下的 handle 吗？",
+          "answer": "只看行数还不够。假设第一次 token A 发到卡 0，B 发到卡 1，第二次 A 和 B 的目的地对调。两边仍各收一行，收发缓冲大小也相同，但原来的置换和返回映射已经错了。EPLB 刚调整过物理副本位置时，即使逻辑专家编号没变，也可能发生同样的问题。\n\nDeepEP 的缓存分发会重放已保存的布局，适合计算确实沿用原路由的场合，例如同一次前向对应的反向传播。复用时要满足接口对路由索引、行顺序和映射的要求，在句柄的全部使用结束前保留原来的 `topk_idx`。若下一步重新计算了路由，可以复用容量足够的缓冲区，但需要按新分配建立对应关系。",
+          "research_query": "site:github.com deepseek-ai DeepEP dispatch cached handle topk_idx unchanged replay reuse layout stale mapping use weights",
+          "references": [
+            {
+              "title": "DeepEP/README.md at main · deepseek-ai/DeepEP · GitHub",
+              "url": "https://github.com/deepseek-ai/DeepEP/blob/main/README.md"
+            },
+            {
+              "title": "DeepEP/deep_ep/utils/refs.py at main · deepseek-ai/DeepEP · GitHub",
+              "url": "https://github.com/deepseek-ai/DeepEP/blob/main/deep_ep/utils/refs.py"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:github.com/deepseek-ai/EPLB expert replication placement policy hierarchical EPLB DeepSeek V3 load balancing implementation | site:github.com/deepseek-ai/DeepEP low latency normal high throughput DeepEP legacy dispatch combine NVlink RDMA kernels V1",
+      "references": [
+        {
+          "title": "EPLB/README.md at main · deepseek-ai/EPLB · GitHub",
+          "url": "https://github.com/deepseek-ai/EPLB/blob/main/README.md"
+        },
+        {
+          "title": "DeepEP 官方通信库",
+          "url": "https://github.com/DeepSeek-ai/DeepEP"
+        },
+        {
+          "title": "DeepSeek-V3 技术报告第 3.4 节，推理与部署",
+          "url": "https://arxiv.org/pdf/2412.19437"
+        }
+      ],
+      "spoken": "路由器选的是逻辑专家，真正执行时还要决定由哪张卡上的哪份权重来算。EPLB 根据各专家以往接收的 token 数，安排哪些专家需要副本、各副本放在哪张卡。运行时再把一次逻辑选择映射到一个可用副本，交给 DeepEP 把输入送过去，计算完后把结果合并回来。",
+      "detail": "例如专家 7 每步平均有 900 条分配，其他专家只有 300 条。给专家 7 再放两份相同权重，流量分得开时，三份就各承担约 300 条。每个 token 对专家 7 的贡献仍只计算一次，模型的门控含义不变。\n\nDeepSeek-V3 报告中的预填充部署用了 32 张卡，256 个路由专家之外增加 32 个冗余实例，每卡放 9 份。布局尽量让负载平衡，同时少增加跨节点通信。执行时大批数据先经 IB 到目标节点，再走节点内的 NVLink 转发。若分工已经均匀，耗时仍在跨机搬运，就要回到通信路径上找原因。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG133-Q02",
+        "infra:IG066-Q05"
+      ]
+    },
+    {
+      "prompt": "线上 MoE 的 All-to-All 尾延迟突然变长，怎么查清是热点专家、某张卡迟到，还是网络拥塞？确认负载倾斜后怎么处理？",
+      "title": "从慢批次定位专家热点和通信拥塞",
+      "probes": [
+        {
+          "question": "负载均衡度显示 0.45，具体怎么算？专家之间差异很大，GPU 之间也一定差很多吗？",
+          "answer": "以 vLLM 的 EPLB 源码按层统计的口径为例，先把一张卡上所有物理专家的输入行数相加，得到各 rank 的负载 `Lᵣ`，再看 `mean(Lᵣ)/max(Lᵣ)`。前面四张卡是 `[300,300,300,1100]`，所以均衡度为 `500/1100≈0.455`。在每行成本相同、各卡同时开始的理想模型下，它描述最忙卡执行期间整组的平均工作饱满程度。\n\n专家分布不均，设备却可能正好平衡。比如四个专家分别接到 900、700、300、100 行，两张卡分别放 900 和 100、700 和 300，就都是 1,000 行。反过来，即使行数一样，分组矩阵乘的形状或网络路径不同，各卡也未必同时结束。",
+          "research_query": "site:github.com vllm eplb balancedness avg max number tokens per rank balancedness vllm eplb_state.py",
+          "references": [
+            {
+              "title": "vllm/vllm/distributed/eplb/eplb_state.py at main · vllm-project/vllm · GitHub",
+              "url": "https://github.com/vllm-project/vllm/blob/main/vllm/distributed/eplb/eplb_state.py"
+            }
+          ]
+        },
+        {
+          "question": "每张卡发出和收到的行数都一样，跨机流量为什么还能相差很多？总数之外你还要记哪张表？",
+          "answer": "我会记一张按来源和目的地展开的流量矩阵 `S[i,j]`，元素表示这一轮从 i 发往 j 的实际行数或字节数。设卡 0、1 在第一台机器，卡 2、3 在第二台。第一种分配是 0 和 1 互发 100 行，2 和 3 也互发 100 行。第二种换成 0 和 2 互发、1 和 3 互发，仍然都是 100 行。\n\n两张矩阵的每行和每列之和完全相同，各卡计算量也可以相同。可第一种没有跨机数据，第二种单次分发有 400 行跨机。我会按物理节点把矩阵聚合，计算非对角块的流量，再按实际网卡映射找最繁忙的端口。若运行时已经按目标节点去重，统计时要用去重后的发送记录。",
+          "research_query": "site:arxiv.org MoE traffic matrix all-to-all expert placement inter node traffic locality token dispatch congestion alltoall load imbalance",
+          "references": [
+            {
+              "title": "LocMoE: A Low-Overhead MoE for Large Language Model Training",
+              "url": "https://arxiv.org/abs/2401.13920"
+            }
+          ]
+        },
+        {
+          "question": "慢批次里 InfiniBand 端口的 XmitWait 涨得很快，可以直接认定网卡已经把带宽跑满了吗？",
+          "answer": "XmitWait 关注的是端口有数据要发，却在一个计数时间单位里没有发出去的情况。下游流控额度不足、没有获得仲裁都可能使它增加。它能提示发送遇到阻塞，却没有直接说明这段时间实际送出了多少字节。带宽很低的端口也可能因为下游堵住而积累大量等待。\n\n我会取同一段时间里发送字节和等待计数的增量，按设备定义换算单位，再和接收端、相邻交换端口的计数对照。若等待上升、实际吞吐下降，而且慢批次的路由正好集中在这条路径上，就继续追查下游拥塞。还要比对链路错误和恢复计数，避免把物理链路异常造成的停顿误当作普通流量竞争。",
+          "research_query": "site:docs.nvidia.com InfiniBand port counters port_xmit_wait port_xmit_data congestion bandwidth perfquery link errors | site:docs.nvidia.com XmitWait number ticks data transmit insufficient credits lack of arbitration InfiniBand counters",
+          "references": [
+            {
+              "title": "ibdiagnet InfiniBand Fabric Diagnostic Tool User Manual v2.13.0",
+              "url": "https://docs.nvidia.com/ibdiagnet-infiniband-fabric-diagnostic-tool-user-manual-v2-13-0.pdf#page=43"
+            }
+          ]
+        },
+        {
+          "question": "集群刚跑过均匀大小的 All-to-All 压测，带宽正常。怎样在不加载整个大模型的情况下重现这次慢通信？",
+          "answer": "我会截取慢层的源到目的行数矩阵、隐藏维度、数据类型、打包方式、各卡进入时刻和物理拓扑。用同样大小的合成张量替代真实隐藏状态，在相同的通信后端上重放。若走支持变长切分的接口，就用矩阵的行设置发送切分，用列设置接收切分。若原实现有节点内转发或量化，还要保留这些路径。\n\n先让所有卡尽量同时发起，比较均匀分配和原始倾斜分配。再把各卡在原轨迹里的进入时间差加回来。只有倾斜时变慢，优先查热点流量和缓冲区排队。加回进入时间差才慢，优先追上游的慢卡。两者都无法复现时，再把并发的矩阵乘或其他通信流逐项加回来。",
+          "research_query": "site:github.com NVIDIA nccl-tests alltoall_perf equal size bandwidth benchmark MoE uneven alltoall variable sizes replay | site:docs.pytorch.org all_to_all_single uneven splits rank process input output different row counts",
+          "references": [
+            {
+              "title": "nccl-tests/doc/PERFORMANCE.md at master · NVIDIA/nccl-tests · GitHub",
+              "url": "https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md?plain=1"
+            },
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed._dist2.html"
+            }
+          ]
+        },
+        {
+          "question": "热点换得很快，能不能每个解码步结束就重排一次专家？统计窗口和重排间隔怎么选？",
+          "answer": "我会先分开两个参数。`window_size` 决定用过去多少步来估计专家负载，窗口短会对瞬时波动敏感，窗口长会把已经结束的热点也算进来。`step_interval` 决定隔多少步尝试重排。高频做决策并不会让上一轮权重迁移更快完成，反而可能追着短暂噪声来回搬。\n\n可以先估一笔账。假设一次迁移真正挡住请求的时间为 40 毫秒，调整后每步能省 0.2 毫秒，至少要持续 200 步才能收回这笔开销。若典型热点只活 30 步，我会优先利用已有副本分流。若热点常持续几千步，再根据历史路由回放不同窗口，比较净节省的时间和重排期间的尾延迟。",
+          "research_query": "site:docs.vllm.ai eplb window_size step_interval dynamic rebalance expert placement load monitoring asynchronous vllm",
+          "references": [
+            {
+              "title": "Expert Parallel Deployment - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/serving/expert_parallel_deployment/"
+            }
+          ]
+        },
+        {
+          "question": "加了冗余专家，各卡的计算时间更接近了，为什么服务能同时接住的长请求反而变少？",
+          "answer": "专家副本也要占显存，关键是这笔开销会在多层上重复。设一个模型有 40 个 MoE 层，每个专家是三块投影矩阵，隐藏宽度 4,096、中间宽度 1,024，按 BF16 存储。每卡每层多放一份需要 `3×4096×1024×2=24 MiB`，40 层就是 960 MiB，还没有算量化元数据或迁移缓冲区。\n\n若该卡分担的每个缓存 token 恰好需要 128 KiB，在显存预算固定时，960 MiB 相当于少存 7,680 个 token。于是单步计算可能变快，长请求却更容易排队或者被抢占。我会把每卡实际可用的 KV 块数、目标长度下能同时驻留的序列数和单步节省时间一起比较，再确定副本数量。",
+          "research_query": "site:docs.vllm.ai redundant experts memory GPU EPLB extra experts KV Cache throughput eplb redundant experts memory footprint",
+          "references": [
+            {
+              "title": "Expert Parallel Deployment - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.35.0/serving/expert_parallel_deployment/"
+            }
+          ]
+        },
+        {
+          "question": "在推理还没停的时候迁移专家，怎么保证正在执行的 token 不会用到一半旧权重、一半新权重？",
+          "answer": "我会把“把权重搬到目标位置”和“让新请求开始使用这个位置”分开。先让当前批次继续按旧映射执行，把要迁移的权重及对应的量化尺度准备到独立缓冲区。等拷贝完成，并确认即将覆盖的旧槽已经没有在途计算读取，再在相关 rank 一致认可的层边界切换映射。各卡不能只凭自己的拷贝完成就单独改表。\n\n例如旧槽 3 存专家 A，新方案要放 B。如果发送方还按旧表给 A 发数据，接收方已经用 B 的矩阵执行，形状完全可能合法，结果却是错的。我会在测试中让一张卡故意晚准备好，核对同一轮的映射版本、逻辑专家编号和输出，尤其覆盖分发已开始但合并尚未结束的批次。",
+          "research_query": "site:github.com vllm eplb asynchronous rearrangement expert weights transfer ready mapping commit layer expert buffer stream pending",
+          "references": [
+            {
+              "title": "vllm/vllm/distributed/eplb/eplb_state.py at main · vllm-project/vllm · GitHub",
+              "url": "https://github.com/vllm-project/vllm/blob/main/vllm/distributed/eplb/eplb_state.py"
+            }
+          ]
+        },
+        {
+          "question": "推理里复制热点专家可以直接分流，训练时也复制两份、各自做一次 optimizer.step 行不行？",
+          "answer": "如果两份副本各自更新，它们下一步就会变成两个不同的函数。假设同一逻辑专家的两份副本分别处理 90 个和 10 个位置，得到两组局部梯度。它们要先按原来训练目标的归一化方式合并，才能得到这一个专家应当接受的更新。若本地记录的是逐项梯度的平均，简单把两份平均再除以二就会过度放大小批次的贡献。\n\n一种做法是把副本产生的梯度归约回持有主权重的设备，用同一套优化器状态更新，再在下次使用前同步权重。采用梯度累积时还要明确哪些梯度已经合并、哪些缓冲需要清零。这样改变的是每份权重处理的输入子集，训练对象仍然只有原来那个逻辑专家。",
+          "research_query": "site:github.com deepseek-ai DeepEP redundant experts weight exchange gradient reduction redundant replicas training backward sync accumulation",
+          "references": [
+            {
+              "title": "DeepEP 冗余专家的权重交换和梯度归约接口",
+              "url": "https://github.com/DeepSeek-ai/DeepEP"
+            }
+          ]
+        },
+        {
+          "question": "两张卡收到的都是 512 行，有一张的专家矩阵乘却慢得多。把它细分到每个专家以后，应该怎么算实际工作量？",
+          "answer": "要看内核按多少行对齐。比如后端要求每个非空专家的输入块按 128 行补齐，卡 A 上四个专家分别拿到 `[128,128,128,128]`，刚好做 512 行。卡 B 是 `[129,129,129,125]`，对齐后变成 `[256,256,256,128]`，总计 896 行，实际处理的对齐行数多了 75%。两张卡的有效总行数相同，却可能需要不同数量的矩阵分块。\n\n我会从分发后的每专家计数和内核实际采用的对齐规则出发，比较有效行数、补齐行数和分块数。有的实现只对起始地址对齐或对尾块做掩码，不一定把每一行都算满。若确实浪费在尾块，尝试小 M 专用的分块或把对齐成本计入放置策略。",
+          "research_query": "site:docs.nvidia.com grouped gemm expert alignment token padding moe small expert counts m multiples performance grouped GEMM overhead",
+          "references": [
+            {
+              "title": "Mixture of Experts — Transformer Engine 2.22.0",
+              "url": "https://docs.nvidia.com/deeplearning/transformer-engine/features/mixture_of_experts/mixture_of_experts.html"
+            }
+          ]
+        },
+        {
+          "question": "调整专家位置后吞吐高了 20%，离线抽几条文本也看不出异常。能设计一个很小、能专门抓错路由的测试吗？",
+          "answer": "我会把真实专家暂时替换成容易识别的函数。让每个 token 带一个唯一数值 x，逻辑专家 i 的输出是一个只有第 i 维等于 x、其他维为零的向量。比如 `x=8`，选择专家 1 和 3，权重为 0.75 和 0.25，正确输出就只能是 `[0,6,0,2]`。发给错误专家会点亮错误维度，漏掉分支会少一项，副本算重会让某项翻倍。\n\n不同来源的 token 取不同 x，并混入两个专家同卡、某卡零输入、同一专家有两份副本等情况。先用单卡直接计算得到逐行基准，再让同一批路由穿过新旧布局。小测试通过后，再换回真实权重比较每层输出，区分映射错误和浮点合并顺序造成的微小差异。",
+          "research_query": "site:github.com deepseek-ai DeepEP test dispatch combine correctness routing weights restore source token indices reference compare errors duplicate expert mapping",
+          "references": [
+            {
+              "title": "DeepEP/deep_ep/utils/refs.py at main · deepseek-ai/DeepEP · GitHub",
+              "url": "https://github.com/deepseek-ai/DeepEP/blob/main/deep_ep/utils/refs.py"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.vllm.ai expert parallel eplb balancedness metrics load max mean redundant experts time window step interval recompute | site:docs.nvidia.com nsight systems rank skew communication imbalance alltoall waiting critical path nccl profiling moe | site:arxiv.org MoE load imbalance all to all communication skew expert replication deployment inference Mixture routing",
+      "references": [
+        {
+          "title": "Expert Parallel Deployment - vLLM",
+          "url": "https://docs.vllm.ai/en/latest/serving/expert_parallel_deployment/"
+        },
+        {
+          "title": "User Guide — Nsight Systems",
+          "url": "https://docs.nvidia.com/nsight-systems/UserGuide/"
+        },
+        {
+          "title": "Scaling Multi-Node Mixture-of-Experts Inference Using Expert Activation Patterns",
+          "url": "https://arxiv.org/abs/2604.23150"
+        }
+      ],
+      "spoken": "我先对齐同一批、同一层上各张卡的分发、专家计算和合并时间。若某张卡多收了大量行，专家计算晚结束，其他卡会先进入合并并等它，监控上就像通信变慢。若各卡差不多同时进入通信，再看源卡到目标卡的流量分布和链路计数，判断是不是同一条出口突然承担了大部分数据。",
+      "detail": "例如四张卡各收到 `[300,300,300,1100]` 行，在每行开销接近的情况下，最后一张卡是平均值 500 的 2.2 倍。我会把它的 1,100 行按逻辑专家拆开。几个中等热点凑在同一张卡上，换个摆放位置就可能有效。若单个专家本身接到 900 行，搬到任何一张卡仍然过重，就考虑复制它并分流。\n\n我会保留这批的路由和行数，分别重放通信和本地专家计算。布局调整后再用原样本看最晚完成的卡有没有提前，同时核对输出没有漏掉或重复计算任何一条分配。",
+      "format": "independent-v2",
+      "origins": [
+        "web:aiinfra-more-011"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "NVIDIA NCCL · Operations",
+      "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/operations.html"
+    ],
+    [
+      "llm-d · Disaggregated Serving",
+      "https://llm-d.ai/docs/architecture/disaggregation/pd-disaggregation"
+    ],
+    [
+      "PyTorch · AOT Compilation",
+      "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_aot_compile.html"
+    ],
+    [
+      "Ray Serve LLM",
+      "https://docs.ray.io/en/latest/serve/llm/"
+    ]
+  ]
+}

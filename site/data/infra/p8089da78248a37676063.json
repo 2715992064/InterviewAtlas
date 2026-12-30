@@ -1,1 +1,1082 @@
-@site/data/infra/p8089da78248a37676063.json
+{
+  "id": "point:p8089da78248a37676063",
+  "title": "FlashAttention",
+  "questions": [
+    {
+      "prompt": "FlashAttention 怎样在保留稠密注意力计算结果的前提下减少显存占用、加快计算？它究竟省了多少计算？",
+      "title": "FlashAttention 为什么能加速精确注意力",
+      "probes": [
+        {
+          "question": "长度 8192、头宽 128 的一个头，光是不把分数和概率写到显存，能省掉多少数据搬运？",
+          "answer": "先固定一种朴素实现，S 和 P 都是半精度、都是完整方阵。每张表大小为 `8192²×2=128 MiB`。QK 乘法写一次 S，softmax 读 S、写 P，最后的矩阵乘再读一次 P，四次合起来是 512 MiB 的逻辑读写。相比之下，一个 `[8192,128]` 的半精度 Q 只有 2 MiB。\n\n分块融合可以消掉这四次完整方阵的交接，但 512 MiB 不能直接当成实测 HBM 流量差。部分数据可能命中缓存，分块时 Q 或 K、V 又可能被多个线程块重复读取。两张表也可能复用同一段空间，所以累计流量、峰值占用和实际节约的时间要分别回答。",
+          "research_query": "site:arxiv.org flashattention memory traffic HBM materialize S P forward read write standard attention matrix algorithm",
+          "references": [
+            {
+              "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+              "url": "https://arxiv.org/abs/2205.14135"
+            }
+          ]
+        },
+        {
+          "question": "如果连一整行概率都没存，后面的键又会改变前面的权重，为什么不用回头把前面的键再读一遍？",
+          "answer": "对一个固定查询，旧位置 j 的最终权重等于 `exp(sⱼ)/Z总`。在只见到旧块时，它的局部权重是 `exp(sⱼ)/Z旧`。两者只差同一个系数 `Z旧/Z总`，这个系数和 j 无关。因此之前取回的整个加权向量都可以一起缩放，不必知道每一条旧权重。\n\n例如两块各自的输出是 2 和 8，真实归一化总量之比为 3 比 1，最终结果就是 `3/4×2+1/4×8=3.5`，直接平均得到的 5 会算错。实际用行最大值和缩放后的指数和表示总量，避免显式计算很大的指数。这里依赖于最终需要的是对 V 的线性加权和。",
+          "research_query": "site:arxiv.org self-attention does not need O(n^2) memory Rabe Staats exact attention weighted sum memory complexity",
+          "references": [
+            {
+              "title": "Self-attention Does Not Need $O(n^2)$ Memory",
+              "url": "https://arxiv.org/abs/2112.05682"
+            }
+          ]
+        },
+        {
+          "question": "我想画每个头的注意力热力图，要求接口把完整概率矩阵也返回，线性显存的结论还成立吗？",
+          "answer": "只要调用方要求同时拿着全部 `H×N×N` 个概率，输出本身就有平方级大小。内核内部再节省，也无法在普通稠密张量中用线性空间装下这份结果。某些 FlashAttention 接口还有测试用途的概率返回选项，源码会提示其缩放未必与标准概率一致，不能直接当成可视化真值。\n\n如果只想看最后一个词对前文的依赖，可以保留该行 Q 和本层 K，按相同的位置编码、缩放、偏置和屏蔽规则重算这一行，显存就只需容纳 N 个分数。需要分析少数层或头时也可指定范围重算，并明确展示的是 dropout 前的概率还是训练时实际参与读值的权重。",
+          "research_query": "site:github.com Dao-AILab flash-attention return_attn_probs testing purposes not guaranteed correct scaling softmax_lse",
+          "references": [
+            {
+              "title": "flash-attention/hopper/flash_attn_interface.py at main · Dao-AILab/flash-attention · GitHub",
+              "url": "https://github.com/Dao-AILab/flash-attention/blob/main/hopper/flash_attn_interface.py"
+            }
+          ]
+        },
+        {
+          "question": "只想知道某个头的注意力分布有多集中，有没有办法不导出热力图，在线算出每行的熵？",
+          "answer": "可以从 softmax 的定义推出来。只考虑有效位置，设 `pⱼ=exp(sⱼ)/Z`，则 `H=−Σpⱼlog pⱼ=log Z−Σpⱼsⱼ`。前一项已经能从行统计量得到 `log Z=m+log l`。后一项与读出 V 的公式相同，只需把每个位置的值换成它自己的分数。\n\n因此可以在内核里多维护一个标量 `r=Σexp(sⱼ−m)sⱼ`，遇到更大的最大值时与输出分子一起重缩放。最终熵为 `m+log l−r/l`。被遮住的项要排除，避免零乘负无穷。等分 k 个有效键时应得到 `log k`。这是可以增加的统计量，普通接口只返回输出和归一化常数时，仍缺少 r。",
+          "research_query": "site:arxiv.org FlashAttention 2 algorithm softmax logsumexp entropy row statistics attention weights memory | site:arxiv.org attention entropy flashattention online entropy compute logsumexp attention weighted score entropy without materializing",
+          "references": [
+            {
+              "title": "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+              "url": "https://arxiv.org/abs/2307.08691"
+            },
+            {
+              "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+              "url": "https://arxiv.org/abs/2205.14135"
+            }
+          ]
+        },
+        {
+          "question": "说 FlashAttention 显存只随长度线性增长，是否也意味着它只需从大显存线性地读一次数据？",
+          "answer": "峰值空间看同时存活多少数据，I/O 量则把重复读取也记进去。假设片上能放 M 个标量，取一个查询块保留约 `M/d` 行输出状态，每个查询块都要扫过 `Θ(Nd)` 个键值元素。查询块的数目约为 `Nd/M`，于是总流量中会出现 `Θ(N²d²/M)` 这一项，此外至少还要读写输入输出。\n\n这个估算忽略了分块常数和缓存命中，M 是元素容量，代入字节数前要换单位。它揭示的是固定片上容量时，哪怕不保存任何全尺寸中间矩阵，随着 N 增大，同一段键值仍可能被不同查询块读很多次。线性空间与平方级累计访问可以同时成立。",
+          "research_query": "site:arxiv.org FlashAttention IO complexity memory size M lower bound HBM accesses N squared d squared M",
+          "references": [
+            {
+              "title": "The I/O Complexity of Attention, or How Optimal is Flash Attention?",
+              "url": "https://arxiv.org/abs/2402.07443"
+            }
+          ]
+        },
+        {
+          "question": "既然已经按块处理，直接扔掉分数都很小的块，能不能既少算又保证和原来一样？",
+          "answer": "要有严格的可见性依据才能无损地跳过。因果注意力中整个块都来自未来，或明确的窗口规则把这块排除，按定义它对分子、分母都没有贡献。分数很小的有效块仍有正的概率质量，丢弃后连其他位置的相对总权重都会变。\n\n举个极端例子，一个键分数为 0，另外一万个键的分数都是 −10。单个小项只有 `exp(−10)`，合计却约为 0.454，在总概率里占约 31.2%。如果这些值都指向同一个方向，丢掉它们会明显改变输出。按经验阈值筛选可以研究误差和速度，但已经引入了稀疏近似。",
+          "research_query": "site:arxiv.org FlashAttention block sparse attention exact approximate speedups block sparse skip blocks IO aware",
+          "references": [
+            {
+              "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+              "url": "https://arxiv.org/abs/2205.14135"
+            }
+          ]
+        },
+        {
+          "question": "同一组输入换成 FlashAttention 后，最后几位小数变了。怎样区分正常舍入和算错？",
+          "answer": "精确注意力指实数运算下保留了全部有效项及同一套归一化。浮点求和没有结合律，分块次序、行最大值更新、乘加融合及中间结果写回的精度都会改变末位。比较时我会先禁用 dropout，用同一份已量化到目标精度的输入升到双精度跑小规模参考，分别比较普通实现和融合实现相对它的误差。\n\n接近零的值主要看绝对误差，同时看整行误差范数和最大偏差所在的位置。如果误差在因果边界、最后一个不完整块或某一批的填充区突然变大，应优先检查掩码、长度与步长。再用相同上游梯度比较 `dQ、dK、dV`，避免前向碰巧相近掩盖反向错误。",
+          "research_query": "site:docs.pytorch.org numerical accuracy batched non associative floating point operations order scaled dot product attention different backend numerical error",
+          "references": [
+            {
+              "title": "Numerical accuracy — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/numerical_accuracy.html"
+            }
+          ]
+        },
+        {
+          "question": "为什么长提示词的首轮计算快了很多，每次只生成一个词时却看不到同样的加速？",
+          "answer": "首轮同时处理很多查询，显式注意力会生成接近 `N×N` 的分数表，融合能消除大量中间读写。同一块 K、V 还可以被多个查询行复用。带缓存的单步解码只剩一行查询，分数表是 `1×N`，而读取历史 K、V 仍要处理 `2Nd` 个元素。少写一行分数相对总流量的收益就小得多。\n\n此外，若并行工作只分配给不同样本、头和查询块，小批量下一行查询可能撑不起整张 GPU。Flash-Decoding 会沿键值长度再拆任务，各段独立算局部输出和归一化信息，再合并成一行。它在额外并行度与最后一次归并之间做取舍。",
+          "research_query": "site:arxiv.org flashattention inference small query decode FlashDecoding key value memory bandwidth batch size | site:pytorch.org/blog/flash-decoding Flash decoding attention small query sequence length K V parallel",
+          "references": [
+            {
+              "title": "Flash-Decoding for long-context inference - PyTorch",
+              "url": "https://pytorch.org/blog/flash-decoding/?hss_channel=lcp-78618366"
+            }
+          ]
+        },
+        {
+          "question": "代码已经改成 `scaled_dot_product_attention`，怎么确认这一次输入真的使用了 FlashAttention？",
+          "answer": "SDPA 是统一入口，实际后端还取决于设备、数据类型、头宽、掩码形式、步长和当前构建支持。可以先保留原调用，用 Profiler 查看真实执行的算子和内核。再只允许 Flash 后端运行同一个样本，若当前组合不满足条件，就根据提示定位原因。\n\n```python\nfrom torch.nn.attention import sdpa_kernel, SDPBackend\nfrom torch.nn.functional import scaled_dot_product_attention\nwith sdpa_kernel(SDPBackend.FLASH_ATTENTION):\n    y = scaled_dot_product_attention(q, k, v, dropout_p=0.)\n```\n\n强制运行成功只证明它能用，不能证明默认调度一定选了它。还要保留原有因果设置和掩码，避免为了通过测试把实际问题换成了更简单的稠密输入。",
+          "research_query": "site:docs.pytorch.org torch scaled dot product attention fused kernels sdpa_kernel forced backend warning limitations",
+          "references": [
+            {
+              "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html"
+            }
+          ]
+        },
+        {
+          "question": "矩阵乘满足结合律，为什么 FlashAttention 不先算一个很小的 `KᵀV`，再乘 Q，连平方计算也省掉？",
+          "answer": "如果目标真是 `(QKᵀ)V`，确实可以改写成 `Q(KᵀV)`。标准注意力中间还有按行的指数和归一化，不能把这个非线性过程移到最后。只取一个标量查询 `q=0`，所有分数都等于 0，softmax 会返回均匀权重，结果是 V 的均值。改成 `q(KᵀV)` 却只能返回零。\n\n有些线性注意力会把匹配函数写成 `φ(q)ᵀφ(k)`，提前累加键特征与值的外积，还会维护归一化所需的键特征和。这种做法依赖选用的核或近似。FlashAttention 保留原始 softmax，所以不同查询仍需与对应的有效键计算匹配分数。",
+          "research_query": "site:arxiv.org FlashAttention attention linear approximate kernel trick softmax non associativity efficient attention reorder K transpose V | site:arxiv.org Transformers are RNNs linear attention associativity kernel feature map Katharopoulos",
+          "references": [
+            {
+              "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+              "url": "https://arxiv.org/abs/2205.14135"
+            },
+            {
+              "title": "Transformers are RNNs: Fast Autoregressive Transformers with Linear Attention",
+              "url": "https://arxiv.org/abs/2006.16236"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org FlashAttention fast memory efficient exact attention less HBM tiling quadratic IO complexity recomputation",
+      "references": [
+        {
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "url": "https://arxiv.org/abs/2205.14135"
+        },
+        {
+          "title": "FlashAttention 原论文 · 分块算法与 I/O 分析",
+          "url": "https://arxiv.org/pdf/2205.14135"
+        }
+      ],
+      "spoken": "普通实现把 `S=QKᵀ/√d` 写到显存，读回来做 softmax，又把概率 P 写出去，最后再读回来乘 V。长序列下，这两张大表的往返很贵。FlashAttention 每次只在片上算一小块分数，立刻用它更新每一行的归一化信息和加权输出，用完就丢掉这块分数。",
+      "detail": "看一个查询。已经读过的键记为 A，保存最大值 m、指数和 `l=Σₐexp(sₐ−m)`、未归一化的值和 `u=Σₐexp(sₐ−m)vₐ`。读到新块 B，把 m 更新到两块的共同最大值 m′，旧的 l、u 都乘上 `exp(m−m′)`，再加进按 m′ 计算的新块贡献。最后返回 `u/l`。这就是把整行 softmax 的分子分母分段累加，所以没有遗漏跨块竞争。\n\n长度 N、头宽 d 时，完整稠密注意力仍需 `Θ(N²d)` 的主要乘加，训练反向还可能重算分数。省掉的是 `N×N` 中间矩阵的长期存储和反复搬运。固定头宽时，输入、输出和行统计量只随 N 线性增长。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q25492",
+        "local:Q54630",
+        "infra:IG001-Q05",
+        "infra:IG004-Q01",
+        "infra:IG028-Q03",
+        "infra:IG050-Q03",
+        "infra:IG051-Q03",
+        "infra:IG071-Q15",
+        "infra:IG073-Q03",
+        "infra:IG085-Q04",
+        "infra:IG119-Q01",
+        "infra:IG120-Q09",
+        "infra:IG127-Q01",
+        "infra:IG132-Q09",
+        "infra:IG139-Q06",
+        "infra:IG142-Q05",
+        "infra:IG171-Q03"
+      ]
+    },
+    {
+      "prompt": "FlashAttention-2 为什么把查询块放到外层？从第一版到 Hopper 上的第三版、Blackwell 上的第四版，每一步改了哪些实际瓶颈？",
+      "title": "FlashAttention 的四代演进与查询分块",
+      "probes": [
+        {
+          "question": "批量只有 1、8 个头、8192 个词，沿查询长度再切到底能多分出多少工作？",
+          "answer": "如果一个样本的一个头只分给一个线程块，整个网格就只有 8 个独立任务。假设每块负责 128 行查询，一个头可以切成 `8192/128=64` 组，总计有 `1×8×64=512` 个可独立调度的任务。每个任务只写自己的输出行，不需要等别的查询块把分母送过来。\n\n这只是可调度任务数从 8 增至 512，不能推算成 64 倍加速。每个查询块都要访问对应的 K、V，寄存器和共享内存还限制每个 SM 能驻留多少块。若使用因果注意力，前面的查询块只需要扫很短的历史，最后几个块却很长，任务大小还不均衡。",
+          "research_query": "site:arxiv.org FlashAttention-2 outer loop Q blocks thread block batch heads low occupancy Tr parallelize sequence length forward pass",
+          "references": [
+            {
+              "title": "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+              "url": "https://arxiv.org/abs/2307.08691"
+            }
+          ]
+        },
+        {
+          "question": "论文里既讲沿序列并行，又讲从 sliced-K 改为 sliced-Q。后者具体少了哪一次通信？",
+          "answer": "前者讨论不同线程块领取哪些任务，后者讨论同一个线程块内多个 warp 如何合作。假设有四个 warp，原来的划分让它们共享 Q，各处理一部分 K、V。同一个查询的输出就散落在四个局部结果里，需要把部分结果写入共享内存、同步，再结合各自贡献完成归并。\n\n改成按 Q 切后，每个 warp 拿不同的查询行，共用同一块 K、V。某个查询对这一块键的分数以及读值结果，都由负责它的 warp 计算，可以直接更新自己的累加器。省掉的是跨 warp 拼合同一行输出的读写和同步。加载共享数据时所需的协作、warp 内部的规约仍然存在。",
+          "research_query": "site:crfm.stanford.edu flashattention-2 sliced K sliced Q warps shared memory writes communication",
+          "references": [
+            {
+              "title": "Stanford CRFM · FlashAttention-2 的 warp 工作划分",
+              "url": "https://crfm.stanford.edu/2023/07/17/flash2.html"
+            }
+          ]
+        },
+        {
+          "question": "第二版说要少做矩阵乘以外的运算，在线 softmax 哪些步骤真的可以省？",
+          "answer": "若每处理一块都保留归一化后的输出 `O=u/l`，下一块到来时先要把 O 乘回旧的 l，再按新最大值调整，合上新贡献以后还要除以新分母。对一个 d 维输出向量，每次都在反复做逐元素乘除。\n\n可以始终保留未归一化的 u。设 `α=exp(m旧−m新)`，新块在新基准下给出分子 b 和分母 a，只更新 `u←αu+b`、`l←αl+a`，等所有块结束一次性除以 l。最大值改变时的尺度修正仍要处理，省掉的是每轮的归一化和恢复。矩阵乘走高速专用单元后，这些普通算术的耗时占比就很可观。",
+          "research_query": "site:arxiv.org FlashAttention-2 non-matmul FLOPs rescaling output unnormalized divide end instead of every block",
+          "references": [
+            {
+              "title": "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+              "url": "https://arxiv.org/abs/2307.08691"
+            }
+          ]
+        },
+        {
+          "question": "前向按 Q 切得很顺，为什么第二版的反向实现又让线程块去负责 K、V？",
+          "answer": "看梯度最后写到哪里。令 `S=QKᵀ/√d`、`P=softmax(S)`、上游梯度为 G。对一段固定的键值列，`dV=PᵀG` 和 `dK=dSᵀQ/√d` 都要求把不同查询行的贡献加起来。让一个线程块固定这段 K、V，顺序扫过查询块，就能把这两份梯度留在片上累计，最后分别写一次。\n\n代价转移到了 `dQ=dS K/√d`。不同键块会给同一行查询贡献部分梯度，论文里的并行反向通过原子加法汇合它们。若改成按查询行分工，dQ 更直接，但 dK 和 dV 就需要跨块合并。选择分工要看哪一侧的写回与同步代价更大。",
+          "research_query": "site:arxiv.org FlashAttention-2 backward loop key value blocks parallel dQ atomic add gradient thread blocks",
+          "references": [
+            {
+              "title": "FlashAttention-2 · 图 2 与反向并行方案",
+              "url": "https://arxiv.org/pdf/2307.08691"
+            }
+          ]
+        },
+        {
+          "question": "Flash-Decoding 沿 K、V 切分后，最后的 combine kernel 大概占多长时间？能直接回答 20% 吗？",
+          "answer": "Flash-Decoding 的第一段并行算每份局部输出和行归一化常数，第二段把同一查询的各份结果加权合并。FlashDecoding++ 论文提过约 20% 的开销，描述的是其研究条件下局部 softmax 的同步更新，和任意一次运行中独立 combine 内核的耗时占比并不能直接画等号。\n\n如果面试官问当前实现，我会固定序列长度、头宽、批量和切分数，在 GPU 时间线上取 `t合并/(t分块+t合并)`。例如两个内核分别为 36 和 4 微秒，本例占比就是 10%。切分越多，局部输出和归一化常数越多，合并开销可能上升。应让切分后节约的时间覆盖这部分新增成本。",
+          "research_query": "site:pytorch.org/blog/flash-decoding second kernel combine reduction logsumexp overhead percentage Flash-Decoding | site:arxiv.org \"FlashDecoding++\" \"synchronization\" overhead partial softmax kernel time percent latency",
+          "references": [
+            {
+              "title": "Flash-Decoding for long-context inference - PyTorch",
+              "url": "https://pytorch.org/blog/flash-decoding/"
+            },
+            {
+              "title": "FlashDecoding++: Faster Large Language Model Inference on GPUs",
+              "url": "https://arxiv.org/abs/2311.01282"
+            }
+          ]
+        },
+        {
+          "question": "Hopper 上把一部分 warp 专门拿去搬数据，不就少了做计算的线程吗？为什么还会快？",
+          "answer": "Hopper 的 TMA 可以在发出描述块形状和地址的请求后异步完成搬运。生产者 warp 提前把后续 K、V 块送进共享内存，消费者 warp group 则用已经到达的块发起矩阵计算。这样原本先等搬完、再开始计算的两段时间有机会重叠，计算线程也能少做一部分地址计算和数据中转。\n\n关键在缓冲区的轮换。消费者读之前要确认这一块已到齐，生产者覆写同一个槽之前要等上一轮消费者用完。若序列短到没有足够的后续块，或多级缓冲挤占共享内存、降低驻留并行度，新增同步与分工成本就可能抵消收益。",
+          "research_query": "site:tridao.me flash attention 3 producer consumer warp TMA WGMMA pingpong scheduling Hopper overlap",
+          "references": [
+            {
+              "title": "FlashAttention-3 · §3.1 生产者与消费者",
+              "url": "https://tridao.me/publications/flash3/flash3.pdf#page=4"
+            }
+          ]
+        },
+        {
+          "question": "同一块上必须先算 QK、再算 softmax、最后乘 V，这么强的依赖，第三版到底重叠了哪两件事？",
+          "answer": "同一块的依赖没有被打破。第 j 块的分数已经得到时，第 j+1 块的 `QKᵀ` 只依赖 Q 和下一块 K，并不需要第 j 块的概率。可以先向异步矩阵单元发出下一块的乘法，再用普通运算单元处理当前块的最大值、指数和归一化更新。等下一块分数真正要被读取时，再等待对应指令完成。\n\n还可以让负责不同查询的 warp group 错开各自的矩阵乘与 softmax 阶段。前者是同一组线程跨迭代交错，后者是多组线程之间调度。两种方式都需要额外的在途状态，寄存器装不下时就要权衡流水深度和溢写成本。",
+          "research_query": "site:tridao.me flashattention 3 intra warpgroups overlapping GEMM softmax previous iteration interleaving pingpong",
+          "references": [
+            {
+              "title": "FlashAttention-3 · §3.2 矩阵乘与 softmax 的交错执行",
+              "url": "https://tridao.me/publications/flash3/flash3.pdf#page=6"
+            }
+          ]
+        },
+        {
+          "question": "第三版的 FP8 路径为什么可以先把 Q、K 的通道打散？这样不会把注意力的相似度也改了吗？",
+          "answer": "让 Q、K 在匹配通道上右乘同一个正交矩阵 R。精确运算下 `(QR)(KR)ᵀ=QRRᵀKᵀ=QKᵀ`，所以原本的点积得以保留。使用带随机符号的正交混合，可以让只集中在少数通道上的大值分散到更多通道，降低单个异常值支配整块量化尺度的风险。\n\n再配合分块量化，每块按自身动态范围选择尺度，小值较多的块不必为远处的大值预留过多范围。正交性保证的是量化前的代数等价，舍入到 FP8 后仍有误差。若两边使用不同的旋转，或把它插到与位置变换不相容的顺序，连量化前的等式也可能不再成立。",
+          "research_query": "site:arxiv.org FlashAttention-3 FP8 incoherent processing random orthogonal matrix Q K block quantization outliers",
+          "references": [
+            {
+              "title": "FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision",
+              "url": "https://arxiv.org/abs/2407.08608"
+            }
+          ]
+        },
+        {
+          "question": "Blackwell 明明有硬件指数指令，第四版却拿一部分普通乘加去近似指数，为什么舍近求远？",
+          "answer": "要看哪种执行单元排队最久。矩阵乘吞吐快速提高后，每个分数仍然需要求指数，专用函数单元可能已经满载，普通算术单元却还有空余。把部分 `2ˣ` 拆成整数指数和小区间上的多项式近似，就能把一部分任务交给普通乘加，与硬件指数并行处理。\n\n第四版论文给出的策略只对一行里约 10% 到 25% 的元素使用软件近似，其余走硬件指令，具体比例按分块配置调优。全改软件会占更多寄存器和指令，甚至引起溢写。因而要同时衡量数值误差、寄存器用量和总耗时，不能只比较单条指数的延迟。",
+          "research_query": "site:arxiv.org FlashAttention-4 Blackwell TMEM 2 CTA tcgen05 SFU software exp polynomial approximation",
+          "references": [
+            {
+              "title": "FlashAttention-4: Algorithm and Kernel Pipelining Co-Design for Asymmetric Hardware Scaling",
+              "url": "https://arxiv.org/pdf/2603.05451"
+            }
+          ]
+        },
+        {
+          "question": "第四版遇到更大的分数有时也不更新行最大值，前面算好的输出为什么不会错？",
+          "answer": "softmax 允许整行减去任意共同常数，取最大值是为了限制指数范围。设当前基准是 10，新块最大分数是 11。若决定暂时不换基准，新块也按 10 计算，最大指数变成 `exp(1)`。只要中间结果可以表示，旧分子和分母都不必重缩放，合并后概率依然正确。\n\n关键是分子、分母和记录下来的基准保持一致。若偷偷把基准改成 11，却不修正旧累加器，两块的相对权重就会出错。第四版按阈值决定何时整体换基准，把一部分高维向量的乘法省掉。阈值需要结合指数底数、数据类型和剩余的数值范围设置。",
+          "research_query": "site:arxiv.org \"FlashAttention-4\" \"rescaling\" threshold skip softmax update max",
+          "references": [
+            {
+              "title": "FlashAttention-4: Algorithm and Kernel Pipelining Co-Design for Asymmetric Hardware Scaling",
+              "url": "https://arxiv.org/pdf/2603.05451"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org FlashAttention-4 Blackwell algorithm pipeline exponential softmax generation tcgen05 hardware | site:arxiv.org FlashAttention-2 better parallelism work partitioning sliced q non-matmul fewer | site:arxiv.org FlashAttention-3 Hopper asynchrony low precision warp specialization WGMMA TMA | site:arxiv.org FlashAttention fast exact IO awareness tiling 2205.14135",
+      "references": [
+        {
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "url": "https://arxiv.org/abs/2205.14135"
+        },
+        {
+          "title": "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+          "url": "https://arxiv.org/abs/2307.08691"
+        },
+        {
+          "title": "FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision",
+          "url": "https://arxiv.org/abs/2407.08608"
+        },
+        {
+          "title": "FlashAttention-4: Algorithm and Kernel Pipelining Co-Design for Asymmetric Hardware Scaling",
+          "url": "https://arxiv.org/abs/2603.05451"
+        }
+      ],
+      "spoken": "第二版前向让一个线程块负责一组查询行，读入 Q 后沿 K、V 的长度扫描。每个查询只在自己那一行里归一化，不同行之间没有依赖。这样一组线程能把行最大值、指数和、输出累加器留在片上，算完后一次写出，还可以把长序列上的不同查询块分给更多 SM。",
+      "detail": "第一版用分块、在线 softmax 和反向重算，省掉大分数表的显存往返。第二版在此基础上重新分配线程块和 warp 的工作，并延迟归一化，让矩阵乘之外的规约、缩放和同步占比下降。单看循环顺序解释不了全部收益。\n\n第三版利用 Hopper 的 TMA 异步搬运和 WGMMA 矩阵指令，把载入、矩阵乘和不同块的 softmax 交错执行，并设计 FP8 路径。到了 Blackwell，矩阵吞吐提升快于指数单元与共享内存带宽，第四版围绕张量内存、异步流水和减少指数与重缩放开销继续优化。四代都围绕同一行注意力计算，硬件变化决定了下一步最值得省哪段时间。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0826",
+        "infra:IG003-Q02",
+        "infra:IG079-Q02",
+        "infra:IG097-Q08",
+        "infra:IG120-Q10"
+      ]
+    },
+    {
+      "prompt": "手写 FlashAttention 第一版的前向算法。请写清楚 Bc 和 Br 如何取、哪一层循环扫描 K 和 V，以及跨块更新在线 softmax 时怎样处理尾块与因果掩码。",
+      "title": "用可运行代码还原 FlashAttention v1 的分块前向",
+      "probes": [
+        {
+          "question": "论文里 `M/(4d)` 的 4 从哪里来？给一块 64 KiB 的空间就能直接算出实际最快的 Bc 吗？",
+          "answer": "把 K 块和 V 块各按 `Bc×d` 算，Q 和输出块各按 `Br×d` 算。让这几组主要数据都控制在片上容量的同一个量级，便能得到 `Bc` 与 `M/d` 成正比的估算。再让 `Br≤d`，分数块的 `Br×Bc` 也不会比 `d×Bc` 更大。常数 4 是原论文的分块选择，不能当作完整的硬件占用公式。\n\n比如假设 64 KiB 全部按两字节元素折算，M 是 32768，d 为 64 时得到 Bc 约 128、Br 为 64。真实内核还有 FP32 累加器、对齐、双缓冲与寄存器限制。实际选择要逐项核对这些数据在哪一级存储，再试与矩阵指令匹配的尺寸。",
+          "research_query": "site:arxiv.org FlashAttention algorithm 1 Bc Br SRAM size 4d tiling block width memory bound IO complexity",
+          "references": [
+            {
+              "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+              "url": "https://arxiv.org/abs/2205.14135"
+            }
+          ]
+        },
+        {
+          "question": "面试官说“只用一个循环写在线 softmax”，你能先不管分块，给出每读一个数时的更新式吗？",
+          "answer": "从 `m=−∞, l=0` 开始。每读到一个有限分数 x，就更新 `m′=max(m,x)`、`l′=l·exp(m−m′)+exp(x−m′)`，然后用新状态替换旧状态。读完后已经知道 `log Z=m+log l`。这里的一趟得到的是归一化常数，若要求输出每一个概率，仍要保存或重读原分数。\n\n把它扩展到注意力，只需同时读一个值向量 v，增加 `u′=u·exp(m−m′)+exp(x−m′)v`。最终直接输出 `u/l`。固定一行查询后，遍历键值只需一个循环。若一次读取一块键，就把新项改成块内的指数和与加权值和，得到主实现的分块版本。",
+          "research_query": "site:arxiv.org online normalizer calculation softmax running maximum denominator one pass Milakov Gibiansky",
+          "references": [
+            {
+              "title": "Online normalizer calculation for softmax",
+              "url": "https://arxiv.org/abs/1805.02867"
+            }
+          ]
+        },
+        {
+          "question": "代码里的 `old_mass * out` 为什么不能只写成 `exp(m−new_m) * out`？能手算一行吗？",
+          "answer": "取三个分数 `[0,ln 2,ln 4]`、三个标量值 `[2,5,9]`，前两个位置为第一块。以 `ln 2` 为基准，第一块的指数为 `[1/2,1]`，分母 l 是 1.5，输出 O 为 `(1+5)/1.5=4`。O 已经除过分母，单独看它无法知道这块累计了多少权重。\n\n第二块把基准提高到 `ln 4`，旧权重缩小一半，旧的总量变成 `1.5×0.5=0.75`。新输出为 `(0.75×4+9)/(0.75+1)=48/7`。直接按整行权重 `[1,2,4]` 计算也得到 `48/7`。若漏掉 l，就把第一块当成了只有一个单位权重的候选。",
+          "research_query": "site:arxiv.org FlashAttention algorithm stable softmax recombine block normalized output max denominator online numerator base",
+          "references": [
+            {
+              "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+              "url": "https://arxiv.org/abs/2205.14135"
+            }
+          ]
+        },
+        {
+          "question": "Br 和 Bc 不相等时，能不能直接比较行块和列块的编号，判断是不是在因果对角线上方？",
+          "answer": "应该比较它们覆盖的全局下标。设行范围 `[i₀,i₁)`，列范围 `[j₀,j₁)`。如果 `j₀≥i₁`，所有键都在这批查询之后，整块可跳过。如果 `j₁−1≤i₀`，最晚的键也没有晚于最早的查询，整块都可见。其余才需要逐个判断 `j≤i`。\n\n例如 Br 为 2、Bc 为 4，行块编号 1 对应查询 2、3，列块编号 0 对应键 0 到 3。尽管列块编号更小，查询 2 仍然不能读键 3。反过来，当行块比列块大，简单按编号跳过也可能误删合法位置。代码用真实索引做比较，尾块自然沿用相同规则。",
+          "research_query": "site:triton-lang.org fused attention Triton causal off-band on-band mask BLOCK_M BLOCK_N diagonal stage",
+          "references": [
+            {
+              "title": "Fused Attention — Triton documentation",
+              "url": "https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html"
+            }
+          ]
+        },
+        {
+          "question": "把这段代码搬到固定形状的 GPU tile 上，最后只剩 3 个键，其他位置载入零就够了吗？",
+          "answer": "尾块要同时解决访存安全和概率计算两个问题。加载时用全局下标小于真实长度的条件保护 K、V，越界的通道可以读成零。这样可以防止非法访问，但补零的键与 Q 点积为零，依然会给分母贡献 `exp(0)`。如果真实分数也都为零，原本三个键应该各分三分之一，补成八列以后却会变成八分之一。\n\n因此在求块内最大值和指数和前，还要把越界列标成不可见。行方向同理，越界的查询不写回输出和行统计量。若只有通道维度为对齐而补零，点积中的这些通道确实不贡献数值，此时缩放因子仍应使用原始头宽。",
+          "research_query": "site:triton-lang.org triton language load mask other store boundary check masked values tail softmax padding",
+          "references": [
+            {
+              "title": "triton.language.load — Triton documentation",
+              "url": "https://triton-lang.org/main/python-api/generated/triton.language.load.html"
+            }
+          ]
+        },
+        {
+          "question": "如果两块 K、V 分别在不同设备上，能各自算完再合并吗？每台设备最少传回哪些量就够用？",
+          "answer": "两边要处理同一个查询，并使用一致的全局位置、缩放与掩码。对于非空的两段，设备 A 返回局部输出 `Oₐ` 与 `Lₐ=log Σₐ exp(s)`，B 同理。合并端求 `L=logaddexp(Lₐ,Lᵦ)`，再算 `O=exp(Lₐ−L)Oₐ+exp(Lᵦ−L)Oᵦ`，每行传回一个值向量和一个标量就够了。\n\n这对状态仍可继续参加下一次归并，所以多个设备可以树形合并。若某段没有可见键，直接忽略它，两段都空则走空行约定。各段需要覆盖不重叠的键集合，若两张卡都把共享前缀算了一遍，简单相加会把前缀权重错误地计入两次。",
+          "research_query": "site:arxiv.org flash attention online softmax order invariant reductions associativity attention merge states flashinfer | site:docs.flashinfer.ai cascade attention merge states associative commutative attention state logsumexp",
+          "references": [
+            {
+              "title": "flashinfer.cascade - FlashInfer 0.7.8 documentation",
+              "url": "https://docs.flashinfer.ai/api/cascade.html"
+            }
+          ]
+        },
+        {
+          "question": "如果训练时要给概率加 dropout，代码中的 `p.sum` 和 `p @ vj` 都要用丢弃后的 p 吗？",
+          "answer": "只有值的加权和需要应用随机掩码。设 Z 以概率 r 为零，其余时候是 `1/(1−r)`。标准注意力先用全部有效分数归一化，再对归一化后的概率乘 Z。映射到这段代码，分母仍然加 `p.sum(...)`，新分子则改为 `(p*Z) @ vj`，旧块的贡献已经包含之前的随机选择。\n\n如果连分母一起改，就变成只在幸存位置之间重新归一化。比如两个等权位置、丢弃率一半，恰好两项都保留时，标准 dropout 会把输出放大一倍，重新归一化却会保持原值。训练反向重算时还要恢复同一组随机选择，不能对同一个位置重新独立抽样。",
+          "research_query": "site:arxiv.org flashattention dropout rng state algorithm mask probability unnormalized P divisor softmax 2205.14135",
+          "references": [
+            {
+              "title": "FlashAttention 原论文 · 附录 B 的掩码与 dropout 算法",
+              "url": "https://arxiv.org/pdf/2205.14135"
+            }
+          ]
+        },
+        {
+          "question": "固定 N 为 4096，把 Bc 从 64 提到 128，按第一版的循环顺序，究竟是哪一组张量少读了一半？",
+          "answer": "先按无因果限制的完整前向算法计数。Bc 为 64 时有 64 个列块，每固定一次 K、V 都要扫完全部 Q，并更新对应的输出 O、最大值 m 和指数和 l。列块变宽到 128 时只需 32 轮，所以 Q 和行状态的整段扫描次数减半。每轮载入的 K、V 虽然翻倍，总轮数也减半，遍历的键值总元素数并没有变。\n\n在这个抽象模型里，点积配对数仍是 `4096²`。真正执行时更宽的列块要求更多片上空间，可能减少能并发驻留的线程块，缓存命中也会改变。若有因果掩码，还要扣除整块无效时实际跳过的读写，不能直接把扫描次数当成运行耗时。",
+          "research_query": "site:arxiv.org FlashAttention IO complexity blocks reread Q output rows K V HBM loops Algorithm 1 memory passes",
+          "references": [
+            {
+              "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+              "url": "https://arxiv.org/abs/2205.14135"
+            }
+          ]
+        },
+        {
+          "question": "改写成 Triton 时我把 `exp` 全换成了 `exp2`，为什么概率分布变平了？",
+          "answer": "`exp2(x)` 表示 `2ˣ`，原来的 `exp(x)` 等于 `2^(x·log₂e)`。若只替换函数名，相当于把所有分数乘上 `ln 2≈0.693` 再做原来的 softmax，分差缩小，分布就会变平。两个分数相差 1 时，原本的概率比是 e，改完只剩 2。\n\n实现上可在点积缩放时一次乘上 `log₂e≈1.442695`，把有限偏置也换到相同单位。后续块内指数和新旧基准转换都使用 `exp2`。若最后保存的统计量是 `m₂+log₂ l`，需要自然对数的消费方还要把它乘回 `ln 2`。前向和反向重建概率时必须使用同一种底数约定。",
+          "research_query": "site:triton-lang.org fused attention triton tutorial exp2 sm_scale log2 softmax logsumexp ln 2",
+          "references": [
+            {
+              "title": "Fused Attention — Triton documentation",
+              "url": "https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html"
+            }
+          ]
+        },
+        {
+          "question": "只有 `Br=Bc` 的整齐样例能通过，怎样设计一组很小的测试，把尾块、掩码和跨块更新分别测出来？",
+          "answer": "把长度取成 11，头宽取成 5。用全矩阵作为参考，同时跑因果和双向。块长为 1 时每个位置都会触发一次在线更新，两个不对称块形状会让尾块和对角线交错，块长大于序列则退化为单块计算。\n\n```python\nrng = np.random.default_rng(23)\nq, k, v = rng.normal(size=(3, 11, 5))\nfor causal in (False, True):\n    s = q @ k.T / np.sqrt(5)\n    if causal:\n        s[np.triu_indices(11, 1)] = -np.inf\n    p = np.exp(s - s.max(1, keepdims=True))\n    ref = (p / p.sum(1, keepdims=True)) @ v\n    for br, bc in [(1, 1), (3, 4), (5, 2), (16, 16)]:\n        y = fa1(q, k, v, br, bc, causal)\n        np.testing.assert_allclose(y, ref, rtol=1e-12,\n                                   atol=1e-12, equal_nan=False)\n```\n\n单块正确、细分出错就查旧分子的恢复和共同基准。只有因果版本出错时，再检查块内比较用的是全局坐标还是从零开始的局部坐标。这里检验的是分块算法的数学结果，NumPy 的运行时间不能代表 GPU 内核性能。",
+          "research_query": "site:numpy.org numpy testing assert_allclose strict equal_nan numerical reference matrix multiplication",
+          "references": [
+            {
+              "title": "numpy.testing.assert_allclose — NumPy v2.5 Manual",
+              "url": "https://numpy.org/doc/stable/reference/generated/numpy.testing.assert_allclose"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org \"FlashAttention\" \"Bc\" \"Br\" Algorithm 1 M 4d blocks 2205.14135 | site:arxiv.org 2205.14135 Algorithm 1 Flashattention Memory efficient exact attention",
+      "references": [
+        {
+          "title": "FlashAttention · Algorithm 1 与附录 B",
+          "url": "https://arxiv.org/pdf/2205.14135"
+        },
+        {
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "url": "https://arxiv.org/abs/2205.14135"
+        }
+      ],
+      "spoken": "第一版外层循环固定一块 K、V，内层依次读入各块 Q 和它们之前的行状态。对每行保存当前最大分数 m、以它为基准的指数和 l 以及已经归一化的输出 O。新块到来时先确定共同基准，再把旧输出还原成对应尺度的分子，加上当前块的贡献，最后除以新分母。",
+      "detail": "论文用片上能容纳的标量数 M 估算列块宽度 `Bc≈M/(4d)`，行块高度 `Br=min(Bc,d)`。下面的 NumPy 实现把两者作为参数，复现算法的数据依赖。输入是长度 N、头宽 d 相同的有限二维数组，默认做因果自注意力。\n\n```python\nimport numpy as np\n\ndef fa1(q, k, v, br, bc, causal=True):\n    q, k, v = [np.asarray(x, dtype=np.float64) for x in (q, k, v)]\n    n, d = q.shape\n    assert k.shape == v.shape == (n, d) and min(n, d, br, bc) > 0\n    m = np.full((n, 1), -np.inf)\n    l = np.zeros((n, 1))\n    out = np.zeros_like(q)\n    for j in range(0, n, bc):\n        cols = np.arange(j, min(j+bc, n))\n        kj, vj = k[cols], v[cols]\n        for i in range(0, n, br):\n            rows = np.arange(i, min(i+br, n))\n            if causal:\n                rows = rows[rows >= j]\n            if rows.size == 0:\n                continue\n            s = (q[rows] @ kj.T) / np.sqrt(d)\n            if causal:\n                s[rows[:, None] < cols[None, :]] = -np.inf\n            new_m = np.maximum(m[rows], s.max(1, keepdims=True))\n            old_mass = l[rows] * np.exp(m[rows] - new_m)\n            p = np.exp(s - new_m)\n            new_l = old_mass + p.sum(1, keepdims=True)\n            out[rows] = (old_mass * out[rows] + p @ vj) / new_l\n            m[rows], l[rows] = new_m, new_l\n    return out\n```\n\n这里直接用新的共同最大值计算当前块指数，等价于先按块内最大值求指数再换基准。第一次参与计算的每行至少有一个合法键，旧贡献自动为零。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG004-Q11",
+        "infra:IG085-Q09",
+        "infra:IG104-Q03",
+        "infra:IG120-Q11"
+      ]
+    },
+    {
+      "prompt": "DDP、DeepSpeed 和 FlashAttention 分别解决训练中的什么问题？它们能否一起使用，接入后怎样分清收益来自哪里？",
+      "title": "DDP、DeepSpeed 与 FlashAttention 如何配合训练",
+      "probes": [
+        {
+          "question": "我把模型包进 DDP，四张卡的 loss 几乎完全一样。DDP 会自动把一个批次切给四张卡吗？",
+          "answer": "DDP 负责同步模型梯度，通常不会帮每个进程切分输入。若四个进程都用同样的数据顺序、同样的随机种子，可能真在重复训练同一批样本。四张卡各跑 8 个样本，看上去处理了 32 份数据，实际可能只有 8 个不同的样本，梯度平均也无法补回缺少的样本多样性。\n\n对可索引数据集，可以使用 `DistributedSampler` 按 rank 划分，并在每轮开始创建迭代器前调用 `set_epoch(epoch)` 更新打乱顺序。我还会先打印几步各 rank 的样本 ID，检查交集和覆盖率。数据集大小不能整除卡数时，采样器为了对齐步数可能补少量重复索引，这和整批重复要分开看。",
+          "research_query": "site:docs.pytorch.org DDP input not shard across GPUs distributed sampler set_epoch dataset shuffling | site:docs.pytorch.org DistributedSampler set_epoch shuffle randomness beginning each epoch DataLoader drop_last",
+          "references": [
+            {
+              "title": "DistributedDataParallel — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html"
+            },
+            {
+              "title": "torch.utils.data — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/utils/data.html"
+            }
+          ]
+        },
+        {
+          "question": "两张卡一张有 100 个有效词元，一张有 900 个，各自算平均损失再让 DDP 平均梯度，等价于全局平均吗？",
+          "answer": "不等价。每张卡先做平均再让 DDP 除以 2，相当于两组各占一半。第一张卡的每个词元权重是 `1/200`，第二张却是 `1/1800`。若训练目标是让每个有效词元等权，它们都应该是 `1/1000`。长短句混在一起、只训练回答部分时，这个区别尤其明显。\n\n设第 r 张卡的有效损失之和为 `Sᵣ`，所有卡先汇总有效词元数得到 N，数据并行组大小为 W。在默认 DDP 对梯度取平均的前提下，每张卡对 `W·Sᵣ/N` 做反向，平均后恰好得到全局词元平均损失的梯度。若 N 为零要让所有卡一致地跳过本轮更新。",
+          "research_query": "site:docs.pytorch.org DDP gradients averaged mean loss different batch size variable tokens global sum gradients reduction",
+          "references": [
+            {
+              "title": "Distributed Data Parallel — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/ddp.html"
+            }
+          ]
+        },
+        {
+          "question": "8 张卡跑混合精度 Adam，能按每个参数多少字节算一遍 ZeRO 三个阶段各省多少吗？",
+          "answer": "先选一种具体存法，每个参数用 2 字节半精度权重、2 字节半精度梯度、4 字节主权重和两份各 4 字节的 Adam 动量。普通数据并行每张卡常驻合计 16 字节。ZeRO-1 把主权重和动量这 12 字节分给 8 卡，每卡平均 `4+12/8=5.5` 字节。ZeRO-2 再分梯度，得到 `2+14/8=3.75` 字节。ZeRO-3 连参数也分，理想均摊为 `16/8=2` 字节。\n\n这是按指定精度估算的模型状态。实际峰值还包括计算时暂时聚齐的参数、通信桶和激活。若梯度用 FP32 累积，或优化器没有主权重副本，也要按实际字节重新计算。",
+          "research_query": "site:deepspeed.readthedocs.io memory requirements ZeRO optimizer adam mixed precision bytes model states 18 bytes parameters",
+          "references": [
+            {
+              "title": "ZeRO — DeepSpeed 0.20.5 documentation",
+              "url": "https://deepspeed.readthedocs.io/en/latest/zero3.html"
+            }
+          ]
+        },
+        {
+          "question": "已经开了 ZeRO-3，参数都分片了，为什么把上下文从 4K 拉到 16K 还是会爆显存？",
+          "answer": "ZeRO-3 主要分摊模型状态，当前样本的激活仍要参与本卡计算。头数和微批量不变，长度放大四倍，Q、K、V 等激活大约增至四倍，显式构造的注意力方阵则增至十六倍。还有一种峰值出现在某层刚聚齐权重、上一层激活尚未释放、下一层参数也开始预取的时候。\n\n我会先看峰值发生在参数聚合、注意力前向还是反向重算。若分数表占主导，改用分块注意力并检查有没有额外构造整张浮点掩码。若峰值出在多层参数同时驻留，调小预取和驻留规模才更直接。把模型状态平均字节数除以卡数，无法预测这些瞬时峰值。",
+          "research_query": "site:deepspeed.readthedocs.io ZeRO 3 partition gather parameters forward backward prefetch release parameters memory live offload",
+          "references": [
+            {
+              "title": "DeepSpeed · ZeRO-3 的按需参数聚合",
+              "url": "https://deepspeed.readthedocs.io/_/downloads/en/stable/pdf/#page=49"
+            }
+          ]
+        },
+        {
+          "question": "单卡上注意力提速接近两倍，多卡每步只快了几个百分点，怎么判断是不是通信被暴露出来了？",
+          "answer": "DDP 在反向时把梯度放进桶，一个桶准备好后就能发起归约，同时继续计算前面的层。原本某次归约需要 6 毫秒，后续反向还有 8 毫秒，就可能完全被覆盖。若换内核后这段反向只剩 4 毫秒，约有 2 毫秒通信落到计算之后，局部省下的时间就不能全变成整步收益。\n\n我会对齐两次运行的 GPU 时间线，标出梯度桶就绪时刻、集合通信起止和最后一个反向内核结束时间，尤其看最慢的 rank。若通信字节量没变、尾部等待增加，就支持这个解释。若注意力原来只占很小一段，整步加速有限也可能只是它本身占比低。",
+          "research_query": "site:docs.pytorch.org DDP reducer gradient bucket overlap allreduce backward communication computation bucket ready",
+          "references": [
+            {
+              "title": "DDP Communication Hooks — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed/ddp_comm_hooks.html"
+            }
+          ]
+        },
+        {
+          "question": "FlashAttention 省下的显存让我能把每卡微批量翻倍。怎样调整梯度累积，才能公平比较训练速度？",
+          "answer": "按样本数计，全局批量是 `每卡微批量×数据并行卡数×累积步数`。例如 8 张卡原本每卡 2 条，累积 8 次，一次更新 128 条。每卡改成 4 条，就把累积降到 4 次。对等长、等权的微批量，损失按新的累积次数缩放。变长任务还要确保每次更新里有效词元的权重一致。\n\n原生 DDP 可以让前三次前向和反向都处在 `no_sync()` 中，最后一次正常同步，然后只更新一次优化器。只包反向可能仍会通信。要单独测内核收益时先别改微批量，再单列放大微批量后的结果，这样能区分算子提速和少做累积、调度带来的收益。",
+          "research_query": "site:docs.pytorch.org DistributedDataParallel.no_sync gradient accumulation forward inside context synchronize last microbatch | \"The forward pass should be included\" no_sync site:docs.pytorch.org DistributedDataParallel",
+          "references": [
+            {
+              "title": "DistributedDataParallel — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.parallel.DistributedDataParallel.html"
+            }
+          ]
+        },
+        {
+          "question": "FlashAttention 反向本来就重算分数，如果训练框架又给整层开了激活检查点，会不会白算一遍？",
+          "answer": "有可能重复做一部分工作。FlashAttention 的反向重算发生在注意力算子内部，利用 Q、K、V 和行统计量恢复局部概率。整层检查点则在更外层丢掉若干前向中间量。为了恢复反向需要的状态，它可能重放 QKV 投影和注意力前向，接下来调用融合算子的反向时，内部仍会照常重建分数。\n\n这个代价是否值得，取决于省掉了多少其他激活。若主要占用已转到宽前馈层，就可以尝试只给前馈部分加检查点，或选择性保留重算特别昂贵的结果。用同一长度和微批量比较峰值显存及反向耗时，再决定把检查点边界放在哪里。",
+          "research_query": "site:docs.pytorch.org activation checkpointing recompute forward backward selective activation checkpoint attention SDPA Flash",
+          "references": [
+            {
+              "title": "torch.utils.checkpoint — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/utils/checkpoint.html"
+            }
+          ]
+        },
+        {
+          "question": "一条超长序列切给四张卡，每张卡各跑一次本地 FlashAttention，再用 DDP 同步梯度能得到正确结果吗？",
+          "answer": "不能只做这两步。若四张卡分别持有一条序列的连续四段，最后一段的查询本应能读到前面三段的键值。仅在本卡做注意力会把跨段分数连同归一化分母中的对应项全部删掉。DDP 的梯度归约发生在损失算完之后，无法补回前向缺失的上下文。\n\n需要上下文并行一类机制，让本地查询获取所需的远端 K、V。可以先聚齐，也可以按环传递键值块，逐块更新同一查询的归一化状态。因果关系要根据全局位置判断，反向则要把不同查询产生的键值梯度送回对应分片。FlashAttention 可以作为块内计算的一部分。",
+          "research_query": "site:docs.nvidia.com context parallelism attention KV communication all gathering sequence split partial query FlashAttention Megatron",
+          "references": [
+            {
+              "title": "Context Parallel Overview | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/nightly/parallelism-guide/context-parallel"
+            }
+          ]
+        },
+        {
+          "question": "把原生 DDP 训练循环迁到 DeepSpeed 后，为什么不能照抄原来的 `optimizer.step()` 和清梯度逻辑？",
+          "answer": "在引擎管理累积与优化器的常见配置下，训练代码对每个微批量运行 `loss=engine(batch)`、`engine.backward(loss)`、`engine.step()`。引擎跟踪累积边界，并协调混合精度、分片状态和实际的更新时机。调用一次引擎的 step 并不一定意味着参数已经更新一次。\n\n若外层保留原来的 `zero_grad()`，可能把前面微批量累积的梯度提前清掉。若额外直接调用底层优化器，又可能绕开分片更新和数值缩放逻辑。迁移时应按当前配置明确由谁管理累积，记录一次参数真正改变前经过多少微批量，并检查学习率调度器也只按预期的更新次数推进。",
+          "research_query": "site:deepspeed.readthedocs.io training API model_engine backward step is_gradient_accumulation_boundary DeepSpeed initialize optimizer",
+          "references": [
+            {
+              "title": "Training API — DeepSpeed 0.20.3 documentation",
+              "url": "https://deepspeed.readthedocs.io/en/stable/training.html"
+            }
+          ]
+        },
+        {
+          "question": "开了 ZeRO-3 后，直接看本卡 `param.grad` 和单卡基线对不上，怎样检验换了注意力内核之后训练仍然正确？",
+          "answer": "先用能在单卡跑下的小模型，固定初始权重、同一批有效词元、位置编号和损失归一化，关闭随机失活。先对齐一次前向的有效位置输出，再对齐反向的梯度。ZeRO-3 下本地参数或梯度可能只是一个分片，直接拿它和完整张量比较没有意义。\n\n可以在反向结束、更新之前调用 DeepSpeed 的 `safe_get_full_grad` 取得完整梯度。需要聚合的调用必须由所有参与进程按相同顺序执行，只让主进程打印结果。再完成一次真实更新，用 `safe_get_full_fp32_param` 比较主权重变化。前向一致但更新偏离时，就能继续核查累积次数、缩放或裁剪。",
+          "research_query": "site:deepspeed.readthedocs.io safe_get_full_grad safe_get_full_fp32_param ZeRO debugging compare gradients parameters all ranks",
+          "references": [
+            {
+              "title": "DeepSpeed · 访问 ZeRO 分片中的完整梯度和参数",
+              "url": "https://deepspeed.readthedocs.io/_/downloads/en/stable/pdf/#page=50"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org DistributedDataParallel gradient synchronization one process per GPU bucket reducer DDP | site:deepspeed.readthedocs.io ZeRO stage partition states optimizer gradients parameters DeepSpeed engine | site:arxiv.org 2205.14135 attention memory IO aware exact FlashAttention",
+      "references": [
+        {
+          "title": "DistributedDataParallel — PyTorch 2.16 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html"
+        },
+        {
+          "title": "ZeRO — DeepSpeed 0.20.5 documentation",
+          "url": "https://deepspeed.readthedocs.io/en/latest/zero3.html"
+        },
+        {
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "url": "https://arxiv.org/abs/2205.14135"
+        }
+      ],
+      "spoken": "DDP 做数据并行，常见做法是每张卡持有完整模型、处理不同样本，反向时同步梯度，让各副本用相同更新继续训练。DeepSpeed 是训练引擎，能管理分布式执行、混合精度和梯度累积，其中 ZeRO 可以把原来每张卡都复制的训练状态拆开存。FlashAttention 则在单个注意力算子内部减少显存读写和中间激活。",
+      "detail": "以长上下文训练为例。模型本身放得下，希望更多卡同时处理数据，可以用 DDP。如果优化器状态、梯度或参数副本挤满显存，可以由 DeepSpeed 引擎接管训练，按需要使用 ZeRO 分片。通常让一个引擎负责同一组数据并行梯度同步，避免手动在外层再包一遍 DDP。\n\n两种训练方式都能在本地注意力层使用 FlashAttention。先在相同权重和输入下核对前向与梯度。再固定并行方式、序列长度和全局批量，只改注意力内核，比较每步时间、有效词元吞吐和峰值显存。最后单独改变分片方案，才能分清是哪一项变化带来了收益。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG027-Q05"
+      ]
+    },
+    {
+      "prompt": "模型量化与 FlashAttention 的原理分别是什么？实际推理时各能省多少显存、加快哪个阶段，两者一起用会怎样？",
+      "title": "量化与 FlashAttention 的实际收益怎么区分",
+      "probes": [
+        {
+          "question": "一个 70 亿参数的模型从 FP16 改为分组 INT4，为什么光权重就可能超过 3.5 GB？",
+          "answer": "70 亿个参数每个 4 位，确实需要 35 亿字节，也就是十进制的 3.5 GB。假设每 128 个权重还要存一个两字节尺度，平均每个参数要多 `2/128` 字节，共多约 1.094 亿字节。即使所有层都按这种对称格式打包，数据加尺度已经约为 3.609 GB，约合 3.36 GiB。\n\n如果还存零点、有对齐填充，或保留词嵌入、输出层为高精度，体积会继续变化。加载后的显存还包括激活、KV 缓存和算子工作区。比较前要确认读到的是文件大小、常驻权重，还是推理过程中达到的显存峰值，单位也要统一。",
+          "research_query": "site:docs.nvidia.com TensorRT quantization symmetric INT4 weight only per block quantization scale block size 128",
+          "references": [
+            {
+              "title": "Quantization Schemes — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/11.5.1/inference-library/quantized-types-schemes.html"
+            }
+          ]
+        },
+        {
+          "question": "做权重量化时为什么还要拿真实提示词跑校准？直接按权重绝对值最大的通道重点保护不行吗？",
+          "answer": "线性层输出误差是 `Δy=ΔW x`。两个通道的权重舍入误差都为 0.01，若对应输入一个经常是 100、另一个只有 0.1，它们给输出带来的扰动就是 1 和 0.001。单看权重尺寸无法估计这种差别，校准数据能反映哪些输入通道实际经常被放大。\n\nAWQ 利用激活统计寻找重要通道，通过等价的通道缩放降低这些方向在分组量化中的误差。以列向量表示输入，量化前可写成 `Wx=(WD)(D⁻¹x)`，D 是非零对角缩放。缩放后再对 WD 量化，舍入误差的分布会变化。校准语料需要包含部署时的重要输入类型，才能反映这些方向的实际影响。",
+          "research_query": "site:arxiv.org AWQ Activation-aware Weight Quantization salient weight 1% activation channels scaling hardware efficient",
+          "references": [
+            {
+              "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration",
+              "url": "https://arxiv.org/abs/2306.00978"
+            }
+          ]
+        },
+        {
+          "question": "GPTQ 说把一列权重量化产生的误差补到其他列里，其他列凭什么能补偿？",
+          "answer": "因为不同输入特征在校准样本上可能高度相关。假设 `x₂≈2x₁`，线性层里第一列权重被量化后增加了 0.1，就会给输出多加 `0.1x₁`。把第二列权重减少 0.05，相应变化是 `−0.05x₂`，两项在这批输入上会大致抵消。独立地就近舍入每个权重不会利用这种相关性。\n\nGPTQ 以层输出重建误差 `‖WX−ŴX‖²` 为目标，利用与输入二阶统计 `XXᵀ` 有关的信息，在固定已经量化的部分后调整其余浮点权重，再继续量化。若部署输入的相关性与校准集差异很大，原先的补偿未必仍有效，因此还要在独立样本上检验输出。",
+          "research_query": "site:arxiv.org GPTQ Hessian approximate inverse compensate quantization weights remaining columns calibration reconstruction loss",
+          "references": [
+            {
+              "title": "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers",
+              "url": "https://arxiv.org/abs/2210.17323"
+            }
+          ]
+        },
+        {
+          "question": "权重缩小接近四倍，为什么有时单请求解码快了，大批量预填充反而慢了？",
+          "answer": "单步小批量生成时，一大块权重从显存读入后只用于很少几个词元，读权重的时间容易占主导。把权重压成 INT4，边读取边在片上解包、乘尺度，再送入半精度矩阵乘，可以用少量额外计算换取更少的显存读取。\n\n预填充同时处理很多词元，权重被重复使用，单位字节对应的乘加量提高，瓶颈可能移到矩阵计算。此时若内核解包、重排效率不高，额外指令会拖慢原本很快的半精度乘法。最差的路径还会先把整块权重解量化写回显存，再启动另一个矩阵乘。要看实际使用的混合精度内核和矩阵形状，压缩比不等于加速比。",
+          "research_query": "site:arxiv.org Marlin mixed precision matrix multiplication int4 weights fp16 activations batch size dequantization overhead near ideal",
+          "references": [
+            {
+              "title": "MARLIN: Mixed-Precision Auto-Regressive Parallel Inference on Large Language Models",
+              "url": "https://arxiv.org/abs/2408.11743"
+            }
+          ]
+        },
+        {
+          "question": "模型文件写着 4-bit，FlashAttention-2 的 CUDA 接口却要求 FP16 或 BF16，这两个配置冲突吗？",
+          "answer": "先沿着计算图看每个张量的类型。W4A16 通常意味着线性层的权重压成 4 位，输入激活保持 16 位。投影层在计算时处理分组尺度与低位权重，输出的 Q、K、V 可以是 BF16。FlashAttention-2 消费的是这些投影结果，只要设备、头宽、布局和类型满足要求，它并不需要读投影层的 INT4 权重。\n\n如果额外把 KV 缓存也按 4 位打包，情况就不同了。普通半精度注意力接口无法从打包字节猜出分组和尺度，必须使用理解该缓存格式的内核，或先解量化到它支持的输入。排查时应查看算子入口处的实际张量，不能只看模型加载参数。",
+          "research_query": "site:huggingface.co/docs/transformers flashattention 2 4-bit quantization bitsandbytes compute dtype fp16 bf16 model loading | site:github.com Dao-AILab flash attention 2 CUDA fp16 bf16 supported data types",
+          "references": [
+            {
+              "title": "Quantization · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/main//quantization"
+            },
+            {
+              "title": "GitHub - Dao-AILab/flash-attention: Fast and memory-efficient exact attention · GitHub",
+              "url": "https://github.com/Dao-AILab/flash-attention"
+            }
+          ]
+        },
+        {
+          "question": "模型已经压到 4 位，开长上下文服务时还值得再压 KV 缓存吗？能算出缓存什么时候比权重更大吗？",
+          "answer": "假设 32 层，每层 8 个 KV 头、头宽 128，缓存为半精度。一个词元的键和值需要 `2×32×8×128×2=131072` 字节，即 128 KiB。若常驻权重约为 3.5 GiB，那么所有请求合计存入 `3.5×8192=28672` 个词元时，KV 大小就已追平权重。例如四个请求各存 7168 个词元即可达到这一数量。\n\n这个估算不含共享前缀、块内空位和量化元数据。FlashAttention 消掉的临时分数表也不会降低这笔常驻容量。若长请求并发受它限制，压缩缓存可能增加可服务的请求数。若大部分请求远低于这个长度，解包开销可能比释放的容量更值得关注。",
+          "research_query": "site:arxiv.org KIVI KV cache per-channel keys per-token values quantization outliers residual cache",
+          "references": [
+            {
+              "title": "KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache",
+              "url": "https://arxiv.org/abs/2402.02750"
+            }
+          ]
+        },
+        {
+          "question": "量化后只有少数长文档的答案变了，怎样判断是 QK 匹配变了，还是 V 读回来的内容失真了？",
+          "answer": "先固定输入词元，避免采样出一个不同的词后整条序列一起偏离。在同一层抓取浮点和量化路径产生的 Q、K、V，分别记概率为 P 和 P′，数值为 V 和 V′。输出差能精确拆成 `P′V′−PV=(P′−P)V+P′(V′−V)`。第一项只看检索权重变化，第二项固定新权重看值的变化。\n\n对确实包含答案的几个位置，检查原本的分数差和量化后分配给证据词段的总概率。若两段内容本来就接近并列，细小误差也可能改变更受关注的位置。再分别替换回浮点 QK 或 V，看哪次能恢复下一词的概率。这样能定位需要保留更高精度的投影或缓存。",
+          "research_query": "site:arxiv.org quantization transformer attention outliers precision Q K softmax ranking error long context retrieval evaluation quantized LLM attention",
+          "references": [
+            {
+              "title": "Quantizable Transformers: Removing Outliers by Helping Attention Heads Do Nothing",
+              "url": "https://arxiv.org/abs/2306.12929"
+            }
+          ]
+        },
+        {
+          "question": "换了量化模型以后，端到端耗时少了三成。怎样排除它只是更早输出结束符、少生成了几十个词？",
+          "answer": "先把同一组提示词按长度分桶，在性能对照中固定生成步数，控制并发、到达过程和采样设置，必要时让基准测试忽略提前结束。分别记录首个输出的时间和后续生成的平均间隔。若返回 n 个词元且 `n>1`，可算 `TPOT=(总时长−TTFT)/(n−1)`，首词已经包含在 TTFT 里，不能再算一次。\n\n再用正常结束规则重跑真实任务，比较答案完整性、输出长度分布和用户实际等待时间。固定步数能回答同样工作量下算得是否更快，正常生成才能看出模型是否改变了回答行为。若后者变快只因答案提前截断，就不能把这部分记成算子加速。",
+          "research_query": "site:docs.vllm.ai benchmark serve TTFT ITL TPOT throughput percentile prefill decode request concurrency latency",
+          "references": [
+            {
+              "title": "Benchmark CLI - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/benchmarking/cli/"
+            }
+          ]
+        },
+        {
+          "question": "如果 KV 已经打包成 INT4，先把整段缓存还原到显存，再交给 FlashAttention，能把读带宽也省下来吗？",
+          "answer": "以每个缓存元素为单位，原本直接读 FP16 是 2 字节。分两步做时，先读 0.5 字节低位数据，再把解包结果按 2 字节写出去，注意力又按 2 字节读回来。忽略尺度与缓存命中，光这些逻辑流量就有 4.5 字节。持久缓存确实小了，可临时缓冲区和额外读写还在。\n\n更合适的路径是在注意力内核处理某个键值块时一起载入打包数据与尺度，只在寄存器或共享内存中恢复这一块，直接拿去算分和读值。这样才能消掉整段半精度缓存的中间落地。若解包指令很多，瓶颈还可能从显存带宽移到普通算术单元，仍需测量具体内核。",
+          "research_query": "site:arxiv.org QServe W4A8KV4 quantization system attention memory bandwidth compute bound fused dequantization prefill decode",
+          "references": [
+            {
+              "title": "QServe: W4A8KV4 Quantization and System Co-design for Efficient LLM Serving",
+              "url": "https://arxiv.org/abs/2405.04532"
+            }
+          ]
+        },
+        {
+          "question": "两种优化单独开都很快，同时开启却没有达到预期。用哪几组数据能说明它们互相影响了多少？",
+          "answer": "在同一硬件、相同输入输出长度和并发下测四组。假设原始路径 100 毫秒，只开低比特权重 80 毫秒，只换 FlashAttention 70 毫秒，两者一起 60 毫秒。未量化时换注意力省 30 毫秒，已量化时只省 20 毫秒。在这个耗时口径下，两项各自节约的时间相加，比实际合用多估了 10 毫秒。\n\n接下来检查四组真实调用的矩阵乘和注意力内核。量化可能引入额外布局转换，后端可能回退，原本能重叠的工作也可能发生变化。若量化后能放进更大批次，再单独报告相同延迟目标下的最大吞吐，避免把批量变化混进固定工作量的比较。",
+          "research_query": "site:docs.nvidia.com tensorrt llm benchmarking inference latency throughput input output length performance comparison quantization fixed workloads",
+          "references": [
+            {
+              "title": "TensorRT-LLM Backend — NVIDIA Triton Inference Server",
+              "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/archives/triton-inference-server-2680/user-guide/docs/tensorrtllm_backend/README.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org GPTQ 3.25x 4.5x speedup A100 OPT 175B quantization compression end-to-end inference | site:huggingface.co docs flashattention 2 inference speedup single forward pass Llama batch padding 4096",
+      "references": [
+        {
+          "title": "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers",
+          "url": "https://arxiv.org/abs/2210.17323"
+        },
+        {
+          "title": "[2205.14135] FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "url": "https://arxiv.org/abs/2205.14135"
+        },
+        {
+          "title": "GPU · Hugging Face",
+          "url": "https://huggingface.co/docs/transformers/main//perf_infer_gpu_one"
+        }
+      ],
+      "spoken": "量化把权重、激活或缓存压到更低位宽。以对称权重量化为例，同组权重共用尺度 s，存下 `q=clip(round(w/s))`，使用时近似恢复 `w≈sq`。4 位权重的裸数据只有 16 位的四分之一，代价是舍入误差和解包开销。FlashAttention 则在片上逐块算分、归一化和读值，消掉完整分数表的显存往返。",
+      "detail": "小批量逐词生成时，权重经常需要从显存反复读入，低比特权重更有机会节约时间。长提示词预填充时，同时处理很多查询，FlashAttention 更容易省掉大块中间读写。只压权重不会自动缩小 KV 缓存，而融合注意力也不会压缩模型文件。\n\nGPTQ 论文在其 A100 推理实验中报告相对 FP16 约 3.25 倍的端到端提速。FlashAttention 原论文在长度 1024 的 GPT-2 训练中报告约 3 倍加速。两项实验的模型、阶段和基线不同，不能相乘来预测同一台机器的推理收益。实际要在同一工作负载下分别开关两项优化。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG080-Q01"
+      ]
+    },
+    {
+      "prompt": "自回归生成已经有了 KV Cache，为什么还要用 FlashAttention？把预填充和接着生成一个词的过程走一遍，分别解释哪些数据要留下、哪些可以丢弃。",
+      "title": "KV Cache 与 FlashAttention 分别保留哪些数据",
+      "probes": [
+        {
+          "question": "调用 `flash_attn_with_kvcache` 时，缓存已经有 3 行，现在传入一个新词，`cache_seqlens` 应该传 3 还是 4？",
+          "answer": "如果这次同时传入新 K、V，让该接口原地追加，传入的是写入前已有的长度 3。零基下标 0、1、2 已有效，新行应写到 3，当前查询就能读四行。若上游已经自己写完新行，只让内核读取现有缓存，则要报告有效长度 4，同时不再传一份待追加的 K、V。\n\n两条路径混用会多写一次，或者把未初始化的槽也看成有效历史。还要区分预分配容量与实际长度，分配了 4096 行不代表当前就有 4096 个词。调用方要保证写入有空间，并让下一步看到更新后的有效长度，不能只根据缓存张量的形状推断。",
+          "research_query": "site:github.com Dao-AILab flash_attn_with_kvcache cache_seqlens updated inplace taking care enough space new K V before",
+          "references": [
+            {
+              "title": "FlashAttention · flash_attn_with_kvcache 的参数与写入规则",
+              "url": "https://raw.githubusercontent.com/Dao-AILab/flash-attention/main/flash_attn/flash_attn_interface.py"
+            }
+          ]
+        },
+        {
+          "question": "动态组批后，请求从第 5 行挪到第 0 行，必须把它的历史 K、V 全部复制到第 0 行吗？",
+          "answer": "可以让当前批次的行号与缓存槽号解耦。若缓存仍然保留在槽 5，就让新批次的第 0 个查询通过 `cache_batch_idx[0]=5` 去访问它。这样调整队列顺序只需更新索引和相应的有效长度，无需拷贝每一层的大段历史。要保证长度和实际请求对应，避免拿第 0 个旧请求的长度去读第 5 个槽。\n\n还有一个常见问题是分支生成。两个候选可以读取相同的历史，但若把它们映射到同一可写槽、同时向下一个位置追加不同的 K、V，结果就会互相覆盖。应在分支写入前分配各自可写的空间，共享范围只保留在不可变的前缀。",
+          "research_query": "site:github.com Dao-AILab flash_attn_with_kvcache cache_batch_idx indices not distinct k and v duplicate indices",
+          "references": [
+            {
+              "title": "FlashAttention · cache_batch_idx 的索引与重复写入约束",
+              "url": "https://raw.githubusercontent.com/Dao-AILab/flash-attention/main/flash_attn/flash_attn_interface.py"
+            }
+          ]
+        },
+        {
+          "question": "把 RoPE 融进追加缓存的内核后，为什么一口气验证多个候选词会比逐个送入更容易出错？",
+          "answer": "设已有 100 个词，一次输入三个连续候选，它们需要使用位置 100、101、102。在支持旋转的缓存接口里，选择因果或局部模式时，可以让查询按这些位置依次旋转。某些非因果、非局部路径则把所有新查询当成同一位置。单词元时两者都只用 100，多词元才显出区别。\n\n还要检查旋转由谁完成。模型层若已经对新 Q、K 做过 RoPE，就不应再传旋转表让内核做第二次。缓存里已按原始逻辑位置旋转过的历史 K 也不能随解码步重新旋转。可以固定三个候选词逐个追加，再与一次追加的各行输出和缓存中的新键对照。",
+          "research_query": "site:github.com Dao-AILab rotary_cos cache_seqlens query causal non causal local applied indices FlashAttention kvcache",
+          "references": [
+            {
+              "title": "flash-attention/hopper/flash_attn_interface.py at main · Dao-AILab/flash-attention · GitHub",
+              "url": "https://github.com/Dao-AILab/flash-attention/blob/main/hopper/flash_attn_interface.py"
+            }
+          ]
+        },
+        {
+          "question": "模型规定每个词最多看包括自己在内的 4 个位置，缓存内核的 `window_size` 应该填 `(4,0)` 还是 `(3,0)`？",
+          "answer": "在这个接口里左右参数表示离查询中心最远多少个位置，两个端点都包含。当前位置也占一个名额，所以填 `(3,0)`。如果读入的 8 个键下标为 0 到 7，当前一次处理最后两行查询，那么局部行号 0、1 对应的真实中心是 6、7，窗口分别是 `[3,6]` 和 `[4,7]`。\n\n把左侧距离填成 4 会多读一个旧词。还要区分限制可见范围与限制实际分配量，设置窗口只说明哪些键能参加注意力。若系统仍在每一步追加而不回收过期槽位，物理缓存仍可能增长。做环形复用时也要按逻辑时间顺序解释槽位。",
+          "research_query": "site:github.com Dao-AILab flash_attention window_size left right inclusive seqlen_k seqlen_q cache local attention",
+          "references": [
+            {
+              "title": "flash-attention/README.md at main · Dao-AILab/flash-attention · GitHub",
+              "url": "https://github.com/Dao-AILab/flash-attention/blob/main/README.md?plain=1"
+            }
+          ]
+        },
+        {
+          "question": "缓存按页存，注意力按 tile 算。这两个块必须一样大吗？算到跨页的那一块会怎样？",
+          "answer": "页决定物理位置，tile 决定一次装进片上处理多少元素。假设每页有 256 个词元，页表为 `[7,2,9]`，零基逻辑位置 300 对应第二个逻辑页、页内偏移 44，实际读的是物理页 2 的第 44 个槽。即使物理页号不递增，因果和位置编码仍按逻辑位置 300 计算。\n\n若一次计算需要逻辑位置 240 到 271，前 16 个来自物理页 7，后 16 个来自物理页 2，不能从第一段的地址顺着连续读完。内核可以分段寻址，也可以要求页大小和块起点按特定边界对齐以避免跨页。具体可用的组合取决于接口实现，不能任意替换。",
+          "research_query": "site:docs.vllm.ai paged attention physical blocks logical token offset block table block number kernel memory layout",
+          "references": [
+            {
+              "title": "vLLM · PagedAttention 的键值分块",
+              "url": "https://docs.vllm.ai/_/downloads/en/v0.4.1/pdf/#page=89"
+            },
+            {
+              "title": "FlashAttention · 分页缓存与 block_table 接口",
+              "url": "https://raw.githubusercontent.com/Dao-AILab/flash-attention/main/flash_attn/flash_attn_interface.py"
+            }
+          ]
+        },
+        {
+          "question": "注意力内核已融合，性能分析里却反复出现大块 `cat` 和拷贝。每步只添加一行 K、V，拷贝为什么会越来越大？",
+          "answer": "如果每步都执行 `torch.cat([old,new],dim=序列轴)`，通常需要分配一块更长的连续张量，再把旧的全部内容和新行一起复制过去。初始长度 L，追加 G 次，单看旧行就要复制 `GL+G(G−1)/2` 次，K、V 各有一份。注意力对历史键值的正常读取之外，又多了一轮整段搬家。\n\n可以预分配容量，维护真实写入位置，用索引或融合追加接口只写新行。也可以用分页方式按需申请更多物理块。预分配时要把有效长度传给计算路径，避免把尚未使用的槽也作为候选键，分页方式则需要内核支持相应地址映射。",
+          "research_query": "site:huggingface.co transformers KV cache static cache torch.cat dynamic cache cost growing sequence length masked future keys",
+          "references": [
+            {
+              "title": "Caching · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/v4.57.1/cache_explanation"
+            }
+          ]
+        },
+        {
+          "question": "完全相同的提示词第二次请求，缓存里明明有全部 K、V，为什么有的引擎仍然重算最后一个词甚至最后一块？",
+          "answer": "常规前缀缓存保存的是各层将来要读取的键和值。要采样第一个新词，还需要提示词最后一行经过注意力、残差、前馈和最终词表投影后的 logits。只保留 K、V 时，没有现成的这份分布，可以复用之前的前缀，再让最后一个提示词走一次前向得到它。\n\n例如 vLLM 的相关实现会把可命中的上限设为提示长度减一。若只能按完整块复用，长度恰好是 32、块长为 16 时，31 个位置里只有前 16 个能作为完整块直接复用，后面 16 个可能都要重算。额外缓存最终隐藏状态或 logits 的设计会有不同取舍。",
+          "research_query": "site:vllm.ai prefix caching request full hit last token recompute logits prefix cached KV last token prefill | site:github.com vllm kv_cache_manager \"last token\" recompute logits prompt prefix hits",
+          "references": [
+            {
+              "title": "vLLM · KVCacheManager 中完整前缀命中与末词重算",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/main/vllm/v1/core/kv_cache_manager.py"
+            }
+          ]
+        },
+        {
+          "question": "设置 `num_splits=8`，显存里会多出八套 KV Cache 吗？怎么估算临时空间？",
+          "answer": "这个参数把同一段历史沿长度划成多个工作区间，各区间只处理自己那段 K、V。需要额外保存的通常是每段、每个查询头的部分输出和对应归一化统计量。假设局部向量长 d、再加一个标量，都用 FP32，按单步解码估算，临时数据量约为 `B×Hq×splits×(d+1)×4` 字节。\n\n例如批量 1、32 个查询头、d 为 128、分 8 段，按上述简化布局约 129 KiB。实际实现还会对齐或预留更多空间。历史缓存本身并未乘八。批量已经够大时，过多切分会产生更多局部结果和合并工作，甚至不如让一个查询头直接扫完。",
+          "research_query": "site:github.com Dao-AILab flash_attn_with_kvcache \"num_splits\" automatically bandwidth split KV length",
+          "references": [
+            {
+              "title": "FlashAttention · num_splits 参数定义",
+              "url": "https://raw.githubusercontent.com/Dao-AILab/flash-attention/main/flash_attn/flash_attn_interface.py"
+            }
+          ]
+        },
+        {
+          "question": "训练也是因果注意力，为什么不能直接用这个原地追加的推理接口，逐词缓存着训练？",
+          "answer": "标准教师强制训练已经知道全部目标输入，可以同时构造各位置的 Q、K、V，用因果掩码并行计算。把整段串成一词一步会丢掉查询维的并行度。更重要的是，后面的损失会通过读取历史 K、V 把梯度传回早期位置。若把缓存当作脱离计算图的只读历史，这条梯度路径就被截断了。\n\n`flash_attn_with_kvcache` 的该接口明确不提供反向传播。训练可用支持前后向的 FlashAttention 路径，借助行统计量重算局部概率。如果有意做分段训练，需要明确是否保留跨段的梯度以及如何重建中间量，不能把推理时原地覆写的槽直接当成可微状态。",
+          "research_query": "site:github.com Dao-AILab flash_attn_with_kvcache \"Does not support backward pass\" training autograd cache",
+          "references": [
+            {
+              "title": "FlashAttention · 带缓存推理接口的反向传播限制",
+              "url": "https://raw.githubusercontent.com/Dao-AILab/flash-attention/main/flash_attn/flash_attn_interface.py"
+            }
+          ]
+        },
+        {
+          "question": "第一步输出和参考实现一样，第二步才错。怎样设计用例，区分注意力算错和缓存写坏了？",
+          "answer": "从同一份旧缓存做两个副本。第一条路径调用融合追加接口，第二条路径显式把新键值接到真实历史后面，再用高精度全量注意力计算最后一行。除了比输出，还要比较各层刚写入的槽、原来的历史槽和有效长度。未启用旋转时新槽应等于传入的 K、V，启用后则要用相同位置旋转过的 K 作为参考。\n\n再固定第二个查询，分别让普通注意力读取两份更新后的缓存。若这时结果已经分叉，问题就在写入位置、索引或内容。若两份数据相同，只有融合读取的结果偏离，重点检查有效范围和可见性。空余槽预填两种不同的有限值，还能暴露越界读取。",
+          "research_query": "site:github.com Dao-AILab flash-attention tests test_flash_attn_kvcache k_cache_ref assert max error update comparison",
+          "references": [
+            {
+              "title": "flash-attention/tests/test_flash_attn.py at main · Dao-AILab/flash-attention · GitHub",
+              "url": "https://github.com/Dao-AILab/flash-attention/blob/main/tests/test_flash_attn.py"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:huggingface.co docs transformers cache explanation key value prefill decode current token attention computation cache update | site:github.com Dao-AILab flash_attn_with_kvcache k_cache v_cache in place new k v cache_seqlens single kernel | site:arxiv.org 2205.14135 FlashAttention HBM memory exact",
+      "references": [
+        {
+          "title": "How caching works · Hugging Face",
+          "url": "https://huggingface.co/docs/transformers/main/cache_explanation"
+        },
+        {
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "url": "https://arxiv.org/abs/2205.14135"
+        },
+        {
+          "title": "flash-attention/README.md at main · Dao-AILab/flash-attention · GitHub",
+          "url": "https://github.com/Dao-AILab/flash-attention/blob/main/README.md?plain=1"
+        }
+      ],
+      "spoken": "KV Cache 让不同生成步复用历史词在每层算好的键和值。FlashAttention 管的是某一次注意力怎样完成，分数和概率算一块、用一块，不必把整张表留在显存里。两者可以在同一层工作。缓存里保存将来许多新查询都会用到的数据，临时算出的分数却只属于当前查询。",
+      "detail": "例如提示词有 A、B、C。预填充时各层并行得到三组 Q、K、V，按因果关系计算输出，把三行 K、V 存入该层缓存。最后一行的输出经过后续网络和词表投影，用来选出第一个新词 D。D 此时还没有自己的缓存行。\n\n接着把 D 送进模型，各层只处理 D 的新状态，追加它的 K、V，再让 D 的查询读取 A 到 D。A 到 C 的投影、注意力和前馈不必重跑，但 D 与这四个键之间的匹配仍要算。FlashAttention 可以把当前行的分数分块归一化，直接累积输出。算完这步，D 的 K、V 要留给后续查询，D 的分数表就可以丢掉。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG181-Q09"
+      ]
+    },
+    {
+      "prompt": "FlashAttention-2 前向按查询行分工，为什么到了 Flash-Decoding 又改成沿 K、V 的长度切？最后的 combine kernel 要拿到什么，怎样才能合出正确结果？",
+      "title": "从切查询到切历史，Flash-Decoding 如何归并",
+      "probes": [
+        {
+          "question": "每个分片已经返回了局部输出和有效词元数，为什么还要额外写一个 logsumexp？这些信息不够吗？",
+          "answer": "构造两个各含一个键的分片，值分别为 2 和 10。无论分数是多少，局部 softmax 都只有一个候选，所以返回值恒为 2 和 10，长度也都是 1。若两边分数同为零，全局输出为 6。若第一段分数变为 `ln 9`、第二段仍为零，全局输出却变成 `(9×2+10)/10=2.8`。\n\n合并端在两个例子里看见的局部输出和长度完全相同，因此无法还原正确答案。缺少的是每一段在整行分母里的相对质量。logsumexp 把整段的指数总量压成一个标量，既保留了合并所需的信息，又不用直接存一个可能溢出的大数。",
+          "research_query": "site:docs.flashinfer.ai attention state s logsumexp v aggregate merge partial attention state key value section",
+          "references": [
+            {
+              "title": "Attention States and Recursive Attention - FlashInfer 0.7.8 documentation",
+              "url": "https://docs.flashinfer.ai/tutorials/recursive_attention.html"
+            }
+          ]
+        },
+        {
+          "question": "给你一行的多个局部输出和自然对数形式的 LSE，能手写一个不会被空分片弄出 NaN 的合并函数吗？",
+          "answer": "约定 `parts` 的形状是 `[分片数,值宽度]`，空分片的 LSE 记为负无穷，非空段数据都有限。先排除空分片，再把各段的对数分母统一到相同尺度。所有段都空时直接按接口约定返回零向量。\n\n```python\nimport numpy as np\n\ndef combine(parts, lse):\n    parts = np.asarray(parts, dtype=np.float64)\n    lse = np.asarray(lse, dtype=np.float64)\n    assert parts.ndim == 2 and lse.shape == (len(parts),)\n    used = lse != -np.inf\n    if not used.any():\n        return np.zeros(parts.shape[1]), -np.inf\n    x = lse[used]\n    assert np.isfinite(x).all()\n    shift = x.max()\n    log_scale = np.logaddexp.reduce(x - shift)\n    w = np.exp((x - shift) - log_scale)\n    return w @ parts[used], shift + log_scale\n```\n\n保留全局 LSE 是为了让这个结果还能和其他片段继续合并。先筛掉空向量也能避免读取未定义的局部输出再乘零。",
+          "research_query": "site:numpy.org logaddexp logaddexp.reduce stable sum exponentials two inputs log domain numpy",
+          "references": [
+            {
+              "title": "numpy.logaddexp — NumPy v2.5 Manual",
+              "url": "https://numpy.org/doc/stable/reference/generated/numpy.logaddexp.html"
+            }
+          ]
+        },
+        {
+          "question": "GQA 里 8 个查询头共用 1 个 KV 头，合并时能把 8 份 LSE 也省成 1 份吗？",
+          "answer": "共享的是被查询的键和值，不同头的查询向量仍不一样。拿两个标量查询 `q₁=1`、`q₂=−1`，两个分片各有一个键，分别是 2 和 −2。第一个查询更偏向第一段，第二个完全相反。即使它们读到的两份局部值一模一样，用同一组分片权重也会把其中一个头算错。\n\n所以合并时要固定样本、查询位置、查询头，再沿分片维做归约。简化地写，局部输出可以按 `[R,B,L,Hq,dv]` 索引，LSE 至少要能对应 `[R,B,L,Hq]`。为了让读写连续，可以改变物理步长或打包多个查询头，却不能丢失逐查询的归一化信息。",
+          "research_query": "site:github.com Dao-AILab flash-attention hopper flash_api.cpp mha_combine lse_partial out_partial num_splits batch_size seqlen num_heads",
+          "references": [
+            {
+              "title": "flash-attention/hopper/flash_api.cpp at main · Dao-AILab/flash-attention · GitHub",
+              "url": "https://github.com/Dao-AILab/flash-attention/blob/main/hopper/flash_api.cpp"
+            }
+          ]
+        },
+        {
+          "question": "同一请求单独解码和混在大批次里解码，偶尔会在两个近乎并列的词之间选出不同结果。切分方式会影响吗？",
+          "answer": "自动调度可能在小批量时把历史分成更多段，在大批量时减少切分。数学上各分片合并仍然得到同一行注意力，但浮点运算的求和顺序和中间量舍入随分界改变。两个候选词的 logits 很接近时，末位差异就可能改变排序，此后自回归生成的内容会进一步分叉。\n\n定位时先固定词元输入，比较第一次分叉之前的局部输出、LSE 和最终 logits。对支持固定切分的后端，可固定每段页数和归并顺序再试。例如 FlashInfer 某些 FA2 路径提供 `fixed_split_size`。它约束的是这一段归约，其他算子的差异和采样随机性仍要分别控制。",
+          "research_query": "site:docs.flashinfer.ai BatchDecodeWithPagedKVCacheWrapper fixed_split_size deterministic batch size invariant attention split kv | site:docs.flashinfer.ai \"deterministic\" \"fixed_split_size\" merge_states batch-size invariant FA2",
+          "references": [
+            {
+              "title": "FlashInfer Attention Kernels - FlashInfer 0.7.8 documentation",
+              "url": "https://docs.flashinfer.ai/api/attention.html"
+            }
+          ]
+        },
+        {
+          "question": "四份历史能把 GPU 填满，切成五份反而更慢，这和最后一轮调度有关系吗？",
+          "answer": "用一个简化例子，设备每轮能跑 100 个同样大小的任务，原本有 25 组查询。切成 4 段正好产生 100 个任务，一轮完成。切成 5 段有 125 个任务，第二轮只用到四分之一的槽位。即使每段工作从原来的四分之一缩到五分之一，两轮尾部空闲仍可能让总时间变长。\n\nFlashAttention 的一版 CUDA 实现会估算任务波次数，用实际波数与向上取整后的波数之比估计利用率。它先找最好的估计值，再找达到其 85% 的较小切分数，以减少中间结果搬运。85% 是这份实现的经验选择，改变设备与块形状后仍需实测。",
+          "research_query": "site:github.com Dao-AILab flash-attention num_splits_heuristic num_sms efficiency waves max_splits kv length",
+          "references": [
+            {
+              "title": "FlashAttention CUDA · num_splits_heuristic 源码",
+              "url": "https://raw.githubusercontent.com/Dao-AILab/flash-attention/main/csrc/flash_attn/flash_api.cpp"
+            }
+          ]
+        },
+        {
+          "question": "几十个请求共享同一段系统提示，能不能把这段前缀的局部输出和 LSE 也只算一次，分给所有请求？",
+          "answer": "同一前缀在模型、位置和上下文一致时可以共享 K、V。但前缀的局部输出和 LSE 都依赖当前查询的点积 `q·kⱼ`。两个请求在系统提示后接了不同的问题，最后的查询通常已经不同。把一份局部输出直接复制过去，会抹掉它们对共同前缀的不同关注方式。\n\n可以把各请求的查询组成一个批次，一起读取共享前缀的 K、V，这样同一份键值能被多个查询复用。每个查询得到自己的前缀状态，再独立算私有后缀的状态，最后按对应查询归并。共享的是历史数据及读取机会，仍需为每条查询保留各自的概率质量。",
+          "research_query": "site:docs.flashinfer.ai attention cascade shared prefix multiple requests query suffix attention merge states prefix reuse computation",
+          "references": [
+            {
+              "title": "Attention States and Recursive Attention - FlashInfer 0.7.8 documentation",
+              "url": "https://docs.flashinfer.ai/tutorials/recursive_attention.html"
+            }
+          ]
+        },
+        {
+          "question": "每段单独算的输出都对，合起来却错了，关掉 ALiBi 就恢复正常。局部坐标为什么会影响归并？",
+          "answer": "设查询位于全局位置 7，历史切成 `[0,3]` 和 `[4,7]` 两段，距离偏置是 `−m(7−j)`。如果每段都把自己的末尾当作当前位置，第一段四个分数就会全部多加 `4m`。段内每项加同一个常数不会改变局部 softmax，所以只核对局部输出时完全看不出问题。\n\n但是第一段的 LSE 也会增加 `4m`，合并时它相对第二段的概率质量被放大了 `exp(4m)` 倍。应使用全局位置计算分数，或在确认差异确实是段内常数时把相应偏移从 LSE 扣回去。这个案例说明局部输出和局部归一化常数都需要验。",
+          "research_query": "site:github.com Dao-AILab flash-attention \"alibi_slopes\" seqlen_q seqlen_k bias position abs",
+          "references": [
+            {
+              "title": "flash-attention/hopper/flash_attn_interface.py at main · Dao-AILab/flash-attention · GitHub",
+              "url": "https://github.com/Dao-AILab/flash-attention/blob/main/hopper/flash_attn_interface.py"
+            }
+          ]
+        },
+        {
+          "question": "既然只要各段基准相同，为何不事先指定一个固定数，完全省掉合并时比较最大值的步骤？",
+          "answer": "实数运算下可以。所有段都减去同一个常数 c，各段输出未归一化分子 `Σexp(s−c)v` 和分母 `Σexp(s−c)`，最后分别相加再相除就行。这样不需要给各段重新换基准，但仍要汇合分子、分母，不能把局部均值随意相加。\n\n实际限制是指数的动态范围。c 过小会溢出，过大又可能把整行指数压成零。FlashDecoding++ 研究了按分数分布选择统一基准，论文还明确提到某些模型的分数范围过宽，不采用这项技巧。上线时要检查不同层、头和极端输入的范围，并给越界情况保留稳定的计算路径。",
+          "research_query": "site:arxiv.org FlashDecoding++ unified maximum value partial softmax overflow numerical stability training inference",
+          "references": [
+            {
+              "title": "FlashDecoding++ · §3 统一指数基准与数值范围",
+              "url": "https://arxiv.org/pdf/2311.01282"
+            }
+          ]
+        },
+        {
+          "question": "写 combine 内核时，是每一个值通道都要重新算一遍分片的 softmax，还是可以让线程共享权重？",
+          "answer": "对固定的样本、查询位置和查询头，分片 r 对应的 `wᵣ=exp(Lᵣ−L)` 是一个标量，它乘的是整段输出向量。可以先让一组线程共同完成分片 LSE 的最大值与指数和规约，再将权重通过寄存器交换或共享内存分给读取不同输出通道的线程。无需让每个通道独立重算相同的指数。\n\n假设头宽 128、共 8 段，权重只有 8 个，却要读 1024 个局部输出元素。可以让相邻线程读取同一段里连续的通道，各自在较高精度累加器中处理八段，再写回最终值。若头宽或分片数变化，还要平衡跨线程同步成本与一次处理多少行。",
+          "research_query": "site:github.com flash-attention hopper flash_fwd_combine_kernel.h rows LSE warp logsumexp shared memory partial output FP32",
+          "references": [
+            {
+              "title": "flash-attention/csrc/flash_attn/src/flash_fwd_kernel.h at main · Dao-AILab/flash-attention · GitHub",
+              "url": "https://github.com/Dao-AILab/flash-attention/blob/main/csrc/flash_attn/src/flash_fwd_kernel.h"
+            }
+          ]
+        },
+        {
+          "question": "怎样验证你写的 combine 没把空段当成一票，也没在分数很大时溢出？",
+          "answer": "让全部分数接近 1000，直接取指数会溢出。故意插一个局部输出没有定义的空分片，把非空段按不同长度切分。对照完整行的稳定计算，检查合并后的向量、全局 LSE 和反转分片顺序后的结果。\n\n```python\ns = np.array([1000., 1001., 996., 1005., 999.])\nv = np.arange(15.).reshape(5, 3)\ndef state(a, b):\n    z = s[a:b]\n    if len(z) == 0:\n        return np.full(3, np.nan), -np.inf\n    w = np.exp(z - z.max())\n    return (w / w.sum()) @ v[a:b], z.max() + np.log(w.sum())\n\nref, log_z = state(0, 5)\nstates = [state(0, 1), state(1, 1), state(1, 3), state(3, 5)]\nfor order in (states, states[::-1]):\n    y, lse = combine(*zip(*order))\n    np.testing.assert_allclose(y, ref, atol=1e-12, rtol=1e-12)\n    np.testing.assert_allclose(lse, log_z, atol=1e-12, rtol=0)\nempty, lse = combine(*zip(state(0, 0), state(1, 1)))\nassert np.all(empty == 0) and lse == -np.inf\n```\n\n如果只检查向量而所有 V 又恰好相同，分片权重写错也可能过关。这里特意让每行 V 不同，同时核对归一化常数，最后还覆盖了整行无有效键的情况。",
+          "research_query": "site:numpy.org numpy testing assert allclose numerical roundoff tolerance compare arrays logsumexp reduce output reference",
+          "references": [
+            {
+              "title": "numpy.testing.assert_allclose — NumPy v2.5 Manual",
+              "url": "https://numpy.org/doc/stable/reference/generated/numpy.testing.assert_allclose"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:pytorch.org Flash-Decoding long context inference two steps split keys values logsumexp reduction parallelism | site:arxiv.org FlashAttention-2 row partition thread block Q 2307.08691 | site:github.com Dao-AILab flash_fwd_combine attention split_kv compute lse max local sum output scale",
+      "references": [
+        {
+          "title": "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+          "url": "https://arxiv.org/abs/2307.08691"
+        },
+        {
+          "title": "Flash-Decoding for long-context inference - PyTorch",
+          "url": "https://pytorch.org/blog/flash-decoding/"
+        },
+        {
+          "title": "flash-attention/hopper/flash_api.cpp at main · Dao-AILab/flash-attention · GitHub",
+          "url": "https://github.com/Dao-AILab/flash-attention/blob/main/hopper/flash_api.cpp"
+        }
+      ],
+      "spoken": "预填充有很多行 Q，每行的归一化互相独立。FlashAttention-2 把不同查询块分给不同线程块，每块扫完所需 K、V，就能直接写出自己那几行。解码时单条请求通常只增加一行 Q，历史却可能有几万个位置。再按行切已经分不出多少任务，只好让多个线程块合作算同一行的不同历史片段。",
+      "detail": "代价是同一行的 softmax 分母分散了。第 r 段返回局部输出 `Oᵣ=Σⱼexp(sⱼ)vⱼ/Zᵣ` 和 `Lᵣ=log Zᵣ`，其中 `Zᵣ=Σⱼexp(sⱼ)` 只覆盖这个片段。合并内核先取 `a=max Lᵣ`，再求 `wᵣ=exp(Lᵣ−a)`，最终 `O=ΣᵣwᵣOᵣ/Σᵣwᵣ`。代入以后每段自己的分母恰好抵消，恢复成整行加权和。\n\n第一阶段花并行资源扫描很长的历史，第二阶段只读每段的短向量和统计量。切查询能让各自的输出直接完成，切历史必须再做一次跨段归一化，这就是两个调度方式最重要的差别。",
+      "format": "independent-v2",
+      "origins": [
+        "web:aiinfra-002"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "FlashAttention 原论文",
+      "https://arxiv.org/html/2205.14135"
+    ],
+    [
+      "FlashAttention-2 论文",
+      "https://arxiv.org/html/2307.08691"
+    ],
+    [
+      "FlashAttention-2 论文第3节",
+      "https://arxiv.org/html/2307.08691#S3"
+    ],
+    [
+      "FlashAttention 官方仓库版本与支持说明",
+      "https://github.com/Dao-AILab/flash-attention#flashattention-4-cutedsl"
+    ],
+    [
+      "FlashAttention 原论文算法与 IO 分析",
+      "https://arxiv.org/html/2205.14135#S2"
+    ],
+    [
+      "FlashAttention-4 论文",
+      "https://arxiv.org/html/2603.05451"
+    ],
+    [
+      "PyTorch SDPA 后端说明",
+      "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html"
+    ],
+    [
+      "FlashAttention 官方仓库",
+      "https://github.com/Dao-AILab/flash-attention"
+    ],
+    [
+      "PyTorch DistributedDataParallel 文档",
+      "https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html"
+    ],
+    [
+      "DeepSpeed ZeRO 文档",
+      "https://www.deepspeed.ai/tutorials/zero/"
+    ],
+    [
+      "PyTorch 量化文档",
+      "https://docs.pytorch.org/docs/stable/quantization.html"
+    ],
+    [
+      "Flash-Decoding++ 论文",
+      "https://arxiv.org/abs/2311.01282"
+    ],
+    [
+      "第一版论文 · Algorithm 1",
+      "https://arxiv.org/abs/2205.14135"
+    ],
+    [
+      "面栈 · AI Infra 推理方向面经",
+      "https://mianstack.com/interview/mj-nc-2026-1344/?view=questions"
+    ],
+    [
+      "AIInfraGuide · 综合面经题库",
+      "https://caomaolufei.github.io/AIInfraGuide/interview/ai-infra-%E7%BB%BC%E5%90%88%E9%9D%A2%E7%BB%8F%E9%A2%98%E5%BA%93-1/"
+    ],
+    [
+      "FlashAttention-2",
+      "https://arxiv.org/abs/2307.08691"
+    ],
+    [
+      "NVIDIA NCCL Developer Guide",
+      "https://docs.nvidia.com/deeplearning/nccl/"
+    ],
+    [
+      "vLLM · Automatic Prefix Caching",
+      "https://docs.vllm.ai/en/stable/features/automatic_prefix_caching/"
+    ]
+  ]
+}

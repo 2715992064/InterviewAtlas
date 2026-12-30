@@ -1,1 +1,391 @@
-@site/data/infra/p5757e3c17b06ce454603.json
+{
+  "id": "point:p5757e3c17b06ce454603",
+  "title": "大规模训练系统设计",
+  "questions": [
+    {
+      "title": "200B 模型的 16-GPU 训练架构",
+      "prompt": "如果用 16 张 GPU 训练一个 200B 参数模型，如何设计分布式训练架构？",
+      "spoken": "先算容量，再定并行。200B 参数仅 FP16 权重约 400GB，训练还要保存梯度、FP32 master weight 和 Adam 状态，不能靠纯数据并行复制。16 张 GPU 可以先采用 TP=4、PP=4、DP=1 的 4×4 网格，每个 pipeline stage 放四个 tensor-parallel rank。配合 sequence parallel、activation checkpointing、micro-batch/1F1B 或 interleaved pipeline，降低激活和流水线气泡。优化器状态用 distributed optimizer 或 FSDP 风格分片，checkpoint 使用分片格式。若单卡显存仍不够，再调整 TP/PP、使用 BF16/FP8、CPU/NVMe offload 或降低 micro-batch。",
+      "detail": "容量估算要先写清精度和优化器。200B 参数的 BF16/FP16 权重约 `200B×2=400GB`。训练时若有 FP16 参数、FP32 master、FP32 Adam m/v，状态粗略约 16 bytes/parameter，未分片总量约 3.2TB，还要加梯度、激活、临时 buffer 和通信 workspace。16 张 80GB GPU 的总显存约 1.28TB，因此必须做模型并行、优化器分片、重算或低精度，不能用普通 DDP。\n\n一个可落地起点是 `TP=4, PP=4, DP=1`，总 rank 数 16。TP 把每层的大矩阵切到 4 张 GPU，linear/attention 之间做 all-reduce 或 reduce-scatter；PP 把层按深度切成 4 个 stage，micro-batch 通过 1F1B 或 interleaved schedule 流动。启用 sequence parallel 让 TP 组内的激活按 sequence shard，降低 activation memory。用 activation checkpointing 只保存边界激活，反向重算中间层。若模型有 MoE，可在同一网格上加入 EP，并确保 TP+EP 的 sequence parallel 要求。\n\n通信与布局要按拓扑放置。节点内优先把 TP rank 放在 NVLink/NVSwitch 域，PP 边界尽量使用高带宽链路，跨节点时把 DP/PP 通信放在 IB/NCCL 网络。micro-batch 数应明显大于 PP stage 数，以减少 bubble，梯度累积保持全局 batch 和学习率语义。checkpoint 保存每个 rank 的参数、优化器、scheduler、RNG、数据迭代器和并行元数据，使用 distributed checkpoint 以便故障恢复或改变并行度。",
+      "probes": [
+        {
+          "question": "为什么不能用 16-way DDP 训练 200B？【题库索引:p5757e3c17b06ce454603.json-0-0】",
+          "answer": "DDP 每张 GPU 都要放完整参数和优化器状态，200B 权重与 Adam 状态远超单卡显存。即使只算权重，每卡也要约 400GB。必须用 TP/PP/FSDP/分布式优化器分片。【题库索引:p5757e3c17b06ce454603.json-0-0】",
+          "interviewer_checks": "检查是否会做参数/优化器/激活预算，并把 TP、PP、SP、checkpoint 和拓扑串起来。",
+          "answer_route": "先算容量，再给并行网格、通信和验证。",
+          "detail": "容量估算先排除不可行方案。"
+        },
+        {
+          "question": "TP=4、PP=4、DP=1 的 rank 如何组织？【题库索引:p5757e3c17b06ce454603.json-0-1】",
+          "answer": "每个 pipeline stage 有 4 个 TP rank，共 4 个 stage，总 16 rank。层内矩阵在 TP 组切分，stage 间传 activation/gradient，micro-batch 按 1F1B 或 interleaved 调度。【题库索引:p5757e3c17b06ce454603.json-0-1】",
+          "interviewer_checks": "检查是否会做参数/优化器/激活预算，并把 TP、PP、SP、checkpoint 和拓扑串起来。",
+          "answer_route": "先算容量，再给并行网格、通信和验证。",
+          "detail": "网格乘积必须等于总 GPU 数。"
+        },
+        {
+          "question": "为什么需要 sequence parallel？【题库索引:p5757e3c17b06ce454603.json-0-2】",
+          "answer": "TP 后 activation 在部分算子上仍可能复制，sequence parallel 把 sequence 维度切到 TP rank，降低 LayerNorm/Dropout 等激活内存和通信。TP+EP 组合通常也要求 sequence parallel。【题库索引:p5757e3c17b06ce454603.json-0-2】",
+          "interviewer_checks": "检查是否会做参数/优化器/激活预算，并把 TP、PP、SP、checkpoint 和拓扑串起来。",
+          "answer_route": "先算容量，再给并行网格、通信和验证。",
+          "detail": "它补上 TP 的激活内存问题。"
+        },
+        {
+          "question": "micro-batch 数怎么影响 pipeline bubble？【题库索引:p5757e3c17b06ce454603.json-0-3】",
+          "answer": "micro-batch 越少，4-stage pipeline 的 warmup/flush 占比越大。通常让 micro-batch 数明显大于 PP stage 数，并通过梯度累积保持全局 batch 不变，但 micro-batch 太小会降低 GEMM 效率。【题库索引:p5757e3c17b06ce454603.json-0-3】",
+          "interviewer_checks": "检查是否会做参数/优化器/激活预算，并把 TP、PP、SP、checkpoint 和拓扑串起来。",
+          "answer_route": "先算容量，再给并行网格、通信和验证。",
+          "detail": "气泡和算子效率要同时平衡。"
+        },
+        {
+          "question": "优化器状态怎么分片？【题库索引:p5757e3c17b06ce454603.json-0-4】",
+          "answer": "distributed optimizer/FSDP 将参数、梯度或 optimizer state 按 rank 分片，减少每卡占用。若 DP=1，分片收益受限，可增加 DP 或使用更激进的 offload/低精度策略。【题库索引:p5757e3c17b06ce454603.json-0-4】",
+          "interviewer_checks": "检查是否会做参数/优化器/激活预算，并把 TP、PP、SP、checkpoint 和拓扑串起来。",
+          "answer_route": "先算容量，再给并行网格、通信和验证。",
+          "detail": "模型并行和优化器分片解决不同内存项。"
+        },
+        {
+          "question": "如何做显存预算？【题库索引:p5757e3c17b06ce454603.json-0-5】",
+          "answer": "按参数、梯度、master、Adam m/v、activation、通信 buffer、KV/临时 workspace 分项，统一换算成 bytes，给每卡保留安全余量。用实际 peak memory 和 allocator snapshot 校验公式。【题库索引:p5757e3c17b06ce454603.json-0-5】",
+          "interviewer_checks": "检查是否会做参数/优化器/激活预算，并把 TP、PP、SP、checkpoint 和拓扑串起来。",
+          "answer_route": "先算容量，再给并行网格、通信和验证。",
+          "detail": "不能只算参数权重。"
+        },
+        {
+          "question": "拓扑如何影响并行布局？【题库索引:p5757e3c17b06ce454603.json-0-6】",
+          "answer": "TP 频繁 all-reduce，优先放在同一 NVLink/NVSwitch 域。PP 的 stage 间 P2P 也要走高带宽链路，跨节点通信尽量减少或使用 GPUDirect RDMA。【题库索引:p5757e3c17b06ce454603.json-0-6】",
+          "interviewer_checks": "检查是否会做参数/优化器/激活预算，并把 TP、PP、SP、checkpoint 和拓扑串起来。",
+          "answer_route": "先算容量，再给并行网格、通信和验证。",
+          "detail": "rank mapping 要结合硬件拓扑。"
+        },
+        {
+          "question": "200B 训练用 FP8/BF16 怎么取舍？【题库索引:p5757e3c17b06ce454603.json-0-7】",
+          "answer": "BF16 通常数值更稳，显存和带宽高于 FP8。FP8 可降低 activation/权重通信和存储，但需要 Transformer Engine、scale 管理和精度验证。可以保留 master/累加器在更高精度。【题库索引:p5757e3c17b06ce454603.json-0-7】",
+          "interviewer_checks": "检查是否会做参数/优化器/激活预算，并把 TP、PP、SP、checkpoint 和拓扑串起来。",
+          "answer_route": "先算容量，再给并行网格、通信和验证。",
+          "detail": "低精度收益要以收敛和硬件支持为前提。"
+        },
+        {
+          "question": "checkpoint 需要保存哪些状态？【题库索引:p5757e3c17b06ce454603.json-0-8】",
+          "answer": "参数分片、优化器分片、scheduler、迭代步、RNG、数据 sampler、并行配置和模型版本。只保存权重无法精确恢复训练进度。【题库索引:p5757e3c17b06ce454603.json-0-8】",
+          "interviewer_checks": "检查是否会做参数/优化器/激活预算，并把 TP、PP、SP、checkpoint 和拓扑串起来。",
+          "answer_route": "先算容量，再给并行网格、通信和验证。",
+          "detail": "恢复一致性依赖全状态。"
+        },
+        {
+          "question": "如何验证 16-GPU 设计？【题库索引:p5757e3c17b06ce454603.json-0-9】",
+          "answer": "先做小模型或缩小层数的并行拓扑测试，验证 loss、梯度、collective、checkpoint 恢复和 rank mapping。再在目标模型测 tokens/s、MFU、显存峰值、通信占比、pipeline bubble 和故障恢复时间。【题库索引:p5757e3c17b06ce454603.json-0-9】",
+          "interviewer_checks": "检查是否会做参数/优化器/激活预算，并把 TP、PP、SP、checkpoint 和拓扑串起来。",
+          "answer_route": "先算容量，再给并行网格、通信和验证。",
+          "detail": "分阶段验证比直接上 200B 更安全。"
+        }
+      ],
+      "origins": [
+        "infra:IG024-Q05",
+        "infra:IG033-Q09"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "16 GPU 训练 200B 不能用普通 DDP，起点可用 TP4×PP4，配合 sequence parallel、重算和分片优化器。"
+          },
+          {
+            "label": "原理链路",
+            "body": "参数/优化器容量、层内 TP、层间 PP、micro-batch、通信拓扑和 checkpoint 构成系统设计。"
+          },
+          {
+            "label": "工程落地",
+            "body": "按显存、网络、精度、micro-batch 和故障恢复约束落地，必要时引入 FP8/offload。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录 tokens/s、MFU、显存峰值、通信占比、pipeline bubble、loss 和恢复时间。"
+          },
+          {
+            "label": "故障边界",
+            "body": "TP/PP 网格不匹配、micro-batch 太少、optimizer 未分片、拓扑跨节点和低精度校准都会失败。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "更高 TP 降低单卡参数但增加 all-reduce，更高 PP 降低层内显存但增加 bubble，需结合拓扑和 batch 选择。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "training",
+      "probe_subtype": "scaling",
+      "review_status": "已联网逐题核对"
+    },
+    {
+      "title": "1024-GPU 训练系统的排查与观测",
+      "prompt": "支持 1024 张 GPU 的训练系统，如何做故障排查、通信诊断、容错和可观测性？",
+      "spoken": "我会把观测分成作业、rank、GPU、网络、数据和 checkpoint 六层。每个 rank 记录 step/micro-batch、parallel group、collective fingerprint、数据 shard、loss、吞吐、显存、温度和 NCCL 错误。故障排查先判断是 rank 失步、GPU/驱动错误、网络链路、数据异常还是存储/恢复问题。容错上使用 elastic launcher 或作业级重启、定期分片 checkpoint、健康检查和全局一致恢复，不能只重启一个 rank。",
+      "detail": "1024 GPU 的日志必须可关联。每条记录带 job_id、node、global/local rank、DP/TP/PP/CP/EP group、step、micro-batch、sequence length 和 checkpoint version。训练指标包括 loss、grad norm、tokens/s、MFU、data stall、GPU memory/temperature/power、kernel time、NCCL collective time、通信/计算重叠和 pipeline bubble。\n\n通信排查使用 NCCL_DEBUG/Flight Recorder/collective fingerprint，比较所有 rank 的 collective 类型、顺序、count、dtype、group 和 stream。网络层看 NVLink/PCIe/NIC/IB/RDMA 错误、带宽、重试、拥塞和拓扑。GPU 层看 Xid、ECC、OOM、throttling、clock 和 kernel hang。数据层看 shard/样本数、tokenization、坏样本、dataloader latency 和 rank 间 batch 一致性。\n\n容错采用作业级 supervisor：检测 rank 退出、watchdog timeout、节点健康和 checkpoint 完整性，终止旧 communicator，重新拉起整个 job。分片 checkpoint 保存模型、优化器、scheduler、RNG、数据迭代器和并行元数据，写入临时目录后原子发布 manifest。恢复演练要测单卡、单节点、网络抖动、存储失败和 checkpoint 损坏，记录 MTTR、丢失 step 和恢复后 loss 连续性。",
+      "probes": [
+        {
+          "question": "1024 GPU 日志最少要带哪些字段？【题库索引:p5757e3c17b06ce454603.json-1-0】",
+          "answer": "job_id、node、global/local rank、DP/TP/PP/CP/EP group、step、micro-batch、collective seq、shape/dtype、checkpoint version 和时间戳。没有这些字段无法把 rank、拓扑和故障事件对齐。【题库索引:p5757e3c17b06ce454603.json-1-0】",
+          "interviewer_checks": "检查是否建立跨 rank、跨节点、跨存储的可观测与恢复链路。",
+          "answer_route": "先列观测层，再给故障分类、容错边界和演练。",
+          "detail": "可关联性比日志数量更重要。"
+        },
+        {
+          "question": "如何判断 rank desync？【题库索引:p5757e3c17b06ce454603.json-1-1】",
+          "answer": "比较所有 rank 的 collective fingerprint、step、batch shape、数据 shard 和最后成功操作。若一个 rank 缺少同一 seq 或进入不同 op，先查控制流、异常样本和 dataloader。【题库索引:p5757e3c17b06ce454603.json-1-1】",
+          "interviewer_checks": "检查是否建立跨 rank、跨节点、跨存储的可观测与恢复链路。",
+          "answer_route": "先列观测层，再给故障分类、容错边界和演练。",
+          "detail": "fingerprint 能把上层失步具体化。"
+        },
+        {
+          "question": "GPU Xid/ECC/OOM 怎么纳入排查？【题库索引:p5757e3c17b06ce454603.json-1-2】",
+          "answer": "采集 nvidia-smi、DCGM、内核日志和容器退出码，按时间关联 kernel/NCCL timeout。Xid/ECC 指向硬件/驱动，OOM 看显存峰值和 allocator，不能只看训练脚本异常。【题库索引:p5757e3c17b06ce454603.json-1-2】",
+          "interviewer_checks": "检查是否建立跨 rank、跨节点、跨存储的可观测与恢复链路。",
+          "answer_route": "先列观测层，再给故障分类、容错边界和演练。",
+          "detail": "硬件证据要与作业时间线对齐。"
+        },
+        {
+          "question": "网络观测看什么？【题库索引:p5757e3c17b06ce454603.json-1-3】",
+          "answer": "NVLink/PCIe P2P、NIC/IB link、带宽、重试、丢包/ECN/PFC、GDR 和拓扑。把 collective duration 与通信计数对应，判断是某条链路、节点还是应用失步。【题库索引:p5757e3c17b06ce454603.json-1-3】",
+          "interviewer_checks": "检查是否建立跨 rank、跨节点、跨存储的可观测与恢复链路。",
+          "answer_route": "先列观测层，再给故障分类、容错边界和演练。",
+          "detail": "通信指标要分层。"
+        },
+        {
+          "question": "数据异常为什么会导致分布式 hang？【题库索引:p5757e3c17b06ce454603.json-1-4】",
+          "answer": "某 rank 读到坏样本、长度异常、dataloader 提前耗尽或条件分支返回，可能导致 batch/collective 数量不一致。记录每 rank 的 shard、样本数、token 数和异常处理。【题库索引:p5757e3c17b06ce454603.json-1-4】",
+          "interviewer_checks": "检查是否建立跨 rank、跨节点、跨存储的可观测与恢复链路。",
+          "answer_route": "先列观测层，再给故障分类、容错边界和演练。",
+          "detail": "数据管线是通信一致性的上游。"
+        },
+        {
+          "question": "checkpoint 如何避免部分写入？【题库索引:p5757e3c17b06ce454603.json-1-5】",
+          "answer": "每个 rank 写临时 shard，完成校验后由 coordinator 发布包含全部 shard、版本、校验和的 manifest。恢复只接受完整 manifest，失败写入不得覆盖上一个可用 checkpoint。【题库索引:p5757e3c17b06ce454603.json-1-5】",
+          "interviewer_checks": "检查是否建立跨 rank、跨节点、跨存储的可观测与恢复链路。",
+          "answer_route": "先列观测层，再给故障分类、容错边界和演练。",
+          "detail": "发布与写入分离保证原子可见。"
+        },
+        {
+          "question": "为什么不能只重启坏 rank？【题库索引:p5757e3c17b06ce454603.json-1-6】",
+          "answer": "旧 process group 其他 rank 可能已 abort 或持有不同状态，单 rank 重启会造成 communicator、optimizer 和 RNG 不一致。应终止并重建整个 job，从全局一致 checkpoint 恢复。【题库索引:p5757e3c17b06ce454603.json-1-6】",
+          "interviewer_checks": "检查是否建立跨 rank、跨节点、跨存储的可观测与恢复链路。",
+          "answer_route": "先列观测层，再给故障分类、容错边界和演练。",
+          "detail": "容错边界是作业而不是单进程。"
+        },
+        {
+          "question": "1024 GPU 如何做健康检查？【题库索引:p5757e3c17b06ce454603.json-1-7】",
+          "answer": "启动前做 GPU/NIC/driver/NCCL tests，运行中做 heartbeat、collective watchdog、温度/功耗/ECC、节点和存储探针。发现异常先隔离节点，再决定重试或换节点。【题库索引:p5757e3c17b06ce454603.json-1-7】",
+          "interviewer_checks": "检查是否建立跨 rank、跨节点、跨存储的可观测与恢复链路。",
+          "answer_route": "先列观测层，再给故障分类、容错边界和演练。",
+          "detail": "健康检查应覆盖通信和存储。"
+        },
+        {
+          "question": "如何观测计算通信重叠？【题库索引:p5757e3c17b06ce454603.json-1-8】",
+          "answer": "记录每个 step 的 compute kernel、NCCL stream、wait time、通信占比和 pipeline bubble，结合 Nsight Systems 或 trace。通信时间短不代表没有阻塞，关键是是否与计算重叠。【题库索引:p5757e3c17b06ce454603.json-1-8】",
+          "interviewer_checks": "检查是否建立跨 rank、跨节点、跨存储的可观测与恢复链路。",
+          "answer_route": "先列观测层，再给故障分类、容错边界和演练。",
+          "detail": "时间线比平均带宽更能解释扩展效率。"
+        },
+        {
+          "question": "容错系统如何做演练？【题库索引:p5757e3c17b06ce454603.json-1-9】",
+          "answer": "注入单卡 Xid、节点宕机、网络抖动、NCCL timeout、共享存储失败和损坏 manifest，测检测时间、重启时间、丢失 step、loss 连续性和最终吞吐。【题库索引:p5757e3c17b06ce454603.json-1-9】",
+          "interviewer_checks": "检查是否建立跨 rank、跨节点、跨存储的可观测与恢复链路。",
+          "answer_route": "先列观测层，再给故障分类、容错边界和演练。",
+          "detail": "没有故障注入就无法证明 MTTR。"
+        }
+      ],
+      "origins": [
+        "web:aiinfra-015"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "1024 GPU 训练需要统一的 rank/拓扑/step 观测、通信诊断和作业级恢复，不能只采集 loss。"
+          },
+          {
+            "label": "原理链路",
+            "body": "作业状态、collective fingerprint、GPU/NIC/数据/存储指标和分片 checkpoint 构成故障链路。"
+          },
+          {
+            "label": "工程落地",
+            "body": "使用 watchdog、elastic supervisor、原子 manifest、健康检查和故障注入演练。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录 tokens/s、MFU、通信占比、重叠、bubble、带宽、P99、MTTR 和丢失 step。"
+          },
+          {
+            "label": "故障边界",
+            "body": "rank 失步、数据异常、硬件 Xid、网络抖动、部分 checkpoint 和单 rank 重启都会破坏一致性。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "更细观测和频繁 checkpoint 增加开销，但能降低定位和恢复时间，需要按 SLO 设采样。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "training",
+      "probe_subtype": "scaling",
+      "review_status": "已联网逐题核对"
+    },
+    {
+      "title": "专家追问：大模型训练系统的架构取舍",
+      "prompt": "面试官围绕大模型训练系统设计的扩展性、容错和成本会怎么追问？",
+      "spoken": "我会把扩展性目标拆成算力、通信、存储、数据和运维。规模扩大后最容易失控的是 all-reduce/PP P2P、checkpoint 写放大、数据供给和故障概率。架构上用分层并行和拓扑感知的 process group，通信与计算重叠，分片 checkpoint 和异步保存，统一 trace 与故障恢复。所有优化都要用有效 tokens/s、MFU、扩展效率、MTTR、checkpoint 时间和训练质量衡量。",
+      "detail": "从 16 GPU 扩到 1024 GPU，理论算力线性增长会被通信、同步、pipeline bubble、数据/存储和故障概率抵消。TP 适合节点内高带宽连接，PP 需要足够 micro-batch 隐藏 bubble，DP/FSDP 负责样本和状态扩展，CP 处理长序列，MoE 再加入 EP 和 all-to-all。process group 要按拓扑分层，尽量让频繁通信在 NVLink/NVSwitch，跨节点通信走 IB/RDMA。\n\n存储侧采用分片、异步、增量或分层 checkpoint，避免 1024 rank 同时把完整状态写成单文件。checkpoint manifest 要支持校验、版本、重试和并行度变化。数据侧使用 sharded dataset、预取、token packing 和 backpressure，避免 GPU 因 CPU/对象存储饥饿。\n\n可靠性要做故障概率建模和自动恢复。单卡/节点故障、网络抖动、OOM、驱动升级、数据坏样本和存储不可用都应有检测、隔离、重启、回滚和审计。扩展性评估不仅看吞吐，还要看 weak/strong scaling、通信占比、GPU 利用率、loss 曲线、MTTR、checkpoint overhead 和每 token 成本。",
+      "probes": [
+        {
+          "question": "为什么规模扩大后 MFU 可能下降？【题库索引:p5757e3c17b06ce454603.json-2-0】",
+          "answer": "通信和同步占比上升、PP bubble、负载不均、数据/存储等待、kernel 小而无法隐藏通信都会降低有效计算比例。看通信/计算时间线和扩展效率，而不是只看 GPU 利用率。【题库索引:p5757e3c17b06ce454603.json-2-0】",
+          "interviewer_checks": "检查是否能把大规模扩展、存储、数据、成本和恢复联系起来。",
+          "answer_route": "先拆瓶颈，再给架构手段和可量化指标。",
+          "detail": "扩展效率由系统瓶颈共同决定。"
+        },
+        {
+          "question": "TP、PP、DP、CP 如何组合？【题库索引:p5757e3c17b06ce454603.json-2-1】",
+          "answer": "TP 切层内矩阵，PP 切模型深度，DP 切 batch/复制或分片状态，CP 切 sequence。总 rank 通常是各维度乘积，组合必须满足通信拓扑、显存和模型结构约束。【题库索引:p5757e3c17b06ce454603.json-2-1】",
+          "interviewer_checks": "检查是否能把大规模扩展、存储、数据、成本和恢复联系起来。",
+          "answer_route": "先拆瓶颈，再给架构手段和可量化指标。",
+          "detail": "并行维度要按内存和通信分工。"
+        },
+        {
+          "question": "MoE 加 EP 后多了什么风险？【题库索引:p5757e3c17b06ce454603.json-2-2】",
+          "answer": "expert token all-to-all、负载不均、capacity overflow、通信热点和 sequence parallel 约束。要监控每专家 token 数、丢弃/重路由、all-to-all 带宽和尾延迟。【题库索引:p5757e3c17b06ce454603.json-2-2】",
+          "interviewer_checks": "检查是否能把大规模扩展、存储、数据、成本和恢复联系起来。",
+          "answer_route": "先拆瓶颈，再给架构手段和可量化指标。",
+          "detail": "EP 的核心风险是路由和通信。"
+        },
+        {
+          "question": "如何设计分层 checkpoint？【题库索引:p5757e3c17b06ce454603.json-2-3】",
+          "answer": "GPU rank 写本地/节点 shard，异步上传共享存储，coordinator 以 manifest 原子发布。冷热层分开保留最近 checkpoint 和长期归档，所有 shard 带校验和与版本。【题库索引:p5757e3c17b06ce454603.json-2-3】",
+          "interviewer_checks": "检查是否能把大规模扩展、存储、数据、成本和恢复联系起来。",
+          "answer_route": "先拆瓶颈，再给架构手段和可量化指标。",
+          "detail": "分层降低写入峰值和恢复时间。"
+        },
+        {
+          "question": "为什么异步 checkpoint 可能影响训练一致性？【题库索引:p5757e3c17b06ce454603.json-2-4】",
+          "answer": "保存线程读取正在更新的参数/优化器可能得到跨 step 混合状态。需要 snapshot、copy-on-write、barrier 或版本化 state，明确保存的是哪个 global step。【题库索引:p5757e3c17b06ce454603.json-2-4】",
+          "interviewer_checks": "检查是否能把大规模扩展、存储、数据、成本和恢复联系起来。",
+          "answer_route": "先拆瓶颈，再给架构手段和可量化指标。",
+          "detail": "异步不等于无需一致性。"
+        },
+        {
+          "question": "数据管线如何支撑 1024 GPU？【题库索引:p5757e3c17b06ce454603.json-2-5】",
+          "answer": "按 rank/worker 分片，预取和缓存，token packing 减少 padding，监控 dataloader latency、queue depth、样本重复和 shard 完成度。存储吞吐要按 tokens/s 预算。【题库索引:p5757e3c17b06ce454603.json-2-5】",
+          "interviewer_checks": "检查是否能把大规模扩展、存储、数据、成本和恢复联系起来。",
+          "answer_route": "先拆瓶颈，再给架构手段和可量化指标。",
+          "detail": "数据是大规模训练的一等公民。"
+        },
+        {
+          "question": "故障恢复时如何避免数据重复或跳过？【题库索引:p5757e3c17b06ce454603.json-2-6】",
+          "answer": "checkpoint 保存 sampler/数据迭代器状态、global step、epoch/offset 和随机数。恢复后所有 rank 从同一全局位置继续，并校验 shard 分配。【题库索引:p5757e3c17b06ce454603.json-2-6】",
+          "interviewer_checks": "检查是否能把大规模扩展、存储、数据、成本和恢复联系起来。",
+          "answer_route": "先拆瓶颈，再给架构手段和可量化指标。",
+          "detail": "数据状态与模型状态同等重要。"
+        },
+        {
+          "question": "如何做成本观测？【题库索引:p5757e3c17b06ce454603.json-2-7】",
+          "answer": "记录 GPU 机时、每 token 能耗/成本、通信和存储开销、checkpoint overhead、空转时间和失败重跑成本。比较不同并行布局的有效 tokens/s，而非峰值 FLOPS。【题库索引:p5757e3c17b06ce454603.json-2-7】",
+          "interviewer_checks": "检查是否能把大规模扩展、存储、数据、成本和恢复联系起来。",
+          "answer_route": "先拆瓶颈，再给架构手段和可量化指标。",
+          "detail": "成本要按有效训练进度计算。"
+        },
+        {
+          "question": "什么时候用重算，什么时候增加 TP/CP？【题库索引:p5757e3c17b06ce454603.json-2-8】",
+          "answer": "重算减少激活显存但增加计算，TP/CP 减少每卡张量或序列但增加通信。用显存峰值、通信占比和 step time 做对照，长序列优先考虑 CP，层内矩阵过大考虑 TP。【题库索引:p5757e3c17b06ce454603.json-2-8】",
+          "interviewer_checks": "检查是否能把大规模扩展、存储、数据、成本和恢复联系起来。",
+          "answer_route": "先拆瓶颈，再给架构手段和可量化指标。",
+          "detail": "内存和通信要共同决策。"
+        },
+        {
+          "question": "怎样证明系统达到 1024 GPU 的生产标准？【题库索引:p5757e3c17b06ce454603.json-2-9】",
+          "answer": "做 strong/weak scaling、节点/链路故障注入、checkpoint 恢复、长时间 soak、数据异常和版本升级演练，记录扩展效率、loss 连续性、MTTR、丢失 step、成本和告警覆盖。【题库索引:p5757e3c17b06ce454603.json-2-9】",
+          "interviewer_checks": "检查是否能把大规模扩展、存储、数据、成本和恢复联系起来。",
+          "answer_route": "先拆瓶颈，再给架构手段和可量化指标。",
+          "detail": "生产标准来自演练和指标，而不是一次跑通。"
+        }
+      ],
+      "origins": [
+        "web:expert-112-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "扩展到 1024 GPU 要同时治理并行通信、数据/存储、checkpoint、故障和成本，不能只堆 GPU。"
+          },
+          {
+            "label": "原理链路",
+            "body": "分层 process group、通信重叠、分片异步 checkpoint、数据分片和作业恢复构成系统闭环。"
+          },
+          {
+            "label": "工程落地",
+            "body": "按拓扑组合 TP/PP/DP/CP/EP，使用预取/packing、原子 manifest 和故障注入。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录 scaling efficiency、MFU、tokens/s、通信占比、checkpoint overhead、GPU 空转、MTTR 和每 token 成本。"
+          },
+          {
+            "label": "故障边界",
+            "body": "all-to-all 热点、pipeline bubble、数据饥饿、混合 checkpoint、随机数/迭代器丢失和节点故障会破坏训练。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "更高并行度和更强容错提高规模上限，但增加通信、存储和运维成本，需要按有效训练进度评估。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "training",
+      "probe_subtype": "scaling",
+      "review_status": "已联网逐题核对"
+    }
+  ],
+  "references": [
+    [
+      "Megatron Core Parallelism Strategies Guide",
+      "https://docs.nvidia.com/megatron/nightly/parallelism-guide"
+    ],
+    [
+      "Megatron Core Context Parallel Overview",
+      "https://docs.nvidia.com/megatron/parallelism-guide/context-parallel"
+    ],
+    [
+      "Megatron Core MoE Guide",
+      "https://docs.nvidia.com/megatron/nightly/moe"
+    ],
+    [
+      "NeMo Distributed Checkpoint User Guide",
+      "https://docs.nvidia.com/nemo-framework/user-guide/latest/nemotoolkit/checkpoints/dist_ckpt.html"
+    ]
+  ]
+}

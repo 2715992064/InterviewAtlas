@@ -1,1 +1,318 @@
-@site/data/infra/pe16207e1673292aae6ed.json
+{
+  "id": "point:pe16207e1673292aae6ed",
+  "title": "GPU 内存层次",
+  "questions": [
+    {
+      "prompt": "手上只有一张 24 GB 显卡，能不能在本地跑 Llama 3.1 8B，或者用它做微调？你会怎样从模型和 GPU 的参数判断能装多少、能跑多快？",
+      "title": "从一张 24 GB 卡估算 8B 模型的推理与微调空间",
+      "probes": [
+        {
+          "question": "假设这张卡是 RTX 4090，只看硬件规格，能不能估个单路生成一个 token 的时间？",
+          "answer": "可以先估一次权重读取的时间量级。RTX 4090 配 24 GB GDDR6X，理论带宽约 1,008 GB/s。假设一轮解码要从显存读约 16 GB，理想连续搬运就要 `16/1008≈15.9 ms`，对应每秒约 63 次这样的读取。用这个数能快速判断单路每秒几百个 token 的预期是否符合当前假设。\n\n这里用整份权重近似每步流量。输入词嵌入只查少量行，所以不一定全读，历史 K/V 和其他临时数据又会增加流量。硬件峰值带宽也很难一直达到。它适合做数量级估算，不能直接当作这张卡的实测生成速度。",
+          "research_query": "site:nvidia.com RTX 4090 specifications 24 GB GDDR6X memory bandwidth 1008 GB/s cuda cores Ada architecture | site:nvidia.com Ada Lovelace whitepaper RTX 4090 \"1,008\" bandwidth 21 Gbps",
+          "references": [
+            {
+              "title": "GeForce RTX 4090 Graphics Cards for Gaming | NVIDIA",
+              "url": "https://www.nvidia.com/en-us/geforce/graphics-cards/40-series/rtx-4090/"
+            },
+            {
+              "title": "Kernel Fusion in NVIDIA CUDA: Optimizing Memory Traffic and Launch Overhead | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/kernel-fusion-in-nvidia-cuda-optimizing-memory-traffic-and-launch-overhead/"
+            }
+          ]
+        },
+        {
+          "question": "权重第一次读完之后，为什么不能一直放在 GPU 的缓存里，让下一个 token 直接复用？",
+          "answer": "要区分权重一直留在显存和一直命中片上缓存。显存可以让模型在各步之间保持驻留，免去每步从主机搬权重。片上 L2 由各个 SM 共享，容量小得多。第一层权重用完，要经过后面几十层和输出投影才会再次用到，中间访问的其他权重足以把大量旧数据替换掉。\n\n共享内存和寄存器能把复用做得更近，比如一个线程块把权重的一小块搬进来，让多行输入共同使用。它们的存储和执行当前工作的线程块相关，普通内核结束后，下一轮不能指定继续读取原块留下的寄存器。要提高权重复用率，通常会让同一轮计算服务更多输入行。",
+          "research_query": "site:docs.nvidia.com cuda programming model SM L1 shared L2 device memory registers warp input dram cache hierarchy",
+          "references": [
+            {
+              "title": "1.2. Programming Model — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/13.2.2/cuda-programming-guide/01-introduction/programming-model.html"
+            }
+          ]
+        },
+        {
+          "question": "把八个用户的解码请求一起算，为什么每秒总共能多出不少 token，但我自己等下一词的时间未必缩短？",
+          "answer": "看一层 `[B,K]×[K,N]` 的线性变换。每步约有 `2BKN` 次浮点运算，BF16 权重约占 `2KN` 字节。若同一权重块能在这 B 行间复用，先忽略输入输出开销，每读一个权重字节可以做约 B 次浮点运算。B 从 1 变成 8，就能让一次权重搬运为更多用户工作。\n\n每个用户仍然只在一轮里得到一个新 token，而且各自的历史缓存还得单独读。举例说，单路每轮 20 ms 是每秒 50 个 token，八路合跑每轮 32 ms 则合计每秒 250 个。总吞吐变成五倍，单个用户的间隔却从 20 ms 增到了 32 ms。",
+          "research_query": "site:docs.nvidia.com deep learning performance matrix multiplication arithmetic intensity matrix vector decode batching tokens weights reuse",
+          "references": [
+            {
+              "title": "Matrix Multiplication Background User's Guide - NVIDIA Docs",
+              "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html"
+            }
+          ]
+        },
+        {
+          "question": "vLLM 启动时报告给 KV Cache 分了 6 GiB，业务每个请求最多输入 6,000 个 token，再生成 2,000 个。并发应该怎么定？",
+          "answer": "按这套模型每个位置 128 KiB 算，6 GiB 能装 `6×8192=49152` 个位置。一条请求按完整的 8,000 个位置预留，六条共 48,000 个位置，还剩 1,152 个位置，容不下第七条满长请求。若每块 16 个位置，8,000 恰能整除，其他长度要按块向上取整。\n\n六条描述的是当前缓存池在不共享前缀、不抢占重算时能保证同时驻留的满长序列数。短请求可以同时容纳更多。线上还要看同时处理六条长请求的逐词间隔是否满足需求，必要时把调度上限设得更低，并把超出的请求留在队列里。",
+          "research_query": "site:docs.vllm.ai cache memory profiling kv cache available memory gpu memory utilization max model length max concurrency",
+          "references": [
+            {
+              "title": "cache - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/api/vllm/config/cache/"
+            }
+          ]
+        },
+        {
+          "question": "只给这款 8B 模型的 Q、V 投影加 rank 16 的 LoRA，究竟新增了多少个待训练参数？",
+          "answer": "把一个 `d_out×d_in` 的更新矩阵分成两个低秩矩阵，新增参数是 `r(d_in+d_out)`。这款模型 Q 的输入输出都是 4,096 维，V 只有 8 个 KV 头，每头 128 维，输出是 1,024 维。因此一层新增 `16×(4096+4096)+16×(4096+1024)=212992` 个参数。\n\n32 层共 6,815,744 个。假设不训练偏置及其他层，每个待训练参数连同梯度和优化器状态按 16 字节预算，也才约 104 MiB。这个结果解释了为何适配器训练能节省大量状态空间。基座权重和反向传播要用的中间激活还得另外算，长序列时它们往往占得更多。",
+          "research_query": "site:huggingface.co docs peft lora target modules q_proj v_proj rank low rank adapters parameters trainable scaling",
+          "references": [
+            {
+              "title": "LoRA · Hugging Face",
+              "url": "https://huggingface.co/docs/peft/main/en/conceptual_guides/lora"
+            }
+          ]
+        },
+        {
+          "question": "同样给模型一道数学题，监督微调和用奖励做强化学习，这张卡上实际执行的工作有何不同？",
+          "answer": "监督微调有一份给定的解答。训练时可以一次送入题目和解答，用因果掩码并行预测各位置的下一词，在指定的答案位置最小化 `−Σ log pθ(yₜ|x,y<ₜ)`。因为后续正确 token 已知，无需先把整份解答逐字生成一遍。\n\n以 GRPO 为例，策略先对同一道题逐词采样多个解答，再由规则或裁判打分。组内相对更好的解答获得正优势，更新时提高相应动作的概率，实际幅度还受概率比裁剪等因素约束。哪怕两种方法都只训练同一套 LoRA，后者还要给采样、缓存和打分留空间。单卡试跑时，我会先用可计算对错的奖励，避免一开始就多驻留一份裁判模型。",
+          "research_query": "site:huggingface.co docs trl SFTTrainer completion_only_loss GRPOTrainer training rewards rollout supervised fine tuning generate | site:huggingface.co docs trl GRPOTrainer group of completions reward function advantages generated",
+          "references": [
+            {
+              "title": "SFT Trainer · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/sft_trainer"
+            },
+            {
+              "title": "GRPO Trainer · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/main/grpo_trainer"
+            }
+          ]
+        },
+        {
+          "question": "再加一张同型号显卡，用 DDP 训练上面的 LoRA。每步都要在两张卡之间复制那 16 GB 的基座权重吗？",
+          "answer": "只要每张卡都放得下完整的冻结基座，并且初始化时模型一致，普通 DDP 训练步主要同步的是需要更新的梯度。两边用不同样本计算局部梯度，归约后拿到相同的平均梯度，各自用同样的优化器状态更新，就能让两份适配器保持一致。初始化同步和缓冲区广播要另看配置。\n\n这组 Q、V 适配器只有 6,815,744 个参数。如果梯度按 BF16 通信，一份梯度约 13 MiB，FP32 则约 26 MiB。实际链路流量还取决于归约算法。增添第二张卡主要提高样本吞吐，无法靠普通 DDP 把单卡放不下的基座自动平分。",
+          "research_query": "site:docs.pytorch.org DDP distributed gradient all reduce bucket mixed precision trainable LoRA weights sync",
+          "references": [
+            {
+              "title": "Distributed Data Parallel — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/ddp.html"
+            }
+          ]
+        },
+        {
+          "question": "单卡每次只能放一条训练样本，两卡各累积四次再更新。怎么把四轮梯度同步减少到一轮，又不改掉梯度的尺度？",
+          "answer": "若每条样本在损失里权重相同，两卡各处理四条，等效一轮用了八条。每个微批把本地损失除以 4 再做反向。前三次将前向和反向一起放进 `ddp.no_sync()`，让梯度在本进程累积。第四次正常执行，DDP 对累积结果做跨卡平均，最后才执行一次更新和清梯度。\n\n如果目标是所有有效 token 的平均损失，而每条回答长度不同，直接把四个局部均值平均会让短回答权重偏高。这时应按有效 token 求损失总和，统计两卡本轮的全局有效数量 N。采用默认跨卡平均时，每份局部损失和乘 `2/N`，归约后才恰好得到全局均值梯度。",
+          "research_query": "site:docs.pytorch.org distributed tuning guide no_sync gradient accumulation DDP last iteration no_sync synchronization",
+          "references": [
+            {
+              "title": "Performance Tuning Guide — PyTorch Tutorials 2.14.0+cu130 documentation",
+              "url": "https://docs.pytorch.org/tutorials/recipes/recipes/tuning_guide.html"
+            }
+          ]
+        },
+        {
+          "question": "两张消费卡都插在同一台机器上，训练时有一段时间一直等 NCCL。怎么确认两张卡之间走的是哪条路？",
+          "answer": "先用 `nvidia-smi topo -m` 看设备之间隔了几个 PCIe 桥、是否跨 CPU 插槽，再查对应方向的 P2P 能力。插在同一台主机上只说明物理位置接近，驱动和硬件拓扑还会影响能否直接访问对方的设备内存。无法直连时，传输可能需要经过主机内存中转。\n\n我会用 CUDA 的 `p2pBandwidthLatencyTest` 检查设备对之间的访问能力和传输表现，再结合 NCCL 初始化日志核对实际选择的通道。若独立通信测试很快，训练里却一直等，就按相同梯度桶对齐两张卡的到达时刻。先到的一方可能只是在等另一张卡完成反向。",
+          "research_query": "site:docs.nvidia.com NCCL troubleshooting GPU to GPU communication p2pBandwidthLatencyTest topology nvidia-smi topo PCIe multi GPU",
+          "references": [
+            {
+              "title": "GPU troubleshooting — NCCL 2.32.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html"
+            }
+          ]
+        },
+        {
+          "question": "两张卡拿来做推理时，该各起一个完整实例，还是把同一个 8B 模型做两路张量并行？",
+          "answer": "如果一张卡已经能容纳目标上下文和并发，主要诉求是让更多独立用户同时使用，我会先试两个副本。请求分给各自的实例后，每轮生成都在本卡完成，两个用户之间不用逐层交换激活。相应的代价是两张卡都要保存一份完整权重。\n\n若单卡的缓存余量不足，或者希望缩短一条请求的计算时间，可以把线性层切到两张卡上。张量并行会减少每卡的部分权重和计算，但每层都要合并某些结果。互联较慢时还可以试按层做流水线并行，减少跨卡交接次数。要用同一批输入比较首词时间和后续逐词间隔，确认分片没有把时间都花在传输上。",
+          "research_query": "site:docs.vllm.ai distributed serving tensor parallel pipeline parallel PCIe NVLink multiple GPUs non NVLink model fits single GPU",
+          "references": [
+            {
+              "title": "Parallelism and Scaling - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/serving/parallelism_scaling/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:huggingface.co meta-llama Llama-3.1-8B config.json num_key_value_heads num_hidden_layers hidden_size attention_heads vocab_size | site:docs.nvidia.com Llama 3.1 8B number of kv heads layers 32 hidden size 4096 8 Llama3 model configuration | site:arxiv.org QLoRA memory frozen 4bit pretrained model LLM finetuning low rank adapters",
+      "references": [
+        {
+          "title": "bridge.models.llama.llama_provider — Megatron Bridge",
+          "url": "https://docs.nvidia.com/nemo/megatron-bridge/0.3.1/apidocs/bridge/bridge.models.llama.llama_provider.html"
+        },
+        {
+          "title": "config.json · NousResearch/Meta-Llama-3.1-8B at main",
+          "url": "https://huggingface.co/NousResearch/Meta-Llama-3.1-8B/blob/main/config.json"
+        },
+        {
+          "title": "QLoRA: Efficient Finetuning of Quantized LLMs",
+          "url": "https://arxiv.org/abs/2305.14314"
+        }
+      ],
+      "spoken": "我会先在这张卡上试 BF16 短上下文推理。以 Llama 3.1 8B 为例，约 80.3 亿参数，每个占 2 字节，权重约 16.06 GB，也就是 14.96 GiB。再给一条长度为 8,192 的序列配 BF16 键值缓存，要多 1 GiB。还得留出预填充的临时空间和框架开销，这个规模有希望放下。",
+      "detail": "每个位置的缓存是 `2×32 层×8 个 KV 头×128 维×2 字节=128 KiB`。一条 131,072 token 的满长请求光缓存就要 16 GiB，加上权重已超过这张卡的容量。能启动模型，并不意味着能用满它支持的上下文。\n\n全参数训练要另算梯度和优化器状态。即使只算一份 BF16 权重和同精度梯度，也要约 32.1 GB，已经放不下。我会改用四位冻结基座加低秩适配器，实际跑完一次前向、反向和更新来量峰值。速度则分开测读提示和生成下一词，单路生成常常先受显存带宽限制。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q05740"
+      ]
+    },
+    {
+      "prompt": "CUDA 中从寄存器、共享内存到 L1、L2 和全局内存，分别由谁使用，谁负责管理？线程私有变量一定在寄存器里吗？",
+      "title": "分清 GPU 内存的物理位置、访问范围和管理方式",
+      "probes": [
+        {
+          "question": "内核编译报告里有 512 字节的栈帧，spill loads 和 stores 却都是零。这个线程有没有可能在访问 local memory？",
+          "answer": "有可能。编译器可以从一开始就把需要按地址索引的私有数组放在栈上。溢出计数只反映寄存器分配过程中产生的额外存取，覆盖不了所有私有存储。可以对照下面的例子，假设每个线程都有连续 128 个输入元素。\n\n```cuda\nextern \"C\" __global__ void select_item(const float* x, float* y, int k) {\n    int i = blockIdx.x * blockDim.x + threadIdx.x;\n    float a[128];\n    #pragma unroll\n    for (int j = 0; j < 128; ++j) a[j] = x[i*128+j];\n    y[i] = a[(i + k) & 127];\n}\n```\n\n用 CUDA 12.9 的 NVRTC 编译到 `sm_80`，这个版本得到 512 字节栈帧，溢出读写都是零。把最后一行的下标换成常数 7，栈帧就变成零，编译器可以直接取需要的那一项。这个实验展示的是编译分配结果，不能据此推算每次运行会访问多少显存。",
+          "research_query": "site:docs.nvidia.com CUDA C++ programming guide local memory arrays dynamic index ptx local ld.local spill stores frame size",
+          "references": [
+            {
+              "title": "CUDA C++ Best Practices Guide — CUDA C++ Best Practices Guide 13.0 documentation",
+              "url": "https://docs.nvidia.com/cuda/archive/13.0.3/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "同一个 warp 的 32 个线程都在读自己的数组 a[7]，彼此根本不共享这个变量，为什么访问还能合并？",
+          "answer": "线程私有描述的是语言层面的可见性。设备可以把不同线程在私有数组里处于同一相对位置的 32 位字连续摆放。于是线程 0 的第 7 项、线程 1 的第 7 项一直到线程 31 的第 7 项，虽然是 32 份不同的值，一条加载指令仍可能用很少的内存事务把它们取回来。\n\n这个结论假设数组确实保留在 local memory 里。若每个线程改用自己的下标，例如 `a[lane]`，各自相对偏移不同，原来的连续性就可能消失。优化前可以先看最终是否生成局部内存读指令，再查一次请求涉及几个扇区，避免把线程私有误解成必然随机访存。",
+          "research_query": "site:docs.nvidia.com CUDA programming guide local memory consecutive 32-bit words same relative address warp coalesced",
+          "references": [
+            {
+              "title": "CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.3.0/pdf/CUDA_C_Programming_Guide.pdf#page=163"
+            }
+          ]
+        },
+        {
+          "question": "L1 和共享内存在很多 GPU 上用的是同一块片上存储。既然硬件会自动缓存，为什么还要手动把矩阵搬到共享内存？",
+          "answer": "两者管理方式不同。全局加载命中 L1 时，硬件可以省掉更远的读取，但程序一般无法保证某个数据块在下一轮访问前不会被替换。矩阵乘若能提前算出整个线程块接下来要反复用哪些行和列，就可以让线程分工加载一次，放在指定的共享内存地址，按已知顺序重复消费。\n\n这样做也要付代价，搬运要发指令，跨线程读取前要同步，留给 L1 的容量还可能缩小。若每个数只被用一次而且访问本来就连续，额外暂存很可能白费。对这类输入，我会先比较直接加载版本和共享内存版本每个输出实际需要几次全局读取。",
+          "research_query": "site:docs.nvidia.com CUDA programming guide L1 shared memory unified data cache carveout cudaFuncAttributePreferredSharedMemoryCarveout",
+          "references": [
+            {
+              "title": "3.2. Advanced Kernel Programming — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html"
+            }
+          ]
+        },
+        {
+          "question": "卷积核系数和一张小查找表都是只读数据，都适合放在 CUDA 的常量内存里吗？",
+          "answer": "我会先看同一个 warp 执行一条加载指令时要访问多少个不同地址。比如 32 个线程负责相邻的 32 个输出像素，卷积循环走到第 j 项时，大家都要读同一个系数 `w[j]`。这时常量缓存可以把一份数据广播给整组线程，访问模式非常合适。\n\n如果查找表按像素值索引，32 个线程可能同时需要 32 个不同的表项。常量访问会按不同地址拆开处理，即使表很小、已经命中缓存，仍可能串行。可以先数一数实际输入下一个 warp 的不同索引数，再比较只读全局加载或把热点表放进共享内存的版本。",
+          "research_query": "site:docs.nvidia.com CUDA __constant__ memory same address broadcast warp serialized convolution coefficients",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "做图像缩放时，读取相邻像素有时会用纹理对象。直接用全局指针读四个点再插值，和它有什么差别？",
+          "answer": "假设输出像素映射回输入坐标 `(12.3,7.6)`，普通指针实现要找到四个邻点、处理边界，再按小数部分计算双线性插值。纹理对象可以配置寻址模式和过滤方式，满足格式要求时用硬件完成采样。它的访问路径也针对二维空间邻近性做了优化，适合相邻线程读邻近图像区域。\n\n我会先核对两版坐标是否都以像素中心为基准，越界时是截到边缘还是填零。硬件线性过滤使用的插值精度也可能与自己用 FP32 算的不同。若任务需要精确复现特定的插值舍入规则，就应先对照边界和半像素位置的数值，再谈速度。",
+          "research_query": "site:docs.nvidia.com cuda programming guide texture memory 2D spatial locality texture cache filtering coordinates read after write coherence",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "两个 CUDA 流都反复查自己的热表。把两边 L2 持久化窗口的 hitRatio 都设为 1，为什么有时还不如各设 0.5？",
+          "answer": "假设给持久化访问留了 16 MiB 容量，两个流各有一张 16 MiB 的表。两边都设 1，就相当于希望有 32 MiB 的数据获得更高保留优先级。它们竞争同一份空间，刚放进去的缓存行也可能被另一张表挤掉，下一轮又要从显存重读。\n\n设为 0.5 时，每个窗口大致只有一半访问被赋予持久化属性，两边合计更接近可用容量。这个参数调节的是访问属性的选择比例，不能承诺实际命中率恰好是 50%。若两张表冷热分布不同，可以让复用更频繁的那张占更多份额，再看两路合起来省了多少显存读取。",
+          "research_query": "site:docs.nvidia.com CUDA persisting L2 cache accessPolicyWindow hitRatio set aside persisting cache streaming competing streams capacity",
+          "references": [
+            {
+              "title": "4.15. L2 Cache Control — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/l2-cache-control.html"
+            }
+          ]
+        },
+        {
+          "question": "你说共享内存供一个线程块用，那 Hopper 的分布式共享内存为什么允许另一个线程块直接更新我的直方图？",
+          "answer": "普通线程块各自分配共享内存。支持线程块簇的设备还可以把同一簇内各块的共享内存映射到一个分布式地址空间。比如直方图有 4,096 个桶，同簇四个块各负责 1,024 个。线程拿到桶号后，先用整数除法确定目标块，再用余数确定块内偏移，通过映射后的地址做原子更新。\n\n这里的访问范围只扩展到同一簇，分配单位仍是每个块。各块初始化完自己的桶以后，要在簇内同步再接受远端更新。统计结束还要确保其他块已经完成对本块的访问，才能读出最终计数并退出，否则远端线程可能在访问已经失效的存储。",
+          "research_query": "site:docs.nvidia.com CUDA Programming Guide cluster distributed shared memory cluster.sync map_shared_rank histogram remote thread blocks lifetime",
+          "references": [
+            {
+              "title": "CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/pdf/CUDA_C_Programming_Guide.pdf#page=57"
+            }
+          ]
+        },
+        {
+          "question": "把全局内存搬到共享内存时，为什么换成 cp.async 有时能减少寄存器占用？发出指令后可以立刻读目标地址吗？",
+          "answer": "传统搬运路径通常先把全局数据加载到线程寄存器，再由寄存器写到共享内存。为了让多次读取并行，内核可能提前保留多组中间值。支持的异步拷贝指令能把数据直接送到共享内存，省掉这些专门做中转的寄存器，还可以在计算第 k 块时预取下一块。\n\n发出拷贝只表示工作已经提交。消费这一块前要等对应的拷贝组完成。若各线程协作装入、别的线程再来读取，还要让消费者与装入者正确同步。双缓冲时同样要等旧数据用完才能覆盖。多占一份共享内存若使驻留块数下降，异步版本也可能没有净收益。",
+          "research_query": "site:docs.nvidia.com CUDA async copy global to shared memory bypass register cp.async pipeline wait prior synchronization",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "L2 是各个 SM 共享的。我先往全局内存写一段结果，再把 ready 改成 1，别的块读到 1 就能放心用结果吗？",
+          "answer": "共享缓存并没有定义线程之间的先后关系。若 ready 是普通变量，一边不停写、另一边同时读，首先就有数据竞争。即使把标志改成宽松原子操作，也不能靠这一步保证另一段普通数据的写入已经按需要的顺序对消费者可见。\n\n同一设备上的两个参与线程可以使用设备作用域的原子标志。生产者写完结果后用 release 存储 1，消费者用 acquire 读取到这次发布的 1 后，再读取结果。若由一整块线程合作生产，还要先汇合它们的写入。对普通网格，更简单的办法是把消费放进同一流的后续内核，避免块间自旋等待调度。",
+          "research_query": "site:docs.nvidia.com CUDA global memory visibility threadfence atomic release acquire synchronization flag between blocks memory ordering",
+          "references": [
+            {
+              "title": "1. Introduction — PTX ISA 9.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/parallel-thread-execution/index.html"
+            }
+          ]
+        },
+        {
+          "question": "CPU 和 GPU 可以使用同一个指针，是不是就没有数据传输成本了？映射页锁定内存和统一内存有什么区别？",
+          "answer": "同一个虚拟地址只说明能找到数据，不能说明数据就在 GPU 旁边。独立显卡访问映射的页锁定主机内存时，读取仍可能经过 PCIe。若数据只顺序读一次，可以省去显式拷贝和额外的设备缓冲。若同一份数据每一步都要反复访问，通常值得先搬到设备内存。\n\n统一内存允许系统管理页面驻留。在支持迁移的设备上，GPU 第一次触碰主机侧页面可能触发缺页处理和数据迁移，以后重复访问就有机会使用本地显存。若 CPU、GPU 轮流写同一批页，也可能反复迁移。能够预知使用时机时，可以预取到目标设备，再比较首次访问和稳态耗时。",
+          "research_query": "site:docs.nvidia.com CUDA unified memory managed memory migration prefetch pinned zero copy mapped page locked host memory | site:docs.nvidia.com zero copy mapped pinned memory discrete GPU once coalesced read write",
+          "references": [
+            {
+              "title": "6.25. Memory Management — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__MEMORY.html"
+            },
+            {
+              "title": "CUDA C++ Best Practices Guide",
+              "url": "https://docs.nvidia.com/cuda/pdf/CUDA_C_Best_Practices_Guide.pdf#page=38"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com CUDA programming guide memory hierarchy L1 L2 caches local memory registers private shared thread blocks GPU global memory",
+      "references": [
+        {
+          "title": "1.2. Programming Model — CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html"
+        },
+        {
+          "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+          "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/"
+        }
+      ],
+      "spoken": "我会从一个线程做点积讲起。它反复更新的累加值通常放在寄存器里，别的线程不能直接拿这个寄存器当自己的变量。如果同一线程块都要用一段输入，可以协作把它搬到共享内存，等大家写完再一起读。更大的输入和最终结果放在全局内存里，不同 SM 上的线程块都能按地址访问。",
+      "detail": "寄存器文件和共享内存在 SM 上。寄存器由编译器分配给线程，共享内存则由程序明确安排数据和同步。L1 通常服务本 SM 的访问，L2 由芯片上的多个 SM 共用。这两层缓存由硬件管理，访问全局地址也可能直接命中缓存，不必每次都走到显存。\n\n还要把 local memory 单独拿出来说。它的地址空间是线程私有的，物理存储通常在设备内存中，也能经过缓存。编译器处理运行时下标访问的大数组，或者寄存器不够发生溢出时，都可能使用 local memory。判断数据存在哪里，光看变量的作用域还不够。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG002-Q02",
+        "infra:IG002-Q06",
+        "infra:IG010-Q23",
+        "infra:IG068-Q06",
+        "infra:IG069-Q02",
+        "infra:IG112-Q04",
+        "infra:IG112-Q23",
+        "infra:IG113-Q01",
+        "infra:IG113-Q24",
+        "infra:IG114-Q03",
+        "infra:IG131-Q11",
+        "infra:IG132-Q05",
+        "infra:IG141-Q10"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C++ Programming Guide：Understanding Memory",
+      "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/understanding-memory.html"
+    ],
+    [
+      "CUDA C++ Best Practices Guide：Device Memory Spaces and Local Memory",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#device-memory-spaces"
+    ],
+    [
+      "Triton Tutorials",
+      "https://triton-lang.org/main/getting-started/tutorials/"
+    ],
+    [
+      "vLLM · Metrics",
+      "https://docs.vllm.ai/en/latest/design/metrics/"
+    ]
+  ]
+}

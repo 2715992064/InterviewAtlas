@@ -1,1 +1,577 @@
-@site/data/infra/p70620b05b02238ccfc89.json
+{
+  "id": "point:p70620b05b02238ccfc89",
+  "title": "GQA 与 MQA",
+  "questions": [
+    {
+      "prompt": "从一个 token 进入 Transformer 块开始，讲清注意力、归一化和前馈各自做什么。换成 GQA、SwiGLU、MoE，或者加 LoRA，分别改在哪里？",
+      "title": "沿着 Transformer 前向定位 GQA、SwiGLU、MoE 和 LoRA",
+      "probes": [
+        {
+          "question": "面试时有人说“注意力除以 dₖ”。你会怎么推导这里究竟该除以什么？换成 GQA 以后还要不要改？",
+          "answer": "假设初始化时查询和键各分量相互独立，均值为零、方差为 1。一个乘积 `qᵢkᵢ` 的方差也是 1，`dₖ` 个乘积相加，点积方差变成 `dₖ`，标准差就是 `√dₖ`。把点积除以这个标准差，分数尺度就不再随头维变大。以 64 维为例，除以 8 后方差约为 1，若除以 64，方差只剩 `1/64`。\n\n分数太大容易让 softmax 接近只选一个位置，太小又容易接近均匀。GQA 改变有多少个查询头读取同一个键，单次点积仍然只沿该头的 `dₖ` 个分量求和，所以标准缩放不随组数变化。训练后的实际分布未必独立，这个推导解释的是默认设计。",
+          "research_query": "site:arxiv.org Attention Is All You Need scaling dot products variance dk gradients softmax query key",
+          "references": [
+            {
+              "title": "Attention Is All You Need · 缩放点积注意力及脚注 4",
+              "url": "https://arxiv.org/pdf/1706.03762"
+            }
+          ]
+        },
+        {
+          "question": "同一行隐藏状态整体加了 10，LayerNorm 和 RMSNorm 的输出会怎么变？它们会不会把整段序列放在一起算？",
+          "answer": "常见的解码器对每个位置最后一维单独归一化。LayerNorm 先减这行的均值 μ，再除以 `√(mean((x−μ)²)+ε)`。整行都加 10，均值也加 10，中心化后的值保持不变。RMSNorm 计算 `x/√(mean(x²)+ε)`，保留了均值方向，整体平移会改变结果。\n\n忽略 ε 和仿射参数，输入 `[1,3]` 时 LayerNorm 得到 `[−1,1]`，换成 `[11,13]` 仍是这个结果。RMSNorm 前一次是 `[1,3]/√5`，后一次是 `[11,13]/√145`。两种操作通常都能学习逐维增益，LayerNorm 还常带偏置。它们在这里都没有跨位置取统计量，所以不会通过这一步读到未来的词。",
+          "research_query": "site:arxiv.org Root Mean Square Layer Normalization re centering rescaling RMSNorm LayerNorm Zhang Sennrich",
+          "references": [
+            {
+              "title": "Root Mean Square Layer Normalization",
+              "url": "https://arxiv.org/abs/1910.07467"
+            }
+          ]
+        },
+        {
+          "question": "你刚才把归一化放在残差分支里面。假如整个注意力分支输出为零，前置和后置归一化还能给出同一个结果吗？",
+          "answer": "前置归一化写成 `y=x+F(Norm(x))`，分支输出为零时，残差流原样通过。后置写成 `y=Norm(x+F(x))`，即使 F 输出为零，得到的还是归一化后的 x。比如输入各维尺度原本就不一样，后者会改变这一行的整体尺度。除非 x 恰好是归一化的不动点，两种结果一般不同。\n\n反向也能看出差别。前置结构的雅可比含有直接的单位矩阵项 `I+J_F J_Norm`，后置则是 `J_Norm(I+J_F)`。层层叠加时，前者给梯度保留一条直接通路。关于 Pre-LN 的研究分析了初始化阶段的梯度和预热需求，但实际训练学习率怎么设仍要看深度、初始化和优化器。",
+          "research_query": "site:arxiv.org on layer normalization in the transformer architecture pre ln post ln gradients warmup residual path",
+          "references": [
+            {
+              "title": "On Layer Normalization in the Transformer Architecture",
+              "url": "https://arxiv.org/abs/2002.04745"
+            }
+          ]
+        },
+        {
+          "question": "注意力已经有四个线性投影，后面为什么还要加两层 FFN？如果为了加速把中间激活删掉会怎样？",
+          "answer": "注意力先决定不同位置的信息怎样汇合，前馈对每个位置已经汇合的特征做非线性变换。以普通 FFN 为例，同一层在所有位置复用 `W₁,W₂`，把一行从 d 维映到更宽的 m 维，在那里经过激活函数，再降回 d 维。每个位置看到的上下文不同，即使前馈参数相同，激活起来的中间特征也可能完全不同。\n\n若删掉中间的非线性，`(xW₁+b₁)W₂+b₂` 可以写成 `x(W₁W₂)+(b₁W₂+b₂)`，整个前馈分支就等价于一次仿射映射。中间再宽，也无法靠这两步产生原有的分段或门控响应。这个结论针对串联的线性层，SwiGLU 还包含两条分支之间的乘法，需要另看。",
+          "research_query": "site:arxiv.org attention is all you need position wise feed forward networks two linear transformations applied each position separately",
+          "references": [
+            {
+              "title": "Attention Is All You Need 第 3.3 节 · 逐位置前馈网络",
+              "url": "https://arxiv.org/pdf/1706.03762"
+            }
+          ]
+        },
+        {
+          "question": "SwiGLU 既然叫门控，门值一定在 0 和 1 之间吗？如果把 gate 和 up 两份权重装反，会有什么表现？",
+          "answer": "常见实现先算 `a=xW_gate` 和 `b=xW_up`，中间结果是 `SiLU(a)⊙b`，其中 `SiLU(a)=a·sigmoid(a)`。只有 sigmoid 项在 0 到 1 之间，乘上 a 以后门值可以为负，也能超过 1。因此它会按当前输入调节内容分支的幅度，甚至改变符号。\n\n取某个通道 `a=−1,b=3`，正确结果约为 `−0.269×3=−0.807`。把两个分支交换后变成 `SiLU(3)×(−1)≈−2.858`。两块权重形状完全一样，装错时矩阵乘法能照常跑，输出却变了。迁移打包权重时，我会先比较激活前的两段，再检查逐元素乘积，最后才看 down 投影。",
+          "research_query": "site:arxiv.org GLU Variants Improve Transformer SwiGLU Swish gate sigmoid 2002.05202",
+          "references": [
+            {
+              "title": "GLU Variants Improve Transformer",
+              "url": "https://arxiv.org/abs/2002.05202"
+            }
+          ]
+        },
+        {
+          "question": "同一个 token 既要做 GQA，又要路由到两个专家。它的查询头是不是也要跟着拆给这两个专家？",
+          "answer": "在 Mixtral 这类结构中，一层里先完成注意力。所有查询头各自得到加权结果，拼起来经过输出投影，再加回残差，形成一条完整的隐藏向量。到稀疏前馈时，路由器才根据这个位置的特征给候选专家打分，选出两个。两个专家拿到的是同一条完整的前馈输入，都能返回与残差等宽的向量。\n\n假设选中专家 2 和 6，归一化后的路由权重是 0.7 和 0.3，前馈分支输出就是 `0.7E₂(x)+0.3E₆(x)`。最后再加回残差。换一个位置可能选完全不同的专家。GQA 按头划分共享关系，MoE 按位置选择计算路径，八个 KV 组与八个专家即使数量相同也不存在固定配对。",
+          "research_query": "site:arxiv.org Mixtral experts router top 2 normalized scores weighted sum same token selected experts",
+          "references": [
+            {
+              "title": "Mixtral of Experts",
+              "url": "https://arxiv.org/abs/2401.04088"
+            }
+          ]
+        },
+        {
+          "question": "如果只共享 K、保留每个头自己的 V，和标准 GQA 比，模型能多做什么，又会多花多少缓存？",
+          "answer": "键控制查询与某个位置的匹配，值决定选中这个位置后带走哪些信息。只共享 K 时，各查询仍可以按自己的投影去打分，同时每个头对同一个位置还能提取不同的值特征。比如两个头恰好给出了相同的注意力分布，只要值投影不同，加权输出仍可以不同。标准 GQA 组内连 V 也共享，在这种条件下输出就相同。\n\n取 32 个查询头、8 组键、键和值等宽。普通 MHA 要缓存 32 份键和 32 份值。只共享键要 `8+32=40` 份，是原来的 62.5%。标准 GQA 只需 `8+8=16` 份。只共享键的方案缓存用量是八组 GQA 的 2.5 倍，还要确认推理内核是否允许键和值具有不同的头数。",
+          "research_query": "site:arxiv.org GQA grouping key value heads gradient shared KV query independent projections conversion trained approximation",
+          "references": [
+            {
+              "title": "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints",
+              "url": "https://arxiv.org/abs/2305.13245"
+            }
+          ]
+        },
+        {
+          "question": "LoRA 想让微调开始时的输出和基座完全一样，为什么不把 A、B 两个矩阵都初始化成零？",
+          "answer": "设增量为 `ΔW=sBA`，s 是固定缩放，G 表示损失对有效权重的梯度。链式法则给出 `∂L/∂B=sGAᵀ`，`∂L/∂A=sBᵀG`。两个矩阵全零时，初始增量确实为零，但两个梯度也同时为零，普通梯度更新无法把它们从原点推开。\n\n常用做法是 A 随机、B 置零。此时第一步 A 没有任务梯度，B 通常可以更新，等 B 离开零以后，A 也能收到梯度。我用一个输入宽 7、输出宽 4、秩 2 的小层做过测试，三种单边或双边置零的初始输出都与基座相同。双零时两个梯度范数都是 0，随机 A 时 B 的梯度范数约为 3.13。",
+          "research_query": "site:arxiv.org LoRA low rank adaptation random gaussian initialization zero B gradient A frozen weight matrix Hu",
+          "references": [
+            {
+              "title": "LoRA: Low-Rank Adaptation of Large Language Models",
+              "url": "https://arxiv.org/abs/2106.09685"
+            }
+          ]
+        },
+        {
+          "question": "我只想微调 Q 和 V，可训练框架把 GQA 的 QKV 合成了一块权重。直接套一个 LoRA 会连 K 也改掉吗？",
+          "answer": "如果对整个融合矩阵加一个不受约束的 `BA`，负责 K 的那些输出行也会得到增量。要先确认权重的排列。例如按 Q、K、V 顺序连续存放，32 个查询头、8 个 KV 头、头宽 128 时，输出宽度分别是 4096、1024、1024。K 对应半开区间 `[4096,5120)`，不能把 6144 行平均分成三份。\n\n我会给 Q、V 各自建低秩分支，把增量按 `[ΔQ;0;ΔV]` 拼回去，或者使用支持这种不等宽切分的适配器。训练一步后，固定输入直接比较 K 投影的输出，确认它完全没变。这里要固定该层输入，因为前面层的 Q、V 变了以后，即使 K 权重冻结，传到这一层的隐藏状态也可能变化。",
+          "research_query": "site:github.com microsoft LoRA MergedLinear enable_lora QKV query value key splitting low rank adapters",
+          "references": [
+            {
+              "title": "GitHub - microsoft/LoRA: Code for loralib, an implementation of \"LoRA: Low-Rank Adaptation of Large Language Models\" · GitHub",
+              "url": "https://github.com/microsoft/lora"
+            }
+          ]
+        },
+        {
+          "question": "刚才说的是 LoRA 的初始化。从头训练很深的 Transformer 时，为什么有的实现还要单独把残差分支末端的权重缩小？",
+          "answer": "一个标准块通常向残差流加两次东西，注意力输出投影加一次，前馈降维投影再加一次。堆 L 层就有约 `2L` 次加法。如果把各次增量粗略看成零均值、相互独立、方差相近的随机量，累积方差会随 `2L` 增长。把每次增量的标准差缩小 `√(2L)` 倍，就能让总增量的方差维持在相近量级。\n\n例如 minGPT 对残差投影采用 `0.02/√(2L)` 的初始化标准差。32 层时是 0.0025。这个缩放施加在把分支结果送回残差流的投影，并不意味着把所有权重都按这个数初始化。真实网络各层存在相关性，训练还受归一化位置影响，所以这个推导解释的是一类初始化策略。",
+          "research_query": "site:github.com huggingface transformers GPT2 scaled initialization c_proj n_layer sqrt 2 residual path GPT2 model",
+          "references": [
+            {
+              "title": "minGPT/mingpt/model.py at master · karpathy/minGPT · GitHub",
+              "url": "https://github.com/karpathy/minGPT/blob/master/mingpt/model.py"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:github.com meta-llama llama3 model.py TransformerBlock attention_norm ffn_norm Attention FeedForward repeat_kv silu | site:arxiv.org mixtral experts feed forward transformer router top 2 | site:arxiv.org LoRA Low rank adaptation large language models frozen",
+      "references": [
+        {
+          "title": "llama-models/models/llama3/model.py at main · meta-llama/llama-models · GitHub",
+          "url": "https://github.com/meta-llama/llama-models/blob/main/models/llama3/model.py"
+        },
+        {
+          "title": "Mixtral of Experts",
+          "url": "https://arxiv.org/abs/2401.04088"
+        },
+        {
+          "title": "LoRA: Low-Rank Adaptation of Large Language Models",
+          "url": "https://arxiv.org/abs/2106.09685"
+        }
+      ],
+      "spoken": "我会沿着一个采用前置归一化的解码器块来讲。一个位置先通过注意力，从能看见的其他位置取回信息，再经过前馈网络，重新组合自己这一行的特征。两步都有残差连接。GQA 改的是注意力里谁共用键和值，SwiGLU 改的是前馈的计算方式，MoE 决定由哪些前馈专家来算，LoRA 则改变选定权重的微调方式。",
+      "detail": "设输入 X 是一段序列的隐藏状态。Llama 风格的块可以写成 `H=X+Attention(RMSNorm₁(X))`，`Y=H+FFN(RMSNorm₂(H))`。比如读到“猫追着球，它跑得很快”中的“它”，这个位置用查询和前面各位置的键打分，除以 `√dₖ` 后在可见范围内做 softmax，用所得权重汇总值。GQA 让同组查询共用 K、V，各头依然能给出不同的分布。\n\n到第二步，SwiGLU 用一路特征产生门，调节另一路的内容，再投影回残差宽度。若换成稀疏 MoE，同一个位置可以由路由器选出的几个 SwiGLU 专家共同处理。微调时，还能在查询投影或专家矩阵旁加入低秩增量，原有主干保持冻结。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q53146",
+        "local:Q55649"
+      ]
+    },
+    {
+      "prompt": "请现场写一个完整的 PyTorch GQA 自注意力层，包括初始化、因果前向和带缓存的分段解码。同一份代码怎么切换到 MQA？",
+      "title": "手写能分段解码的 GQA 与 MQA 模块",
+      "probes": [
+        {
+          "question": "别只念 einsum。假设批量 2、当前输入 3 个位置、历史有 5 个位置、八头两组，第二个式子到底在对哪一维求和？",
+          "answer": "设隐藏宽 32，每头 4 维。查询形状是 `[2,3,2,4,4]`，依次对应批、当前行、组、组内查询头、头维。拼接后 K 和 V 是 `[2,8,2,4]`。第一式消掉的是头维 d，保留每个查询与每个历史位置的配对，所以分数为 `[2,2,4,3,8]`。\n\n第二式里 t 同时出现在注意力概率和 V 中，却没有出现在输出里，因此按八个位置加权求和。V 没有组内编号 r，同组四个查询读取同一组值。输出特意排成 `b,n,g,r,d`，只合并最后三维就能恢复 `[2,3,32]`。如果把 `g,r` 放在 n 前面再直接 reshape，元素总数虽然对，位置和头却会混在一起。",
+          "research_query": "site:docs.pytorch.org torch einsum subscript output dimensions grouped attention torch einsum reshape permute",
+          "references": [
+            {
+              "title": "torch.einsum — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.einsum.html"
+            }
+          ]
+        },
+        {
+          "question": "缓存里已有三个词，一次又送两个。把整个 2×5 分数矩阵直接 tril，为什么两个新词都答不对？",
+          "answer": "这两行查询的绝对位置分别是 3 和 4。按键位置从 0 到 4 排，第一行可见性是 `[1,1,1,1,0]`，第二行是 `[1,1,1,1,1]`。普通 `tril` 从左上角对齐，只会放行第一列和前两列，等于把这两个新词误当成序列开头的两个词。\n\n最小反例可以把所有查询和键设为零，让值依次为 1 到 5。注意力对可见位置均匀加权，正确得到 2.5 和 3，左上对齐却得到 1 和 1.5。代码用 `t−n` 求出已缓存长度，相当于右下对齐。若只送一个新词且所有缓存位置都有效，这一行可以看全部历史和自身，无需再遮掉任何位置。",
+          "research_query": "site:docs.pytorch.org causal_lower_right bias scaled dot product attention upper left query length not square 2 5",
+          "references": [
+            {
+              "title": "PyTorch SDPA 教程 · 非方阵因果掩码的左上和右下对齐",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/scaled_dot_product_attention_tutorial.html"
+            }
+          ]
+        },
+        {
+          "question": "现在给这段代码加 RoPE，是先旋转新 K 再拼缓存，还是拼完以后把所有 K 一起旋转？",
+          "answer": "我会约定缓存里存旋转后的 K 和原始 V。先从已有缓存取长度 p，给新增 n 个位置生成 `p` 到 `p+n−1` 的旋转系数。新 Q、新 K 都按这个起点旋转，再拼到历史 K 后面。分组查询比键多一个组内轴，旋转系数要在这条轴上广播。V 按原样写入。\n\n如果已经转过的键又参与一次旋转，或者第二段把位置从零重新编号，跨段点积对应的相对距离就错了。我给这份模块加了成对旋转，在 CPU 双精度下把 7 个位置分成 3 和 4 两段。使用正确偏移时第二段和整段前向完全一致，把偏移重置为零后，最大绝对差约为 0.188。",
+          "research_query": "site:huggingface.co transformers llama modeling_llama apply_rotary_pos_emb before past_key_values update key_states position_ids",
+          "references": [
+            {
+              "title": "Transformers v4.55.0 · LlamaAttention 旋转 Q、K 后再更新缓存",
+              "url": "https://raw.githubusercontent.com/huggingface/transformers/v4.55.0/src/transformers/models/llama/modeling_llama.py"
+            }
+          ]
+        },
+        {
+          "question": "批里一条提示词只有两个位置，另一条有五个，左填充后一起解码。那个共用的二维因果掩码还够用吗？",
+          "answer": "共用因果掩码只管先后顺序。第一条左侧的三个空位虽然都在当前词之前，也不能被读取。我会额外维护 `[B,T]` 的有效键掩码，每次追加输入都把新的有效位接上。把因果条件展开后，使用 `allow=causal[None,None,None,:,:] & valid[:,None,None,None,:]`，就能广播到 `[B,G,R,N,T]`。\n\n还要考虑预填充中的空查询行。若整行没有可见键，先把该行分数临时改为零，做完 softmax 再把这一行概率清零，避免全负无穷变成 NaN。若使用按真实词序编号的位置编码，可以用有效掩码的累计和减一得到位置号。缓存中的物理列号却要遵守实际存放方式，两套编号不能混用。",
+          "research_query": "site:huggingface.co transformers attention mask padding cache position different length left padded batch decoder only logits generation | site:huggingface.co/docs/transformers cache explanation attention_mask past_kv_length new tokens cache_position padding",
+          "references": [
+            {
+              "title": "Caching · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/v5.5.1/en/cache_explanation"
+            }
+          ]
+        },
+        {
+          "question": "每次只算一个新词，为什么用 torch.cat 的缓存写入时间还会越来越长？直接改成预分配要注意什么？",
+          "answer": "`torch.cat` 需要形成一个新的连续结果，旧前缀和新增的一行都会写进新张量。从空缓存开始逐个追加 T 次，光是每个缓存张量被写出的行数就有 `1+2+…+T=T(T+1)/2`。注意力确实还要读历史，但额外复制历史这件事可以省掉。\n\n推理时可以预分配 `[B,Tmax,G,D]` 的两块空间，记当前长度 p。先检查 `p+n≤Tmax`，再把新键和值分别写到 `[:,p:p+n]`，只让注意力访问 `[:,:p+n]`，最后更新长度。若为了固定形状必须传入整块缓存，就要遮住未写入区域。训练反向仍需保存旧值时，原地更新可能破坏计算图，所以我会把这个接口限定在推理路径。",
+          "research_query": "site:huggingface.co transformers KV Cache StaticCache fixed size preallocated dynamic cache torch.cat memory copy",
+          "references": [
+            {
+              "title": "Cache strategies · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/v5.15.0/kv_cache"
+            }
+          ]
+        },
+        {
+          "question": "接上 beam search 后，三条新候选来自旧候选的第 2、0、2 行。缓存应该怎么跟着换？",
+          "answer": "重排的是批量轴。用父候选编号构造 `idx=[2,0,2]` 对应的长整型张量，在每层执行 `past=tuple(t.index_select(0,idx) for t in past)`，然后让三条新候选各自追加新词。第 0 和第 2 条都继承原第 2 条的上下文，但新词未必相同。若底层做共享页，需要在即将写入同一处时分开保存。\n\n我用三条长度 4 的随机前缀、四查询头两组做了测试。按父编号重排后再送一个新词，与直接拼出三条完整序列重新计算相比，最大绝对差约 `1.67×10⁻¹⁶`。如果只重排候选词，仍使用原批次顺序的缓存，差异达到 0.782。有效长度和位置状态也得随父编号一起重排。",
+          "research_query": "site:huggingface.co transformers reorder_cache beam_idx index_select cache batch dimension beam search",
+          "references": [
+            {
+              "title": "Utilities for generation · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/en/internal/generation_utils"
+            }
+          ]
+        },
+        {
+          "question": "面试写完 einsum，实际接 PyTorch 的 SDPA 时要改哪些维度？原来的掩码能直接传吗？",
+          "answer": "先把查询恢复成 `[B,H,N,D]`，K、V 转成 `[B,G,T,D]`。SDPA 的布尔掩码里 True 代表允许看，和主代码 `masked_fill` 要遮住的位置刚好相反。把原代码里从计算分数到得到 z 的部分替换为以下几行，保留最后的输出投影和缓存返回。\n\n```python\nimport torch.nn.functional as F\nqi = torch.arange(t-n,t,device=x.device)\nkj = torch.arange(t,device=x.device)\nz = F.scaled_dot_product_attention(\n    q.reshape(b,n,h,d).transpose(1,2),\n    k.transpose(1,2), v.transpose(1,2),\n    attn_mask=kj[None,:]<=qi[:,None],\n    dropout_p=0., enable_gqa=True)\nz = z.transpose(1,2)\n```\n\n显式传了带偏移的可见性后，就不再指定 `is_causal=True`。若训练时需要 dropout，要按模块的 `training` 状态传概率，推理时显式传 0。这个函数不会因为外层调用了 `eval()` 就自行忽略传入的非零概率。",
+          "research_query": "site:docs.pytorch.org scaled_dot_product_attention dropout_p eval enable_gqa boolean mask backend sdpa_kernel",
+          "references": [
+            {
+              "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.functional.scaled_dot_product_attention.html"
+            }
+          ]
+        },
+        {
+          "question": "你的代码把 softmax 升到了 FP32，可换成半精度以后还是有 NaN。应该先在哪一行查？",
+          "answer": "先查掩码之前的点积是否已经溢出。举个四维例子，查询每维都是 150，两个键的分量分别都是 150 和 149。点积为 90000 和 89400，除以 `√4` 以后本来只有 45000 和 44700。但如果先把点积写回 FP16，就已经超过最大有限值 65504。我在 CPU 的半精度 `einsum` 上得到两个正无穷，随后用 FP32 做 softmax 也只能得到 NaN。\n\n排查时可以在关闭自动混合精度的局部上下文里把 Q、K 转成 FP32 再收缩，保留分数到归一化之后才转换。这个例子就恢复了 `[45000,44700]`。若在投影前已经有非有限值，还要继续往前查。正常的因果掩码会填负无穷，所以有限性检查应放在遮挡之前。",
+          "research_query": "site:docs.pytorch.org numerical accuracy SDPA FP16 accumulation upcast half matmul overflow before softmax",
+          "references": [
+            {
+              "title": "Numerical accuracy — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/notes/numerical_accuracy.html"
+            }
+          ]
+        },
+        {
+          "question": "只看输出形状和 softmax 行和都没问题。你怎么验证这个模块的四块权重在训练时也能收到正确的梯度？",
+          "answer": "我会把模块和输入转成双精度，先用同一组投影接 PyTorch 的 SDPA 作为参考。对两个输出传入同一份随机上游梯度，通过 `torch.autograd.grad` 分别取得输入、Q、K、V 和输出投影的梯度，逐项比较。随机梯度可以减少对称的求和损失掩盖头顺序错误的机会。再用 `gradcheck` 对输入做有限差分，独立检查解析梯度。\n\n这份实现用批量 2、长度 7、宽度 32、八个查询头，KV 头取 1、2、4、8 都测过。CPU 双精度下最大前向差约 `2.22×10⁻¹⁶`，输入和各权重梯度的最大差约 `3.55×10⁻¹⁵`。再按 3、1、3 三段拼接前向，和整段的最大差约 `3.33×10⁻¹⁶`。",
+          "research_query": "site:docs.pytorch.org gradcheck double precision autograd grad attention function finite differences tolerance fast mode",
+          "references": [
+            {
+              "title": "torch.autograd.gradcheck.gradcheck — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.autograd.gradcheck.gradcheck.html"
+            }
+          ]
+        },
+        {
+          "question": "把这份 GQA 改成交叉注意力，解码器每来一个新词还要继续往 K、V 后面拼吗？",
+          "answer": "如果编码器已经把整段源文本编码完，而且源内容固定，交叉注意力的 K、V 来自这份编码结果。第一次可以用独立的 `k`、`v` 投影把源序列变成 `[B,S,G,D]` 并缓存。后续每步只从解码器当前状态生成新的查询，反复读取同一份源缓存。编码器与解码器隐藏宽度不同时，K、V 线性层的输入宽度应按编码器来设。\n\n例如把一句 20 个词的原文翻译成 30 个词，生成第一个和第三十个词时，交叉注意力都能看完整的 20 个源位置。要遮住的是源端填充，原代码按 `t−n` 生成的自回归三角掩码应去掉。随译文增长的是解码器自注意力的缓存，两类缓存要分开管理。",
+          "research_query": "site:huggingface.co encoder decoder cross attention cache static keys values self attention reuse decoder input encoder_hidden_states",
+          "references": [
+            {
+              "title": "Encoder Decoder Models · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/v5.24.1/model_doc/encoder-decoder"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:github.com meta-llama llama3 attention class n_kv_heads repeat_kv cache_k start_pos wq wo forward model.py | site:docs.pytorch.org scaled_dot_product_attention enable_gqa causal upper left non square mask",
+      "references": [
+        {
+          "title": "llama-models/models/llama3/model.py at main · meta-llama/llama-models · GitHub",
+          "url": "https://github.com/meta-llama/llama-models/blob/main/models/llama3/model.py"
+        },
+        {
+          "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch main documentation",
+          "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.functional.scaled_dot_product_attention.html"
+        }
+      ],
+      "spoken": "我把查询头显式拆成“组号”和“组内编号”两维。每个组只生成一份 K、V，同组各个查询用自己的分数去读它。传入历史时只给新增输入做投影，把新 K、V 追加到缓存。最后按原头顺序拼接各组输出，再做输出投影。把 KV 头数设成 1 就是 MQA。",
+      "detail": "下面实现等长、无填充的因果自注意力，输入 `[B,N,C]`，缓存按 `[B,T,G,D]` 存放。每组有 `H/G` 个查询头，`einsum` 里的 r 就是组内编号。这里不附加位置编码或 dropout，便于直接检查头映射和分段语义。\n\n```python\nimport torch\nfrom torch import nn\n\nclass GQA(nn.Module):\n    def __init__(self, dim, heads, kv_heads):\n        super().__init__()\n        if min(dim,heads,kv_heads)<1 or dim%heads or heads%kv_heads:\n            raise ValueError(\"invalid head dimensions\")\n        self.h,self.g,self.d = heads,kv_heads,dim//heads\n        self.q = nn.Linear(dim,dim,bias=False)\n        self.k = nn.Linear(dim,self.g*self.d,bias=False)\n        self.v = nn.Linear(dim,self.g*self.d,bias=False)\n        self.o = nn.Linear(dim,dim,bias=False)\n\n    def forward(self,x,past=None):\n        b,n,c = x.shape\n        h,g,d = self.h,self.g,self.d\n        q = self.q(x).view(b,n,g,h//g,d)\n        k = self.k(x).view(b,n,g,d)\n        v = self.v(x).view(b,n,g,d)\n        if past is not None:\n            k = torch.cat((past[0],k),dim=1)\n            v = torch.cat((past[1],v),dim=1)\n        t = k.size(1)\n        s = torch.einsum(\"bngrd,btgd->bgrnt\",q,k) / d**0.5\n        qi = torch.arange(t-n,t,device=x.device)\n        kj = torch.arange(t,device=x.device)\n        s = s.masked_fill(kj[None,:]>qi[:,None],-torch.inf)\n        dtype = torch.float32 if s.element_size()<4 else s.dtype\n        a = s.softmax(-1,dtype=dtype).to(v.dtype)\n        z = torch.einsum(\"bgrnt,btgd->bngrd\",a,v)\n        return self.o(z.reshape(b,n,c)),(k,v)\n```\n\n例如 `m=GQA(32,8,2)`，先 `y,past=m(x[:,:3])`，再 `z,past=m(x[:,3:],past)`。第二次第一行查询的绝对位置是 3，可以看到 0 到 3。掩码必须把历史长度算进去。代码保留完整分数张量并使用拼接缓存，适合作为验证实现。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG001-Q07",
+        "infra:IG027-Q11",
+        "infra:IG074-Q01",
+        "infra:IG074-Q02",
+        "infra:IG176-Q06"
+      ]
+    },
+    {
+      "prompt": "把 MHA、MQA、GQA 的 K、V 广播关系画成矩阵，能否构造一份压缩缓存，算出和 GQA 一样的结果？反过来，任意 MLA 都能拆回几个固定的 GQA 头吗？",
+      "title": "用选择矩阵验证 GQA 和 MLA 的数据关系",
+      "probes": [
+        {
+          "question": "训练时查询头 0、2 共用第一组，1、3 共用第二组。部署内核只支持连续分组，必须重训吗？",
+          "answer": "可以把头的编号换一下。原始映射是 `[0,1,0,1]`，把查询头按 `[0,2,1,3]` 排列后，新顺序就对应 `[0,0,1,1]`。这样内核按连续分组去找 K、V，读到的仍是每个查询原先应该看的数据。各头若有单独的偏置或缩放，也要一起排。\n\n计算完以后，可以在拼接前用逆排列恢复原来的头顺序，也可以提前把输出投影的输入列按相同顺序重排，省掉每次运行时的置换。我用四头、两组、七个历史位置验证，重排后还原的结果与原模型完全一致。若只改分组规则，保留原查询顺序，最大绝对误差约 2.72。",
+          "research_query": "site:github.com Dao-AILab flash attention grouped query attention head 0 1 2 3 4 5 heads 0 1 KV map",
+          "references": [
+            {
+              "title": "flash-attention/hopper/flash_attn_interface.py at main · Dao-AILab/flash-attention · GitHub",
+              "url": "https://github.com/Dao-AILab/flash-attention/blob/main/hopper/flash_attn_interface.py"
+            }
+          ]
+        },
+        {
+          "question": "每个键和值都有三维，P 却只有两列。你会怎么写出从 12 维缓存到四个头的完整选择矩阵？",
+          "answer": "两列只负责选择两组。每组选中以后，要把组内六个坐标原样搬过去，所以把 P 中的每个 1 换成一个 6 阶单位阵，每个 0 换成同样大小的零阵。这就是克罗内克积 `P⊗I₆`，结果为 24 行 12 列。再把 24 行按四个头切开，每头前三行取 K，后三行取 V。\n\n```python\nP = torch.tensor([[1.,0.],[1.,0.],[0.,1.],[0.,1.]])\nU = torch.kron(P,torch.eye(6)).view(4,6,12)\nUK, UV = U[:,:3], U[:,3:]\n```\n\n用 `UK[h] @ c` 和 `UV[h] @ c` 就能读出头 h 对应的两个三维向量。这个稀疏大矩阵适合推导。实际执行直接算组号和地址，免去大量乘零。",
+          "research_query": "site:docs.pytorch.org torch.kron matrix tensor Kronecker product block selection identity",
+          "references": [
+            {
+              "title": "torch.kron — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.kron.html"
+            }
+          ]
+        },
+        {
+          "question": "给我一个最小反例，说明同样有四个头，MLA 的逐头键值未必能直接装回两组 GQA。",
+          "answer": "取一个标量内容 c，让四个头的键分别为 `c,2c,3c,4c`，值分别为 `c,−c,2c,−2c`。这些都能用不同的一维线性映射得到。只看 `c=1` 这个位置，四组有序对已经互不相同。两组 GQA 只能存两对键值，再由每个头选一对。无论怎么重排头号，都无法原样还原这四对数据。\n\n这里证明确切的是，单靠复制和重新分组做不到逐头张量一致。它并没有证明两种网络最终输出一定不同。这个一维例子里的比例因子还可能被移到查询或输出矩阵里。若要求等价的是整个注意力函数，就还得把允许修改哪些权重、是否包含旋转、缓存预算多大说清楚。",
+          "research_query": "site:arxiv.org multi head latent attention GQA factorized representations different head projections value matrices shared TransMLA",
+          "references": [
+            {
+              "title": "TransMLA: Multi-Head Latent Attention Is All You Need",
+              "url": "https://arxiv.org/abs/2502.07864"
+            }
+          ]
+        },
+        {
+          "question": "我比对迁移前后的键，发现每个位置都差同一个向量 b，可注意力概率完全对得上。是不是比错了？",
+          "answer": "这可能是正常的。固定一个头和一行查询 q，若所有可见键都从 `kⱼ` 改成 `kⱼ+b`，每个分数就增加相同的 `qᵀb/√d`。做 softmax 时，分子与分母同时乘上它的指数，结果完全抵消。例如 `[1,3]` 和 `[8,10]` 给出的概率一样。每个头可以有自己的偏移，只需在该行所有可见位置之间保持不变。\n\n我会先比较同一行分数减去首个可见位置分数后的差值，再比较概率和值输出。若偏置是在 RoPE 之前加上的，经过位置相关的旋转后它可能变成 `Rⱼb`，不再是共同平移。对值向量统一加 b 也不同，由于概率和为 1，加权输出会直接多出 b。",
+          "research_query": "site:docs.pytorch.org torch.nn.Softmax exponential normalized distribution score shift invariance attention weights",
+          "references": [
+            {
+              "title": "Softmax — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.Softmax.html"
+            }
+          ]
+        },
+        {
+          "question": "如果把选择矩阵一行的 [1,0] 改成 [0.5,0.5]，能否先分别算两组注意力，再把两个头的输出平均？",
+          "answer": "一般不能。先平均两个键，再和同一个查询打分，相当于对两组分数取平均，然后只做一次 softmax。若先分别算出概率再平均，则混合的是两份已经归一化的分布。softmax 是非线性的，两种操作顺序无法直接交换。\n\n取两个历史位置，两组的分数分别是 `[0,0]` 和 `[4,0]`，两组的值都取 `[1,0]`。平均分数后得到 `[2,0]`，最终输出约 0.881。分别算完再平均，输出是 `(0.5+0.982)/2≈0.741`。即使值完全相同，差异已经出现。若两组值也不同，先混合值还会让各位置的权重与原来的组别失去对应。",
+          "research_query": "site:arxiv.org mixture of softmaxes mixture weighted probability softmax nonlinearity softmax bottleneck | site:arxiv.org Breaking softmax bottleneck mixture softmax probability Yang",
+          "references": [
+            {
+              "title": "Breaking the Softmax Bottleneck: A High-Rank RNN Language Model",
+              "url": "https://arxiv.org/abs/1711.03953"
+            }
+          ]
+        },
+        {
+          "question": "刚才把 12 个数原封不动打包，一点空间也没省。能不能压成 8 个数，还要求所有输入的键和值都完全不变？",
+          "answer": "先限制为没有额外非线性、偏置已分开处理的内容投影。把两组键和值对应的权重沿输出方向叠成一个 12 行矩阵 W。若中间只保留 8 维，就要求 `W=UD`，其中 D 有 8 行、U 有 8 列。乘积的秩最多为 8。只要 W 有 9 个线性独立的方向，这个要求就无法同时满足。\n\n若 W 的秩不超过 8，可以通过紧凑奇异值分解，把非零方向拆成压缩和恢复两个矩阵。若秩更高，保留前八个方向就是近似，此时要量化误差。另外，只测试八条输入并看到零误差，说明它们张成的子空间可能刚好够用，并不能证明对任意新输入也能精确恢复。",
+          "research_query": "site:arxiv.org MLA SVD joint matrix low rank weight decomposition attention K V rank MHA2MLA approximation",
+          "references": [
+            {
+              "title": "Towards Economical Inference: Enabling DeepSeek's Multi-Head Latent Attention in Any Transformer-based LLMs",
+              "url": "https://arxiv.org/abs/2502.14837"
+            }
+          ]
+        },
+        {
+          "question": "我拿到一份训练好的 12 维潜向量，能把前 3 维直接解释成第一组键吗？怎么证明这种解释不唯一？",
+          "answer": "只有明确规定按组拼接，前 3 维才有这个含义。把内容缓存当列向量 c，取一个正交矩阵 R，改存 `c′=Rc`。同时把所有键和值的恢复矩阵 U 换成 `U′=URᵀ`。由于 `RᵀR=I`，恢复后的 `U′c′=Uc` 完全不变。新向量的每一维却可能是原来十二维的混合。\n\n我用 PyTorch 的 QR 分解生成一个 12 阶正交矩阵，对四头两组的例子同时变换缓存和恢复矩阵，最终输出最大绝对变化不到 `8×10⁻¹⁶`。这说明只检查坐标分段无法确定它属于哪个头。这个实验作用在内容表示与线性恢复之间，不能把额外的位置旋转或逐维量化也当成自动保持不变。",
+          "research_query": "site:arxiv.org TransMLA rotation orthogonal matrices latent attention SVD invariant attention mapping | site:docs.pytorch.org torch.linalg.qr orthogonal square matrix Q",
+          "references": [
+            {
+              "title": "torch.linalg.qr — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.linalg.qr.html"
+            }
+          ]
+        },
+        {
+          "question": "位置键也能像内容向量一样任意换基吗？比如交换两个 RoPE 频率对应的通道对，点积会不会保持不变？",
+          "answer": "如果只交换输入通道，却没有同步交换旋转频率，一般会变。设两个二维平面分别按频率 `ω₁,ω₂` 旋转。查询和键最初都只在第一平面有一个单位分量，相距 Δ 个位置时，点积是 `cos(Δω₁)`。把它们挪到第二平面而保持原频率表，点积就变成 `cos(Δω₂)`。\n\n正交变换保持普通点积，但带位置的点积中间还有旋转矩阵。若查询和键都左乘 P，新的旋转也得相应写成 `PRₜPᵀ`，或者 P 本身能和所有相关旋转交换。检查迁移时我会用不同相对距离验证，尤其要避免只测同一位置，因为 Δ 为零时两个余弦都等于 1，错误会被掩盖。",
+          "research_query": "site:arxiv.org RoFormer rotary position embedding rotation matrix relative position inner product attention",
+          "references": [
+            {
+              "title": "RoFormer: Enhanced Transformer with Rotary Position Embedding",
+              "url": "https://arxiv.org/abs/2104.09864"
+            }
+          ]
+        },
+        {
+          "question": "截断奇异值后，权重的平均误差已经很小，可长文问答明显变差。为什么校准时还要拿真实输入跑一次？",
+          "answer": "权重误差把不同输入方向近似等同看待。若误差矩阵是 E，实际投影偏差却是 `Ex`。假设只在第二个方向有 0.01 的误差，输入该分量是 100 时，输出就偏了 1。对键而言，这个偏差还要和查询做点积，可能直接改变两个相近候选位置的排名。\n\n我会收集实际任务中进入投影的隐藏状态 X，比较 `‖EX‖`，再看注意力分布和引用位置的变化。可以借鉴 SVD-LLM 的思路，根据输入二阶统计量对不同方向赋予不同权重，再做低秩近似。最后用独立的长文样本复测，特别检查证据很远、干扰项很多的情况，避免校准数据只有短句。",
+          "research_query": "site:arxiv.org activation aware SVD LLM compression calibration whitening input data covariance reconstruction error SVD-LLM",
+          "references": [
+            {
+              "title": "SVD-LLM: Truncation-aware Singular Value Decomposition for Large Language Model Compression",
+              "url": "https://arxiv.org/abs/2403.07378"
+            }
+          ]
+        },
+        {
+          "question": "能直接跑一段代码，同时算一次按组广播和一次压缩域打分，对比最终的四个头吗？",
+          "answer": "可以。下面只看单行查询，七个历史位置全部可见。第一条路径把 P 乘到每个位置的 K、V 上，第二条把选择关系吸收到查询和值的输出映射里。用了同一份随机输入和双精度，便于把布局错误与舍入差异分开。\n\n```python\nimport torch\ntorch.manual_seed(110)\n\nq=torch.randn(4,3,dtype=torch.float64)\nk=torch.randn(7,2,3,dtype=torch.float64)\nv=torch.randn(7,2,3,dtype=torch.float64)\nP=torch.tensor([[1.,0],[1,0],[0,1],[0,1]],dtype=q.dtype)\ndef attend(q,k,v):\n    p=torch.einsum('hd,thd->ht',q,k).div(3**.5).softmax(-1)\n    return torch.einsum('ht,thd->hd',p,v)\ny=attend(q,P@k,P@v)\nc=torch.cat((k,v),-1).reshape(7,12)\nU=torch.kron(P,torch.eye(6,dtype=q.dtype)).view(4,6,12)\nqt=torch.einsum('hd,hdr->hr',q,U[:,:3])\na=(qt@c.T/3**.5).softmax(-1)\nz=torch.einsum('hr,hdr->hd',a@c,U[:,3:])\nprint((y-z).abs().max().item())\n```\n\n第二条路径只在得到 `a@c` 后才取值，打分仍除以原来的 `√3`。在 PyTorch CPU 上，两者最大绝对差约 `1.11×10⁻¹⁶`。这个例子验证的是指定选择矩阵下的构造，任意训练出来的恢复矩阵没有这样的选组约束。",
+          "research_query": "site:docs.pytorch.org torch.einsum matrix vector contraction equivalent attention projection key value PyTorch",
+          "references": [
+            {
+              "title": "torch.einsum — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.einsum.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org TransMLA matrix proof representation GQA MLA matrix low rank conversion equal KV cache Theorem 1 | site:arxiv.org GQA groups share single key and value head 2305.13245",
+      "references": [
+        {
+          "title": "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints",
+          "url": "https://arxiv.org/abs/2305.13245"
+        },
+        {
+          "title": "TransMLA: Multi-Head Latent Attention Is All You Need",
+          "url": "https://arxiv.org/abs/2502.07864"
+        }
+      ],
+      "spoken": "把一个位置的 G 组键按行排成矩阵 K，值同理。用一个 H 行 G 列的选择矩阵 P 表示 H 个查询头该读哪一组。MHA 的 P 是单位阵，MQA 是一列全 1。四个查询头共用两组时，P 可以写成 `[[1,0],[1,0],[0,1],[0,1]]`。逻辑上 `PK` 和 `PV` 就是广播后的键和值。",
+      "detail": "先固定位置编码的处理方式。把两组键和值打包成一份 `c=[k₀;v₀;k₁;v₁]`。头 0、1 取第一段作键、第二段作值，头 2、3 则取第三段作键、第四段作值。这样每个头打分和汇总时用到的数据不变。这是一种特殊的潜向量实现，保留了 GQA 原来的数据量。\n\n一般的 MLA 允许每个头混合读取 c 的多个分量，未必能找到一个只负责选组的 P 还原每头的 K 和 V。只给隐藏宽度与旋转维度，也确定不了内容压缩秩。若只比较元素数，需另外知道内容维 r、独立位置键维 p、对照键宽 k 和值宽 v，再算 `(r+p)/(k+v)`。这个比值不能当成上面矩阵的列数。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG082-Q02"
+      ]
+    },
+    {
+      "prompt": "设计一个新模型，为什么会想到让几个查询头共用 K、V，而保留全部查询头？怎样决定分成几组、哪些头放在一起？",
+      "title": "为什么共享 K、V，以及怎样选择分组",
+      "probes": [
+        {
+          "question": "既然要省，为什么不反过来让多个头共用 Q，保留所有 K、V？这样也少了几块投影权重。",
+          "answer": "反过来共享 Q 的确可以减少查询投影的参数量和当前步的计算，但每个历史位置仍要给所有头保存不同的键和值。设有 40 个头、每头 128 维，原本每层每个位置要存 `2×40×128=10240` 个数。把查询头减到八个、键值头仍为 40，这个数字不变。\n\n再想一个较早出现的词。它的查询只在计算该位置时使用，之后生成一千个词，也不需要重新取出它的查询。它的键和值在全注意力里却可能被后续一千次查询读到。GQA 选择共享这种会长期驻留、反复访问的数据，同时仍能保留多个不同的查询方向，正好针对增量生成的开销。",
+          "research_query": "site:arxiv.org Fast transformer decoding one write head key value memory bandwidth repeated query incremental read complexity",
+          "references": [
+            {
+              "title": "Fast Transformer Decoding: One Write-Head is All You Need",
+              "url": "https://arxiv.org/abs/1911.02150"
+            }
+          ]
+        },
+        {
+          "question": "我把普通多头注意力从 40 个头改成 8 个头，不也只剩八组键值吗？和你的方案差多少？",
+          "answer": "先看是否保持注意力的总宽度。原来 40 个头，每头 128 维，总宽 5120。若改成八头后仍维持总宽，每头就要 640 维。键和值虽然都只剩八个头，合起来仍有 `2×8×640=10240` 个元素，缓存大小根本没变。\n\n若改成八头并把头宽固定为 128，确实只需 2048 个缓存元素，和八组 GQA 一样多。但这时查询总宽也只剩 1024，而且每个位置只有八套独立的打分分布。八组 GQA 则保留 40 套查询分布，每套都能读取自己组内的内容。两种方案在输出投影的输入宽度、打分计算量和表示能力上都有区别。",
+          "research_query": "site:arxiv.org grouped query attention parameter matched FFN capacity reduce heads attention output dimensions uptraining MHA fewer heads",
+          "references": [
+            {
+              "title": "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints",
+              "url": "https://arxiv.org/abs/2305.13245"
+            }
+          ]
+        },
+        {
+          "question": "预训练时相邻编号的头有什么特殊关系吗？手里只有少量校准数据，你怎么决定把哪几个头放到一起？",
+          "answer": "普通多头注意力里，只要把各头和输出投影对应的列一起置换，网络函数就不变。头 7 挨着头 8，并不保证它们学到了相似的特征。按编号分组的优势是实现简单，适合拿来做第一份基线。\n\n我会在几类实际请求上采集每个头的键和值，按同层、同样本、同位置计算向量余弦相似度，分别看 K 和 V。再从相似度高的组合构造几种满足组大小约束的方案，用共享后的投影重跑校准集，比较注意力输出偏差。AsymGQA 研究过利用激活来选组。最终我还会留出另一批数据，检查在短问答上相似的两个头到了长文检索时是否仍适合合并。",
+          "research_query": "site:arxiv.org AsymGQA clustering key value similarity cosine activation informed grouping simulated annealing group heads",
+          "references": [
+            {
+              "title": "Optimised Grouped-Query Attention Mechanism for Transformers",
+              "url": "https://arxiv.org/pdf/2406.14963"
+            }
+          ]
+        },
+        {
+          "question": "组内五个旧头里有一个对任务特别重要，平均权重会把它冲淡。能不能在微调时让模型自己学各头该占多少？",
+          "answer": "可以把共享键投影写成 `Wᴷ_g=Σᵢ αᵢWᴷᵢ`，值投影另用一组系数 β。将系数初始化为等权，先复现普通均值合并，再让下游损失调整各头贡献。训练里可以比较键和值分开学习是否有用，因为有的头擅长定位，有的头携带的值信息更关键。WGQA 就研究了这种可学习的加权聚合。\n\n若系数在训练结束后固定，并且各个分支都是对同一输入做线性投影，部署前可把它们折叠成一份共享矩阵，只计算一次、缓存一次。若改成按当前输入动态选择系数，就无法提前折叠为固定权重，需要重新评估每步额外投影和调度开销。",
+          "research_query": "site:arxiv.org grouped query attention weighted pooling WGQA learnable weights key value grouped heads fine tuning",
+          "references": [
+            {
+              "title": "Weighted Grouped Query Attention in Transformers",
+              "url": "https://arxiv.org/abs/2407.10855"
+            }
+          ]
+        },
+        {
+          "question": "如果两组分别服务八个和两个查询头，比每组五个更准，部署时直接把头排好序就能用吗？",
+          "answer": "重排只能让同一组的头连续，无法改变每组的大小。十个查询头、两组 K、V，常见的等长分组内核会用 `floor(h/5)` 找 KV 头。即使把八个同组的查询放到前面，编号 5、6、7 仍会被错误地分给第二组。\n\n支持不等长分组需要能表达额外的映射，例如存一张按查询编号索引的组号表，或者用边界 `[0,8,10]` 分开执行。前者需要内核配合，后者多了调用和拼接成本。如果一组由一个工作块处理，八头组的打分工作量也可能是两头组的四倍。我会先比较准确率增量，再单独压测能正确表达这套映射的实现。",
+          "research_query": "site:arxiv.org asymmetric grouped query attention group sizes irregular kernel inference balanced group query heads AsymGQA",
+          "references": [
+            {
+              "title": "Optimised Grouped-Query Attention Mechanism for Transformers",
+              "url": "https://arxiv.org/abs/2406.14963"
+            }
+          ]
+        },
+        {
+          "question": "想把八组 GQA 的缓存再砍一半，但不愿降到四组。能让相邻两层直接共用键和值吗？",
+          "answer": "可以把这种结构作为另一种训练方案。跨层注意力让一层生成 K、V，下一层保留自己的查询投影，读取前一层的同一套键和值。若 40 层两两配对，只有 20 层需要保存八组缓存，储存量与 40 层各存四组相同。每层的查询头仍可以生成自己的概率分布。\n\n两种方法牺牲的自由度不同。四组 GQA 限制同一层能提取几套键值，跨层共享则限制相邻两层能否根据各自最新的隐藏状态重新生成键值。已有模型中上层投影看到的是更新后的表示，仅仅把两份缓存指针指向同一块内存会改变模型的计算。要经过相应训练，并检查跨层依赖是否影响流水线切分。",
+          "research_query": "site:arxiv.org layer adaptive grouped query attention variable number of kv heads per layer adaptive grouping quality",
+          "references": [
+            {
+              "title": "Reducing Transformer Key-Value Cache Size with Cross-Layer Attention",
+              "url": "https://arxiv.org/abs/2405.12981"
+            }
+          ]
+        },
+        {
+          "question": "四十层都用八组是不是太死板？同样的缓存预算，能不能把更多组让给最敏感的层？",
+          "answer": "若每层头宽、缓存精度和保留的历史长度完全一致，总缓存就与 `ΣₗGₗ` 成正比。40 层各八组，合计 320。可以让 24 层用十组、其他 16 层用五组，`24×10+16×5` 仍是 320。对 40 个查询头，两种组数也都满足等长分组的要求。\n\n我会先逐层降低组数，观察同一校准集上损失与注意力输出的变化，找出特别敏感的层，再组合成候选配置。多层同时压缩时误差可能相互放大，必须用整模复测。QCQA 研究了类似的质量和容量联合搜索。落地前还要核对引擎能否给不同层分配不同宽度的缓存，避免物理布局统一补到最大值。",
+          "research_query": "site:arxiv.org cost effective grouped query attention selecting number KV heads per layer grouping cost budget QCQA cache quality",
+          "references": [
+            {
+              "title": "QCQA · 在质量和 KV 容量约束下搜索分组方案",
+              "url": "https://arxiv.org/pdf/2406.10247"
+            }
+          ]
+        },
+        {
+          "question": "从 40 个 KV 头缩到 8 个，模型本身也变小了。要公平比较同等参数量的模型，能把省下的权重加到 SwiGLU 里吗？",
+          "answer": "可以先做一笔等预算估计。隐藏宽度 D 为 5120，头宽 d 为 128，K、V 各减少 32 个头。每层节省 `2×D×32×128=41943040` 个权重。SwiGLU 每增加一个中间通道，gate、up、down 三块矩阵合计要多 `3D` 个参数。所以中间宽度可增加约 `41943040/(3×5120)≈2731`，实际还要按硬件友好的倍数取整。\n\n这会把一部分预算从跨位置取信息转移到逐位置的特征变换。我会同时保留一份前馈宽度不变的对照，测单纯共享 K、V 的影响，再用扩宽版回答同等总参数预算下哪个模型更好。扩宽 FFN 也会增加推理计算，比较缓存收益时还得看整层时间。",
+          "research_query": "site:arxiv.org Llama 2 group query attention adjust feed forward hidden dimension match parameter counts GQA attention parameters | site:arxiv.org/pdf/2401.02954 GQA FFN maintaining parameter consistency intermediate dimension",
+          "references": [
+            {
+              "title": "DeepSeek LLM",
+              "url": "https://arxiv.org/pdf/2401.02954#page=5"
+            }
+          ]
+        },
+        {
+          "question": "GQA 论文只用了原预训练计算量的 5% 做转换。换成我们的模型，是不是留这么多预算就足够？",
+          "answer": "这个比例是原论文在特定检查点和训练设置上的实验条件。原模型中各头越相似，合并以后需要重新适应的变化可能越小。若从大量独立头一下压到极少数组，或者继续训练的数据与原模型差异很大，恢复过程就可能不同。预算估计要先看转换当下的损失跳了多少。\n\n我会先保存原始基线和刚转换还没继续训练的模型，再沿相同数据配方逐步增加训练量。每隔固定数量的 token，比较验证损失、长距离证据召回和主要业务任务。如果损失恢复但关键任务仍掉分，就检查校准数据和分组方式。若曲线已经趋平仍未达标，增加组数通常也值得作为对照。",
+          "research_query": "site:arxiv.org GQA uptraining fraction 5 percent checkpoint adaptation training cost original grouping ablation proportion alpha",
+          "references": [
+            {
+              "title": "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints",
+              "url": "https://arxiv.org/abs/2305.13245"
+            }
+          ]
+        },
+        {
+          "question": "同一组里有四个查询头只看最近的词，另一个头经常回看文档开头。能把这组的缓存统一改成滑动窗口吗？",
+          "answer": "只要还想保留那个远距离检索头的能力，就不能直接删掉它要访问的早期键和值。同组五个查询头共用一份历史，局部头只看最近的词并不会自动释放存储。哪怕四个头都用窗口掩码，第五个头还需要完整历史，这一组的长期缓存就得继续保留。\n\n可以借鉴 DuoAttention 区分检索头与局部头的思路。先用长距离检索和干扰样本找出真正依赖完整历史的头，再按实际共享的 KV 组决定保存策略。若训练阶段能调整分组，可以尝试把需要长期历史的头集中到少数组，让其余组保留有限窗口。改完要测试证据在开头、中间和末尾时的答题表现，防止只保住最近信息。",
+          "research_query": "site:arxiv.org retrieval heads streaming heads DuoAttention KV cache critical heads full attention retrieval head long context calibration",
+          "references": [
+            {
+              "title": "DuoAttention: Efficient Long-Context LLM Inference with Retrieval and Streaming Heads",
+              "url": "https://arxiv.org/abs/2410.10819"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org GQA original grouped query attention model parallelism key value heads uptraining groups quality number memory bandwidth Shazeer 2305.13245 | site:arxiv.org AsymGQA grouped query attention group similarity heads quality activation informed",
+      "references": [
+        {
+          "title": "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints",
+          "url": "https://arxiv.org/abs/2305.13245"
+        },
+        {
+          "title": "Optimised Grouped-Query Attention Mechanism for Transformers",
+          "url": "https://arxiv.org/abs/2406.14963"
+        }
+      ],
+      "spoken": "解码到第 t 个位置时，当前查询只用这一步，历史的键和值却要在后面很多步里反复读取。因此设计 GQA 时，我会优先压缩要长期保存的数据，同时保留多个查询投影，让不同头还能独立决定关注哪些位置。组数决定了能用几套不同的方式从历史特征里提取键和值。",
+      "detail": "设计时先把单条序列能留给 KV 的预算 B 换成组数上限。若每层组数相同，键和值等宽 d，L 层、长度 T、每元素 b 字节，则 `G≤B/(2LTdb)`。例如 40 层、头宽 128、BF16、目标长度 32768、单条预算 5 GiB，每组需要 640 MiB，最多八组。若有 40 个查询头，八组正好每组五个。\n\n从头训练可以直接让每组的查询与共享投影共同适应。若已有多头权重，我会比较相邻分组与按实际激活相似性分组，控制继续训练量相同，观察哪些任务最容易受损，再选能满足质量和部署预算的配置。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG166-Q01"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "GQA 原论文",
+      "https://arxiv.org/abs/2305.13245"
+    ],
+    [
+      "Fast Transformer Decoding",
+      "https://arxiv.org/abs/1911.02150"
+    ],
+    [
+      "DeepSeek-V2 MLA",
+      "https://arxiv.org/abs/2405.04434"
+    ],
+    [
+      "PyTorch MultiheadAttention",
+      "https://docs.pytorch.org/docs/2.16/generated/torch.nn.MultiheadAttention.html"
+    ],
+    [
+      "PyTorch · SDPA",
+      "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html"
+    ],
+    [
+      "SGLang Documentation",
+      "https://docs.sglang.ai/"
+    ],
+    [
+      "PyTorch · AOT Compilation",
+      "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_aot_compile.html"
+    ]
+  ]
+}

@@ -1,1 +1,177 @@
-@site/data/infra/pa97aa51cdfce87e89e0d.json
+{
+  "id": "point:pa97aa51cdfce87e89e0d",
+  "title": "PagedAttention",
+  "questions": [
+    {
+      "prompt": "vLLM 的 PagedAttention 怎样存取 KV Cache？和给每个请求预留连续显存相比，它解决了什么问题，为什么有机会提高服务吞吐？",
+      "title": "PagedAttention 的块表、显存利用率与服务吞吐",
+      "probes": [
+        {
+          "question": "在 vLLM 里选了 FlashAttention 后端，是不是就不再用 PagedAttention 了？",
+          "answer": "可以同时使用。分页布局回答历史 K、V 放在哪些物理块、某个请求该读哪些槽。FlashAttention 的分块算法回答读到数据后，怎样计算局部分数并更新整行的 softmax，不必把所有分数和概率写回显存。一个支持分页输入的融合内核可以边查块表边计算。\n\n例如逻辑上要读三个历史块，内核可以根据表先后取到物理块 7、2、11，一直维护同一个查询的行统计量，最后只写出结果。若选择的实现要求输入物理连续，而框架每步都先把整段历史收集到临时连续缓冲区，就多了一次复制。是否能高效叠加，要核对具体内核接受的布局和块大小。",
+          "research_query": "site:docs.vllm.ai FlashAttention backend paged KV cache block table flash_attn_varlen_func vllm attention backends",
+          "references": [
+            {
+              "title": "vLLM · FlashAttention 后端如何传递 block_table",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/main/vllm/v1/attention/backends/flash_attn.py"
+            },
+            {
+              "title": "attention - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/api/vllm/config/attention/"
+            }
+          ]
+        },
+        {
+          "question": "分页以后反而觉得显存碎片更严重，这可能吗？如果大量请求都只有 17 个词，怎么判断？",
+          "answer": "在一个同规格的块池中，分配新块时可以拿任何一个空闲块，因缺少连续大区间造成的外部碎片大幅减少。但块内仍可能有空槽。每块 16 个位置，长度 17 就得分两块，32 个槽只用了 17 个，空置比例 `15/32≈46.9%`。若原本可以紧密存放已知的短序列，按页取整确实可能用更多空间。\n\n我会先统计各请求的有效长度和尾块空槽，再核对块池里的空闲、在用与可回收缓存块。进程预留显存高并不能直接说明有碎片。缩小页能减少短请求的空槽，但会增加块表项、分配频率和内核寻址次数，需要按真实长度分布试算。",
+          "research_query": "site:arxiv.org PagedAttention vLLM internal fragmentation external fragmentation block size tradeoff throughput experimental short sequences",
+          "references": [
+            {
+              "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+              "url": "https://arxiv.org/abs/2309.06180"
+            }
+          ]
+        },
+        {
+          "question": "如果实测分页注意力内核比连续布局还慢，为什么整个推理服务仍可能处理更多请求？什么时候这份收益会消失？",
+          "answer": "原论文的图 18a 就有这种情况。在那组实验中，相对 FasterTransformer 的优化实现，分页注意力内核延迟高了约 20% 到 26%，原因包括查表、分支和变长处理。系统整体却能用同样显存容纳更多序列，让大量线性投影共享一轮权重读取，摊薄每个词元的执行成本。内核延迟和服务吞吐衡量的对象不同。\n\n若请求很少、序列长度固定且原本就能紧密分配，释放出的缓存容量并没有额外请求可用，间接寻址开销就更显眼。另一个边界是机器已经被其他计算压满，继续增加并发只会拉长等待。比较时应固定延迟目标，看满足目标的最大吞吐。",
+          "research_query": "site:arxiv.org 2309.06180 vLLM PagedAttention throughput performance long sequences parallel sampling short requests overhead kernel latency",
+          "references": [
+            {
+              "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+              "url": "https://arxiv.org/pdf/2309.06180"
+            }
+          ]
+        },
+        {
+          "question": "块表已经能找到物理地址，为什么还要给 KV 块做哈希？只用这一块的 token ID 作键可以吗？",
+          "answer": "块表服务当前请求，输入逻辑块号，输出可以访问的物理块号。哈希索引服务跨请求复用，回答“这段前缀过去是否算过、目前还在不在缓存中”。两个问题不同。即使完全关闭自动前缀缓存，单条请求仍然可以靠块表使用不连续的显存。\n\n只用当前块的词元不够。前文分别是两份不同的合同，末尾都出现“请概括以上内容”，这几个词在深层网络里的表示会受各自前文影响。可以把父块哈希、当前块词元和会影响表示的额外信息一起作为标识，例如 LoRA 身份、多模态输入标识等。命中后建立逻辑映射并维护引用关系，实际注意力读取仍走块表。",
+          "research_query": "site:docs.vllm.ai automatic prefix caching hash parent hash token ids extra hashes lora id cache salt blocks",
+          "references": [
+            {
+              "title": "Automatic Prefix Caching - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.31.0/design/prefix_caching/"
+            }
+          ]
+        },
+        {
+          "question": "同一提示词要同时采样三个答案，最后一页只写了 5 个槽。三个分支能共用这一页继续往下写吗？",
+          "answer": "若按原论文的写时复制方案，分支建立时可以让三张表指向同一批物理块，并记录引用数。前面已写满且保持不变的页能一直共用。末页虽然还有空位，三个分支接下来都想写同一逻辑槽 5，填入的内容却可能不同。此时不能让它们直接覆盖同一物理地址。\n\n一种实现是前两个写入者各申请新页，把原先 5 个有效槽复制过去，改自己的映射并减少旧页引用。最后只剩一个使用者时，它可以独占原页继续写。若末页原本已经写满，分支直接各领新页即可。这里讨论的是已知共同历史的分支共享，跨请求自动前缀缓存还可能只索引完整块。",
+          "research_query": "site:arxiv.org PagedAttention copy-on-write reference counts parallel sampling partial block shared prefix beam search vLLM",
+          "references": [
+            {
+              "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+              "url": "https://arxiv.org/abs/2309.06180"
+            }
+          ]
+        },
+        {
+          "question": "PagedAttention、连续批处理和分块预填充经常被一起介绍。假设一轮能处理 512 个新词，三者各在做什么？",
+          "answer": "连续批处理决定这一轮有哪些请求在跑。已结束的请求可以退出，新请求不必等上一批所有序列都结束。假设当前有 32 条普通解码请求，各推进一个词，先用掉 32 个词元的预算。若采用解码优先的分块预填充策略，就可以把一个很长的新提示分段，本轮再安排最多 480 个提示词元，剩余内容交给后续轮次。\n\nPagedAttention 负责给这些请求的新增历史找到物理存储，并使下一轮仍能按各自的块表接着读。即使计算预算允许再安排 480 个词，块池不足或并发上限已到也可能无法全部接收。三者分别处理批次成员、每次推进多少和历史放在哪里。",
+          "research_query": "site:docs.vllm.ai vllm scheduler chunked prefill decode prioritize token budget max_num_batched_tokens continuous batching",
+          "references": [
+            {
+              "title": "Optimization and Tuning - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/configuration/optimization/"
+            }
+          ]
+        },
+        {
+          "question": "每条新请求最开始只占一点显存，为什么放进来太多以后，老请求反而会不断被抢占和重算？",
+          "answer": "按需分配把容量需求推迟到了实际增长的时候。举个极端例子，100 条请求各占满一页，如果下一步全都还要生成，就会同时跨过页边界，各要一页新空间。虽然只新增 100 个词元，却可能需要 100 个完整物理块。若可分配的页不足，调度器就必须延后部分工作或释放一些已有缓存。\n\n重算式抢占会保留请求的词元历史，之后重新执行必要的前向计算来恢复 K、V。频繁发生时，同一段前缀可能被多次计算。要看每轮新分配需求和可收回的块数，检查并发序列上限与缓存池容量是否匹配。只看当前页里已经写了多少有效字节，会低估下一轮的增长压力。",
+          "research_query": "site:docs.vllm.ai preemption recompute cache blocks insufﬁcient kv cache preempted mode v1 scheduler",
+          "references": [
+            {
+              "title": "Optimization and Tuning - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/configuration/optimization/"
+            }
+          ]
+        },
+        {
+          "question": "如果让你用 Triton 写一个单步解码的 PagedAttention，最核心的地址计算和循环怎么组织？",
+          "answer": "先让一个 program 处理一个请求的一个查询头。假设 K、V 的布局是 `[物理块,页内位置,KV头,通道]`，页大小 P，真实长度 L。遍历逻辑页时，先从块表读一次物理页号，再把页内词元下标和通道下标组合成二维指针。下面只示意单页的 K 加载，步长都以元素为单位。\n\n```python\npage = tl.load(table + req * table_stride + logical).to(tl.int64)\nt = tl.arange(0, P)\nd = tl.arange(0, BD)\nok = logical * P + t < length\naddr = page * s0 + t[:, None] * s1 + kv_head * s2 + d[None, :] * s3\nk = tl.load(K + addr, mask=ok[:, None] & (d[None, :] < D), other=0.)\n```\n\n这里 P 和 BD 取适合 `tl.arange` 的二次幂。外层只遍历有效逻辑页。无效尾槽的分数还要置为负无穷，随后在线更新行最大值、指数和及值向量，最后一次归一化写出。",
+          "research_query": "site:github.com vllm-project vllm triton unified attention kernel block_table physical_block logical offset tl.load KV caches softmax",
+          "references": [
+            {
+              "title": "vllm/vllm/v1/attention/ops/triton_unified_attention.py at main · vllm-project/vllm · GitHub",
+              "url": "https://github.com/vllm-project/vllm/blob/main/vllm/v1/attention/ops/triton_unified_attention.py"
+            }
+          ]
+        },
+        {
+          "question": "一个物理块的引用计数已经归零，为什么还能在前缀缓存索引里找到它？这算内存泄漏吗？",
+          "answer": "引用数为零表示没有活跃请求正依赖这块内容，并不要求立刻抹掉其中的 K、V。开启自动前缀缓存的块池可以把它放回可分配队列，同时暂时保留原先的哈希映射。若相同前缀在覆写之前又来了，就能把这块重新取出并恢复引用，省去一次计算。\n\n若新请求确实需要这个槽位存别的内容，分配器必须先让旧标识失效，再建立新映射。否则后来查到旧前缀时就可能读到完全不同的序列。判断有没有泄漏，要看无引用块能否重新分配、请求完成后可用容量能否恢复，不能单凭索引里还留着旧键作结论。",
+          "research_query": "site:docs.vllm.ai prefix caching block pool eviction reference count free queue touch cached blocks V1",
+          "references": [
+            {
+              "title": "block_pool - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/api/vllm/v1/core/block_pool/"
+            }
+          ]
+        },
+        {
+          "question": "页表下标写错了，程序却不越界、结果有时还完全正确。怎样让测试稳定地发现这种错误？",
+          "answer": "先把同一段逻辑历史按两套不连续、顺序不同的物理页号写入，块表也相应更新。用连续数组的注意力作独立参考，要求两次输出都与它一致。在页大小 P 的两侧分别测 `P−1、P、P+1`，只把未使用的私有尾槽填成明显不同的有限值，检查它们会不会混进概率分母。\n\n还要防止测试本身对顺序不敏感。如果只是把完整 K、V 配对同步调换，且所有位置都可见、没有位置偏置，加权和有可能保持不变。可以加入按逻辑位置定义的局部窗口，例如只读最后三个词，再给每个位置不同的值。这样整页调换、页内错位和过期槽位误读就更容易显现。",
+          "research_query": "site:github.com vllm-project vllm paged attention tests reference contiguous cache block tables random physical blocks compare output sequence lengths",
+          "references": [
+            {
+              "title": "vllm/tests/kernels/attention/test_attention.py at main · vllm-project/vllm · GitHub",
+              "url": "https://github.com/vllm-project/vllm/blob/main/tests/kernels/attention/test_attention.py"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org 2309.06180 PagedAttention efficient memory management serving vLLM fragmentation block sharing | site:docs.vllm.ai paged attention kernel block table memory key cache logical physical blocks CUDA vLLM",
+      "references": [
+        {
+          "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+          "url": "https://arxiv.org/abs/2309.06180"
+        },
+        {
+          "title": "vLLM Paged Attention - vLLM",
+          "url": "https://docs.vllm.ai/en/v0.9.0/design/kernel/paged_attention.html"
+        }
+      ],
+      "spoken": "KV Cache 保存的是历史词元在各层算好的键和值。服务端不知道请求还会生成多长，如果按最大长度给每条请求留一整段连续显存，短请求会占住大量还没写入的空间。PagedAttention 把缓存划成固定容量的物理块，按实际增长逐块分配。每个请求有自己的逻辑块表，相邻的两段历史不必放在相邻显存里。",
+      "detail": "例如每块放 16 个词元，一条已有 35 个词元的请求只需 3 块。若块表是 `[7,2,11]`，零基位置 34 落在逻辑块 2，读物理块 11 的槽 2。下一个词写入槽 3。前面两块不需要搬动，注意力内核查表后就能读取每一段有效历史，归一化仍覆盖所有可见位置。\n\n同容量的空闲块可以交给其他请求，公共前缀还能在满足复用条件时共享。这样能在同一显存预算内保留更多活跃序列，让不同请求合在一轮执行。页表本身并没有减少一个新查询需要匹配的有效键数，单请求也未必更快。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q01675",
+        "local:Q01677",
+        "local:Q01679",
+        "local:Q34584",
+        "local:Q56002",
+        "local:GQ0526",
+        "local:GQ0568",
+        "infra:IG028-Q02",
+        "infra:IG050-Q02",
+        "infra:IG051-Q01",
+        "infra:IG057-Q04",
+        "infra:IG059-Q03",
+        "infra:IG073-Q02",
+        "infra:IG080-Q03",
+        "infra:IG081-Q01",
+        "infra:IG088-Q04",
+        "infra:IG120-Q12",
+        "infra:IG132-Q10",
+        "infra:IG135-Q06",
+        "infra:IG141-Q08",
+        "infra:IG141-Q09"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "vLLM Documentation",
+      "https://docs.vllm.ai/en/stable/"
+    ],
+    [
+      "SGLang Documentation",
+      "https://docs.sglang.ai/"
+    ],
+    [
+      "PyTorch · AOT Compilation",
+      "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_aot_compile.html"
+    ]
+  ]
+}

@@ -1,1 +1,560 @@
-@site/data/infra/pd9a2320ac039fb5d1d87.json
+{
+  "id": "point:pd9a2320ac039fb5d1d87",
+  "title": "vLLM 与 SGLang 比较",
+  "questions": [
+    {
+      "title": "vLLM 与 SGLang 架构对比",
+      "prompt": "vLLM 和 SGLang 的核心架构有什么差异，SGLang 的优势体现在哪里？",
+      "spoken": "两者都提供连续批处理、分页/分块 KV 管理、前缀缓存、并行和量化，但设计重点不同。vLLM 的核心是 token-budget scheduler、PagedAttention/Block Pool 和通用模型执行引擎，调度器按每步 token 预算统一处理 prefill、decode、chunked prefill 和抢占。SGLang 的核心是面向结构化生成和共享前缀的 RadixAttention，把请求前缀组织成 radix tree，并可用 HiCache 把 KV 扩展到 host memory 和外部存储。SGLang 在多轮对话、共享 system prompt、结构化/agent 工作流中常有更强的缓存复用和编程接口，vLLM 则在模型/硬件覆盖、API 生态和通用部署上更成熟。",
+      "detail": "vLLM 以 LLMEngine/EngineCore、token-budget scheduler、KV cache block manager 和 worker/executor 组成服务路径。每一步调度器在 `max_num_batched_tokens` 预算内选择 running/waiting requests，不强制把 prefill 与 decode 分成两个队列。PagedAttention 把 KV 切成固定 block，物理上可不连续分配，配合 prefix cache、chunked prefill、speculative decoding 和 preemption。\n\nSGLang 通过 RadixAttention 将已计算的 token 前缀和 KV 组织成 radix tree。新请求沿树匹配最长公共前缀，命中部分直接复用，未命中的 suffix 再做 prefill。这个结构天然适合多轮对话、共享 system prompt、few-shot、tool/agent 模板和结构化生成。HiCache 在 GPU L1 之外增加 host memory L2 和分布式存储 L3，扩大可缓存前缀的容量，但引入搬运、序列化和一致性成本。\n\n两者的优势要按 workload 评估。vLLM 常见优势是 Hugging Face 兼容、OpenAI API、硬件后端和模型覆盖、通用量化/并行与成熟运维。SGLang 在 prefix-heavy、结构化输出、复杂 agent DAG、Radix cache 和 prefill/decode disaggregation 场景可能更有优势。公平比较要固定模型、量化、GPU、prompt 分布、prefix 命中率、并发和输出长度，分别测 TTFT、TPOT、吞吐、P99、显存与 cache 命中。",
+      "probes": [
+        {
+          "question": "vLLM 的 token-budget scheduler 在做什么？【题库索引:pd9a2320ac039fb5d1d87.json-0-0】",
+          "answer": "每一步按 `max_num_batched_tokens` 统一分配 running 和 waiting 请求的 token，既能处理 decode，也能处理 chunked prefill 和 speculative decoding。它以 token 预算而非简单请求数控制 GPU 工作量。【题库索引:pd9a2320ac039fb5d1d87.json-0-0】",
+          "interviewer_checks": "检查是否能区分调度、KV 分配、前缀索引和 workload 适配。",
+          "answer_route": "先说明架构主线，再给具体 workload 和指标。",
+          "detail": "调度单位决定吞吐与延迟的平衡。"
+        },
+        {
+          "question": "SGLang 的 RadixAttention 如何复用前缀？【题库索引:pd9a2320ac039fb5d1d87.json-0-1】",
+          "answer": "把 token 前缀和对应 KV 组织成 radix tree，新请求沿树匹配最长公共前缀，命中的节点直接复用，剩余 suffix 计算并挂到树上。引用计数和淘汰策略管理生命周期。【题库索引:pd9a2320ac039fb5d1d87.json-0-1】",
+          "interviewer_checks": "检查是否能区分调度、KV 分配、前缀索引和 workload 适配。",
+          "answer_route": "先说明架构主线，再给具体 workload 和指标。",
+          "detail": "Radix tree 是共享前缀的索引结构。"
+        },
+        {
+          "question": "PagedAttention 与 RadixAttention 是同一件事吗？【题库索引:pd9a2320ac039fb5d1d87.json-0-2】",
+          "answer": "不是。PagedAttention 主要解决单请求 KV 的分页分配、碎片和 block 管理，RadixAttention 主要解决跨请求的前缀匹配与复用。两者都能使用分块 KV，但解决的问题层次不同。【题库索引:pd9a2320ac039fb5d1d87.json-0-2】",
+          "interviewer_checks": "检查是否能区分调度、KV 分配、前缀索引和 workload 适配。",
+          "answer_route": "先说明架构主线，再给具体 workload 和指标。",
+          "detail": "内存分配与前缀索引要分开。"
+        },
+        {
+          "question": "HiCache 解决什么瓶颈？【题库索引:pd9a2320ac039fb5d1d87.json-0-3】",
+          "answer": "它把 GPU KV cache 扩展到 host memory 和分布式存储层，容量更大，适合长上下文和多轮共享前缀。代价是 GPU/CPU/存储搬运延迟、带宽和一致性管理。【题库索引:pd9a2320ac039fb5d1d87.json-0-3】",
+          "interviewer_checks": "检查是否能区分调度、KV 分配、前缀索引和 workload 适配。",
+          "answer_route": "先说明架构主线，再给具体 workload 和指标。",
+          "detail": "扩大缓存容量会引入新的 I/O 路径。"
+        },
+        {
+          "question": "SGLang 在 agent 工作流中为什么可能有优势？【题库索引:pd9a2320ac039fb5d1d87.json-0-4】",
+          "answer": "agent 请求常共享 system prompt、工具 schema、few-shot 和多轮历史，radix cache 可以复用这些公共前缀。结构化生成和程序化调用也更容易把共享模板表达出来。【题库索引:pd9a2320ac039fb5d1d87.json-0-4】",
+          "interviewer_checks": "检查是否能区分调度、KV 分配、前缀索引和 workload 适配。",
+          "answer_route": "先说明架构主线，再给具体 workload 和指标。",
+          "detail": "优势来自 prefix-heavy workload，而非所有模型都更快。"
+        },
+        {
+          "question": "vLLM 的通用性体现在哪些方面？【题库索引:pd9a2320ac039fb5d1d87.json-0-5】",
+          "answer": "模型和 Hugging Face 兼容、OpenAI API、量化、TP/PP/EP/CP、不同硬件后端、LoRA 和 speculative decoding 都有较广支持。具体版本仍要检查模型与后端矩阵。【题库索引:pd9a2320ac039fb5d1d87.json-0-5】",
+          "interviewer_checks": "检查是否能区分调度、KV 分配、前缀索引和 workload 适配。",
+          "answer_route": "先说明架构主线，再给具体 workload 和指标。",
+          "detail": "通用部署能力是 vLLM 的重要选型因素。"
+        },
+        {
+          "question": "什么时候 SGLang 的缓存反而没收益？【题库索引:pd9a2320ac039fb5d1d87.json-0-6】",
+          "answer": "前缀很少重复、请求短、cache eviction 频繁或命中后搬运成本高时，radix/HiCache 的 CPU 管理和 I/O 可能抵消收益。要测实际 hit rate 和 TTFT。【题库索引:pd9a2320ac039fb5d1d87.json-0-6】",
+          "interviewer_checks": "检查是否能区分调度、KV 分配、前缀索引和 workload 适配。",
+          "answer_route": "先说明架构主线，再给具体 workload 和指标。",
+          "detail": "缓存结构有管理成本。"
+        },
+        {
+          "question": "两者的调度是否都支持抢占？【题库索引:pd9a2320ac039fb5d1d87.json-0-7】",
+          "answer": "vLLM 的调度器在 KV block 不足时可按策略抢占运行请求并重算。SGLang 也有运行时调度和缓存淘汰机制，但具体抢占与版本配置要按实现核对，不能把一个框架的行为直接套到另一个。【题库索引:pd9a2320ac039fb5d1d87.json-0-7】",
+          "interviewer_checks": "检查是否能区分调度、KV 分配、前缀索引和 workload 适配。",
+          "answer_route": "先说明架构主线，再给具体 workload 和指标。",
+          "detail": "抢占是运行时策略，不是抽象名词。"
+        },
+        {
+          "question": "如何公平比较两者？【题库索引:pd9a2320ac039fb5d1d87.json-0-8】",
+          "answer": "固定模型版本、量化、GPU、prompt/输出分布、prefix 命中率、并发和调度预算，记录 TTFT、TPOT、吞吐、P99、显存、cache hit 和重算量。【题库索引:pd9a2320ac039fb5d1d87.json-0-8】",
+          "interviewer_checks": "检查是否能区分调度、KV 分配、前缀索引和 workload 适配。",
+          "answer_route": "先说明架构主线，再给具体 workload 和指标。",
+          "detail": "基准输入必须可复现。"
+        },
+        {
+          "question": "选型时最容易忽略什么？【题库索引:pd9a2320ac039fb5d1d87.json-0-9】",
+          "answer": "忽略了真实 prefix 复用率、结构化输出约束、模型自定义算子、硬件后端、版本兼容、运维指标和故障恢复。仅看公开 benchmark 不能代表自己的 workload。【题库索引:pd9a2320ac039fb5d1d87.json-0-9】",
+          "interviewer_checks": "检查是否能区分调度、KV 分配、前缀索引和 workload 适配。",
+          "answer_route": "先说明架构主线，再给具体 workload 和指标。",
+          "detail": "选型要以业务流量和运维约束为主。"
+        }
+      ],
+      "origins": [
+        "infra:IG018-Q06"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "vLLM 偏通用 token-budget/PagedAttention 引擎，SGLang 偏 radix 前缀复用、结构化生成和 agent 工作流。"
+          },
+          {
+            "label": "原理链路",
+            "body": "调度器、KV block/radix cache、模型执行、输出约束和多级缓存构成两者的服务路径。"
+          },
+          {
+            "label": "工程落地",
+            "body": "按模型/硬件覆盖、prefix 命中、结构化输出、并行、量化和运维能力选型。"
+          },
+          {
+            "label": "性能证据",
+            "body": "固定 workload 测 TTFT、TPOT、吞吐、P99、显存、cache hit、重算和 I/O。"
+          },
+          {
+            "label": "故障边界",
+            "body": "低复用率、cache 抖动、模型自定义算子、版本差异和多级搬运会削弱优势。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "vLLM 通用生态更强，SGLang 在 prefix-heavy/agent 场景可能更强，最终以真实流量 benchmark 决定。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "inference",
+      "probe_subtype": "framework",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "vLLM Documentation",
+          "url": "https://docs.vllm.ai/en/latest/",
+          "note": "PagedAttention、continuous batching 与服务接口"
+        },
+        {
+          "title": "SGLang Documentation",
+          "url": "https://docs.sglang.ai/",
+          "note": "RadixCache、结构化生成与 runtime"
+        }
+      ]
+    },
+    {
+      "title": "vLLM 与 SGLang 的底层实现路径",
+      "prompt": "如果读过 vLLM 和 SGLang 的底层源码，如何说明两者的架构实现差异？",
+      "spoken": "我会沿着一次请求的生命周期讲。vLLM 由 API/server 接收请求，EngineCore 的输入处理和 token-budget scheduler 决定每步 token，KV cache manager 分配 block table，worker/executor 调用模型 runner 和 attention backend，最后由 output processor 流式返回。SGLang 的 runtime 由请求调度器、RadixCache/RadixAttention、模型 worker 和 tokenizer/structured output 组件组成，请求先做 radix prefix match，再决定复用 KV 还是计算 suffix。vLLM 的核心数据结构偏 block/page 映射，SGLang 偏 radix tree 节点、引用和前缀匹配。",
+      "detail": "vLLM 源码路径可以按 EngineCore/LLMEngine、scheduler、KV cache manager、model runner、executor/worker、attention backend 和 output processor 追。scheduler 维护 waiting/running 请求、token budget、prefix cache 命中、抢占和重算；KV manager 维护 block pool、block table、引用和释放；worker 将每步的 input tokens、positions、slot mapping 传给模型 runner，attention backend 选择 PagedAttention、FlashAttention/FlashInfer 等实现。\n\nSGLang 的核心路径包含 HTTP/OpenAI server、request scheduler、RadixCache、model worker、attention backend、structured output/grammar 和多级 cache。请求到达后，scheduler 做 radix tree 的最长前缀匹配，得到可复用 token/KV 长度，剩余 token 进入 prefill/decode 调度。RadixCache 负责节点 split、ref count、LRU/淘汰和 GPU/host tier 迁移，worker 负责把逻辑 token、KV slot 和模型执行映射到 kernel。\n\n读源码时不要把类名当成稳定 API。应画出每个版本的请求状态机、KV block/radix node 生命周期、异步队列和错误路径。比较两者要看真实数据结构和调度策略，而不是只比较 attention kernel 名称。可以用 trace、metrics、debug log 和最小请求验证“命中前缀—跳过 prefill—生成 suffix—释放/淘汰”的完整路径。",
+      "probes": [
+        {
+          "question": "vLLM 一次请求的源码路径怎么讲？【题库索引:pd9a2320ac039fb5d1d87.json-1-0】",
+          "answer": "从 API server 进入 engine，再到 EngineCore 输入处理和 scheduler，scheduler 生成 token budget/sequence groups，KV manager 分配 block table，worker/model runner 执行 attention 和 logits，output processor 流式返回并更新状态。【题库索引:pd9a2320ac039fb5d1d87.json-1-0】",
+          "interviewer_checks": "检查是否能按源码数据流说明模块职责和状态变化。",
+          "answer_route": "先画请求状态机，再对比 block table/radix/cache/kernel。",
+          "detail": "按请求生命周期串起模块。"
+        },
+        {
+          "question": "SGLang 一次请求的源码路径怎么讲？【题库索引:pd9a2320ac039fb5d1d87.json-1-1】",
+          "answer": "server 接收请求，runtime scheduler 调用 RadixCache 做最长前缀匹配，命中部分复用 KV，未命中部分进入 prefill，之后进入 decode loop，structured output/grammar 约束 logits，结果流式返回并更新 radix 引用。【题库索引:pd9a2320ac039fb5d1d87.json-1-1】",
+          "interviewer_checks": "检查是否能按源码数据流说明模块职责和状态变化。",
+          "answer_route": "先画请求状态机，再对比 block table/radix/cache/kernel。",
+          "detail": "radix match 是关键分叉点。"
+        },
+        {
+          "question": "block table 和 radix tree 的数据结构差异是什么？【题库索引:pd9a2320ac039fb5d1d87.json-1-2】",
+          "answer": "block table 记录逻辑 token 块到物理 KV block 的映射，重点是分页分配和 kernel slot。radix tree 记录共享前缀的 token 边和 cache 节点，重点是最长匹配、引用和淘汰。【题库索引:pd9a2320ac039fb5d1d87.json-1-2】",
+          "interviewer_checks": "检查是否能按源码数据流说明模块职责和状态变化。",
+          "answer_route": "先画请求状态机，再对比 block table/radix/cache/kernel。",
+          "detail": "一个偏物理映射，一个偏共享前缀索引。"
+        },
+        {
+          "question": "vLLM prefix cache 如何生成 key？【题库索引:pd9a2320ac039fb5d1d87.json-1-3】",
+          "answer": "KV block 由块内 token 和前缀上下文共同确定，哈希表查找可复用 block，LoRA/多模态等额外上下文要纳入 key。【题库索引:pd9a2320ac039fb5d1d87.json-1-3】",
+          "interviewer_checks": "检查是否能按源码数据流说明模块职责和状态变化。",
+          "answer_route": "先画请求状态机，再对比 block table/radix/cache/kernel。",
+          "detail": "cache key 必须反映影响 KV 的全部输入。"
+        },
+        {
+          "question": "SGLang RadixCache 需要维护哪些状态？【题库索引:pd9a2320ac039fb5d1d87.json-1-4】",
+          "answer": "节点 token 序列、父子边、GPU/host 位置、引用计数、访问时间、可驱逐状态和可能的 tier 迁移。split 与 merge 要保持 token/KV 一致。【题库索引:pd9a2320ac039fb5d1d87.json-1-4】",
+          "interviewer_checks": "检查是否能按源码数据流说明模块职责和状态变化。",
+          "answer_route": "先画请求状态机，再对比 block table/radix/cache/kernel。",
+          "detail": "树索引和物理 KV 生命周期要同步。"
+        },
+        {
+          "question": "调度器为什么要和 KV manager 紧密耦合？【题库索引:pd9a2320ac039fb5d1d87.json-1-5】",
+          "answer": "每新增一个 token 都需要 KV block，容量不足会触发等待、抢占、重算或淘汰。scheduler 的 token budget 只有结合可用 block 才能决定本步是否执行。【题库索引:pd9a2320ac039fb5d1d87.json-1-5】",
+          "interviewer_checks": "检查是否能按源码数据流说明模块职责和状态变化。",
+          "answer_route": "先画请求状态机，再对比 block table/radix/cache/kernel。",
+          "detail": "调度和内存容量是同一状态机。"
+        },
+        {
+          "question": "如何在源码层验证前缀命中真的跳过了 prefill？【题库索引:pd9a2320ac039fb5d1d87.json-1-6】",
+          "answer": "在 scheduler trace 中比较 matched prefix length、scheduled prefill tokens 和 KV block allocation，再看 GPU kernel token 数和 TTFT。只看 cache hit counter 不足以证明计算被跳过。【题库索引:pd9a2320ac039fb5d1d87.json-1-6】",
+          "interviewer_checks": "检查是否能按源码数据流说明模块职责和状态变化。",
+          "answer_route": "先画请求状态机，再对比 block table/radix/cache/kernel。",
+          "detail": "需要 CPU 状态和 GPU 执行双证据。"
+        },
+        {
+          "question": "异步调度如何影响源码阅读？【题库索引:pd9a2320ac039fb5d1d87.json-1-7】",
+          "answer": "CPU 可能在 GPU 执行 step N 时准备 step N+1，状态中存在 placeholder、in-flight output 和取消路径。阅读时要关注队列、stream/event、回调和请求状态转换。【题库索引:pd9a2320ac039fb5d1d87.json-1-7】",
+          "interviewer_checks": "检查是否能按源码数据流说明模块职责和状态变化。",
+          "answer_route": "先画请求状态机，再对比 block table/radix/cache/kernel。",
+          "detail": "异步路径决定时序和错误处理。"
+        },
+        {
+          "question": "structured output 在哪一层影响执行？【题库索引:pd9a2320ac039fb5d1d87.json-1-8】",
+          "answer": "grammar/regex/JSON schema 通常在 logits 采样前提供 allowed token mask 或 parser state，可能影响 sampler 和请求状态，但不应改变 KV prefix 的语义。【题库索引:pd9a2320ac039fb5d1d87.json-1-8】",
+          "interviewer_checks": "检查是否能按源码数据流说明模块职责和状态变化。",
+          "answer_route": "先画请求状态机，再对比 block table/radix/cache/kernel。",
+          "detail": "输出约束与 KV 复用是两个协作层。"
+        },
+        {
+          "question": "如何比较两个版本源码而不被类名变化误导？【题库索引:pd9a2320ac039fb5d1d87.json-1-9】",
+          "answer": "先画请求状态机和数据流，再用 trace/metrics 对齐关键事件：入队、prefix match、block allocate、prefill、decode、evict、stream。用最小请求和源码 commit 固定行为。【题库索引:pd9a2320ac039fb5d1d87.json-1-9】",
+          "interviewer_checks": "检查是否能按源码数据流说明模块职责和状态变化。",
+          "answer_route": "先画请求状态机，再对比 block table/radix/cache/kernel。",
+          "detail": "行为轨迹比类名更稳定。"
+        }
+      ],
+      "origins": [
+        "infra:IG074-Q03"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "vLLM 以 scheduler+block manager+worker 为主线，SGLang 以 scheduler+RadixCache+worker/grammar 为主线。"
+          },
+          {
+            "label": "原理链路",
+            "body": "请求入队、前缀匹配、KV 分配、prefill/decode、输出和释放构成源码路径。"
+          },
+          {
+            "label": "工程落地",
+            "body": "沿 EngineCore/scheduler/KV manager 或 server/runtime/RadixCache/worker 阅读，结合 trace 验证。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录 matched prefix、scheduled tokens、block allocation、kernel token 数、TTFT 和 eviction。"
+          },
+          {
+            "label": "故障边界",
+            "body": "类名会随版本变化，异步 placeholder、取消、重算和 tier 迁移容易造成源码误读。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "block table 便于通用分页管理，radix tree 便于共享前缀和 agent 工作流，数据结构带来不同管理成本。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "inference",
+      "probe_subtype": "framework",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "vLLM Documentation",
+          "url": "https://docs.vllm.ai/en/latest/",
+          "note": "PagedAttention、continuous batching 与服务接口"
+        },
+        {
+          "title": "SGLang Documentation",
+          "url": "https://docs.sglang.ai/",
+          "note": "RadixCache、结构化生成与 runtime"
+        }
+      ]
+    },
+    {
+      "title": "vLLM 与 SGLang 在 Agent 平台中的隔离",
+      "prompt": "在 Agent 平台中，vLLM 和 SGLang 如何防止不同租户的调度与缓存互相影响？",
+      "spoken": "先区分性能隔离和隐私隔离。单个 vLLM 或 SGLang 进程通常会把请求放进同一调度器并共享 GPU/KV cache，不能把 API 租户字段当成隔离边界。部署层应按租户或信任组划分实例、GPU/MIG、CPU/内存和网络，网关负责认证、限流和注入不可预测的 cache salt。vLLM 明确支持用 per-tenant cache_salt 限制 prefix cache 复用，但 salt 不是完整隔离，真正敏感租户要独立实例。SGLang 的 Radix/HiCache 也要按租户划分 cache namespace 或实例，避免共享前缀和跨租户 timing side-channel。",
+      "detail": "Agent 平台常把 system prompt、工具 schema、任务模板和多轮历史放入 prefix cache。共享后可以显著降低 prefill，但也让跨租户请求从 TTFT 差异推断某段前缀是否存在。vLLM 的安全文档明确指出同一 server process 的租户默认共享调度和 cache，`cache_salt` 会混入首个 KV block hash，使不同 salt 的请求不能复用前缀，但它不是进程级隔离。\n\n工程上用 gateway 做认证、租户限流、模型/LoRA/工具白名单和 cache_salt 注入，禁止客户端自行选择任意 salt/UUID。按租户、组织或信任组生成高熵 secret，允许同一信任组共享，敏感用户使用独立 salt 或独立实例。GPU/MIG、CPU/memory requests/limits、NUMA、网络和队列配额还要在平台层隔离，防止 noisy neighbor 造成 P99 抖动。\n\nSGLang 侧要把 RadixCache 节点、HiCache host/storage tier、LRU/引用和持久化对象纳入 namespace 设计。不同租户不应共享相同 cache key、媒体 UUID、外部存储对象或可观察的命中指标。最终验证包括跨租户命中率为零、TTFT 统计不可区分、GPU/CPU/网络 quota 生效、取消和恢复不会泄露请求状态。",
+      "probes": [
+        {
+          "question": "同一 server process 为什么不能算租户隔离？【题库索引:pd9a2320ac039fb5d1d87.json-2-0】",
+          "answer": "请求会进入同一调度器、共享 GPU、KV cache、日志和错误路径。即使 API 做了认证，另一个租户仍可能从 TTFT、队列延迟或缓存状态推断信息，也可能被 noisy neighbor 影响 P99。【题库索引:pd9a2320ac039fb5d1d87.json-2-0】",
+          "interviewer_checks": "检查是否区分进程隔离、缓存命名空间、资源隔离和 timing side-channel。",
+          "answer_route": "先划定信任边界，再说明网关、salt、实例和 quota。",
+          "detail": "进程共享边界高于 API 身份。"
+        },
+        {
+          "question": "vLLM cache_salt 具体保护什么？【题库索引:pd9a2320ac039fb5d1d87.json-2-1】",
+          "answer": "salt 混入首个 KV block 的 hash，只有相同 salt 的请求能复用前缀块，减少跨租户 timing side-channel。它不隔离模型权重、调度、GPU、日志和进程状态。【题库索引:pd9a2320ac039fb5d1d87.json-2-1】",
+          "interviewer_checks": "检查是否区分进程隔离、缓存命名空间、资源隔离和 timing side-channel。",
+          "answer_route": "先划定信任边界，再说明网关、salt、实例和 quota。",
+          "detail": "salt 是前缀缓存命名空间，不是完整 sandbox。"
+        },
+        {
+          "question": "salt 应该用什么值？【题库索引:pd9a2320ac039fb5d1d87.json-2-2】",
+          "answer": "使用高熵不可预测的随机 secret，按用户、组织或信任组决定共享范围，不能直接用用户名或租户 ID。网关生成并注入，客户端不应任意覆盖。【题库索引:pd9a2320ac039fb5d1d87.json-2-2】",
+          "interviewer_checks": "检查是否区分进程隔离、缓存命名空间、资源隔离和 timing side-channel。",
+          "answer_route": "先划定信任边界，再说明网关、salt、实例和 quota。",
+          "detail": "salt 的安全性取决于不可猜和正确 scope。"
+        },
+        {
+          "question": "SGLang RadixCache 如何做租户隔离？【题库索引:pd9a2320ac039fb5d1d87.json-2-3】",
+          "answer": "按租户划分实例或 radix/cache namespace，确保 token prefix、媒体标识、HiCache host/storage 对象和淘汰统计不跨租户共享。若确实共享，必须只在同一信任组内使用同一 secret。【题库索引:pd9a2320ac039fb5d1d87.json-2-3】",
+          "interviewer_checks": "检查是否区分进程隔离、缓存命名空间、资源隔离和 timing side-channel。",
+          "answer_route": "先划定信任边界，再说明网关、salt、实例和 quota。",
+          "detail": "树缓存的节点和下层存储都要隔离。"
+        },
+        {
+          "question": "cache salt 会降低性能吗？【题库索引:pd9a2320ac039fb5d1d87.json-2-4】",
+          "answer": "会。不同 salt 不能共享块，命中率和显存复用会下降。可以按信任组而非每请求设置 salt，在隐私和复用之间平衡，并用 hit rate/TTFT 量化。【题库索引:pd9a2320ac039fb5d1d87.json-2-4】",
+          "interviewer_checks": "检查是否区分进程隔离、缓存命名空间、资源隔离和 timing side-channel。",
+          "answer_route": "先划定信任边界，再说明网关、salt、实例和 quota。",
+          "detail": "安全隔离会牺牲一部分缓存效率。"
+        },
+        {
+          "question": "Agent 的工具 schema 为什么要纳入 cache key？【题库索引:pd9a2320ac039fb5d1d87.json-2-5】",
+          "answer": "不同工具定义会改变 system prompt 和模型可见上下文，即使文本前缀相同，KV 也不能安全复用。模型、LoRA、模板、媒体内容和位置配置都应参与 key 或 namespace。【题库索引:pd9a2320ac039fb5d1d87.json-2-5】",
+          "interviewer_checks": "检查是否区分进程隔离、缓存命名空间、资源隔离和 timing side-channel。",
+          "answer_route": "先划定信任边界，再说明网关、salt、实例和 quota。",
+          "detail": "cache key 要覆盖所有影响 KV 的输入。"
+        },
+        {
+          "question": "如何防止客户端伪造 cache_salt 或媒体 UUID？【题库索引:pd9a2320ac039fb5d1d87.json-2-6】",
+          "answer": "网关验证请求身份，覆盖或签名这些字段，按租户 secret 生成 salt，对媒体 UUID 做租户前缀和随机化。后端不要直接信任客户端给出的全局标识。【题库索引:pd9a2320ac039fb5d1d87.json-2-6】",
+          "interviewer_checks": "检查是否区分进程隔离、缓存命名空间、资源隔离和 timing side-channel。",
+          "answer_route": "先划定信任边界，再说明网关、salt、实例和 quota。",
+          "detail": "租户边界必须由受信任组件控制。"
+        },
+        {
+          "question": "性能隔离要看哪些资源？【题库索引:pd9a2320ac039fb5d1d87.json-2-7】",
+          "answer": "GPU/MIG、KV cache quota、CPU/内存 requests/limits、队列 token budget、网络/NIC、host cache 和外部存储 I/O。只隔离 GPU 数量仍可能被 CPU tokenizer、网络或 host cache 拖慢。【题库索引:pd9a2320ac039fb5d1d87.json-2-7】",
+          "interviewer_checks": "检查是否区分进程隔离、缓存命名空间、资源隔离和 timing side-channel。",
+          "answer_route": "先划定信任边界，再说明网关、salt、实例和 quota。",
+          "detail": "noisy neighbor 是全链路问题。"
+        },
+        {
+          "question": "如何验证跨租户没有 cache side-channel？【题库索引:pd9a2320ac039fb5d1d87.json-2-8】",
+          "answer": "用租户 A 写入唯一秘密前缀，租户 B 反复猜测并测 TTFT、命中计数和显存/队列指标，验证不同 salt/实例下不可区分。还要检查日志、metrics、错误和外部 cache 对象。【题库索引:pd9a2320ac039fb5d1d87.json-2-8】",
+          "interviewer_checks": "检查是否区分进程隔离、缓存命名空间、资源隔离和 timing side-channel。",
+          "answer_route": "先划定信任边界，再说明网关、salt、实例和 quota。",
+          "detail": "安全测试要针对可观测信号。"
+        },
+        {
+          "question": "Agent rollout 的 cache 如何回收？【题库索引:pd9a2320ac039fb5d1d87.json-2-9】",
+          "answer": "按 trajectory/group 设 salt 和生命周期，在所有样本完成后释放对应前缀和对象，避免长期占用及跨任务复用。异步 rollout 要跟踪引用计数和取消路径。【题库索引:pd9a2320ac039fb5d1d87.json-2-9】",
+          "interviewer_checks": "检查是否区分进程隔离、缓存命名空间、资源隔离和 timing side-channel。",
+          "answer_route": "先划定信任边界，再说明网关、salt、实例和 quota。",
+          "detail": "cache 生命周期应与任务生命周期一致。"
+        }
+      ],
+      "origins": [
+        "web:aiinfra-011"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "同一进程默认共享调度与缓存，租户隔离要由实例、资源、网关和 cache namespace 共同实现。"
+          },
+          {
+            "label": "原理链路",
+            "body": "认证/限流、salt 注入、prefix/radix cache、GPU/CPU/网络 quota 和回收构成安全路径。"
+          },
+          {
+            "label": "工程落地",
+            "body": "vLLM 用高熵 per-tenant/group salt，SGLang 划分 Radix/HiCache namespace，敏感租户使用独立实例。"
+          },
+          {
+            "label": "性能证据",
+            "body": "观察跨租户 hit rate、TTFT 分布、队列 P99、GPU/CPU/网络配额、外部 cache I/O 和回收。"
+          },
+          {
+            "label": "故障边界",
+            "body": "salt 不是完整隔离，客户端可控标识、媒体 UUID、日志和 metrics 也可能泄露信息。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "更细粒度隔离降低缓存复用和装箱率，信任组共享提高效率但扩大可观察边界。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "inference",
+      "probe_subtype": "framework",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "vLLM Documentation",
+          "url": "https://docs.vllm.ai/en/latest/",
+          "note": "PagedAttention、continuous batching 与服务接口"
+        },
+        {
+          "title": "SGLang Documentation",
+          "url": "https://docs.sglang.ai/",
+          "note": "RadixCache、结构化生成与 runtime"
+        }
+      ]
+    },
+    {
+      "title": "专家追问：vLLM 与 SGLang 的 Kernel 实现",
+      "prompt": "面试官围绕 vLLM 与 SGLang 的 Kernel 实现会怎么追问？",
+      "spoken": "我不会把框架名直接等同于某个固定 kernel。两者都会根据模型、硬件、dtype、KV layout 和 batch 形状选择 FlashAttention、FlashInfer、PagedAttention、Triton、CUTLASS 或专用 CUDA 路径。vLLM 的关键是 block table/slot mapping 如何传给 attention backend，SGLang 的关键是 radix 命中的 KV 如何映射到 paged/radix kernel，以及结构化输出和多阶段调度如何影响 batch。比较时要看生成的 kernel、访存、prefill/decode 分支、量化和端到端指标。",
+      "detail": "Kernel 层的共同目标是减少 Q/K/V 访存、处理不规则 KV block、提高 tensor core 利用率并适配不同 batch。vLLM 通过 attention backend 把逻辑 sequence、block table、slot mapping、context length 传给 PagedAttention/FlashAttention/FlashInfer 等实现，prefill 与 decode 可能走不同 kernel。KV block 不连续时，kernel 按 block table gather K/V，要求 block size、head layout、dtype 和 page table 一致。\n\nSGLang 的 RadixAttention 先决定共享前缀长度，再把命中的 KV 和未命中 token 组织为 runtime batch。实际 GPU kernel 可能仍使用 paged/flash 类 attention，但额外的 radix metadata、cache tier 搬运、结构化输出 logits mask 和多模型路径会改变输入形状。HiCache 命中 host/storage 时，瓶颈可能从 attention 变成 KV 传输。\n\n性能排查需要固定 prefill/decode、batch、序列长度、prefix hit rate、dtype、量化和 GPU。Nsight Compute 看 global transactions、L2 hit、tensor core、register/shared memory、occupancy、warp stall 和 page-table gather；Nsight Systems 看 kernel launch、CPU scheduler、H2D/D2H/peer copy 和同步。不能只比较一个 attention kernel 的 TFLOPS，要看 TTFT、TPOT、吞吐、P99、cache hit、重算和显存。",
+      "probes": [
+        {
+          "question": "vLLM 的 attention kernel 需要哪些 metadata？【题库索引:pd9a2320ac039fb5d1d87.json-3-0】",
+          "answer": "通常需要逻辑 sequence 到物理 KV block 的 block table、每个请求的 context length、slot mapping、block size、head layout、dtype 和 query positions。metadata 错一位会产生错 attention。【题库索引:pd9a2320ac039fb5d1d87.json-3-0】",
+          "interviewer_checks": "检查是否能把 kernel 选择与 KV metadata、阶段、量化和端到端证据联系起来。",
+          "answer_route": "先说明输入 metadata，再给 kernel 路径和 profiler 指标。",
+          "detail": "kernel 正确性依赖调度和 cache metadata。"
+        },
+        {
+          "question": "SGLang Radix 命中后 kernel 输入有什么变化？【题库索引:pd9a2320ac039fb5d1d87.json-3-1】",
+          "answer": "命中的 prefix KV 不再重复 prefill，runtime batch 只为未命中 suffix 和 decode token 生成新的 Q/K/V，同时 attention 需要访问已命中的 KV。prefix length、node/page mapping 和请求状态要同步。【题库索引:pd9a2320ac039fb5d1d87.json-3-1】",
+          "interviewer_checks": "检查是否能把 kernel 选择与 KV metadata、阶段、量化和端到端证据联系起来。",
+          "answer_route": "先说明输入 metadata，再给 kernel 路径和 profiler 指标。",
+          "detail": "缓存命中改变的是工作集与 metadata。"
+        },
+        {
+          "question": "prefill 和 decode 为什么常用不同 kernel？【题库索引:pd9a2320ac039fb5d1d87.json-3-2】",
+          "answer": "prefill 有较长 query 序列，矩阵和带宽并行度高；decode 通常每请求只有一个新 query，KV 读取占主导，需 split-KV、paged gather 或跨请求 batch。一个 kernel 很难同时优化两种形状。【题库索引:pd9a2320ac039fb5d1d87.json-3-2】",
+          "interviewer_checks": "检查是否能把 kernel 选择与 KV metadata、阶段、量化和端到端证据联系起来。",
+          "answer_route": "先说明输入 metadata，再给 kernel 路径和 profiler 指标。",
+          "detail": "阶段差异决定 kernel 形态。"
+        },
+        {
+          "question": "量化如何影响 vLLM/SGLang kernel？【题库索引:pd9a2320ac039fb5d1d87.json-3-3】",
+          "answer": "权重或 KV 的 FP8/INT8/INT4 改变加载、反量化、累加精度和布局，需要后端支持对应 GEMM/attention kernel。量化节省显存但可能增加转换、校准误差和 kernel 分支。【题库索引:pd9a2320ac039fb5d1d87.json-3-3】",
+          "interviewer_checks": "检查是否能把 kernel 选择与 KV metadata、阶段、量化和端到端证据联系起来。",
+          "answer_route": "先说明输入 metadata，再给 kernel 路径和 profiler 指标。",
+          "detail": "量化不是只改 dtype 字段。"
+        },
+        {
+          "question": "Radix metadata 会不会成为 GPU 瓶颈？【题库索引:pd9a2320ac039fb5d1d87.json-3-4】",
+          "answer": "树匹配主要在 CPU，但命中结果需要构造 batch、slot/page mapping 和可能的 tier copy。高并发小请求时 CPU scheduler、锁和 metadata 传输可能压过 GPU attention，需要看时间线。【题库索引:pd9a2320ac039fb5d1d87.json-3-4】",
+          "interviewer_checks": "检查是否能把 kernel 选择与 KV metadata、阶段、量化和端到端证据联系起来。",
+          "answer_route": "先说明输入 metadata，再给 kernel 路径和 profiler 指标。",
+          "detail": "端到端瓶颈可能在 kernel 之外。"
+        },
+        {
+          "question": "HiCache 什么时候比 attention 更慢？【题库索引:pd9a2320ac039fb5d1d87.json-3-5】",
+          "answer": "命中 prefix 需要从 host/存储搬回 GPU，PCIe/NVLink/网络带宽不足或小块 I/O 时，传输延迟可能超过重新 prefill。要比较 hit path 与 recompute path 的 TTFT 和带宽。【题库索引:pd9a2320ac039fb5d1d87.json-3-5】",
+          "interviewer_checks": "检查是否能把 kernel 选择与 KV metadata、阶段、量化和端到端证据联系起来。",
+          "answer_route": "先说明输入 metadata，再给 kernel 路径和 profiler 指标。",
+          "detail": "缓存命中不保证更快。"
+        },
+        {
+          "question": "如何验证 page table gather 没有破坏合并访存？【题库索引:pd9a2320ac039fb5d1d87.json-3-6】",
+          "answer": "固定 block size 和 layout，用 Nsight Compute 看 global transactions、L2 hit、memory sectors 和 warp stall，对比 contiguous KV 与 paged KV。若 gather 过于离散，可调整 block size、layout 或 kernel。【题库索引:pd9a2320ac039fb5d1d87.json-3-6】",
+          "interviewer_checks": "检查是否能把 kernel 选择与 KV metadata、阶段、量化和端到端证据联系起来。",
+          "answer_route": "先说明输入 metadata，再给 kernel 路径和 profiler 指标。",
+          "detail": "分页带来的地址间接性需要硬件指标验证。"
+        },
+        {
+          "question": "结构化输出会影响 kernel 吗？【题库索引:pd9a2320ac039fb5d1d87.json-3-7】",
+          "answer": "grammar/JSON mask 通常作用于 logits/sampling，可能增加 CPU parser、GPU mask kernel 或同步，但不应改变 attention KV。若每步都重新构造大词表 mask，decode 延迟会显著增加。【题库索引:pd9a2320ac039fb5d1d87.json-3-7】",
+          "interviewer_checks": "检查是否能把 kernel 选择与 KV metadata、阶段、量化和端到端证据联系起来。",
+          "answer_route": "先说明输入 metadata，再给 kernel 路径和 profiler 指标。",
+          "detail": "输出约束是另一个性能路径。"
+        },
+        {
+          "question": "如何公平比较两个框架的 attention kernel？【题库索引:pd9a2320ac039fb5d1d87.json-3-8】",
+          "answer": "固定同一模型、权重/量化、GPU、batch、prompt/output 长度、prefix hit、temperature 和 sampling，分别测 prefill/decode kernel、TTFT、TPOT、吞吐、P99、显存和正确性。【题库索引:pd9a2320ac039fb5d1d87.json-3-8】",
+          "interviewer_checks": "检查是否能把 kernel 选择与 KV metadata、阶段、量化和端到端证据联系起来。",
+          "answer_route": "先说明输入 metadata，再给 kernel 路径和 profiler 指标。",
+          "detail": "只看 kernel 峰值不够。"
+        },
+        {
+          "question": "kernel 选型回退时怎么查？【题库索引:pd9a2320ac039fb5d1d87.json-3-9】",
+          "answer": "记录框架选择的 backend、kernel 名、原因和 shape。常见原因是 dtype、head_dim、block size、GQA/MQA、滑窗、量化或硬件不支持，回退到 Triton/通用 CUDA 后性能下降。【题库索引:pd9a2320ac039fb5d1d87.json-3-9】",
+          "interviewer_checks": "检查是否能把 kernel 选择与 KV metadata、阶段、量化和端到端证据联系起来。",
+          "answer_route": "先说明输入 metadata，再给 kernel 路径和 profiler 指标。",
+          "detail": "后端选择日志能解释性能变化。"
+        }
+      ],
+      "origins": [
+        "web:expert-111-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "两者都按模型、硬件、阶段、KV layout 和 dtype 选择 attention/kernel，框架名不等于固定实现。"
+          },
+          {
+            "label": "原理链路",
+            "body": "scheduler/radix 命中生成 metadata，attention backend 将 block/page mapping 传给 prefill/decode kernel。"
+          },
+          {
+            "label": "工程落地",
+            "body": "处理 paged gather、量化、GQA/MQA、滑窗、结构化输出和 HiCache 搬运。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录 kernel 名、memory transactions、L2/tensor core、资源、launch、TTFT、TPOT、吞吐和 P99。"
+          },
+          {
+            "label": "故障边界",
+            "body": "metadata 错位、分页访存离散、后端回退、量化转换和 host/storage 搬运会造成错误或回退。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "高复用 kernel 提高吞吐，通用路径覆盖更多模型，选择要在 shape/硬件矩阵上实测。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "inference",
+      "probe_subtype": "framework",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "vLLM Documentation",
+          "url": "https://docs.vllm.ai/en/latest/",
+          "note": "PagedAttention、continuous batching 与服务接口"
+        },
+        {
+          "title": "SGLang Documentation",
+          "url": "https://docs.sglang.ai/",
+          "note": "RadixCache、结构化生成与 runtime"
+        }
+      ]
+    }
+  ],
+  "references": [
+    [
+      "vLLM Architecture Overview",
+      "https://docs.vllm.ai/en/latest/design/arch_overview/"
+    ],
+    [
+      "vLLM Automatic Prefix Caching",
+      "https://docs.vllm.ai/en/latest/design/prefix_caching/"
+    ],
+    [
+      "SGLang documentation",
+      "https://github.com/sgl-project/sglang/blob/main/docs/index.mdx"
+    ],
+    [
+      "SGLang HiCache design",
+      "https://github.com/sgl-project/sgl-project.github.io/blob/main/markdown/advanced_features/hicache_design.md"
+    ]
+  ]
+}

@@ -1,1 +1,449 @@
-@site/data/infra/pe1345e4198ed2ce5999f.json
+{
+  "id": "point:pe1345e4198ed2ce5999f",
+  "title": "计算访存重叠",
+  "questions": [
+    {
+      "title": "TMA 数据搬运机制",
+      "prompt": "Hopper 上的 TMA 解决什么问题，如何发起传输，数据是否必须经过 L1？",
+      "spoken": "Hopper 的 TMA 是一个专用的张量搬运引擎，主要把一维或最多五维的 global memory tile 异步搬到 shared memory，也支持反向写回和 cluster shared memory。它把地址计算和逐元素搬运从线程寄存器路径中移走，由一个线程提交大块传输，整个 block 可以继续计算。TMA 不要求数据先经过 L1，具体路径和缓存策略由指令与硬件决定。",
+      "detail": "TMA 解决的是传统“每个线程从 global load 到寄存器，再 store 到 shared”的两类开销。第一类是线程要执行大量地址计算和搬运指令，消耗 issue、寄存器带宽并增加寄存器压力。第二类是搬运与计算难以重叠，线程经常在同步点等待。Hopper 上，主机先用 cuTensorMapEncode 创建描述多维张量布局的 tensor map，kernel 把它作为常量参数传入，再由一个线程发起 bulk tensor async copy。数据写入 shared memory 后，通过 shared-memory barrier 告知 block 可以读取。\n\nTMA 支持 global→shared、shared→global，以及 cluster 内 shared memory 之间的传输，最多五维并能做 multicast。它不等同于“必经 L1”。官方文档把 TMA 描述为独立的异步代理，实际缓存路径取决于具体操作和架构；Nsight Compute 还区分经 L1 的 `cp.async` 和可绕过 L1 的 TMA 路径。若数据还会被普通 load 复用，是否绕过 L1 要结合访问模式和测量决定。\n\n使用上要满足对齐、步长和 shared 地址要求。`cuda::memcpy_async` 在地址 16 字节对齐且大小为 16 字节倍数时才会采用 TMA，否则可能回退到同步 copy。TMA 的完成语义不是线程自动知道的，global→shared 要等待对应 shared barrier，shared→global 要等待 bulk async-group。",
+      "probes": [
+        {
+          "question": "TMA 和 cp.async 的核心区别是什么？",
+          "answer": "cp.async 偏逐元素或小块的异步搬运，通常由线程发起并受提交/等待组管理。TMA 由专用引擎处理一维或多维 tile，一个线程就能提交大传输，减少寄存器和地址计算开销，更适合 Hopper 上的规则张量。",
+          "interviewer_checks": "检查是否理解 TMA 的硬件角色、同步语义、缓存路径和适用边界。",
+          "answer_route": "先给机制结论，再说明实现约束与测量方法。",
+          "detail": "cp.async 偏逐元素或小块的异步搬运，通常由线程发起并受提交/等待组管理。TMA 由专用引擎处理一维或多维 tile，一个线程就能提交大传输，减少寄存器和地址计算开销，更适合 Hopper 上的规则张量。"
+        },
+        {
+          "question": "TMA 的 tensor map 里描述什么？",
+          "answer": "它描述 global 与 shared 的多维布局、维度、stride 和元素格式，硬件据此生成 tile 地址。tensor map 通常主机侧编码后作为 `__grid_constant__` 参数传入，必须与实际分配和访问形状一致。",
+          "interviewer_checks": "检查是否理解 TMA 的硬件角色、同步语义、缓存路径和适用边界。",
+          "answer_route": "先给机制结论，再说明实现约束与测量方法。",
+          "detail": "它描述 global 与 shared 的多维布局、维度、stride 和元素格式，硬件据此生成 tile 地址。tensor map 通常主机侧编码后作为 `__grid_constant__` 参数传入，必须与实际分配和访问形状一致。"
+        },
+        {
+          "question": "为什么说 TMA 不一定经过 L1？",
+          "answer": "TMA 是独立的异步代理，和普通 global load 的寄存器路径不同。某些 TMA 路径可从 global/L2 直接进入 shared，是否利用 L1 由具体指令和架构决定。需要用 Nsight Compute 的内存图和命中数据确认。",
+          "interviewer_checks": "检查是否理解 TMA 的硬件角色、同步语义、缓存路径和适用边界。",
+          "answer_route": "先给机制结论，再说明实现约束与测量方法。",
+          "detail": "TMA 是独立的异步代理，和普通 global load 的寄存器路径不同。某些 TMA 路径可从 global/L2 直接进入 shared，是否利用 L1 由具体指令和架构决定。需要用 Nsight Compute 的内存图和命中数据确认。"
+        },
+        {
+          "question": "TMA 传输完成如何同步？",
+          "answer": "global→shared 通过 shared-memory barrier 表示数据可读，block 内消费者等待 barrier 后再读取。shared→global 使用 bulk async-group 等待完成。barrier 的初始化、到达次数和复用顺序必须与 stage 生命周期一致。",
+          "interviewer_checks": "检查是否理解 TMA 的硬件角色、同步语义、缓存路径和适用边界。",
+          "answer_route": "先给机制结论，再说明实现约束与测量方法。",
+          "detail": "global→shared 通过 shared-memory barrier 表示数据可读，block 内消费者等待 barrier 后再读取。shared→global 使用 bulk async-group 等待完成。barrier 的初始化、到达次数和复用顺序必须与 stage 生命周期一致。"
+        },
+        {
+          "question": "什么情况下 cuda::memcpy_async 不会用 TMA？",
+          "answer": "官方说明源和目的地址需要 16 字节对齐，传输大小也要是 16 字节倍数，否则可能回退到同步 copy。若要强制 TMA 的低层接口，必须自行满足约束，否则会触发未定义行为。",
+          "interviewer_checks": "检查是否理解 TMA 的硬件角色、同步语义、缓存路径和适用边界。",
+          "answer_route": "先给机制结论，再说明实现约束与测量方法。",
+          "detail": "官方说明源和目的地址需要 16 字节对齐，传输大小也要是 16 字节倍数，否则可能回退到同步 copy。若要强制 TMA 的低层接口，必须自行满足约束，否则会触发未定义行为。"
+        },
+        {
+          "question": "TMA 会不会占用线程寄存器？",
+          "answer": "TMA 仍需要少量描述符和控制状态，但不会像逐线程 load→register→store 那样为每个元素占用寄存器，也减少了搬运指令。真正收益要看 kernel 是否受寄存器压力和搬运 issue 限制。",
+          "interviewer_checks": "检查是否理解 TMA 的硬件角色、同步语义、缓存路径和适用边界。",
+          "answer_route": "先给机制结论，再说明实现约束与测量方法。",
+          "detail": "TMA 仍需要少量描述符和控制状态，但不会像逐线程 load→register→store 那样为每个元素占用寄存器，也减少了搬运指令。真正收益要看 kernel 是否受寄存器压力和搬运 issue 限制。"
+        },
+        {
+          "question": "如何把 TMA 放进 double buffering？",
+          "answer": "准备两个或多个 shared stage，先提交 stage 0 和 stage 1 的 TMA，计算 stage 0 时预取 stage 1。计算完成后等待下一 stage，释放旧 stage，再提交新的 tile。提交、等待和覆盖顺序要用 pipeline 或 barrier 明确表达。",
+          "interviewer_checks": "检查是否理解 TMA 的硬件角色、同步语义、缓存路径和适用边界。",
+          "answer_route": "先给机制结论，再说明实现约束与测量方法。",
+          "detail": "准备两个或多个 shared stage，先提交 stage 0 和 stage 1 的 TMA，计算 stage 0 时预取 stage 1。计算完成后等待下一 stage，释放旧 stage，再提交新的 tile。提交、等待和覆盖顺序要用 pipeline 或 barrier 明确表达。"
+        },
+        {
+          "question": "TMA 适合稀疏或不规则访问吗？",
+          "answer": "TMA 依赖规则的多维 tensor map 和严格对齐，稀疏索引、短小分散拷贝往往无法形成高效大块传输。此时可能更适合普通 load、cp.async 或预处理成规则布局。",
+          "interviewer_checks": "检查是否理解 TMA 的硬件角色、同步语义、缓存路径和适用边界。",
+          "answer_route": "先给机制结论，再说明实现约束与测量方法。",
+          "detail": "TMA 依赖规则的多维 tensor map 和严格对齐，稀疏索引、短小分散拷贝往往无法形成高效大块传输。此时可能更适合普通 load、cp.async 或预处理成规则布局。"
+        },
+        {
+          "question": "TMA 能否跨 block 共享数据？",
+          "answer": "Hopper cluster 中可把数据写入 distributed shared memory，也能做 multicast。它受 cluster 规模、布局和同步限制，跨 cluster 仍需 global/L2 或其他通信机制。",
+          "interviewer_checks": "检查是否理解 TMA 的硬件角色、同步语义、缓存路径和适用边界。",
+          "answer_route": "先给机制结论，再说明实现约束与测量方法。",
+          "detail": "Hopper cluster 中可把数据写入 distributed shared memory，也能做 multicast。它受 cluster 规模、布局和同步限制，跨 cluster 仍需 global/L2 或其他通信机制。"
+        },
+        {
+          "question": "怎样验证 TMA 真正带来收益？",
+          "answer": "比较同步 load、cp.async 和 TMA 三个版本，固定 tile、输入和时钟，查看寄存器数、内存路径、copy/compute overlap、DRAM/L2 流量和总时间。只看 API 名称不能证明硬件使用了 TMA。",
+          "interviewer_checks": "检查是否理解 TMA 的硬件角色、同步语义、缓存路径和适用边界。",
+          "answer_route": "先给机制结论，再说明实现约束与测量方法。",
+          "detail": "比较同步 load、cp.async 和 TMA 三个版本，固定 tile、输入和时钟，查看寄存器数、内存路径、copy/compute overlap、DRAM/L2 流量和总时间。只看 API 名称不能证明硬件使用了 TMA。"
+        }
+      ],
+      "origins": [
+        "infra:IG003-Q01"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "TMA 是 Hopper 上的专用异步张量搬运引擎，负责把多维 tile 高效地搬入/搬出 shared memory，减少线程搬运和寄存器压力。"
+          },
+          {
+            "label": "原理链路",
+            "body": "创建 tensor map → 单线程提交 bulk async copy → TMA 搬运 → shared barrier/async-group 完成通知 → block 计算或写回。"
+          },
+          {
+            "label": "工程落地",
+            "body": "检查架构、tensor map、对齐、stride、shared layout、barrier 生命周期和多 stage pipeline。"
+          },
+          {
+            "label": "性能证据",
+            "body": "用 Nsight Compute 看是否真正走 TMA、是否绕过寄存器路径、global/L2 流量、copy/compute 重叠和 kernel 时间。"
+          },
+          {
+            "label": "故障边界",
+            "body": "未满足对齐可能回退或出现未定义行为，错误等待会读到未完成数据，非规则小拷贝可能不适合 TMA。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "TMA 适合密集规则 tile 和 Hopper+，能降低搬运开销；旧架构或不规则访问应使用 cp.async、普通 load 或其他方案。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "memory",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "CUDA Asynchronous Data Copies",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html",
+          "summary": "官方说明 TMA 的 tensor map、支持维度、源目的空间和完成机制。"
+        },
+        {
+          "title": "NVIDIA Hopper Tuning Guide",
+          "url": "https://docs.nvidia.com/cuda/hopper-tuning-guide/",
+          "summary": "官方说明 TMA 减少寄存器和 SM 搬运指令，并支持 warp specialization。"
+        },
+        {
+          "title": "Nsight Compute Compute Triage",
+          "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/",
+          "summary": "官方区分 cp.async 和 TMA 的缓存路径、对齐要求及流水重叠。"
+        }
+      ]
+    },
+    {
+      "title": "计算访存流水重叠",
+      "prompt": "CUDA kernel 中怎样让计算与访存重叠，怎样判断流水线真正生效？",
+      "spoken": "计算与访问重叠不是把异步 API 写进去就自动发生，而是要做成生产者—消费者流水。先预取多个 tile，提交后让计算阶段消费已完成的旧 tile，同时异步搬运下一 tile；只有在消费者即将读某个 stage 时才等待它完成。是否真正重叠，要看 copy engine、SM 指令和同步点的时间线。",
+      "detail": "一个典型 pipeline 有 N 个 shared stage。每轮先由 producer 获取空 stage，发起 global→shared 的 `cuda::memcpy_async` 或 TMA，提交到 pipeline。consumer 等待最老的 stage 完成后计算该 tile，计算结束释放 stage，producer 才能复用它。N=2 是 double buffering，N>2 可以覆盖更长的内存延迟，但会增加 shared memory 和状态管理。\n\n重叠成立需要满足三个条件。第一，拷贝和计算使用不同的硬件资源，计算阶段不能把 copy engine 或内存带宽完全占满。第二，提交/等待不能把每轮切成“先全部拷贝，再全部计算”的串行序列。第三，stage 的 barrier 和生命周期正确，既不能过早等待，也不能覆盖仍被消费者读取的缓冲。TMA 还能让专门的 warp 或单线程负责搬运，其他 warp 只做计算。\n\n判断时不要只看总时间下降。用 Nsight Systems/Compute 看异步 copy 的时间条是否与 HMMA/FMA 或其他计算时间条重叠，检查 pipeline stall、barrier wait、memory throughput 和 copy engine 活跃度。若内存和计算都接近饱和，增加 stage 可能没有收益；若时间线仍呈锯齿状，通常是等待点、stage 数或 tile 粒度不匹配。",
+      "probes": [
+        {
+          "question": "double buffering 为什么有效？",
+          "answer": "它让一个 shared buffer 被计算时，另一个 buffer 可以装载下一 tile。只要加载延迟小于当前计算窗口，下一轮数据就能在需要前准备好，从而隐藏部分 global memory 延迟。",
+          "interviewer_checks": "检查能否解释 pipeline 的阶段、同步和真实重叠证据。",
+          "answer_route": "先说明生产者消费者关系，再给出时间线和指标。",
+          "detail": "它让一个 shared buffer 被计算时，另一个 buffer 可以装载下一 tile。只要加载延迟小于当前计算窗口，下一轮数据就能在需要前准备好，从而隐藏部分 global memory 延迟。"
+        },
+        {
+          "question": "stage 数如何选择？",
+          "answer": "先测单 tile 的 copy 延迟和计算时间，再选择能覆盖延迟的最小 stage 数。增加 stage 会占用更多 shared memory，降低 block 驻留数，因此通常从 2 或 3 开始扫参。",
+          "interviewer_checks": "检查能否解释 pipeline 的阶段、同步和真实重叠证据。",
+          "answer_route": "先说明生产者消费者关系，再给出时间线和指标。",
+          "detail": "先测单 tile 的 copy 延迟和计算时间，再选择能覆盖延迟的最小 stage 数。增加 stage 会占用更多 shared memory，降低 block 驻留数，因此通常从 2 或 3 开始扫参。"
+        },
+        {
+          "question": "pipeline 里的 producer 和 consumer 分别是谁？",
+          "answer": "producer 负责获取空 stage、发起异步 copy 和提交，consumer 负责等待完成、读取 shared 数据、计算并释放 stage。可以是不同 warp，也可以是同一 block 的不同阶段，关键是同步契约清楚。",
+          "interviewer_checks": "检查能否解释 pipeline 的阶段、同步和真实重叠证据。",
+          "answer_route": "先说明生产者消费者关系，再给出时间线和指标。",
+          "detail": "producer 负责获取空 stage、发起异步 copy 和提交，consumer 负责等待完成、读取 shared 数据、计算并释放 stage。可以是不同 warp，也可以是同一 block 的不同阶段，关键是同步契约清楚。"
+        },
+        {
+          "question": "为什么写了 memcpy_async 仍然串行？",
+          "answer": "如果每次 copy 后立刻 wait，再开始计算，或者 pipeline 只有一个 stage，就没有可并行的工作。还可能是对齐不满足导致同步回退，或计算与 copy 竞争同一带宽资源。",
+          "interviewer_checks": "检查能否解释 pipeline 的阶段、同步和真实重叠证据。",
+          "answer_route": "先说明生产者消费者关系，再给出时间线和指标。",
+          "detail": "如果每次 copy 后立刻 wait，再开始计算，或者 pipeline 只有一个 stage，就没有可并行的工作。还可能是对齐不满足导致同步回退，或计算与 copy 竞争同一带宽资源。"
+        },
+        {
+          "question": "如何避免覆盖仍在使用的 stage？",
+          "answer": "consumer 只有在完成计算后才 release stage，producer 获取到 release 的 stage 才能再次写入。barrier 或 pipeline 的 head/tail 顺序要和 stage 索引绑定，不能手工用一个循环变量猜测安全时机。",
+          "interviewer_checks": "检查能否解释 pipeline 的阶段、同步和真实重叠证据。",
+          "answer_route": "先说明生产者消费者关系，再给出时间线和指标。",
+          "detail": "consumer 只有在完成计算后才 release stage，producer 获取到 release 的 stage 才能再次写入。barrier 或 pipeline 的 head/tail 顺序要和 stage 索引绑定，不能手工用一个循环变量猜测安全时机。"
+        },
+        {
+          "question": "TMA copy 与计算会占用同一个 SM 吗？",
+          "answer": "TMA 有独立搬运引擎，但发起、同步和消费仍由 SM 线程参与，global/L2 带宽也会共享。能否重叠取决于资源是否饱和，不能把“异步”理解成零竞争。",
+          "interviewer_checks": "检查能否解释 pipeline 的阶段、同步和真实重叠证据。",
+          "answer_route": "先说明生产者消费者关系，再给出时间线和指标。",
+          "detail": "TMA 有独立搬运引擎，但发起、同步和消费仍由 SM 线程参与，global/L2 带宽也会共享。能否重叠取决于资源是否饱和，不能把“异步”理解成零竞争。"
+        },
+        {
+          "question": "如何从 profiler 看出 wait 是瓶颈？",
+          "answer": "查看 barrier wait、memory dependency 和 pipeline stall 指标，再在时间线中定位计算 warp 是否长期等待 shared stage。如果 copy engine 空闲而 consumer 在等，说明提交或 stage 管理有问题。",
+          "interviewer_checks": "检查能否解释 pipeline 的阶段、同步和真实重叠证据。",
+          "answer_route": "先说明生产者消费者关系，再给出时间线和指标。",
+          "detail": "查看 barrier wait、memory dependency 和 pipeline stall 指标，再在时间线中定位计算 warp 是否长期等待 shared stage。如果 copy engine 空闲而 consumer 在等，说明提交或 stage 管理有问题。"
+        },
+        {
+          "question": "流水线对尾部 tile 怎么收尾？",
+          "answer": "处理完最后一个有效 tile 后，必须等待所有已提交的 async copy 完成，再退出 kernel。尾部阶段不能沿用稳态循环的 release 逻辑，否则可能提前复用或遗漏写回。",
+          "interviewer_checks": "检查能否解释 pipeline 的阶段、同步和真实重叠证据。",
+          "answer_route": "先说明生产者消费者关系，再给出时间线和指标。",
+          "detail": "处理完最后一个有效 tile 后，必须等待所有已提交的 async copy 完成，再退出 kernel。尾部阶段不能沿用稳态循环的 release 逻辑，否则可能提前复用或遗漏写回。"
+        },
+        {
+          "question": "增加 stage 后性能下降常见原因是什么？",
+          "answer": "shared memory 增长导致每个 SM 驻留 block 下降，或者更多 barrier 和地址管理抵消了隐藏延迟收益。还可能让 L1/shared 配置改变，应该同时看 occupancy、寄存器和 shared 使用量。",
+          "interviewer_checks": "检查能否解释 pipeline 的阶段、同步和真实重叠证据。",
+          "answer_route": "先说明生产者消费者关系，再给出时间线和指标。",
+          "detail": "shared memory 增长导致每个 SM 驻留 block 下降，或者更多 barrier 和地址管理抵消了隐藏延迟收益。还可能让 L1/shared 配置改变，应该同时看 occupancy、寄存器和 shared 使用量。"
+        },
+        {
+          "question": "怎样证明重叠改善来自流水而不是其他变化？",
+          "answer": "保持 tile、线程数、编译选项和输入不变，只切换同步 copy、单 stage 异步和多 stage 异步三个版本。比较时间线、内存事务、计算利用率和重复多次的统计分布。",
+          "interviewer_checks": "检查能否解释 pipeline 的阶段、同步和真实重叠证据。",
+          "answer_route": "先说明生产者消费者关系，再给出时间线和指标。",
+          "detail": "保持 tile、线程数、编译选项和输入不变，只切换同步 copy、单 stage 异步和多 stage 异步三个版本。比较时间线、内存事务、计算利用率和重复多次的统计分布。"
+        }
+      ],
+      "origins": [
+        "infra:IG071-Q20"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "重叠要靠多 stage producer-consumer 流水实现，预取下一 tile 与计算当前 tile 并行，等待只放在真正要消费的 stage 前。"
+          },
+          {
+            "label": "原理链路",
+            "body": "获取空 stage → 异步提交 copy → commit → 计算旧 stage → wait 消费新 stage → release 旧 stage → 循环。"
+          },
+          {
+            "label": "工程落地",
+            "body": "选择 stage 数、tile 粒度和 barrier 作用域，处理 TMA/cp.async 对齐、同步和 shared 生命周期。"
+          },
+          {
+            "label": "性能证据",
+            "body": "看时间线重叠、copy engine 活跃度、barrier stall、内存带宽、计算利用率和端到端时间。"
+          },
+          {
+            "label": "故障边界",
+            "body": "stage 太少覆盖不了延迟，太多会耗尽 shared；错误 wait/release 会导致竞态或串行化。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "流水提高吞吐但增加同步状态和调试复杂度，应从两 stage 正确版本开始，再用测量决定是否加深。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "memory",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "CUDA Advanced Kernel Programming",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html",
+          "summary": "官方说明 pipeline、生产者消费者阶段和异步 copy 与计算重叠。"
+        },
+        {
+          "title": "CUDA Asynchronous Data Copies",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html",
+          "summary": "官方说明异步 copy 的提交、完成和 barrier 语义。"
+        },
+        {
+          "title": "Nsight Compute Compute Triage",
+          "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/",
+          "summary": "官方说明多 stage TMA 流水和如何判断是否真正重叠。"
+        }
+      ]
+    },
+    {
+      "title": "专家深挖 · 计算访存重叠 · 数值与正确性",
+      "prompt": "面试官围绕 计算访存重叠 的数值与正确性会怎么拷问？",
+      "spoken": "计算访问重叠的正确性要按两条线验证。数值线上，把流水版本与同步参考实现比较，覆盖边界尺寸、不同 stride、dtype 和随机输入；并发线上，确认每个 stage 的写入完成后才被读取，避免未完成数据、旧数据或提前覆盖。性能优化不能用“结果大致相同”替代严格的误差和竞态验证。",
+      "detail": "先写一个不使用异步流水的 reference kernel，或者用 PyTorch/CPU 高精度实现产生基准。对每个输入，比较输出的绝对误差和相对误差，例如 `|y_opt-y_ref| <= atol + rtol*|y_ref|`，并按 dtype 设置合理阈值。对 FP16/BF16 累加到 FP32 的路径，要分别报告输入、累加和输出精度，避免把舍入误差与 race 混在一起。\n\n并发正确性要专门测。把 stage 数从 1、2、3 逐步增加，改变 block 数、tile 尺寸、stream 和重复次数，使用 compute-sanitizer 的 racecheck、initcheck、memcheck 检查 shared/global 访问。对 TMA，要验证 barrier 到达、wait、release 和 stage 复用顺序；对 cp.async，要验证 commit group 和 wait prior 的关系。若错误只在高并发或重复运行出现，优先怀疑同步和生命周期。\n\n最后做性能回归。固定 GPU、驱动、频率、编译选项和 warmup，记录 kernel-only 时间、端到端时间、内存流量和 profiler stall。每次改动同时保留 reference、同步版本和流水版本，避免把一个数值错误的快版本当成优化成功。",
+      "probes": [
+        {
+          "question": "如何区分数值误差和数据竞态？",
+          "answer": "先在单 stage、单 block 和确定输入下比较误差，再逐步增加 stage、block 和重复次数。误差随并发或运行次序变化，且 sanitizer 报告共享访问问题时，优先怀疑 race；稳定且可解释的误差更可能来自 dtype 和累加顺序。",
+          "interviewer_checks": "检查是否同时覆盖误差模型、并发同步、sanitizer 和性能回归。",
+          "answer_route": "先区分问题类型，再给出针对性的测试与判断标准。",
+          "detail": "先在单 stage、单 block 和确定输入下比较误差，再逐步增加 stage、block 和重复次数。误差随并发或运行次序变化，且 sanitizer 报告共享访问问题时，优先怀疑 race；稳定且可解释的误差更可能来自 dtype 和累加顺序。"
+        },
+        {
+          "question": "FP16/BF16 应该怎样设误差阈值？",
+          "answer": "阈值应由参考精度、累加长度和算法条件决定，通常使用 `atol + rtol*abs(ref)`，并按输出范围分桶统计。不能把一个固定小数阈值套到所有张量，也不能用“没有 NaN”作为正确性证明。",
+          "interviewer_checks": "检查是否同时覆盖误差模型、并发同步、sanitizer 和性能回归。",
+          "answer_route": "先区分问题类型，再给出针对性的测试与判断标准。",
+          "detail": "阈值应由参考精度、累加长度和算法条件决定，通常使用 `atol + rtol*abs(ref)`，并按输出范围分桶统计。不能把一个固定小数阈值套到所有张量，也不能用“没有 NaN”作为正确性证明。"
+        },
+        {
+          "question": "为什么同步版本要长期保留？",
+          "answer": "同步版本更容易审计和复现，能作为流水版本的 oracle。优化版本出现问题时，可先比较同步与 reference，确认基线没变，再定位异步 copy、stage 管理或归约顺序。",
+          "interviewer_checks": "检查是否同时覆盖误差模型、并发同步、sanitizer 和性能回归。",
+          "answer_route": "先区分问题类型，再给出针对性的测试与判断标准。",
+          "detail": "同步版本更容易审计和复现，能作为流水版本的 oracle。优化版本出现问题时，可先比较同步与 reference，确认基线没变，再定位异步 copy、stage 管理或归约顺序。"
+        },
+        {
+          "question": "compute-sanitizer 能发现哪些问题？",
+          "answer": "memcheck 发现越界和非法地址，racecheck 发现部分数据竞争，initcheck 发现未初始化读取。它不能替代数值比较，也可能因为工具插桩改变时序，所以要和正常运行、随机压力测试结合。",
+          "interviewer_checks": "检查是否同时覆盖误差模型、并发同步、sanitizer 和性能回归。",
+          "answer_route": "先区分问题类型，再给出针对性的测试与判断标准。",
+          "detail": "memcheck 发现越界和非法地址，racecheck 发现部分数据竞争，initcheck 发现未初始化读取。它不能替代数值比较，也可能因为工具插桩改变时序，所以要和正常运行、随机压力测试结合。"
+        },
+        {
+          "question": "TMA barrier 错一次会有什么表现？",
+          "answer": "可能读取到旧 tile、部分写入数据或未初始化 shared，表现为偶发错误、只在特定尺寸失败或结果随重复运行变化。应把 barrier 的 arrive/wait 和 stage 索引打印或最小化，先验证单 stage。",
+          "interviewer_checks": "检查是否同时覆盖误差模型、并发同步、sanitizer 和性能回归。",
+          "answer_route": "先区分问题类型，再给出针对性的测试与判断标准。",
+          "detail": "可能读取到旧 tile、部分写入数据或未初始化 shared，表现为偶发错误、只在特定尺寸失败或结果随重复运行变化。应把 barrier 的 arrive/wait 和 stage 索引打印或最小化，先验证单 stage。"
+        },
+        {
+          "question": "归约顺序变化为什么会影响结果？",
+          "answer": "浮点加法不满足结合律，流水和并行化可能改变累加顺序。可把累加提升到 FP32、使用确定性归约或在阈值内比较。若业务要求 bitwise 一致，需要额外固定顺序和关闭可能的融合。",
+          "interviewer_checks": "检查是否同时覆盖误差模型、并发同步、sanitizer 和性能回归。",
+          "answer_route": "先区分问题类型，再给出针对性的测试与判断标准。",
+          "detail": "浮点加法不满足结合律，流水和并行化可能改变累加顺序。可把累加提升到 FP32、使用确定性归约或在阈值内比较。若业务要求 bitwise 一致，需要额外固定顺序和关闭可能的融合。"
+        },
+        {
+          "question": "如何覆盖边界 tile？",
+          "answer": "测试 M/N/K 不是 tile 整数倍、最小尺寸、空维和大 stride，检查 mask 对 load、compute 和 store 的影响。边界线程不能把未初始化 shared 数据参与下一轮计算。",
+          "interviewer_checks": "检查是否同时覆盖误差模型、并发同步、sanitizer 和性能回归。",
+          "answer_route": "先区分问题类型，再给出针对性的测试与判断标准。",
+          "detail": "测试 M/N/K 不是 tile 整数倍、最小尺寸、空维和大 stride，检查 mask 对 load、compute 和 store 的影响。边界线程不能把未初始化 shared 数据参与下一轮计算。"
+        },
+        {
+          "question": "性能回归应该怎么测？",
+          "answer": "固定 GPU 和时钟策略，预热后多次运行，分别记录中位数、P95、kernel-only 和端到端时间。把异步 copy 的启动、同步和内存分配是否纳入统计写清楚。",
+          "interviewer_checks": "检查是否同时覆盖误差模型、并发同步、sanitizer 和性能回归。",
+          "answer_route": "先区分问题类型，再给出针对性的测试与判断标准。",
+          "detail": "固定 GPU 和时钟策略，预热后多次运行，分别记录中位数、P95、kernel-only 和端到端时间。把异步 copy 的启动、同步和内存分配是否纳入统计写清楚。"
+        },
+        {
+          "question": "多 stream 会改变正确性吗？",
+          "answer": "不同 stream 之间没有隐式顺序，若共享输入输出或 workspace，必须用 event、stream wait 或独立 buffer 建立依赖。单 stream 正确不代表多 stream 安全。",
+          "interviewer_checks": "检查是否同时覆盖误差模型、并发同步、sanitizer 和性能回归。",
+          "answer_route": "先区分问题类型，再给出针对性的测试与判断标准。",
+          "detail": "不同 stream 之间没有隐式顺序，若共享输入输出或 workspace，必须用 event、stream wait 或独立 buffer 建立依赖。单 stream 正确不代表多 stream 安全。"
+        },
+        {
+          "question": "什么时候应该放弃更深流水？",
+          "answer": "当 profiler 显示计算或带宽已饱和、增加 stage 只降低 occupancy，或者数值/同步复杂度超过收益时，应保持较浅 pipeline。优化目标是端到端吞吐和稳定性，不是 stage 数。",
+          "interviewer_checks": "检查是否同时覆盖误差模型、并发同步、sanitizer 和性能回归。",
+          "answer_route": "先区分问题类型，再给出针对性的测试与判断标准。",
+          "detail": "当 profiler 显示计算或带宽已饱和、增加 stage 只降低 occupancy，或者数值/同步复杂度超过收益时，应保持较浅 pipeline。优化目标是端到端吞吐和稳定性，不是 stage 数。"
+        }
+      ],
+      "origins": [
+        "web:expert-116-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "正确性要分数值误差和并发语义两条线验证，reference、误差阈值、sanitizer 和多 stage 压测缺一不可。"
+          },
+          {
+            "label": "原理链路",
+            "body": "同步 reference → 流水版本 → barrier/commit/wait 正确性 → 数值误差比较 → race/memory 检查 → 性能回归。"
+          },
+          {
+            "label": "工程落地",
+            "body": "按 dtype、尺寸、stride、边界和 stage 数建立测试矩阵，保留同步版本作为长期回归基线。"
+          },
+          {
+            "label": "性能证据",
+            "body": "同时记录 kernel 时间、端到端时间、内存流量、stall 和多次运行分布，避免只看一次 wall time。"
+          },
+          {
+            "label": "故障边界",
+            "body": "FP16/BF16 舍入、未初始化 shared、提前覆盖、错误 barrier 和非确定性归约都会造成不同类型的失败。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "更深流水能提高吞吐，但同步和数值复现更复杂；先保证单 stage 和 reference 一致，再逐步增加并发。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "memory",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "CUDA Asynchronous Data Copies",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html",
+          "summary": "官方说明异步 copy 的完成机制和 shared barrier 语义。"
+        },
+        {
+          "title": "CUDA Compute Sanitizer",
+          "url": "https://docs.nvidia.com/compute-sanitizer/ComputeSanitizer/index.html",
+          "summary": "NVIDIA 官方工具文档，覆盖 memcheck、racecheck、initcheck 等 GPU 正确性检查。"
+        },
+        {
+          "title": "PyTorch Numerical Accuracy",
+          "url": "https://docs.pytorch.org/docs/2.16/notes/numerical_accuracy.html",
+          "summary": "官方说明浮点运算误差来源和比较时应考虑的数值边界。"
+        }
+      ]
+    }
+  ],
+  "references": [
+    [
+      "NVIDIA Hopper Tuning Guide：Tensor Memory Accelerator",
+      "https://docs.nvidia.com/cuda/hopper-tuning-guide/index.html#tensor-memory-accelerator"
+    ],
+    [
+      "CUDA C++ Programming Guide：Asynchronous Data Copies using TMA",
+      "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html#async-copies-tma"
+    ],
+    [
+      "CUTLASS Efficient GEMM：Hopper warp-specialized pipeline",
+      "https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_gemm.html"
+    ],
+    [
+      "CUDA C++ Best Practices Guide：异步拷贝与计算重叠",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#asynchronous-and-overlapping-transfers-with-computation"
+    ],
+    [
+      "CUDA C++ Programming Guide：异步执行与同步",
+      "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-barriers.html#asynchronous-barriers"
+    ],
+    [
+      "PyTorch · AOT Compilation",
+      "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_aot_compile.html"
+    ]
+  ]
+}

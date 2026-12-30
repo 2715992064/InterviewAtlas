@@ -1,1 +1,733 @@
-@site/data/infra/p5efba50831bd09dcb035.json
+{
+  "id": "point:p5efba50831bd09dcb035",
+  "title": "张量并行切分与通信",
+  "questions": [
+    {
+      "prompt": "张量并行到底切的是哪一维？以两层 MLP 为例，先按列切和先按行切，对计算结果和通信有什么影响？",
+      "title": "用两次矩阵乘推导张量并行的切法",
+      "probes": [
+        {
+          "question": "你刚才说第一层按列切，可我看代码在 `weight` 的第 0 维切，这不是按行切了吗？",
+          "answer": "要先对齐矩阵的写法。推导用 `Y=XW`，W 排成 `[输入宽度,输出宽度]`，每列产生一个输出特征。PyTorch 的 `F.linear(x,w,b)` 计算的是 `xwᵀ+b`，实际存的 `w` 形状为 `[输出宽度,输入宽度]`。数学上的一列恰好对应存储张量的一行。\n\n例如 `nn.Linear(4,8)` 的权重是 `[8,4]`。两卡列并行取 `weight.chunk(2,dim=0)`，每卡 `[4,4]`，偏置也各取 4 项。下一个 `nn.Linear(8,4)` 的权重为 `[4,8]`，做行并行要沿 `dim=1` 切。辨认时看一张卡有没有读完一个输出神经元的所有输入权重，比记住某个固定的轴号可靠。",
+          "research_query": "site:docs.pytorch.org torch nn Linear weight out_features in_features x A transpose bias",
+          "references": [
+            {
+              "title": "torch.nn.functional.linear — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.functional.linear.html"
+            }
+          ]
+        },
+        {
+          "question": "第一层按行切后，每张卡也有一个形状完整的张量。既然 GELU 是逐元素运算，为什么还得等另一张卡？",
+          "answer": "形状完整只代表每个位置都有值。以其中一个神经元为例，假设两卡对它的点积贡献分别为 1 和 −1。正确的输入是 `1+(−1)=0`，所以 `GELU(0)=0`。若各卡先激活再加，按精确形式 `GELU(x)=xΦ(x)`，结果约为 `0.841345−0.158655=0.68269`，与正确结果不同。\n\n逐元素意味着不同神经元可以独立算，前提是拿到每个神经元真正的输入。列切第一层时各卡掌握不同神经元的完整点积，可以直接在本地做 GELU。行切时每个神经元的点积还没求完，得先把各部分相加。若改用恒等映射，这个反例就消失了，因为线性映射可以分配到和式里。",
+          "research_query": "site:docs.pytorch.org torch.nn.GELU Gaussian CDF definition x Phi(x) approximate none",
+          "references": [
+            {
+              "title": "GELU — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.GELU.html"
+            }
+          ]
+        },
+        {
+          "question": "我把两层都写成局部 `F.linear`，最后做一次求和。为什么去掉偏置就对，加回偏置每个样本都差同一个向量？",
+          "answer": "看第二层的偏置被加了几次。第一层是列并行，偏置按输出通道和权重一起切，每个值只出现在负责该通道的卡上。第二层是行并行，各卡都在算同一批输出的局部贡献。如果各自带上完整偏置，最后得到 `Σᵢ(HᵢBᵢ+b)=ΣᵢHᵢBᵢ+p b`，比参考多出 `(p−1)b`。\n\n例如两卡贡献为 3 和 5，偏置为 2，正确值为 10，错误写法会给 12。最直接的修复是第二层局部乘法传 `bias=None`，求和后再加一次偏置。若后面还有融合的残差或激活内核，可以把偏置单独交给它处理。测试时把第二层权重清零，输出应该恰好等于 b。",
+          "research_query": "site:github.com NVIDIA Megatron-LM RowParallelLinear output_bias reduce_from_tensor_model_parallel_region skip_bias_add bias",
+          "references": [
+            {
+              "title": "Megatron Core 的 RowParallelLinear 前向实现",
+              "url": "https://raw.githubusercontent.com/NVIDIA/Megatron-LM/main/megatron/core/tensor_parallel/layers.py"
+            }
+          ]
+        },
+        {
+          "question": "前向只做了一次 AllReduce，反向还要在哪儿通信？每块参数的梯度也要在这两张卡之间相加吗？",
+          "answer": "假设只用张量并行，输入在每卡复制，每卡拿到同一份完整输出梯度 `D`。第二层的分块梯度是 `dBᵢ=HᵢᵀD`，激活梯度是 `dHᵢ=DBᵢᵀ`。本卡就能把它乘上 GELU 的导数，得到第一层局部预激活梯度 `Gᵢ`，再算 `dAᵢ=XᵀGᵢ`。\n\n两张卡的 `dAᵢ` 和 `dBᵢ` 分别对应原矩阵的不同列和不同行，把它们逐元素相加会混掉不同参数。真正需要合并的是各卡对同一输入的贡献 `dX=ΣᵢGᵢAᵢᵀ`。要让两卡都拿到完整 dX，就在这里做求和 AllReduce。若另有数据并行副本，才在持有同一参数分片的副本之间同步该分片的梯度。",
+          "research_query": "site:docs.nvidia.com Megatron tensor parallel layers allreduce_dgrad backward column input gradients tensor parallel linear gradient accumulation",
+          "references": [
+            {
+              "title": "core.tensor_parallel.layers — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.20.1/apidocs/core/core.tensor_parallel.layers.html"
+            }
+          ]
+        },
+        {
+          "question": "只用两个普通进程，怎样验证先列后行从前向到反向都算对了，尤其是没有把梯度重复求和？",
+          "answer": "先初始化两进程 Gloo 组，每个进程用相同种子生成完整的双精度 `X,A,B` 和随机上游梯度 D。参考是 `F.gelu(X@A)@B`。各进程再切出自己的权重，手动表达两个通信点。这里 `p=2`，`rank` 为组内编号。\n\n```python\nAi=A.chunk(p,1)[rank].detach().requires_grad_()\nBi=B.chunk(p,0)[rank].detach().requires_grad_()\nxi=X.detach().requires_grad_()\npart=F.gelu(xi@Ai)@Bi\nout=part.detach().clone()\ndist.all_reduce(out)\ndx,da,db=torch.autograd.grad(part,(xi,Ai,Bi),D)\ndist.all_reduce(dx)\n```\n\n`out` 只用于比较，反向直接把同一份 D 传给每一支，避免再把两份相同的损失算进去。用 `X:[5,4]`、`A:[4,8]`、`B:[8,4]` 在 CPU 上实测，两个进程的输出最大绝对差 `1.78×10⁻¹⁵`，输入梯度 `3.55×10⁻¹⁵`。每块参数梯度和完整梯度的对应切片相比，最大绝对差也在 `1.78×10⁻¹⁵` 以内。",
+          "research_query": "site:docs.pytorch.org distributed all_reduce all_gather torch.distributed Gloo multiprocess SUM collective",
+          "references": [
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.8 documentation",
+              "url": "https://docs.pytorch.org/docs/2.8/distributed.html"
+            }
+          ]
+        },
+        {
+          "question": "假设 8 卡、隐藏维 4096、中间层扩到四倍，先列后行这一趟前向到底少发多少数据？",
+          "answer": "约定 2,048 个 token、BF16、输入已经复制、最终结果也要复制，按环形通信每卡发送量计算。隐藏状态大小 `S=2048×4096×2=16 MiB`，中间层为 64 MiB。8 卡 AllReduce 先分片求和再收集，每卡发出 `2×7/8` 倍的张量大小。先列后行只对最终输出求和，每卡发送 28 MiB。\n\n先行后列时，第一层激活前若做完整 AllReduce，就要发 `64×2×7/8=112 MiB`。第二层的输出分片再 AllGather，每卡还要发 `16×7/8=14 MiB`。这一实现合计 126 MiB，多了 98 MiB。这里没有把接收量再加一遍，也没计协议和启动延迟。如果下游能接分片输出，最后 14 MiB 就可以省下。",
+          "research_query": "site:github.com NVIDIA nccl-tests PERFORMANCE.md AllReduce AllGather 2 n-1 ring algorithm bus bandwidth",
+          "references": [
+            {
+              "title": "NCCL Tests 的集合通信字节量推导",
+              "url": "https://raw.githubusercontent.com/NVIDIA/nccl-tests/master/doc/PERFORMANCE.md"
+            }
+          ]
+        },
+        {
+          "question": "把 MLP 换成 SwiGLU，门控和上投影已经拼在一块权重里。直接从正中间切给两张卡会怎样？",
+          "answer": "SwiGLU 要算 `H=SiLU(XG)⊙(XU)`，门和数值必须按同一个中间通道配对。如果拼接顺序是 `[G₀,G₁,U₀,U₁]`，从中间切开后，第一张卡只有全部门，第二张卡只有全部数值。两边虽然拿到相同大小的张量，却都不能直接完成正确的逐元素乘法。\n\n我会先按逻辑拆出 G 和 U，再把两者的输出通道按相同边界分片。本地权重排成 `[G₀,U₀]` 和 `[G₁,U₁]`。各卡一次矩阵乘后从中间拆开，计算本地 `Hᵢ`，再乘下投影中对应的行。这样保持一次最终求和。测试时给不同门通道设置明显不同的值，避免全一输入碰巧掩盖配对错误。",
+          "research_query": "site:docs.pytorch.org tensor parallel tutorial SwiGLU w1 w3 parallel w2 RowwiseParallel ColwiseParallel hidden intermediate",
+          "references": [
+            {
+              "title": "Large Scale Transformer model training with Tensor Parallel (TP) — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/TP_tutorial.html"
+            }
+          ]
+        },
+        {
+          "question": "下一层只做残差和 LayerNorm，每张卡一定要拿到所有 token 的完整输出吗？",
+          "answer": "LayerNorm 沿隐藏维统计一个 token 的均值和方差。只要一张卡拿到它负责的那些 token 的全部隐藏通道，就能本地完成归一化。于是第二层的局部结果可以沿 token 维做 ReduceScatter，把各卡贡献求和后分发不同的 token 段。例子里的 `[2048,4096]` 在 8 卡上每卡保留 `[256,4096]`。残差也要按同一段 token 对齐。\n\n下一次列并行投影若要让各卡对同一批 token 计算不同特征，仍须 AllGather 把序列补齐。两次通信合计的理想字节量与一次 AllReduce 相当，收益在于中间这段归一化、残差等操作可以分摊执行，保存的激活也更小。若把隐藏维切碎，归一化就得额外合并统计量。",
+          "research_query": "site:docs.pytorch.org tensor parallel sequence parallel reduce scatter rowwise output_layouts Shard sequence layernorm allgather",
+          "references": [
+            {
+              "title": "Tensor Parallelism - torch.distributed.tensor.parallel — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed/tensor.parallel.html"
+            }
+          ]
+        },
+        {
+          "question": "把这套先列后行搬到多头注意力上，为什么每张卡连 Softmax 也能自己算？",
+          "answer": "以 32 个查询头、32 个键值头、每头 128 维为例，8 张卡各取 4 个完整的头。Q、K、V 的投影都按输出列切，并保证本地的查询头与对应的键值头对齐。若每卡都有完整序列，则每个头的 `QKᵀ/√128` 覆盖所有可见键位置，Softmax 所需的整行分数都在本地，不同头之间无需求和。\n\n随后每卡把 4 个头的结果拼成 512 维，乘输出投影里匹配的 512 行，最后把 8 份结果相加。这里依赖两个条件。若把一个头的 128 维拆到不同卡上，点积要先求和。若把键序列拆开，局部归一化分母不完整，就得交换键值或合并各段的归一化统计量。",
+          "research_query": "site:docs.pytorch.org tensor parallel tutorial attention wq wk wv wo rowwise colwise num_heads local PyTorch",
+          "references": [
+            {
+              "title": "Large Scale Transformer model training with Tensor Parallel (TP) — PyTorch Tutorials 2.14.0+cu130 documentation",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/TP_tutorial.html"
+            }
+          ]
+        },
+        {
+          "question": "如果列并行的是最后的词表投影，训练时为了算交叉熵，必须先把十几万个词的 logits 收到每张卡吗？",
+          "answer": "对单个 token，普通单标签交叉熵为 `L=log Σⱼexp(zⱼ)−zᵧ`。每张卡只存一段词表时，先从本地最大分数做一次跨卡 MAX，得到全局 `m`。各卡再算本段的 `sᵢ=Σexp(zⱼ−m)`，对它们求和。目标词只属于一张卡，让这张卡提供 `zᵧ−m`，其他卡提供 0，求和后就拿到目标分数。\n\n最后 `L=log(Σᵢsᵢ)−(zᵧ−m)`。两个求和量可以打包通信。这样每个 token 只交换少量标量，无需收集整个词表。反向时，本地分数用同一个全局分母得到概率，再由目标词所在卡在对应位置减 1，就能得到各自词表分片的梯度。",
+          "research_query": "site:docs.pytorch.org DTensor Partial Shard redistribution allreduce replicate sequence layout tensor parallel nonlinear softmax | site:docs.nvidia.com Megatron Core vocab_parallel_cross_entropy logits max sum exp target parallel cross entropy",
+          "references": [
+            {
+              "title": "core.tensor_parallel.cross_entropy — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.20.1/apidocs/core/core.tensor_parallel.cross_entropy.html"
+            },
+            {
+              "title": "Tensor Parallelism - torch.distributed.tensor.parallel — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed.tensor.parallel"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org Megatron-LM figure 3 column parallel row parallel GeLU MLP splitting W reduction 1909.08053 | site:docs.nvidia.com Megatron Core ColumnParallelLinear RowParallelLinear Y XA gather_output input_is_parallel",
+      "references": [
+        {
+          "title": "Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism",
+          "url": "https://arxiv.org/abs/1909.08053"
+        },
+        {
+          "title": "core.tensor_parallel.layers — Megatron Core",
+          "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.16.1/apidocs/core/core.tensor_parallel.layers.html"
+        }
+      ],
+      "spoken": "按 `Y=XW` 的写法，列切分开输出特征，每张卡都算出一部分完整的输出。行切分开输入特征，每张卡算的只是所有输出的一部分贡献，必须相加。两层 MLP 常先列后行，这样中间特征始终留在各自的卡上，激活函数也能在本地算完，最后才合并结果。",
+      "detail": "设输入 `X` 在两卡相同，形状 `[T,4]`，第一层权重 `A:[4,8]`，第二层 `B:[8,4]`。忽略偏置，把 A 左右各分 4 列，把 B 上下各分 4 行。第 i 张卡先算 `Hᵢ=GELU(XAᵢ)`，再算 `Zᵢ=HᵢBᵢ`。矩阵分块乘法保证 `Y=Z₀+Z₁`。需要每卡拿到完整输出时，对 `[T,4]` 做一次求和 AllReduce 即可。\n\n若第一层先按行切，每卡只算出 `XᵢAᵢ`，要先在 `[T,8]` 上合并贡献才能做 GELU。第二层若按列切，输出又变成分散的 `[T,2]`。下游若要求完整输出，还要沿特征轴收集。两种次序都能算对，区别在于哪里必须通信、通信的张量有多大。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG007-Q06",
+        "infra:IG071-Q11",
+        "infra:IG126-Q07"
+      ]
+    },
+    {
+      "prompt": "给你 4 张显卡计算 C=AB，想让每张卡都少存一些 A 和 B。矩阵怎么分，卡之间怎么通信，每卡究竟要多少显存？",
+      "title": "四卡分布式矩阵乘与显存预算",
+      "probes": [
+        {
+          "question": "按行给四张卡编号 0、1、2、3，能只盯住 1 号卡，把它两轮的收发和乘法说清楚吗？",
+          "answer": "1 号卡在右上角，坐标 `(0,1)`，手上有 `A₀₁` 和 `B₀₁`。它负责 `C₀₁`，这个结果需要 A 的上半行和 B 的右半列。第一轮从同一行的 0 号卡接收 `A₀₀`，自己把 `B₀₁` 发给同一列的 3 号卡，并算 `A₀₀B₀₁`。\n\n第二轮它把 `A₀₁` 送给 0 号卡，从 3 号卡接收 `B₁₁`，再把 `A₀₁B₁₁` 加到第一轮结果上。用标量块验一遍，若 A 的上排是 `[1,2]`，B 的右列是 `[6,8]`，本地最后得到 `1×6+2×8=22`。它从头到尾都不需要和对角的 2 号卡直接交换数据。",
+          "research_query": "site:colossalai.org SUMMA 2D parallel matrix A B 2x2 broadcast row column C ij multiplication example",
+          "references": [
+            {
+              "title": "2D Tensor Parallelism | Colossal-AI",
+              "url": "https://colossalai.org/docs/features/2D_tensor_parallel/"
+            }
+          ]
+        },
+        {
+          "question": "A、B 都是 32768 阶的 BF16 方阵，结果用 FP32 累加。说每卡两 GiB 就够了，漏算了什么？",
+          "answer": "每个本地块是 `16384²` 个元素。A、B 各用 512 MiB，若用 FP32 常驻 C 块再占 1,024 MiB，合计正好 2 GiB。这只算了三块长期保存的数据。以右下角的卡为例，第 0 轮要同时收到左边的 A 块和上边的 B 块，不能把自己的块覆盖掉，否则下一轮没法当源。若收完整块，该轮就要额外 1 GiB。\n\n若把 K 方向的每片宽度改为 256，两个接收区各为 `16384×256×2=8 MiB`。留一组是 16 MiB，双缓冲是 32 MiB。可以让矩阵乘按 `C←AB+βC` 直接更新目标，首轮 β 取 0，后面取 1。最终预算还得加通信库和矩阵乘实现所用的工作区。",
+          "research_query": "site:docs.nvidia.com cublas GEMM compute type FP32 BF16 C alpha beta workspace memory matrix",
+          "references": [
+            {
+              "title": "1. Introduction — cuBLAS 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cublas/"
+            }
+          ]
+        },
+        {
+          "question": "把一大块切成很多宽度 256 的小片，接收区从 1 GiB 缩到 16 MiB，通信量也少了 64 倍吗？",
+          "answer": "只缩小了同一时刻要放下的数据量。两卡一行、两卡一列时，每张卡缺同行另一半的 A 和同列另一半的 B。整个乘法仍要从外面接收 `MK/4+KN/4` 个元素。前面两个 BF16 方阵的例子里，接收量依然是 512 MiB 加 512 MiB，发送量也各有相应的一份。\n\n沿整个 K 轴走一遍，原来是 2 轮，现在变成 `32768/256=128` 轮。每轮行列各一次广播，单次数据小了，启动次数却多了。按一次传输 `α+字节数/带宽` 粗估，带宽项几乎不变，固定开销的占比会上升。片宽的选择要兼顾临时显存、单次矩阵乘效率和通信能否跟计算重叠。",
+          "research_query": "SUMMA communication cost words per processor broadcast q panel size latency 2D matrix multiplication lecture site:berkeley.edu",
+          "references": [
+            {
+              "title": "UC Berkeley 技术报告中的 SUMMA 分块与通信分析",
+              "url": "https://www2.eecs.berkeley.edu/Pubs/TechRpts/2015/Archive/EECS-2015-163.pdf#page=34"
+            }
+          ]
+        },
+        {
+          "question": "把 A 按列分四份，B 按行分四份，乘完再求和，同样只存四分之一的输入。为什么还要折腾二维网格？",
+          "answer": "沿 K 一维切分完全可行。`A=[A₀…A₃]`，B 按同样的 K 边界上下切。卡 i 算 `Pᵢ=AᵢBᵢ`，最后 `C=ΣᵢPᵢ`。若 C 很小，例如 M 和 N 都只有几百、K 却很长，通信一次小矩阵就够，通常是很自然的选择。\n\n差别在于 `Pᵢ` 的形状仍是完整的 `[M,N]`。前面的大方阵若整块产生 FP32 部分和，每卡光这一项就要 4 GiB。ReduceScatter 可以让最终每卡只保留四分之一，但若在它之前已生成整块 P，峰值还是高。可以分块生成部分和并逐块归约，或像二维方案那样固定本地输出块、把所需输入轮流送过来。",
+          "research_query": "site:docs.pytorch.org tensor parallel sharding matrix multiplication Partial sum redistribute ReduceScatter Shard placements",
+          "references": [
+            {
+              "title": "torch.distributed.tensor — PyTorch 2.8 documentation",
+              "url": "https://docs.pytorch.org/docs/2.8/distributed.tensor.html"
+            }
+          ]
+        },
+        {
+          "question": "用 PyTorch 写这个 2×2 广播循环时，为什么我在第二行写 `src=0` 会报错？能给出一段跑得通的实现吗？",
+          "answer": "`dist.broadcast` 的 `src` 按全局编号解释。第二行成员是 2、3，组内第 0 个进程对应全局 2。下面假定已启动四个进程、导入 `torch.distributed as dist`，a、b 是同精度连续的本地块，所有进程按同一顺序建组。\n\n```python\ndef summa(a,b):\n    rank=dist.get_rank()\n    i,j=divmod(rank,2)\n    rows=[dist.new_group(g) for g in ([0,1],[2,3])]\n    cols=[dist.new_group(g) for g in ([0,2],[1,3])]\n    c=a.new_zeros((a.size(0),b.size(1)))\n    for k in range(2):\n        x=a.clone() if j==k else torch.empty_like(a)\n        y=b.clone() if i==k else torch.empty_like(b)\n        dist.broadcast(x,src=2*i+k,group=rows[i])\n        dist.broadcast(y,src=2*k+j,group=cols[j])\n        c.addmm_(x,y)\n    return c\n```\n\n单独用 x、y 接收，避免覆盖下一轮要发的块。实际循环调用时可以把建组移到初始化阶段。在 CPU 上用四进程 Gloo 对照完整 `A@B` 的相应切片，`(M,K,N)` 为 `(2,2,2)`、`(6,10,8)` 和 `(64,128,96)` 三组测试的双精度最大绝对差为 `2.85×10⁻¹⁴` 以内。",
+          "research_query": "site:docs.pytorch.org torch.distributed new_group creation order group ranks broadcast src global rank PyTorch Gloo",
+          "references": [
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed.html"
+            }
+          ]
+        },
+        {
+          "question": "把下一片广播改成异步后，偶尔有一块输出错。双缓冲要在哪两个方向上等事件？",
+          "answer": "给 A、B 各准备两套槽，轮次 t 使用 `s=t%2`。通信流把这一轮的两片数据都填好后，记录 `ready[s]`。计算流等待它，再发起 `C←C+AₜBₜ`。这是防止读到尚未传完的数据。主机上的异步通信调用返回，只能说明操作已经提交。\n\n反方向也有依赖。计算流读完槽 s 后记录 `done[s]`，通信流到第 `t+2` 轮想覆盖同一槽时，必须先等待这个事件。最初两轮槽是空的，可以直接填。对同一 C 块的累加则放在同一计算流中按序执行。这样算第 t 片时可以传第 `t+1` 片，又不会用一次全设备同步把重叠机会消掉。",
+          "research_query": "site:docs.nvidia.com nccl CUDA streams semantics async operation synchronization cuda events streams overlap collective | site:docs.nvidia.com/deeplearning/nccl user guide CUDA stream semantics enqueue associative stream synchronize",
+          "references": [
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            },
+            {
+              "title": "CUDA Stream Semantics — NCCL 2.4.1 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/2.4.2/usage/streams.html"
+            }
+          ]
+        },
+        {
+          "question": "如果是 5×7 乘 7×9，刚才代码里的 `empty_like(a)` 和 `empty_like(b)` 还对吗？",
+          "answer": "按前半多取一个元素来分，M 分成 3、2，K 分成 4、3，N 分成 5、4。右上角的卡本地 A 块是 `3×3`，但第 0 轮同行源发来的是 `3×4`。用本地形状只准备了 9 个元素，广播实际要接 12 个。集合通信各参与方的元素数量必须匹配。\n\n第 t 轮令 `u=[4,3][t]`。同行接收区按 `[本地行数,u]` 分配，同列按 `[u,本地列数]` 分配。输出形状始终是 `[本地行数,本地列数]`。我用这个修改在四进程 Gloo 上实测，四块与完整乘法的双精度最大绝对差为 `8.88×10⁻¹⁶`。另一种做法是先补零到偶数，计算后裁掉多余行列。",
+          "research_query": "site:docs.pytorch.org torch distributed broadcast tensor same number elements uneven shard split matrix odd dimensions pad",
+          "references": [
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.8 documentation",
+              "url": "https://docs.pytorch.org/docs/2.8/distributed.html"
+            }
+          ]
+        },
+        {
+          "question": "训练时每张卡只拿到自己那一块 dC。要得到原来那块 A 和 B 的梯度，需要先把矩阵转置后在卡间重排吗？",
+          "answer": "可以保留原布局，逆着前向数据流算。设 `Dᵢⱼ=dCᵢⱼ`。前向第 t 轮，卡 `(i,j)` 用过 `Aᵢₜ` 和 `Bₜⱼ`。它对两者的梯度贡献分别是 `DᵢⱼBₜⱼᵀ` 和 `AᵢₜᵀDᵢⱼ`。转置只在本地矩阵乘里表达就行。如果前向没有保留这些输入片，可以按需重新广播。\n\n固定 i 和 t，不同 j 对同一个 A 块都有贡献，所以在第 i 行求和并归还给 `(i,t)`。同样，B 块沿第 j 列求和并归还给 `(t,j)`。这就是把前向的一对多广播，在反向变成多对一求和。若只需矩阵块的持有者更新参数，Reduce 到源卡就够了。",
+          "research_query": "site:colossalai.org 2D tensor parallelism backward pass gradient B transpose broadcast reduce SUMMA",
+          "references": [
+            {
+              "title": "2D Tensor Parallelism | Colossal-AI",
+              "url": "https://colossalai.org/docs/features/2D_tensor_parallel/"
+            }
+          ]
+        },
+        {
+          "question": "四块输出都对，按 0、1、2、3 号卡 AllGather 再 reshape 成整张矩阵却乱了，这是为什么？",
+          "answer": "AllGather 按进程编号把各自连续的缓冲区依次放下。对 `4×4` 输出，若理想矩阵按行依次为 0 到 15，左上块的连续数据是 `[0,1,4,5]`，右上块是 `[2,3,6,7]`。直接把收集结果看作四行，第一行就会是 `[0,1,4,5]`。完整矩阵要先把左上块第一行和右上块第一行接起来。\n\n等分时可把收集结果解释为 `[块行,块列,块内行,块内列]`，再用 `buf.view(2,2,M//2,N//2).permute(0,2,1,3).reshape(M,N)` 交换中间两个轴。若只有一张卡要完整结果，可以只向它收集再拼接，避免其他三张卡也分配全尺寸输出。",
+          "research_query": "site:docs.nvidia.com NCCL allgather rank order blocks concatenation layout matrix blocks",
+          "references": [
+            {
+              "title": "Collective Operations — NCCL 2.32.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html"
+            }
+          ]
+        },
+        {
+          "question": "如果硬件更适合相邻设备互传，能不能让 A 和 B 的小块自己绕网格走，而不用每轮指定广播源？",
+          "answer": "可以用 Cannon 算法。先对齐内积下标。把 A 的第 i 个块行循环左移 i 格，把 B 的第 j 个块列循环上移 j 格。于是卡 `(i,j)` 手中正好是 `Aᵢₖ` 和 `Bₖⱼ`，其中 `k=(i+j) mod 2`。本地相乘后，让每个 A 块再向左转一格，每个 B 块向上转一格，就拿到了另一个 k 的配对。\n\n例如右上角先算 `A₀₁B₁₁`，再算 `A₀₀B₀₁`，合起来和按轮广播一样。这个方案适合能高效循环移位的方形网格。选型时要算上初始错位、缓冲交换以及后续是否需要恢复原分布的代价。2×2 网格里每个广播组本来就只有两个成员，换算法未必更快。",
+          "research_query": "site:people.eecs.berkeley.edu Cannon algorithm matrix multiplication shift row left column up 2D mesh initial skew",
+          "references": [
+            {
+              "title": "CS267: Notes for Lecture 9 (part 2), Feb 13, 1996",
+              "url": "https://people.eecs.berkeley.edu/~demmel/cs267/lecture11/lecture11.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "SUMMA scalable universal matrix multiplication algorithm two dimensional processor grid row column broadcasts van de Geijn paper | site:colossalai.org 2D tensor parallelism SUMMA memory communication matrix multiplication",
+      "references": [
+        {
+          "title": "SUMMA: Scalable Universal Matrix Multiplication Algorithm",
+          "url": "https://www.cs.utexas.edu/~rvdg/abstracts/SUMMA.html"
+        },
+        {
+          "title": "2D Tensor Parallelism | Colossal-AI",
+          "url": "https://colossalai.org/docs/features/2D_tensor_parallel/"
+        }
+      ],
+      "spoken": "我会把 4 张卡排成 2×2 网格，A 和 B 都按行列各切两半。卡 `(i,j)` 常驻 `Aᵢⱼ`、`Bᵢⱼ`，负责算 `Cᵢⱼ`。每轮在同行传需要的 A 块，在同列传需要的 B 块，收到后本地做矩阵乘并累加。两轮后每卡都算完自己那块输出。",
+      "detail": "设 `A:[M,K]`、`B:[K,N]`，三维先取偶数。第 0 轮，`(i,0)` 在第 i 行广播 `Aᵢ₀`，`(0,j)` 在第 j 列广播 `B₀ⱼ`。第 1 轮换成 `Aᵢ₁` 和 `B₁ⱼ`。这样 `Cᵢⱼ=Aᵢ₀B₀ⱼ+Aᵢ₁B₁ⱼ`。所有归约项都在输出块的主人手上累加，末尾无需再对 C 求和。\n\n每卡常驻的输入为 `(MK+KN)/4` 个元素，输出为 `MN/4` 个。完整块广播还要预留接收空间，显存紧张时可以沿 K 继续切成宽度 b 的小片，每次只配 `Mb/2+bN/2` 个临时输入元素。代价是轮数增加。若下一层沿用这个分布，就保留四块结果。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG034-Q06"
+      ]
+    },
+    {
+      "prompt": "一层 Transformer 有几个线性投影？用张量并行切开以后，训练和推理分别要做几次 AllReduce，哪些能省？",
+      "title": "从 Transformer 计算图数 AllReduce",
+      "probes": [
+        {
+          "question": "你数出 7 个投影，我打印模型却只看到 `linear_qkv`、`linear_proj`、`linear_fc1`、`linear_fc2`。另外三个去哪了？",
+          "answer": "Q、K、V 都读同一个输入 X。把三份权重沿输出方向拼起来，一次做 `X[Wq,Wk,Wv]`，再按各自宽度把结果拆开，就能得到三份投影。门投影和上投影也共享前馈输入，能合到 `linear_fc1`。所以从逻辑上数是 `3+1+2+1=7`，从打包后的线性模块数是 4。\n\n例如隐藏维 4096、32 个查询头、8 个键值头、头维 128，打包 QKV 的总输出宽度是 `4096+1024+1024=6144`，拆的时候不能平分成三份。线性模块数也不一定等于底层内核数量，打包减少了独立调用，但最终两处分片结果仍需合并。",
+          "research_query": "site:docs.nvidia.com Megatron core transformer self attention linear_qkv linear_proj mlp linear_fc1 gated linear unit fc2 combined projection",
+          "references": [
+            {
+              "title": "Parameter-Efficient Fine-Tuning (PEFT) — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/latest/training/peft.html"
+            },
+            {
+              "title": "bridge.peft.module_matcher — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/latest/apidocs/bridge/bridge.peft.module_matcher.html"
+            }
+          ]
+        },
+        {
+          "question": "注意力和前馈最后都对相同形状的张量求和，能不能把两次 AllReduce 合成一次？",
+          "answer": "串行残差结构里，注意力之后是 `u=x+Σᵢaᵢ`，前馈分支实际算的是 `fᵢ(Norm(u))`。在第一轮求和结束前，本卡还不知道 u 的完整值，根本算不出要参与第二轮求和的正确贡献。形状一样不能消除这个数据依赖。\n\n有些模型从设计时就让注意力和前馈并行读同一个输入，例如 PaLM 的并行层。若两支在相同张量并行组上都产生待求和的局部结果，就能先在本卡做 `aᵢ+fᵢ`，再求和一次并加残差 x。这里利用的是求和的线性。把原本串行训练的模型直接改成这种结构会改变前馈看到的输入，不能当作等价的推理优化。",
+          "research_query": "site:arxiv.org PaLM parallel layers transformer only one all reduce parallel attention MLP communication",
+          "references": [
+            {
+              "title": "PaLM 论文第 2 节的并行注意力和前馈结构",
+              "url": "https://arxiv.org/pdf/2204.02311"
+            }
+          ]
+        },
+        {
+          "question": "开启序列并行后，在时间线上看不到原来的两次 AllReduce，却多了四次通信。怎么按数据流对上？",
+          "answer": "从每卡持有一段 token 开始。先在本地做归一化，进入 QKV 列并行前用 AllGather 让各卡拿到所有 token。输出投影后用 ReduceScatter 合并贡献，并把不同 token 分回不同卡。前馈也是一样，上投影前收集序列，下投影后分片求和。因此一层前向是两次 AllGather 加两次 ReduceScatter。\n\n若完整隐藏状态占 S 字节，p 卡环形算法中，这四步每卡共发送约 `4(p−1)S/p`，与两次完整 AllReduce 的理想发送量相同。变化在于归一化和残差阶段只需保留本卡的 token，而且两个通信阶段能分别安排。但调用次数变多，小消息的启动开销可能更明显。",
+          "research_query": "site:arxiv.org reducing activation recomputation large transformer models sequence parallelism all gather reduce scatter four per layer communication",
+          "references": [
+            {
+              "title": "Reducing Activation Recomputation in Large Transformer Models",
+              "url": "https://arxiv.org/abs/2205.05198"
+            }
+          ]
+        },
+        {
+          "question": "我们没开序列并行，一层正常训练应该四次求和，为什么打开激活检查点后能数出六次？",
+          "answer": "先看检查点包住的范围。如果整层都在里面，首次前向仍要走输出投影和下投影后的两次求和。为了给反向补齐丢掉的激活，若把整层前向完整重放一次，这两处通信也会再走一遍。再加两处真正的输入梯度求和，就得到 `2+2+2=6`。重算并不会自动复用上次通信的结果。\n\n若只重算每个头内部的注意力分数和加权求和，QKV 与输出投影都在边界之外，经典按头切分时这段可以是纯本地计算。部分检查点实现也会在需要的值都齐了之后提前结束重放。定位时按原始前向、重放、反向分区去数，同时确认有没有上下文并行带来的额外通信。",
+          "research_query": "site:docs.nvidia.com megatron core activation recomputation transformer full layer selective core_attn tensor parallel checkpoint communication",
+          "references": [
+            {
+              "title": "Activation Recomputation — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/latest/training/activation-recomputation.html"
+            }
+          ]
+        },
+        {
+          "question": "反向时上游要等完整的输入梯度，怎么还可能把 AllReduce 藏到一次矩阵乘后面？",
+          "answer": "以列并行 `Yᵢ=XWᵢ` 为例，拿到本地上游梯度 `Gᵢ` 后，两件事都能开始。输入梯度的本地贡献是 `GᵢWᵢᵀ`，权重梯度则是 `XᵀGᵢ`。计算第二项不需要等第一项跨卡求和。我会先算输入梯度贡献，马上发起异步归约，然后算本地权重梯度，直到前一层需要读取 dX 时再等待通信完成。\n\n比如通信 40 微秒、权重梯度乘法 65 微秒，完全重叠时这段理想耗时可从 105 降到 65 微秒。若参数冻结，根本没有权重梯度乘法，这个重叠窗口就没了。实际还要看两种内核是否同时争用 SM 和显存带宽。",
+          "research_query": "site:docs.nvidia.com megatron core tensor parallel column linear overlap dgrad allreduce wgrad CUDA_DEVICE_MAX_CONNECTIONS",
+          "references": [
+            {
+              "title": "Megatron Core 异步输入梯度归约与权重梯度计算实现",
+              "url": "https://raw.githubusercontent.com/NVIDIA/Megatron-LM/main/megatron/core/tensor_parallel/layers.py"
+            }
+          ]
+        },
+        {
+          "question": "推理引擎说把 AllReduce、残差和 RMSNorm 融合了，具体少做了哪几次读写？",
+          "answer": "设局部输出为 `zᵢ`，残差为 x。分开执行通常先写回 `z=Σzᵢ`，残差内核再读 z 和 x 写出 `r=z+x`，归一化内核再读 r 算 `γ⊙r/√(mean(r²)+ε)`。如果归约的最后一步直接把 z 交给后续计算，就有机会省掉完整 z 的一次写回和一次重读，还能减少内核启动。\n\n融合仍要保持运算顺序。不能在各卡先算完 RMSNorm 再相加，平方项包含不同卡贡献的交叉项。下一层如果还要把 r 作为残差传下去，融合内核通常需要同时输出 r 和归一化结果。检查实现时我会核对这两个输出，特别留意残差精度和 ε，不能把 r 的全部流量都算成节省。",
+          "research_query": "site:docs.nvidia.com TensorRT LLM AllReduce fusion residual RMSNorm reduce fusion kernel plugin communication | site:docs.flashinfer.ai allreduce_fusion residual rmsnorm AllReduce fusion pattern",
+          "references": [
+            {
+              "title": "flashinfer.comm.allreduce_fusion - FlashInfer 0.7.8 documentation",
+              "url": "https://docs.flashinfer.ai/generated/flashinfer.comm.allreduce_fusion.html"
+            }
+          ]
+        },
+        {
+          "question": "同样每层两次 AllReduce，为什么长提示词的预填充还行，单用户逐 token 解码一加卡就慢？",
+          "answer": "按隐藏维 4,096、BF16 算，单个 token 的隐藏状态只有 8 KiB，2,048 个 token 则有 16 MiB。两次通信的次数一样，消息大小差了 2,048 倍。大消息更容易把链路带宽用起来，小消息则更受调度、卡间同步与传输启动延迟影响。解码下一步还要等本步各层顺序做完。\n\n例如 32 层就是每步 64 处逻辑求和。若每处在关键路径上多花 3 微秒，一步就多出 192 微秒。增加并行度之后，本地矩阵乘变窄，节省的计算时间未必能抵掉这些等待。我会保持批量 1 比较不同并行度的单步延迟，另测 8 KiB 附近的集合通信，再决定是否把额外卡留给更多副本。",
+          "research_query": "site:docs.nvidia.com NCCL performance small messages latency ring tree allreduce tuning decode tensor parallel bandwidth",
+          "references": [
+            {
+              "title": "NVIDIA NCCL — NVIDIA GB200 NVL Multi-Node Tuning Guide",
+              "url": "https://docs.nvidia.com/multi-node-nvlink-systems/multi-node-tuning-guide/nccl.html"
+            }
+          ]
+        },
+        {
+          "question": "梯度累积 8 个微批才更新一次参数，前 7 次还进了 DDP 的 `no_sync()`。为什么张量并行的通信次数没降？",
+          "answer": "数据并行的不同副本持有相同的参数分片，局部参数梯度可以先累加，最后再同步。张量并行组内的进程持有同一层的不同部分。当前微批如果没把注意力输出的部分和合起来，后面的残差和前馈就算不对。反向缺少某个分支的输入梯度，前面层的梯度也会出错。这些依赖在微批内部就得满足。\n\n所以按经典 32 层、无重算、无序列并行、无流水切层来算，一次参数更新期间每个 TP 组要执行 `8×32×4=1024` 次层内逻辑求和。`no_sync()` 影响的是 DDP 在哪些微批同步参数梯度。统计时还应按进程组区分，不能把 TP 通信都归为 DDP 的同步。",
+          "research_query": "site:docs.pytorch.org checkpoint recomputation gradient accumulation no_sync ddp gradient synchronization forward backward tensor parallel accumulation | site:docs.pytorch.org DistributedDataParallel no_sync accumulated gradients forward pass synchronization include",
+          "references": [
+            {
+              "title": "Performance Tuning Guide — PyTorch Tutorials 2.14.0+cu130 documentation",
+              "url": "https://docs.pytorch.org/tutorials/recipes/recipes/tuning_guide.html"
+            }
+          ]
+        },
+        {
+          "question": "前向下投影的 ReduceScatter 得等矩阵乘算完，Transformer Engine 怎么还能让这两件事重叠？",
+          "answer": "整张结果有先后依赖，但不一定要等所有行都算完。把下投影的输出按 token 切成几块，各卡按一致顺序计算。只要第一块沿输入特征的本地累加已经结束，就可以对该块开始 ReduceScatter，同时计算下一块。为保持分片布局，可以让每轮都包含各目标卡需要的一小段行。\n\n假设 4 块，每块矩阵乘 30 微秒、通信 20 微秒。完全串行是 200 微秒，理想流水是 `30+3×max(30,20)+20=140` 微秒，开头和结尾仍有空档。实际拆分过细会使矩阵乘变小，还增加启动和同步开销。要按形状测分块数，不能因为时间线上有重叠就断言整体更快。",
+          "research_query": "site:docs.nvidia.com Megatron Core sequence parallel tensor parallel communication overlap split reduce scatter chunks gemm Transformer Engine | site:docs.nvidia.com transformer engine userbuffers pipelined split GEMM chunk all gather reduce scatter overlap tensor parallelism",
+          "references": [
+            {
+              "title": "PyTorch — Transformer Engine 2.22.0",
+              "url": "https://docs.nvidia.com/deeplearning/transformer-engine/api/pytorch.html"
+            }
+          ]
+        },
+        {
+          "question": "8 张卡的追踪文件里合计有 32 条 AllReduce 记录，怎么确认是每层四次，还是框架真的多发了通信？",
+          "answer": "一次集合通信要求组内每个进程都参与，逐卡导出的记录会把同一逻辑操作记 8 遍。我会先截取一个微批的一层前后向，只看同一个 TP 进程组。按组标识和组内集合通信序号对齐各卡记录，再核对类型、输入形状、数据类型和调用栈。若 32 条记录恰好组成四组，每组 8 个成员且各自参数相符，就和推导一致。\n\n如果单个进程在同一组就出现了 6 次，要继续看多出的两次在哪个调用区间。前向算子在反向阶段重现，可能是重算。几个并列投影分别回传输入梯度，可能是实现没在本地先合并。只按 GPU 内核名称计数还会漏掉自定义融合通信，最好同时对照框架层记录和设备时间线。",
+          "research_query": "site:docs.pytorch.org torch distributed flight recorder collective sequence id process group name operations profiling AllReduce nccl | site:pytorch.org flight recorder process group sequence ID collective trace NCCL PyTorch blog",
+          "references": [
+            {
+              "title": "Flight Recorder: A New Lens for Understanding NCCL Watchdog Timeouts - PyTorch",
+              "url": "https://pytorch.org/blog/flight-recorder-a-new-lens-for-understanding-nccl-watchdog-timeouts/"
+            },
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org Megatron-LM transformer layer two forward two backward all-reduces tensor parallel layers QKV | site:github.com huggingface transformers llama modeling_llama gate_proj up_proj down_proj q_proj k_proj o_proj attention",
+      "references": [
+        {
+          "title": "Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism",
+          "url": "https://arxiv.org/pdf/1909.08053"
+        },
+        {
+          "title": "Transformers 4.52.4 的 LlamaAttention 和 LlamaMLP",
+          "url": "https://raw.githubusercontent.com/huggingface/transformers/v4.52.4/src/transformers/models/llama/modeling_llama.py"
+        }
+      ],
+      "spoken": "普通解码层有 Q、K、V、输出投影和两层前馈，共 6 个逻辑线性投影。SwiGLU 多一个门，共 7 个。按经典 Megatron 一维张量并行，每层推理前向有 2 次求和 AllReduce，训练反向再有 2 次。次数取决于哪里要把部分和变回完整值。",
+      "detail": "假设张量并行度大于 1，序列不切分，注意力和前馈串行，每个子层的输入输出都在组内复制。Q、K、V 按完整注意力头切输出列。各卡独立算注意力，再把输出投影按输入行切，得到第一次需要相加的隐藏状态。前馈的上投影和门投影也切列，激活与相乘留在卡内，下投影切行，产生第二次求和。\n\n反向时，先在本卡合并门与上投影对同一输入的梯度，再跨卡求和。Q、K、V 对注意力输入的梯度也能这样合并。于是一次完整前后向是 4 次。这个数字按每层、每个微批统计，不含嵌入、词表损失、数据并行同步或重算。要再优化，可以把归约拆开与局部计算交错，或把归约和紧接的残差、归一化融合。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG079-Q03",
+        "infra:IG176-Q03"
+      ]
+    },
+    {
+      "prompt": "在 Megatron 的 Transformer 里，MLP 的两层权重分别怎么切？对着 `ColumnParallelLinear` 和 `RowParallelLinear` 的实现，能把它们对应的通信原语说清楚吗？",
+      "title": "读懂 Megatron 两个并行线性层的通信接口",
+      "probes": [
+        {
+          "question": "我把 `input_is_parallel` 设成 False，看到函数名里有 scatter。它会让 0 号卡把输入分发给所有人吗？",
+          "answer": "普通行并行层的这条分支假设每个进程都已经有完整输入。`scatter_to_tensor_model_parallel_region` 在前向沿最后一维分块，然后按本进程的组内编号取一块。比如 `[T,12]` 分给 3 卡，组内编号 1 的进程只保留列 4 到 7，完全可以在本地完成。仅在 0 号卡准备好张量无法满足这个输入约定。\n\n这个包装函数还定义了反向。每卡只算出本地输入分片的梯度，而调用方当初传入的是完整张量，反向因此要沿特征维 AllGather 回 `[T,12]`。若上游本来就给 `[T,4]`，应该设为 True，避免把分片再切一次。",
+          "research_query": "site:docs.nvidia.com Megatron Core mappings scatter_to_tensor_model_parallel_region split last dim forward gather backward",
+          "references": [
+            {
+              "title": "core.tensor_parallel.mappings — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.20.0/apidocs/core/core.tensor_parallel.mappings.html"
+            }
+          ]
+        },
+        {
+          "question": "同样叫 AllGather，为什么一个包装函数的反向只切片，另一个却做 ReduceScatter？",
+          "answer": "关键是收集之后，几张卡产生的是同一份逻辑梯度，还是各自不同的贡献。若列并行层收集完整特征后，后续计算在各卡复制，回传的梯度也是同一份。`gather_from_tensor_model_parallel_region` 反向只取自己负责的列就够了。再对这些复制值求和会把梯度放大 p 倍。\n\n若按序列收集后，各卡分别计算不同的投影分片，回传到同一个 token 的梯度通常不同。假设两支给这个位置的贡献是 2 和 5，原持有者应收到 7。此时需要沿序列 ReduceScatter。`gather_from_sequence_parallel_region` 的 `tensor_parallel_output_grad` 就用来区分后面是否产生这种并行贡献。",
+          "research_query": "site:docs.nvidia.com Megatron gather_from_tensor_model_parallel_region backward split gather_from_sequence_parallel_region reduce scatter tensor_parallel_output_grad",
+          "references": [
+            {
+              "title": "core.tensor_parallel.mappings — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.20.1/apidocs/core/core.tensor_parallel.mappings.html"
+            },
+            {
+              "title": "Megatron Core 张量与序列并行映射源码",
+              "url": "https://raw.githubusercontent.com/NVIDIA/Megatron-LM/main/megatron/core/tensor_parallel/mappings.py"
+            }
+          ]
+        },
+        {
+          "question": "构造时写了 `gather_output=False`，时间线上第一层结束后却出现 AllGather。调用时还有什么地方能改变这个行为？",
+          "answer": "先看 `ColumnParallelLinear` 这一次前向传给 `runtime_gather_output` 的值。它为 `None` 时才沿用构造参数，显式传 True 就会要求这次收集完整输出。假设输出宽 8,192、TP 为 4，普通分片结果的最后一维是 2,048，收集后会变回 8,192。可以直接在调用点和返回值处核对。\n\n若返回值仍是 2,048，就要检查时间线上收集的是不是输入序列，或者来自别的进程组。序列并行往往在矩阵乘前沿第一维收集，最后一维的投影宽度不因此变大。发现确实收集了特征后，还要查看下游接口。若下一层仍声明输入已经切好，传完整张量就会破坏它的形状约定。",
+          "research_query": "site:docs.nvidia.com Megatron Core ColumnParallelLinear runtime_gather_output override gather_output skip_weight_param_allocation forward",
+          "references": [
+            {
+              "title": "core.tensor_parallel.layers — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.19.0/apidocs/core/core.tensor_parallel.layers.html"
+            }
+          ]
+        },
+        {
+          "question": "我想让词表投影和输入嵌入共享权重，给列并行层传整个 embedding 表，为什么它反而说权重尺寸不对？",
+          "answer": "普通列并行层接收的是本卡对应的权重。设有效分配的词表是 32,000 行，隐藏宽 4,096，TP 为 4。每卡只计算 8,000 个候选词的分数，所需 PyTorch 权重形状是 `[8000,4096]`。参数 `output_size` 描述全局词表宽度，但运行时传入的权重仍要匹配局部投影。\n\n创建时可以用 `skip_weight_param_allocation=True` 省去独立参数，调用时把同一词表区间的嵌入权重作为 `weight` 传入。要检查两边采用相同的补齐词表大小和分片顺序。两个分片即使形状相同，若本卡嵌入对应词 8000 到 15999，输出端却按 0 到 7999 解读，预测出来的词号就会整体错位。",
+          "research_query": "site:docs.nvidia.com Megatron Core skip_weight_param_allocation passing weight expected size ColumnParallelLinear tied output projection",
+          "references": [
+            {
+              "title": "core.tensor_parallel.layers — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.17.0/apidocs/core/core.tensor_parallel.layers.html"
+            },
+            {
+              "title": "Megatron-LM 外部权重形状检查",
+              "url": "https://raw.githubusercontent.com/NVIDIA/Megatron-LM/main/megatron/core/tensor_parallel/layers.py"
+            }
+          ]
+        },
+        {
+          "question": "老检查点的分片元数据里有个 `stride=2`。从 TP=2 转成 TP=4，为什么按 rank 拼接再平分会打乱顺序？",
+          "answer": "这里的 stride 表示一个分片里包含几段逻辑权重。以按第 0 维分片的 16 行为例，全局行号是 0 到 15。TP=2、stride=2 时，每卡 8 行，分成两段各 4 行。按 Megatron 的分段取法，0 号拿 `[0…3,8…11]`，1 号拿 `[4…7,12…15]`。直接按卡号拼起来，8 到 11 就跑到了 4 到 7 前面。\n\n转换时先把每个旧分片拆成两段，把所有卡的第一段按序接好，再接所有卡的第二段。恢复全局顺序后，新 TP=4 每卡从每段取 2 行，0 号应得到 `[0,1,8,9]`。我会先用行号做哨兵值跑通转换，再对实际权重比对完整投影的输出。",
+          "research_query": "site:github.com NVIDIA Megatron-LM _initialize_affine_weight_cpu stride per_partition_per_stride master weight split rank world_size",
+          "references": [
+            {
+              "title": "Megatron Core 的 CPU 权重初始化与跨段取块",
+              "url": "https://raw.githubusercontent.com/NVIDIA/Megatron-LM/main/megatron/core/tensor_parallel/layers.py"
+            }
+          ]
+        },
+        {
+          "question": "`skip_bias_add=True` 后模块仍然返回偏置。我写适配器时只接了第一个返回值，为什么模型还能运行却对不上参考？",
+          "answer": "这个开关把“加偏置”留给后续算子，方便与激活或残差融合。在线性层启用偏置的情况下，返回的第一项是矩阵乘结果，第二项才是需要加的偏置。漏掉它不会改变张量形状，所以程序仍然能算下去。若构造时就关闭了偏置参数，第二项可能是 `None`。\n\n以第一层为例，正确结果是 `GELU(z+b)`。若 `z=−1,b=1`，正确值为 0，只取第一项做 GELU 得到约 −0.159，激活后再补偏置也会变成约 0.841。要么把两项都传给支持的融合算子，要么手工先加再激活。第二层同样要确认返回的偏置最终由哪个残差算子消费。",
+          "research_query": "site:docs.nvidia.com Megatron Core skip_bias_add tuple output bias GELU bias activation fusion mlp",
+          "references": [
+            {
+              "title": "core.transformer.mlp — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.17.0/apidocs/core/core.transformer.mlp.html"
+            }
+          ]
+        },
+        {
+          "question": "给列并行层加 LoRA 时看到 `disable_grad_reduce`。关掉这次归约，为什么有的实现梯度还是对的？",
+          "answer": "这个开关允许外层接管梯度合并。假设同一输入同时走基础投影和低秩分支，各卡对输入的局部贡献分别记成 `gᵢ` 和 `hᵢ`。若两者属于同一组、相同布局的未归约贡献，数学上有 `Σgᵢ+Σhᵢ=Σ(gᵢ+hᵢ)`。外层可以先局部合并，再统一求和，少发一次集合通信。\n\n要先查每条分支的梯度处于什么状态。若低秩分支已经拿到复制的完整梯度 h，再放进归约就会变成 `p×h`。若只关开关却没有后续合并，又会少掉其他卡的贡献。我会用非零的低秩权重和同一份随机上游梯度，对照未切分模型的输入梯度，避免分支初始为零掩盖错误。",
+          "research_query": "site:docs.nvidia.com megatron core disable_grad_reduce lora delayed gradient reduction column parallel layers",
+          "references": [
+            {
+              "title": "core.tensor_parallel.layers — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.17.0/apidocs/core/core.tensor_parallel.layers.html"
+            }
+          ]
+        },
+        {
+          "question": "既然基础权重已经冻结，列并行层反向还有必要通信吗？它能省下的显存到底是哪一块？",
+          "answer": "对 `Yᵢ=XWᵢ`，冻结权重意味着不再生成 `dWᵢ=XᵀdYᵢ`。这项矩阵乘可以省掉，也不用为了这项计算在该线性算子的反向上下文里保存完整 X。如果 X 还被 LoRA、残差或其他分支使用，那些使用者可能仍会保留它，整层的显存下降要看张量实际生命周期。\n\n只要更早的模块还有参数需要训练，损失就得经过冻结层传回去。`dX=Σᵢ dYᵢWᵢᵀ` 依然含有来自每张卡的贡献，所以常规复制布局仍要求和，序列并行可以分片求和。只有输入本身不需要梯度，且没有其他反向依赖时，才可以连这段输入梯度计算与通信一并省下。",
+          "research_query": "site:docs.nvidia.com Megatron core LinearWithFrozenWeight backward input gradient allreduce_dgrad frozen weight memory input activations",
+          "references": [
+            {
+              "title": "core.tensor_parallel.layers — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.16.0/apidocs/core/core.tensor_parallel.layers.html"
+            }
+          ]
+        },
+        {
+          "question": "门控 MLP 的中间宽度为 10，打包后第一层有 20 个输出，刚好能分给 4 卡。为什么还是有问题？",
+          "answer": "每个逻辑中间通道需要一项门值和一项上投影值。若简单平均，每卡拿 5 项，无法在本地分出两个等长向量做逐元素乘法。第二层也要求把 10 个输入通道分成 4 份。检查整除性要看配对后的逻辑宽度 F，只看打包宽度 2F 会漏掉这个约束。\n\n如果采用要求等分的实现，可以把 F 从 10 补到 12。门和上投影各补 2 行，相关偏置补零，下投影在匹配位置补 2 列零。这样每卡拿 3 对，新增通道对最终输出没有贡献。训练时要保持新增权重的约束，并在导出时同步移除对应行列。也可选能整除 10 的并行度，或使用显式支持不等分的实现。",
+          "research_query": "site:github.com NVIDIA Megatron-LM tensor parallel utils ensure_divisibility divide numerator world size ffn_hidden_size parallel",
+          "references": [
+            {
+              "title": "Megatron-LM/megatron/core/tensor_parallel/utils.py at main · NVIDIA/Megatron-LM · GitHub",
+              "url": "https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/tensor_parallel/utils.py"
+            }
+          ]
+        },
+        {
+          "question": "关掉 Dropout 后模型和单卡对齐，一打开就发现各卡残差不同。张量并行组里的随机数究竟该相同还是不同？",
+          "answer": "先区分张量是复制的还是分片的。若行并行层已经把输出求和，所有卡持有相同的隐藏状态，紧接着要在复制区做 Dropout 和残差相加，那么同一逻辑元素应使用同一个掩码。否则下一层列并行看到的输入就不再是同一份 X，整套矩阵分块推导会失效。\n\n注意力各卡独立持有不同头时，局部下标相同也对应不同元素。如果每个进程都从相同随机序列起点生成掩码，就会让不同头出现人为相关。Megatron 为复制区和张量并行区维护不同随机状态。排查时我会固定输入，在求和后、Dropout 后分别比较复制区数值，再核对重算是否重放了同一组掩码。",
+          "research_query": "site:docs.nvidia.com Megatron Core tensor parallel random numbers checkpoint dropout model_parallel_cuda_manual_seed data parallel region tensor model parallel",
+          "references": [
+            {
+              "title": "core.tensor_parallel.random — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.20.1/apidocs/core/core.tensor_parallel.random.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com megatron core tensor parallel layers gather_output input_is_parallel column row parallel bias parameters",
+      "references": [
+        {
+          "title": "Megatron-LM 的 MLP 模块构造与前向",
+          "url": "https://raw.githubusercontent.com/NVIDIA/Megatron-LM/main/megatron/core/transformer/mlp.py"
+        },
+        {
+          "title": "core.tensor_parallel.layers — Megatron Core",
+          "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.16.1/apidocs/core/core.tensor_parallel.layers.html"
+        }
+      ],
+      "spoken": "以 `Y=XA` 为约定，Megatron 的第一层 `linear_fc1` 做列并行，把中间神经元分给不同卡。它把 `gather_output` 设成 False，保留分片。第二层 `linear_fc2` 做行并行，`input_is_parallel=True`，直接吃前面的分片。常规路径在第二层矩阵乘后才做求和 AllReduce。",
+      "detail": "假设序列和批次合计 T 个位置，隐藏宽 H，中间宽 F，并行度 p，暂不启用序列并行。按 PyTorch 的权重存储顺序，非门控 `fc1.weight` 每卡是 `[F/p,H]`，本地产出 `[T,F/p]`，激活后保持这个形状。`fc2.weight` 每卡是 `[H,F/p]`，乘出 `[T,H]` 的部分和。这里要相加，沿列拼起来会把宽度错误地放大到 pH。\n\n如果单独使用列并行层并要求完整输出，才会在前向沿最后一维 AllGather。反向时普通列并行层需要合并各卡对同一输入的梯度，行并行层则可以直接用完整上游梯度算本地分片。打开序列并行后，通信还会沿序列轴收集或分片求和。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG067-Q02",
+        "infra:IG090-Q04"
+      ]
+    },
+    {
+      "prompt": "模型放不进一台机器时，推理服务怎样组合 TP、PP、DP 和专家并行？用 vLLM 举个能算清卡数的例子。",
+      "title": "跨节点推理的并行分组与资源分配",
+      "probes": [
+        {
+          "question": "两台机器的卡加起来显存大于模型权重就够了吗？给一个会在长上下文时超预算的例子。",
+          "answer": "假设 1,800 亿参数用 BF16 存储，均匀分到 16 卡，每卡约 `360×10⁹/16/2³⁰≈20.95 GiB`。若每卡 40 GiB，看上去余量不少。再假设每段 40 层，8 个 KV 头按 TP=8 均分，头维 128，缓存也用 BF16。每张卡每个 token 要存 `2×40×1×128×2=20,480 B`。\n\n32 条并发序列各占 32,768 个 token 时，本地 KV 就要 20 GiB，连同权重已经超过 40 GiB，还没算工作区和图捕获。实际我会看启动日志里的 GPU KV cache token 容量，再按输入加生成长度估算并发，给分块取整和不同阶段的显存差异留出余量。",
+          "research_query": "site:docs.vllm.ai distributed serving tensor pipeline parallel memory KV cache number GPU blocks capacity maximum concurrency",
+          "references": [
+            {
+              "title": "Parallelism and Scaling - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/serving/parallelism_scaling/"
+            }
+          ]
+        },
+        {
+          "question": "同样用 16 卡，为什么不把 TP 直接开到 16？用 PP 跨机究竟少传了什么？",
+          "answer": "如果所有 16 卡都在一个 TP 组，经典稠密层的两次输出求和都需要把两台机器的贡献合起来。按 80 层算，一次前向有 160 个可能跨机的归约点。归约具体如何分层取决于通信库，但两台机器之间的依赖一直在。若 TP 只在机内，PP 跨机，这些层内求和都能留在机内完成。\n\n两段 PP 仍须传中间结果。举例说一个微批有 512 个位置，隐藏宽 8192，BF16 下完整隐藏张量是 `512×8192×2=8 MiB`。这只是一个逻辑张量，实际链路流量还取决于传分片、传副本以及有没有额外残差。PP 也让同一个请求按段串行。若跨机互联很快且目标是低并发单步延迟，TP=16 仍值得实测。",
+          "research_query": "site:docs.vllm.ai parallelism scaling tensor parallel multi-node networking nccl Infiniband cross node pipeline parallel poor performance",
+          "references": [
+            {
+              "title": "Parallelism and Scaling - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/serving/parallelism_scaling/"
+            }
+          ]
+        },
+        {
+          "question": "80 层平分成 40 和 40，末段还是慢两毫秒。怎么估第一次应该往前挪几层？",
+          "answer": "先分开量每段固定成本和可移动的层成本。假设第一段 10 毫秒、第二段 12 毫秒，边界附近每层在两边都约 0.25 毫秒。把一层移到第一段，第一段多 0.25 毫秒，第二段少 0.25 毫秒，差距会缩小 0.5 毫秒。因此先挪 4 层，试 44 和 36，两段理想时间都是 11 毫秒。\n\nvLLM 的 `get_pp_indices` 支持用 `VLLM_PP_LAYER_PARTITION=44,36` 指定各段层数。使用前确认模型沿这条路径分层。调完还要复查第一段多出的权重与 4 层 KV 是否挤压并发。若实际瓶颈是跨机接收等待，或者末段只在长提示词下慢，单凭平均层耗时移动边界可能无效。",
+          "research_query": "site:docs.vllm.ai VLLM_PP_LAYER_PARTITION uneven split start layer end layer pipeline parallel configuration",
+          "references": [
+            {
+              "title": "vLLM 源码中的 get_pp_indices 分层规则",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/main/vllm/distributed/utils.py"
+            }
+          ]
+        },
+        {
+          "question": "两段流水都调到 11 毫秒了，一个请求能每 11 毫秒出一个 token 吗？",
+          "answer": "普通自回归解码中，一个请求的本步 token 必须经过第一段、第二段和采样，结果才能作为下一步的输入。即使忽略通信和采样，串完两段也要 22 毫秒。第二段算这个请求时，第一段可接手另一个独立请求。11 毫秒更接近流水充满后相邻微批完成的间隔。\n\n用 4 个互不依赖的等长微批举例。第一批经过两段要 22 毫秒，后面三批各隔 11 毫秒完成，总共 55 毫秒。两段各忙了 44 毫秒，利用率是 80%。实际混合长预填充和短解码时，每批耗时差很大。把长提示词分块，让每次调度的工作量接近，可以减少流水段之间互相等待。",
+          "research_query": "pipeline parallel inference microbatch bubbles pipeline utilization formula layers inference pipeline decoding autoregressive site:arxiv.org",
+          "references": [
+            {
+              "title": "SARATHI: Efficient LLM Inference by Piggybacking Decodes with Chunked Prefills",
+              "url": "https://arxiv.org/abs/2308.16369"
+            }
+          ]
+        },
+        {
+          "question": "MoE 服务开了 4 个 DP 引擎，有一个已经没请求了，为什么它还在跑前向，不能让它直接休眠吗？",
+          "answer": "先看这些引擎是否共享同一个专家组。若是 4 个独立稠密副本，其中一个队列清空，一般可以独立闲下来。若注意力按 DP 分请求，专家层却横跨 4 个引擎分布，其他引擎的 token 仍可能被路由到这台卡上的专家。本地没有注意力请求，不等于本地没有专家工作。\n\n同时，分发和返回常用组内集合通信。一个成员跳过这一轮，其他成员可能一直等它。vLLM 的这类部署会让空闲 rank 参与对齐的占位前向，直到组内都没有工作。诊断时应同时看本地请求数、收到的专家 token 和整个组的活动状态，再判断是否存在额外空转。",
+          "research_query": "site:docs.vllm.ai data parallel deployment MoE dummy forward pass EPLB coordinated DP rank collective idle request",
+          "references": [
+            {
+              "title": "Data Parallel Deployment - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.35.0/serving/data_parallel_deployment/"
+            }
+          ]
+        },
+        {
+          "question": "256 个专家分到 16 卡，每卡 16 个，看起来已经均衡了。为什么 0 号卡还是经常拖慢全组？",
+          "answer": "平均分配专家数量只能保证等大小专家的权重大体均匀。执行时间还取决于每个专家收到了多少 token。举例说专家 0 到 15 各收到 100 份路由，其余专家各收到 10 份。若连续编号放置，0 号卡有 1,600 份，其他每卡只有 160 份，大家都要等它做完。\n\n若按 `expert_id mod 16` 轮转放置，每卡能分到一个热点和 15 个冷专家，变为 `100+15×10=250` 份。这个办法对成组的热点有用。若只有单一专家特别热，改变位置只会把拥堵移到另一张卡，可能还要考虑复制热专家，并检查额外显存和跨机路由量。",
+          "research_query": "site:docs.vllm.ai expert parallel deployment expert placement strategy linear round_robin redundant experts EPLB MoE overhead",
+          "references": [
+            {
+              "title": "parallel - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.34.0/api/vllm/config/parallel/"
+            }
+          ]
+        },
+        {
+          "question": "一个 token 选中了 8 个专家，就一定要把它的隐藏向量跨机发 8 遍吗？",
+          "answer": "先把 8 个专家编号映射到物理卡和节点。假设 3 个在本机，另外 5 个分布在远端两张卡上。若通信按每个专家分别打包，要发 5 份远程向量。若以目标卡去重，可以只给那两张卡各发一份，再由卡内把它交给对应专家。DeepEP 的参考分发实现就是对每个目标 rank 判断这个 token 是否至少选中了它的一个专家。\n\n隐藏宽 7,168、BF16 时一份向量是 14 KiB，后一个方案的跨机输入向量是 28 KiB。还要另算专家编号、权重、对齐以及回程结果。若后端按目标节点去重再在节点内分发，跨机份数还可能更低。算流量要看实际打包粒度。",
+          "research_query": "site:docs.vllm.ai expert parallel deployment all2all_backend deepep high throughput low latency prefill decode | site:github.com deepseek-ai DeepEP dispatch num_tokens_per_rdma_rank intranode deduplicated sends experts per rank",
+          "references": [
+            {
+              "title": "DeepEP/deep_ep/utils/refs.py at main · deepseek-ai/DeepEP · GitHub",
+              "url": "https://github.com/deepseek-ai/DeepEP/blob/main/deep_ep/utils/refs.py"
+            },
+            {
+              "title": "DeepEP 按目标 rank 筛选 token 的参考实现",
+              "url": "https://raw.githubusercontent.com/deepseek-ai/DeepEP/main/deep_ep/utils/refs.py"
+            }
+          ]
+        },
+        {
+          "question": "启动参数明明是 TP=8、PP=2，为什么我还怀疑层内求和走到了另一台机器？怎么查证？",
+          "answer": "这两个数字只规定组大小，没有显示实际落在哪些机器上。我会把每个进程的全局编号、主机名、本地设备、TP 组和 PP 阶段列在一起。若第一组的 8 个成员分属两台主机，层内求和就已经跨机。只看每台机器恰好占了 8 张卡无法排除这个问题。\n\n再临时开启 `NCCL_DEBUG=INFO` 和 `NCCL_DEBUG_SUBSYS=INIT,GRAPH,NET`，对照通信器成员和连接路径。查到网络传输后，还得区分它属于 TP 归约还是本来就要跨机的 PP 交接。选相同成员、相同消息尺寸跑一次独立集合通信，对比纯机内组。若差距只出现在跨机组，再查实际进程放置和网络传输方式。",
+          "research_query": "site:docs.vllm.ai distributed serving tensor parallel across nodes Ray node placement NCCL_DEBUG NET/IB GPU Direct RDMA tcp socket | site:docs.nvidia.com NCCL environment variables NCCL_DEBUG INFO NCCL_DEBUG_SUBSYS GRAPH NET INIT",
+          "references": [
+            {
+              "title": "Environment Variables — NCCL 2.32.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html"
+            },
+            {
+              "title": "Distributed Inference and Serving — vLLM",
+              "url": "https://docs.vllm.ai/en/v0.6.5/serving/distributed_serving.html"
+            }
+          ]
+        },
+        {
+          "question": "稠密模型好不容易扩成两个 DP 副本，为什么长对话轮流发给两个副本，首字反而更慢？",
+          "answer": "假设两副本的 KV 缓存彼此独立。用户上一轮的长历史可能还在 A 上，下一轮被轮询到 B，B 没有相同前缀就得重做预填充。即使两个副本权重完全相同，已计算过的中间状态也不会自然出现在另一个副本里。自动前缀缓存能复用的是实际存在并匹配的连续完整块。\n\n可以在外部路由时同时考虑排队和剩余预填充。比如 A 要等 80 毫秒，命中后还需 10 毫秒，B 立即开始却要 150 毫秒，发给 A 更合适。如果 A 排队升到 300 毫秒，就该切到 B。比较时要把缓存被逐出和对话历史变化算进去，不能只凭会话编号假定必然命中。",
+          "research_query": "site:docs.vllm.ai automatic prefix caching data parallel routing cache affinity kv cache aware routing dp rank",
+          "references": [
+            {
+              "title": "Automatic Prefix Caching - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/"
+            }
+          ]
+        },
+        {
+          "question": "两台各 8 卡，想用 vLLM 的多进程后端启动刚才那份稠密模型。两边命令有什么不同？",
+          "answer": "先让两台机器都能从同一路径读取相同权重，确认安装版本支持多节点 mp，模型实现也支持 PP。假定首节点的内网地址是 `10.0.0.10`，两边都能连通约定的主节点端口。在首节点运行\n\n```bash\nvllm serve /models/dense --distributed-executor-backend mp \\\n  --tensor-parallel-size 8 --pipeline-parallel-size 2 \\\n  --nnodes 2 --node-rank 0 --master-addr 10.0.0.10\n```\n\n另一台运行\n\n```bash\nvllm serve /models/dense --distributed-executor-backend mp \\\n  --tensor-parallel-size 8 --pipeline-parallel-size 2 \\\n  --nnodes 2 --node-rank 1 --master-addr 10.0.0.10 --headless\n```\n\n两边的并行度和主地址一致，节点编号不同。第二台只参与分布式执行，请求发给第一台的服务入口。启动后先检查 16 个工作进程和各段缓存容量，再用短提示词确认一次完整推理。",
+          "research_query": "site:docs.vllm.ai parallelism scaling mp multi-node --nnodes --node-rank --master-addr --headless vllm serve tensor pipeline",
+          "references": [
+            {
+              "title": "Parallelism and Scaling - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/serving/parallelism_scaling/"
+            },
+            {
+              "title": "serve - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/cli/serve/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.vllm.ai distributed serving multi node tensor parallel pipeline parallel nodes 8 GPU examples vllm | site:docs.vllm.ai expert parallel deployment dp tp size ep MoE attention tensor parallel vllm",
+      "references": [
+        {
+          "title": "Parallelism and Scaling - vLLM",
+          "url": "https://docs.vllm.ai/en/latest/serving/parallelism_scaling/"
+        },
+        {
+          "title": "Expert Parallel Deployment - vLLM",
+          "url": "https://docs.vllm.ai/en/stable/serving/expert_parallel_deployment/"
+        },
+        {
+          "title": "Data Parallel Deployment - vLLM",
+          "url": "https://docs.vllm.ai/en/stable/serving/data_parallel_deployment/"
+        }
+      ],
+      "spoken": "先让一份模型和目标并发的 KV Cache 放得下，再考虑增加副本。两台机器各有 8 张高速互联的卡，稠密模型一台放不下，我会先试机内 TP=8、跨机 PP=2、DP=1。两台各放一段层，段内切矩阵，机器之间主要传段边界的激活。",
+      "detail": "例如总共 16 卡，80 层先按每段 40 层估算。一次前向在第一台跑完前 40 层，把隐藏状态送给第二台继续。实测若末段的词表投影较重，可以在框架支持时调整分层。稠密模型再加一份同样的 DP 副本，要另有 16 卡。光增大 DP 并不能让单份稠密权重变小。\n\nMoE 要分开看注意力和专家。假设同样 16 卡、PP=1，注意力用 TP=4、DP=4。在 vLLM 的普通专家并行配置下打开 `--enable-expert-parallel`，专家组大小为 `4×4=16`。四组注意力可以接不同请求，路由专家分布在这 16 张卡上。此时还要算跨机 token 分发和回传的代价。",
+      "format": "independent-v2",
+      "origins": [
+        "web:aiinfra-more-002"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "NVIDIA NCCL · Operations",
+      "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/operations.html"
+    ],
+    [
+      "vLLM · Parallelism and Scaling",
+      "https://docs.vllm.ai/en/latest/serving/parallelism_scaling/"
+    ],
+    [
+      "AIInfraGuide · 综合面经题库",
+      "https://caomaolufei.github.io/AIInfraGuide/interview/ai-infra-%E7%BB%BC%E5%90%88%E9%9D%A2%E7%BB%8F%E9%A2%98%E5%BA%93-1/"
+    ],
+    [
+      "AI-Infra-101 · 100 Questions",
+      "https://github.com/ShengxuanQiu/AI-Infra-101/blob/main/interview/100-questions.md"
+    ]
+  ]
+}

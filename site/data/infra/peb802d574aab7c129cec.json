@@ -1,1 +1,945 @@
-@site/data/infra/peb802d574aab7c129cec.json
+{
+  "id": "point:peb802d574aab7c129cec",
+  "title": "推理框架选型",
+  "questions": [
+    {
+      "prompt": "选大模型推理框架时，你会比较哪几个？能不能拿出一组有测试条件、有数字的结果，说明最后为什么选它？",
+      "title": "用同一组实测指标解释框架选择",
+      "probes": [
+        {
+          "question": "同一份实验里，单请求打开多词元预测更快，64 并发时总吞吐却下降了。多猜对几个词怎么反而亏了？",
+          "answer": "先算一次草拟加验证，平均能交付多少个新词元。设普通解码一步花 t，草拟和验证合计花 T，最终平均前进 k 个位置。粗略比较就是看 `T/k` 能不能小于 t。比如普通一步 5 毫秒，草拟加验证 9 毫秒，平均前进 3 步，摊下来每个 3 毫秒，就有收益。\n\n低并发时，读一次大模型权重常常还有富余计算能力，可以顺带检查多个候选位置。高并发下，一轮已经有许多真实请求在用这些资源，额外草稿、验证和缓存空间可能挤掉其他人的工作。我会在每档并发下测接受长度、验证耗时和可同时运行的序列数。仅凭那组吞吐数据可以看到收益反转，具体是哪项造成还要靠这些测量。",
+          "research_query": "site:docs.vllm.ai speculative decoding improving inter-token latency memory bound medium low QPS overhead high batch MTP",
+          "references": [
+            {
+              "title": "Speculative Decoding - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.20.1/features/speculative_decoding/"
+            }
+          ]
+        },
+        {
+          "question": "两边跑的明明都是 FP8 权重，为什么说这次比较还没把精度对齐？",
+          "answer": "权重精度只描述模型参数的一部分。论文里的 vLLM 用 NVFP4 保存一部分注意力历史，SGLang 的对应 K/V 是 BF16，两边的递归状态精度也不同。历史状态会在后续生成中反复被读取，存得更紧凑，可能支持更多并发或减少搬运，也可能引入数值误差。只写一句“两边都是 FP8”会把这些影响藏起来。\n\n我会补一组双方都支持的缓存精度，固定权重、上下文上限和采样方式，并测相同问题在不同上下文长度下的答案质量。然后分别在各自引擎内只改缓存精度，记录可用缓存容量和吞吐变化。若某种精度只有一边支持，可以把它作为整套部署方案的优势，但不能当作调度器更快的证据。",
+          "research_query": "site:docs.vllm.ai quantized kv cache accuracy calibration scales FP8 attention dequantization memory benchmark",
+          "references": [
+            {
+              "title": "Qwen4-35B-A3B on One H100: A Deployment-Centric Analysis of a Hybrid Linear/Sparse-Attention Mixture-of-Experts Model",
+              "url": "https://arxiv.org/pdf/2612.17856"
+            },
+            {
+              "title": "FP8 KV cache on Phi-3's fused QKV projection, calibrated and served - LLM Compressor Docs",
+              "url": "https://docs.vllm.ai/projects/llm-compressor/en/latest/research/fp8-kv-cache-phi3-fused-qkv-waynehacking8/"
+            }
+          ]
+        },
+        {
+          "question": "如果业务换成一份很长的合同接着问十个问题，你还会沿用前面关闭缓存的排名吗？",
+          "answer": "我会重新测。那组实验特意关了前缀缓存，适合看没有复用机会时的执行情况。合同问答恰好相反，大部分输入在每次提问里都一样。假设合同 8000 个词元，每个问题 100 个，十次独立预填充要处理 81000 个位置。若完整复用合同前缀，理想情况下只需新处理 `8000+10×100=9000` 个位置。\n\n这时我会把 SGLang 的 RadixAttention 和其他引擎的前缀复用放在同一份会话轨迹上测试。先连续问同一份合同，再让多个用户交替提问，观察缓存被挤出后能留下多少公共部分。十个问题同时到达和逐个到达也要分开，前一个请求尚未建好的缓存未必能立即供其他请求使用。",
+          "research_query": "site:docs.sglang.ai radixattention prefix cache scheduling structured generation multi turn sharing longest prefix match | site:arxiv.org SGLang efficient structured language model programs radixattention prefix reuse structured workloads",
+          "references": [
+            {
+              "title": "SGLang: Efficient Execution of Structured Language Model Programs",
+              "url": "https://arxiv.org/abs/2312.07104"
+            }
+          ]
+        },
+        {
+          "question": "改成客户办公室的一台普通电脑，只有 8 GiB 显存，平时就一个人在用。还有必要上同样的服务框架吗？",
+          "answer": "这个场景里我会把 llama.cpp 和合适的 GGUF 量化权重放进候选。先估最低存储量，8B 参数若理想地按 4 位保存，光权重约 `8×10⁹×4/8=4×10⁹` 字节，约 3.73 GiB。实际还有量化分组信息、保留高精度的张量、上下文缓存和运行时缓冲，所以不能只凭这个数判断一定装得下。\n\n若目标上下文下放不下所有层，可以减少卸到 GPU 的层数，让一部分留在 CPU 上执行，再测长对话时的首字和持续出字速度。对单用户，我会更看重离线安装、启动时间、峰值内存和量化后回答是否可靠。数据中心里同时服务 64 个请求的成绩，对这台电脑的使用体验解释力很有限。",
+          "research_query": "site:github.com ggml-org llama.cpp GGUF CPU hybrid inference GPU offload -ngl quantization server supported hardware",
+          "references": [
+            {
+              "title": "GitHub - ggml-org/llama.cpp: LLM inference in C/C++ · GitHub",
+              "url": "https://github.com/ggml-org/llama.cpp"
+            },
+            {
+              "title": "llama.cpp · llama-server 模型加载与 GPU 层数选项",
+              "url": "https://raw.githubusercontent.com/ggml-org/llama.cpp/master/tools/server/README.md"
+            }
+          ]
+        },
+        {
+          "question": "有人说 TensorRT-LLM 每次换权重都得重新构建引擎，所以模型更新频繁就别选它。这条经验还适用吗？",
+          "answer": "先看使用的发行版本和实际后端。旧项目里可能还有转换检查点、调用 `trtllm-build` 和分发引擎文件的流程。NVIDIA 的后端迁移指南说明，在已移除旧 TensorRT 引擎后端的版本中，TensorRT-LLM 使用 PyTorch 执行后端，支持直接加载相应的 Hugging Face 检查点，原先的单独构建步骤也随之取消了。\n\n我会让候选版本实际走一遍从新权重发布到第一批请求达标的过程，拆开权重格式转换、分发、加载、编译和预热。若要做额外的量化或模型包含自定义层，相应的准备成本仍然存在。最后比较的是更新一版需要占用多少卡时、新旧版本能否并存和出问题后多久能切回来。",
+          "research_query": "site:nvidia.github.io TensorRT-LLM pytorch backend API LLM build engine quantization kernels supported models deployment NVIDIA GPU",
+          "references": [
+            {
+              "title": "Migration Guide: TensorRT Backend Removed — TensorRT LLM",
+              "url": "https://nvidia.github.io/TensorRT-LLM/latest/legacy/tensorrt-backend-removal.html"
+            }
+          ]
+        },
+        {
+          "question": "客服只让模型返回能直接入库的 JSON。框架都写着支持结构化输出，这一项还需要专门比吗？",
+          "answer": "我会拿真实的字段约束去试。比如退款单要求币种只能是枚举值、金额必须是非负整数、明细是嵌套数组，还禁止多余字段。只会输出能被解析的 JSON，和每次都能满足这些限制，有很大差距。还要试达到输出长度上限时，接口能不能让业务程序识别结果已被截断。\n\n不同约束解码后端支持的规则和实现成本可能不同。以 vLLM 为例，可以用 `structured_outputs` 指定结构，并核对实际选用的后端。我会分别测首次遇到新结构和反复复用同一结构的首字与吞吐，再用独立校验器检查格式。最后还要核对金额是否来自订单。格式合法但把 90 元填成 900 元，同样不能算业务成功。",
+          "research_query": "site:docs.vllm.ai structured outputs json schema constrained decoding backend xgrammar supported features additionalProperties regex choices",
+          "references": [
+            {
+              "title": "Structured Outputs - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/features/structured_outputs/"
+            }
+          ]
+        },
+        {
+          "question": "同一套权重、同一条聊天消息，两个框架温度都设为零，输出第一句话却完全不同。先怀疑哪个环节？",
+          "answer": "我会先打印送进模型的词元编号。用户看到的消息相同，服务端可能套用了不同的聊天模板，附加了默认系统消息，或漏掉开始 assistant 回答的标记。还有一种常见情况是模板已经写入序列起始符，第二次分词又自动加了一次。温度为零决定如何从分数里选词，修不了前面输入的差异。\n\n把两个引擎都改为读同一组编号，固定采样约束和停止规则，再看首次分叉前的候选词元及分数。如果差距在输入对齐后消失，优先统一模板和分词器版本。若输入一样，前两名分数非常接近，才进一步比较计算精度和归约顺序。对业务还要检查分叉有没有改变事实、格式或工具调用结果。",
+          "research_query": "site:huggingface.co transformers chat templating same model control tokens add_generation_prompt add_special_tokens duplicate benchmark",
+          "references": [
+            {
+              "title": "Getting Started with Chat Templates for Text LLMs · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/v4.49.0/chat_template_basics"
+            }
+          ]
+        },
+        {
+          "question": "做票据识别时，两个框架每次都只收一张图片和 50 个文字词元。为什么还要把原图尺寸写进测试条件？",
+          "answer": "同样一张图，模型可能按分辨率切成不同数量的图块，视觉编码器和语言模型接到的视觉特征数量也会变。框架如果默认缩得更小，可能同时减少解码缩放、视觉编码和后续注意力的工作量，但票据角落的小字更容易丢。拿这种输入差异换来的速度不能直接算引擎收益。\n\n我会记录原图大小、处理器实际输出形状和送入模型的视觉位置数，分别比较整页发票、长票据和低清照片上的关键字段准确率。还要核对配置究竟影响哪一步。例如 vLLM 部分版本的多模态尺寸提示用于启动时估算资源，并不会自动把运行时的每张图片缩到那个尺寸。真正的输入要到处理器输出处检查。",
+          "research_query": "site:docs.vllm.ai multimodal inputs image tokens limit_mm_per_prompt processor cache profiling image resolution inference throughput",
+          "references": [
+            {
+              "title": "Conserving Memory - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.33.0/configuration/conserving_memory/"
+            }
+          ]
+        },
+        {
+          "question": "算法团队改过注意力的缩放和掩码，框架的支持列表里能找到原模型，拿它上线还缺哪一步验证？",
+          "answer": "先确认运行时究竟调用哪一份注意力实现。原模型的架构名能被识别，不代表团队改过的参数会传到实际内核。比如原来按 `1/√d` 缩放，训练时改成了另一个系数，而服务路径仍用了默认值，模型可能顺利启动、文字也通顺，注意力分布却已经变了。\n\n我会用团队确认过的参考实现跑一组短序列，逐层比较输出，并在掩码禁止读取的位置故意替换内容，检查目标位置是否仍然不变。接着把同一序列分成预填充和多次增量解码，比较每一步的下一词分数。若兼容后端能通过而优化内核不能，先用正确的路径测业务成本，再决定是否值得专门适配内核。",
+          "research_query": "site:docs.vllm.ai supported models transformers backend model architecture compatibility is_backend_compatible attention interface custom model",
+          "references": [
+            {
+              "title": "Supported Models - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/models/supported_models/"
+            }
+          ]
+        },
+        {
+          "question": "领导只给你一张离线榜单，第一名比第二名吞吐高 20%。要你今天决定线上用谁，你会补哪场最关键的实验？",
+          "answer": "我会补一场带到达节奏和响应时限的在线回放。离线任务可以提前拿到所有待处理样本，尽量凑满批量。在线请求陆续到达，等太久就会违反首字要求。MLPerf Inference 把 Offline 和 Server 分成不同场景，就是因为同一套系统在这两种条件下能取得的吞吐不同。\n\n具体我会让两个候选处理同一段高峰流量，先检查答案质量，然后找出各自仍满足首字和完成时限的最大到达率。假如 A 离线每秒 120 条、B 为 100 条，线上达标时却分别只能接 55 和 70 条，相同成本下我会给交互业务选 B。A 的优势可以留给能攒批、只要求在截止前完成的离线作业。",
+          "research_query": "site:mlcommons.org inference datacenter benchmark server latency throughput quality requirements offline scenario MLPerf",
+          "references": [
+            {
+              "title": "Benchmark MLPerf Inference: Datacenter | MLCommons V6.1",
+              "url": "https://mlcommons.org/benchmarks/inference-datacenter/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org/pdf benchmark vLLM SGLang TensorRT-LLM throughput TTFT inference latency performance comparison H100 tokens per second table results | site:arxiv.org \"vLLM\" \"SGLang\" \"TensorRT-LLM\" inference benchmark comprehensive comparison serving frameworks before:2026-04-01",
+      "references": [
+        {
+          "title": "Qwen4-35B-A3B on One H100 · 实验设置、表 1 与表 8",
+          "url": "https://arxiv.org/pdf/2612.17856"
+        }
+      ],
+      "spoken": "如果是单张 H100 上做多人共享的对话服务，我会先比较 vLLM、SGLang 等能直接支持这个模型的引擎。先用业务样本检查回答质量和工具调用是否正确，再在相同硬件、请求分布和时延约束下比较能完成的请求数。低并发响应和高并发总吞吐可能指向不同配置。",
+      "detail": "举一组公开实验。研究者在一张 H100 NVL 上跑 Qwen4-35B-A3B，关闭前缀缓存，固定输入 1024、输出 256 个词元。打开多词元预测时，单并发下 vLLM 和 SGLang 分别约为每秒 270 和 219 个输出词元。但把并发提到 64，vLLM 自己从开启多词元预测的约 2595，变为关闭时的约 3049 个词元每秒。\n\n据此我会优先把 vLLM 带入这一场景的复测，分别保留低并发和高并发配置。论文里两家使用的 K/V 精度和并发上限不同，不能把差距全归因于引擎。部署前还要比较业务题的正确率和首字 P99。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q01681",
+        "local:Q03092",
+        "infra:IG029-Q12",
+        "infra:IG130-Q03"
+      ]
+    },
+    {
+      "prompt": "模型用 Transformers 的 generate 已经能出结果，为什么线上还会选 vLLM？什么情况下你会保留现有实现？",
+      "title": "从单次生成到共享服务，vLLM 解决了什么",
+      "probes": [
+        {
+          "question": "你说按需分配，为什么我一启动 vLLM，就算还没人提问，nvidia-smi 也显示显存快占满了？",
+          "answer": "这里有两层分配。引擎启动时可以先向 GPU 申请一大块显存做缓存池，随后每条请求只从池里拿当前需要的块。请求完成后，块可以回到引擎的空闲队列，下一条请求接着使用。这时运行时没有把整块显存还给驱动，外面看到的进程显存自然可以一直很高。\n\n比如一个池子有 1000 个可用块，每块容纳 16 个位置。一条长度 33 的请求占用 3 块，最后一块还有 15 个空位，而其他 997 块仍可分配。这个差异要从引擎的块使用情况、可回收数量和抢占事件里看。要判断是否真的有泄漏，我会在相同负载反复结束后观察可分配块数能否回到原来的范围。",
+          "research_query": "site:arxiv.org vllm pagedattention block internal fragmentation average block size access parallelism non contiguous cache block table | site:docs.vllm.ai kv cache pool allocated startup utilization usage metrics number free blocks",
+          "references": [
+            {
+              "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+              "url": "https://arxiv.org/abs/2309.06180"
+            },
+            {
+              "title": "block_pool - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/api/vllm/v1/core/block_pool/"
+            }
+          ]
+        },
+        {
+          "question": "既然 Transformers 也有连续批处理，怎样证明迁到 vLLM 带来的提升不是原来的代码写得太差？",
+          "answer": "我会做三组对照。第一组保留现有逐次调用或固定批次的代码，量它在真实负载下的问题。第二组仍在 Transformers 里，换成支持当前模型的连续批处理管理器，让请求可以动态加入和退出。第三组再换 vLLM。三边用相同输入编号、权重、采样约束和到达时间，也要让设备预算一致。\n\n假设原来每秒完成 10 条，第二组到了 24 条，第三组到了 26 条。对现网说迁移后提升到 2.6 倍是对的，但和改造现有程序相比只多了约 8.3%。我会再比较完成同样的流式取消、故障恢复和多模型管理要写多少额外代码。这样才能分清调度方式带来的收益和更换整个服务栈的价值。",
+          "research_query": "site:huggingface.co/docs/transformers continuous batching paged attention Manager generate_batch AsyncContinuousBatchingManager requests add_request paged attention",
+          "references": [
+            {
+              "title": "Generation · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/main_classes/text_generation"
+            }
+          ]
+        },
+        {
+          "question": "我们有 50 个客户，每家只有一份 LoRA 增量。共享一套 vLLM 底座后，为什么有些客户仍要排很久？",
+          "answer": "共享底座减少了重复常驻的基础权重，但一批能同时使用多少种 LoRA 仍然有限。比如对普通稠密模型，若 `--max-loras` 设为 4，当前就算有 32 个可用序列位置，来自 10 种不同适配器的请求也未必能一起执行。冷门客户的权重还可能要先从主机侧搬到设备。\n\n我会按每轮不同适配器的数量、切换次数和各客户的等待时间看问题。增大 `--max-loras` 前，先核对最大秩和预留显存对 K/V 空间的影响。若少数客户占大部分流量，可以让热点适配器更稳定地驻留或单独给它们副本，同时检查低频客户有没有被长期推后。总吞吐好看不能代替逐客户的等待分布。",
+          "research_query": "site:docs.vllm.ai lora adapters serving max_loras max_lora_rank max_cpu_loras multiple adapters batch requests supported | site:docs.vllm.ai max-loras Max number of LoRAs in a single batch max-lora-rank max-cpu-loras",
+          "references": [
+            {
+              "title": "LoRA Adapters - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/features/lora/"
+            },
+            {
+              "title": "Engine Arguments - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/configuration/engine_args/"
+            }
+          ]
+        },
+        {
+          "question": "客户 A 和 B 用同一份系统提示，只有 LoRA 不同。为了提高命中率，能让他们直接共用提示的 K/V 吗？",
+          "answer": "一般不能。假设 A 的适配器修改了 K 投影，即使输入向量 x 完全一样，A 算的是 `x(Wₖ+ΔWₐ)`，B 用的是另一份增量，两者存下来的 Key 就可能不同。即使 LoRA 只改了某层的输出，后面各层接到的隐藏状态也可能已经改变。拿错缓存会直接影响答案。\n\nvLLM 的前缀缓存会把 LoRA 标识等额外信息纳入块的身份。还要区分另一个问题，即使两条请求使用相同模型、计算上能够复用，业务是否允许它们共享。需要隔离的租户可以由可信服务端给请求设置不同的 `cache_salt`，让相同文本也进入各自的缓存范围。压测时应该使用与上线一致的隔离设置。",
+          "research_query": "site:docs.vllm.ai automatic prefix caching hash extra LoRA ID cache_salt avoid cross tenant prefix sharing",
+          "references": [
+            {
+              "title": "Automatic Prefix Caching - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/design/prefix_caching/"
+            },
+            {
+              "title": "Security - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/usage/security/"
+            }
+          ]
+        },
+        {
+          "question": "vLLM 提供兼容的聊天接口，业务只改 base_url 就能切过去吗？有些请求没报错，回答却突然变长了。",
+          "answer": "能按同一种协议发送请求，不能保证省略字段时两边采用同样的默认值。比如 vLLM v0.15.0 文档说明，服务可以读取模型仓库里的 `generation_config.json`，其中的推荐值会改变部分默认采样参数。旧客户端如果一直省略这些字段，换服务后即使请求体一字未改，生成分布也会变化。\n\n我会从变长的请求里取几条，显式固定生成上限、温度、采样范围和停止条件，同时核对实际生效的模型配置。如果经常跑到长度上限，重点看聊天模板有没有使用正确的回合结束标记，以及客户端是否把推理文本也拼进了正文。迁移时还要用多轮对话、工具调用和流式结束事件各走一遍原来的业务解析代码。",
+          "research_query": "site:docs.vllm.ai openai compatible server generation_config.json ignored user parallel_tool_calls sampling defaults generation-config vllm",
+          "references": [
+            {
+              "title": "Quickstart - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.15.0/getting_started/quickstart/"
+            }
+          ]
+        },
+        {
+          "question": "我们自己写了一个采样规则，每个用户只能从他的商品编号里选。迁移后单请求都对，一合批就偶尔选到别人的编号，最可能错在哪儿？",
+          "answer": "先查采样规则是不是把分数矩阵的行号当成了永久的请求编号。比如这一轮第 0 行是 A，第 1 行是 B。A 完成后，B 可能移到第 0 行，新请求 C 进第 1 行。若商品白名单还按原来的行号保存，B 可能套上 A 的限制。开启推测解码后，一条请求还可能在同一轮对应多个待验证的位置。\n\n我会让规则跟随稳定的请求标识保存状态，在每次处理分数前按引擎提供的当前行映射构造掩码，完成或取消时清掉对应状态。测试时给 A、B、C 分配完全不相交的商品集合，故意让它们以不同顺序结束和补位，再逐次检查输出。真正下单前，业务端也必须独立验证商品权限。",
+          "research_query": "site:docs.vllm.ai custom logits processors v1 batch level changes apply sampling metadata performance custom per request logits processors",
+          "references": [
+            {
+              "title": "Custom Logits Processors - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.34.0/features/custom_logitsprocs/"
+            }
+          ]
+        },
+        {
+          "question": "原来的 Web 服务开了四个进程，我在每个进程里都创建了一个 vLLM 实例，为什么请求还没来显存就不够了？",
+          "answer": "如果四个 Web 进程各自独立初始化引擎，而且都看得见同一张卡，每个引擎都可能为自己加载权重、初始化运行时并申请缓存池。磁盘上只有一份模型文件，不代表 GPU 上就只会存在一份权重。就算勉强放得下，分成四个互不知情的队列，也可能让本来能一起执行的请求凑不到一批。\n\n我会把 HTTP 接入和模型执行分开。vLLM 的服务架构里，API 进程负责输入处理和流式返回，核心进程负责调度，设备进程执行模型。可以先让业务进程共同调用一套常驻服务。若瓶颈在分词或序列化，就增加前端处理能力。确实需要多个独立模型副本时，再明确它们的设备和各自的显存预算。",
+          "research_query": "site:docs.vllm.ai distributed serving inference optimization single GPU independent instances offline LLM engine create once multiple generate throughput | site:docs.vllm.ai architecture api server engine core process gpu worker multiple processes scaling tokenization v1",
+          "references": [
+            {
+              "title": "Architecture Overview - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/design/arch_overview/"
+            }
+          ]
+        },
+        {
+          "question": "长文预填充总会打断现有对话。既然 vLLM 支持把预填充和解码拆开，直接拆成两套服务是不是更好？",
+          "answer": "拆开后可以给预填充和解码各自安排并行度与卡数，长文不再直接占用原来那组解码卡。代价是预填充生成的 K/V 必须交给后面负责解码的实例。假设一次要搬 2 GiB，链路实测可用带宽为 50 GiB/s，光传输就要约 40 毫秒，还要处理目标端的缓存分配和排队。能隐藏多少取决于传输与计算能否重叠。\n\n我会先在同一个实例里试分块预填充，量出当前最慢的出字间隔。若确实无法同时顾好长文首字和存量用户的出字节奏，再按相同总卡数做拆分对照。还要测纯短请求和长请求突发两个极端，因为一边闲着、另一边排队时，拆开后的资源未必能及时互借。",
+          "research_query": "site:docs.vllm.ai vLLM disaggregated prefilling does not improve throughput latency TTFT ITL KV transfer connector",
+          "references": [
+            {
+              "title": "Disaggregated Prefilling (experimental) - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/features/disagg_prefill/"
+            }
+          ]
+        },
+        {
+          "question": "换成 vLLM 后，网关里有 200 个请求在等，引擎却只报 6 个等待请求。这样的监控还能拿来做扩容吗？",
+          "answer": "两边数的集合可能完全不同。网关里的在途请求可能包括还在分词的、已在生成的和已经生成完却还没把数据发给客户端的。引擎的 waiting 数只覆盖它接收后尚在相应等待状态的请求。直接用 `200−6` 得出有 194 条卡在某一个阶段，缺少依据。\n\n我会给同一批请求记下进入网关、提交引擎、第一次调度、最后输出和连接结束的时间，再和引擎的 running、waiting、缓存使用率和新生成词元数对照。若提交前大量堆积而设备空闲，就该扩分词或输入处理能力。若引擎等待持续上升且执行端已经饱和，再考虑增加模型副本。扩容信号要能反映准备扩的那个环节。",
+          "research_query": "site:docs.vllm.ai metrics production observability vllm waiting requests cache hits tracing detailed request stats queue time tokenization num_requests_running",
+          "references": [
+            {
+              "title": "Production Metrics - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/usage/metrics/"
+            }
+          ]
+        },
+        {
+          "question": "vLLM 论文说吞吐能提高 2 到 4 倍。你能不能据此承诺原来用四台机器的服务，迁完只要一台？",
+          "answer": "不能。原论文比较的是特定模型和负载下，在相近延迟水平上相对当时 FasterTransformer、Orca 等基线的吞吐。若现有服务已经用上类似的内存管理和批处理，或者实际限制是输入处理能力，这个倍数就不能照搬。即使一次测试恰好达到四倍，也还没算流量波动和故障时需要保留的容量。\n\n我会用原来的业务高峰和相同的时延目标，测每个副本持续能处理多少请求。比如高峰每秒 120 条，新副本在达标时能接 70 条，正常至少需要 `⌈120/70⌉=2` 份。若要求一份维护下线时也能扛住，均匀分流的理想情况下至少要 3 份。这样的容量结论才有对应的部署条件。",
+          "research_query": "site:arxiv.org/pdf 2309.06180 vLLM 2 4 times throughput same level latency benchmarks FasterTransformer Orca comparisons assumptions",
+          "references": [
+            {
+              "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+              "url": "https://arxiv.org/pdf/2309.06180"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org vLLM PagedAttention throughput KV cache memory waste sharing comparisons FasterTransformer Orca 2-4 | site:huggingface.co/docs/transformers continuous batching generate_batch paged attention requests submit manager",
+      "references": [
+        {
+          "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+          "url": "https://arxiv.org/abs/2309.06180"
+        },
+        {
+          "title": "Continuous batching · Hugging Face",
+          "url": "https://huggingface.co/docs/transformers/main//continuous_batching"
+        }
+      ],
+      "spoken": "当请求会不断进来、回答长短又差很多时，我会考虑 vLLM。它可以按块给每条序列分配历史 K/V，随着生成继续再申请空间。调度器每轮重新安排哪些请求往前走，短回答先结束，空出来的位置就能接下一条。用户多时，这些机制能把本来闲着的显存和执行机会利用起来。",
+      "detail": "比如有 8 条请求，最长允许 4096 个词元，现在每条只用到 512 个。如果旧实现提前按上限给每条独占整段空间，总共要圈住 32768 个位置。按需分块、暂不考虑尾块浪费时，当前只占用约 4096 个位置。引擎可以把剩余块借给其他请求，但也要为后面继续增长留出余量。\n\n我会先检查现有服务到底缺什么。Transformers 也有连续批处理接口。如果任务一直是单用户、需要频繁改生成循环，或者原有实现已经能在成本范围内满足请求，就先保留它。换框架要能在真实负载下解决具体的等待或容量问题。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q23750"
+      ]
+    },
+    {
+      "prompt": "在 Intel CPU 上部署图像模型，你怎么对比 OpenVINO 和 ONNX Runtime？能给一个实际跑过的例子吗？",
+      "title": "在同一台 Intel CPU 上实测两个推理后端",
+      "probes": [
+        {
+          "question": "你已经把两边都限制成一个线程，为什么同一个模型三轮测出来还能差这么多？",
+          "answer": "线程数相同只说明并行度的限制相近，不保证线程始终跑在同一种核心、同一频率上。那台处理器有不同类型的核心。测试中查询 OpenVINO 的编译结果，流数是 1，核心类型是 `ANY_CORE`，CPU 绑定处于关闭状态。操作系统调度、频率变化和其他程序抢占都有可能影响单次耗时，单靠三组分位数还指不出是哪一种。\n\n我会先看逐组数据，检查是否有连续一段整体变慢，再让两个进程分别使用相同的核心集合复测，记录运行时的核心、频率和后台负载。随后放开限制，按真实服务的部署方式再跑一轮。前一组更适合解释执行差异，后一组才能暴露实际环境里用户可能遇到的长尾。",
+          "research_query": "site:docs.openvino.ai CPU hybrid P cores E cores thread scheduling core type windows performance pinning enable_cpu_pinning OpenVINO latency",
+          "references": [
+            {
+              "title": "Performance Hints and Thread Scheduling — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/nightly/openvino-workflow/running-inference/inference-devices-and-modes/cpu-device/performance-hint-and-thread-scheduling.html"
+            }
+          ]
+        },
+        {
+          "question": "我把 OpenVINO 的性能提示改成 THROUGHPUT，却还在循环里一次只做一张图，为什么速度没有明显提高？",
+          "answer": "吞吐模式可以让运行时安排多个执行流，但要有多份就绪的输入供它们同时处理。若每次都等上一张结束再交下一张，就算配置了四个流，也可能只有一个在忙。对于持续来的独立图片，可以先查编译模型建议的并发请求数，再用 `AsyncInferQueue` 管理请求池。\n\n在同一个小图上，我把 CPU 推理线程上限改成 4，查询到 4 个流和建议的 4 个并发请求。固定编译模型和结果复制方式，用一个请求槽处理 1000 张约每秒 2957 张，改成四个槽的一次测量约每秒 10061 张。这里测的是整批完成速度。回调要按输入编号收结果，末尾调用 `wait_all()`，不能只统计提交了多少次就停止计时。",
+          "research_query": "site:docs.openvino.ai throughput mode AsyncInferQueue OPTIMAL_NUMBER_OF_INFER_REQUESTS LATENCY synchronous infer performance mode hints | site:docs.openvino.ai AsyncInferQueue start_async wait_all jobs optimal number infer requests callback",
+          "references": [
+            {
+              "title": "openvino.AsyncInferQueue — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2025/api/ie_python_api/_autosummary/openvino.AsyncInferQueue.html"
+            },
+            {
+              "title": "Automatic Device Selection — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/auto-device-selection.html"
+            }
+          ]
+        },
+        {
+          "question": "两次都指定 CPU 用 FP32 推理，一次直接读 ONNX，一次先存成 OpenVINO IR，为什么结果不同了？",
+          "answer": "先查保存 IR 时有没有压缩权重。`ov.save_model` 默认会把适合压缩的浮点权重以 FP16 保存。加载后即便把这些权重再转成 FP32 做运算，被舍掉的低位也恢复不了。计算时的精度提示和磁盘里存的权重精度要分别确认。\n\n我把同一个卷积图分别按默认参数和 `compress_to_fp16=False` 保存，两次都用 FP32 的 CPU 路径运行。默认保存的 bin 文件是 10096 字节，相对直接读 ONNX 的最大输出差约 `4.43×10⁻⁵`。关闭压缩后文件是 20176 字节，八份输入上的最大差为 0。这就把差异定位到了保存过程。是否允许这点误差，还得在真实模型上看分类或检测结果。",
+          "research_query": "site:docs.openvino.ai convert_model save_model compress_to_fp16 False weights ir default FP16 precision difference serialization",
+          "references": [
+            {
+              "title": "Conversion Parameters — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2024/openvino-workflow/model-preparation/conversion-parameters.html"
+            }
+          ]
+        },
+        {
+          "question": "性能记录里两个 ReLU 都是 NOT_RUN，是转换时被漏掉了，还是已经算过了？",
+          "answer": "`NOT_RUN` 只能说明它没有作为独立的执行项运行。要确认含义，我会拿 `compiled_model.get_runtime_model()` 看设备编译后的图，再把原始节点名称和实际内核对应起来。这个例子里，第一层卷积原名 f，后面的 ReLU 名为 a。编译后卷积节点的 `originalLayersNames` 显示 `f,a`，第二组显示 `g,b`，两组都由卷积内核一起完成。\n\n这也解释了为什么不能直接拿原始 ONNX 的算子数去预测耗时。原本的激活操作合进了卷积，输入处却多出一个布局重排。我的测试里实际卷积实现标成 `brgconv_avx2_f32`，前面还有从 abcd 到 acdb 的 Reorder。若要继续优化，我会看这段重排占整次调用多少，再决定是否改变输入布局。",
+          "research_query": "site:docs.openvino.ai runtime model get_runtime_model profiling get_profiling_info execution_type precision convolution fused relu",
+          "references": [
+            {
+              "title": "openvino.runtime.CompiledModel — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2024/api/ie_python_api/_autosummary/openvino.runtime.CompiledModel.html"
+            }
+          ]
+        },
+        {
+          "question": "打开 share_inputs 和 share_outputs 就能零拷贝吗？我明明把上一帧结果存进列表，下一帧进来以后上一帧的数也变了。",
+          "answer": "这两个开关对应不同方向。我把同一份输入准备成四种 NumPy 数组，用 `np.shares_memory` 对照请求里的输入张量。可写、C 连续、类型匹配的 FP32 数组确实共享了内存。换成非连续的转置视图、只读数组或 FP64 输入，这三种情况下都没有共享。即使入口共享成功，后面的内核仍然可能为了布局做重排。\n\n输出方面，我让同一个 `InferRequest` 连续跑两张图，保留首次返回的共享数组。第二次推理后，两份结果指向同一片存储，第一次看到的值也被改写了。要长期保存就应在请求被复用前做 `output.copy()`，或者等消费者读完再归还请求。异步输入在推理完成前同样不能随意覆盖。",
+          "research_query": "site:docs.openvino.ai InferRequest share_inputs non contiguous writable dtype copy numpy zero copy tensors lifetime shared outputs",
+          "references": [
+            {
+              "title": "openvino.InferRequest — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/nightly/api/ie_python_api/_autosummary/openvino.InferRequest.html"
+            }
+          ]
+        },
+        {
+          "question": "既然这台机器还有核显，直接用 AUTO:GPU,CPU 和 ONNX Runtime 的 CPU 后端比赛，能看出谁的 CPU 实现更快吗？",
+          "answer": "看不出来，因为两边实际运行的设备可能不同，甚至同一个 AUTO 会话的前后两批请求都可能换了设备。在这台带 Intel Arc 130T 核显的机器上，我把同一个小图交给 `AUTO:GPU,CPU`，编译返回时 `EXECUTION_DEVICES` 显示 `(CPU)`，连续运行后变成了 `GPU.0`。这和 AUTO 允许 CPU 先接手、等优先设备准备好再切换的行为一致。\n\n要测 CPU 实现，就把 OpenVINO 固定为 `CPU`，另一边指定 `CPUExecutionProvider`。若问题是这台整机该怎么部署，才把 AUTO 当成单独的候选方案。此时还要区分刚启动和稳定运行两段，检查设备切换前后的耗时与输出差异。",
+          "research_query": "site:docs.openvino.ai API AUTO device startup fallback execution devices CPU GPU NPU actual execution_devices property infer OpenVINO intel",
+          "references": [
+            {
+              "title": "Automatic Device Selection — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/nightly/openvino-workflow/running-inference/inference-devices-and-modes/auto-device-selection.html"
+            }
+          ]
+        },
+        {
+          "question": "摄像头输出是 NHWC，原模型要 NCHW，运行时又把输入排回通道在最后的格式。能省掉这趟来回搬运吗？",
+          "answer": "可以先让编译器同时知道外部输入和模型内部各自的布局。我在 `PrePostProcessor` 上把 `input().tensor()` 的布局设为 NHWC，把 `input().model()` 的布局设为 NCHW，再构建并编译。这样保留了原模型里通道轴的含义，又给后端留下合并相邻布局转换的机会。直接把数组 reshape 成另一种形状会把像素和通道对应关系打乱。\n\n把同样八份图按 NHWC 连续存放后，测得输出与原路径完全一致。原来的入口重排有实际执行时间，新图里还看得到一个 Reorder，但对应记录已经是 `NOT_RUN`。这在上游本来就能提供 NHWC 时最有意义。若先在 Python 里额外拷贝一次才得到 NHWC，仍应把那次拷贝计入总耗时。",
+          "research_query": "site:docs.openvino.ai preprocessing model convert_layout NCHW NHWC set_layout PrePostProcessor CPU round trip data format OpenVINO integration | site:docs.openvino.ai PrePostProcessor input tensor set_layout NHWC model NCHW pre-processing Python graph layout conversion",
+          "references": [
+            {
+              "title": "Preprocessing API - details — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2024/openvino-workflow/running-inference/optimize-inference/optimize-preprocessing/preprocessing-api-details.html"
+            }
+          ]
+        },
+        {
+          "question": "业务代码全是 ONNX Runtime 的。想用 OpenVINO，必须推倒重写一套推理接口吗？",
+          "answer": "可以先评估 ONNX Runtime 的 OpenVINO Execution Provider。它保留原来的会话调用方式，把支持的节点或子图交给 OpenVINO 后端，剩下的部分可以再由配置的其他后端执行。前提是运行时本身带有这个提供程序。我这次的环境里虽然装了 OpenVINO，但 `get_available_providers()` 只列出 Azure 和 CPU，原来的 CPU 对照并没有偷偷调用 OpenVINO。\n\n迁移时我会另建带对应提供程序的环境，确认会话实际启用的优先级，再查看各段被分给了谁。如果频繁切回 CPU，边界上的格式转换和同步可能吃掉收益。最后比较原生 OpenVINO、通过 ONNX Runtime 接入和原有 CPU 路径，判断省下的改造工作是否值得保留这层接口。",
+          "research_query": "site:onnxruntime.ai openvino execution provider CPU fallback partition graph provider precedence OpenVINOExecutionProvider verify profiling | site:onnxruntime.ai docs Execution providers getcapability subgraphs partition specific nodes CPU fallback priority",
+          "references": [
+            {
+              "title": "Intel - OpenVINO™ | onnxruntime",
+              "url": "https://onnxruntime.ai/docs/execution-providers/OpenVINO-ExecutionProvider.html"
+            },
+            {
+              "title": "Execution Providers | onnxruntime",
+              "url": "https://onnxruntime.ai/docs/execution-providers/index.html"
+            }
+          ]
+        },
+        {
+          "question": "这个服务平时几十秒才来一张图，每次都临时启动。你前面测的几百微秒还有多少参考价值？",
+          "answer": "这种调用方式下，模型加载和编译可能比单次推理贵得多。我要从启动新进程开始，记录库初始化、读取并编译模型、第一次推理和结果交付。比如推理本身快了 50 微秒，但多了一次 20 毫秒的初始化，需要复用约 400 次才能抵回来。一次进程只处理一张图时几乎用不上这个优势。\n\n我给小图配置同一处 `CACHE_DIR`，在同一进程里连续新建三个 Core 来编译相同的 ONNX 文件。第一次 `LOADED_FROM_CACHE` 为假，约 57 毫秒，后两次为真，分别约 20 和 4 毫秒。可见命中缓存也有加载成本。这次对照没有包含新进程启动，真实选型还要复测进程冷启动，并考虑保留常驻实例的代价。",
+          "research_query": "site:docs.openvino.ai model caching cache_dir loaded_from_cache blob CPU compile_model compiled cache second start OpenVINO | site:docs.openvino.ai model caching Python compile_model CACHE_DIR LOADED_FROM_CACHE model caching time",
+          "references": [
+            {
+              "title": "OpenVINO™ Runtime API Tutorial — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2024/notebooks/openvino-api-with-output.html"
+            },
+            {
+              "title": "Model Cache — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2026/model-server/ovms_docs_model_cache.html"
+            }
+          ]
+        },
+        {
+          "question": "这台电脑还有 Intel NPU，直接把模型搬上去是不是又快又省电？",
+          "answer": "我让这个小卷积图显式在 `NPU.0` 上跑了一次对照。预热后各测 1000 次单张同步推理，那一轮 OpenVINO CPU 的 P50 约 140 微秒，NPU 约 439 微秒。八份输入上，NPU 与 CPU 输出的最大绝对差约 `5.34×10⁻⁵`。对这个小图和调用方式，单看延迟我会留在 CPU 上。\n\n小模型的计算很短，提交、数据传递和等待完成占比可能很高，要区分各项还需设备侧记录。若目的是给视频应用腾出 CPU 或延长续航，我会换成真实帧率持续运行，测在相同识别质量和丢帧约束下的整机能量，除以完成帧数得到每帧焦耳数。这次只量了时间和输出，无法从延迟直接推断哪一个更省电。",
+          "research_query": "site:docs.openvino.ai NPU device inference performance static shapes fp16 int8 latency continuous CPU GPU NPU power efficient | site:docs.openvino.ai NPU Device limitations precision openvino NPU plugin FP16 INT8",
+          "references": [
+            {
+              "title": "NPU Device — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2024/openvino-workflow/running-inference/inference-devices-and-modes/npu-device.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.openvino.ai CPU LATENCY num_streams inference_num_threads inference_precision f32 benchmark python performance testing openvino | site:onnxruntime.ai docs performance tuning threading intra_op_num_threads inter_op_num_threads sequential session options cpu execution | site:docs.openvino.ai Python InferRequest share_inputs share_outputs numpy CPU contiguous infer",
+      "references": [
+        {
+          "title": "Performance Hints and Thread Scheduling — OpenVINO™ documentation",
+          "url": "https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/cpu-device/performance-hint-and-thread-scheduling.html"
+        },
+        {
+          "title": "Thread management | onnxruntime",
+          "url": "https://onnxruntime.ai/docs/performance/tune-performance/threading.html"
+        },
+        {
+          "title": "openvino.InferRequest — OpenVINO™ documentation",
+          "url": "https://docs.openvino.ai/nightly/api/ie_python_api/_autosummary/openvino.InferRequest.html"
+        }
+      ],
+      "spoken": "我用一个小型 ONNX 卷积网络在同一台 Core Ultra 5 225H 上比较过。两边都用 CPU、FP32、单线程和单张同步推理。三轮里 OpenVINO 的中位延迟都更低，ONNX Runtime 的 P95 却都更低。如果用户在意偶尔一次明显的卡顿，按平均速度或中位数选就可能选错。",
+      "detail": "测试图有两层步长为 2 的 3×3 卷积，每层后接 ReLU，最后做全局平均池化。用固定随机权重和 8 份 `1×3×128×128` 输入，输出最大绝对差为 `3.58×10⁻⁷`。每轮两边各预热 40 次，再按每组 100 次交替运行，各测 1000 次。\n\nOpenVINO 2026.5.1 三轮 P50 分别约 162、170、219 微秒，P95 约 322、335、462 微秒。ONNX Runtime 1.32.0 对应是 205、202、243 微秒和 291、276、331 微秒。测量覆盖 Python 同步调用到取回结果，不含模型编译或图片解码。这只是合成小图上的结果，轮间也有波动。决定实际服务用谁，还要换业务模型和输入再测。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q44011"
+      ]
+    },
+    {
+      "prompt": "简历上写了“用 KV Cache 加速 Transformer 推理”。面试官让你拿出能复现的对照，怎么证明答案没算错，速度也真的变快了？",
+      "title": "怎样把简历里的推理加速写成可复现实验",
+      "probes": [
+        {
+          "question": "32 个词元都对上了，为什么还要把基线生成的词逐个喂回去，再比较所有候选词的分数？",
+          "answer": "贪心生成只看分数最高的那个词。比如两边给两个候选的分数分别是 `[5,4.9]` 和 `[5,0]`，第一名相同，归一化后的概率分布却差得很远。如果换成随机采样、返回对数概率或用这些分数做排序，错误就会显出来。\n\n另一个方向是，一旦某一步第一名不同，后面的输入历史也会分开，再比较后面的输出就混入了输入差异。把基线选出的词依次喂回缓存路径，能保证第 t 步在相同条件下比较整个词表的分数。我会记录第一个超出绝对和相对误差容限的位置，再逐层比较。矩阵形状和求和顺序变化会造成小的浮点差异，没必要一开始就要求每一位都相同。",
+          "research_query": "site:docs.pytorch.org torch testing assert_close absolute relative tolerance logits numerical accuracy batched computation difference",
+          "references": [
+            {
+              "title": "Numerical accuracy — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/numerical_accuracy.html"
+            }
+          ]
+        },
+        {
+          "question": "同一行注意力代码，预填充时开 is_causal 是对的，单词元解码时为什么反而关掉它？",
+          "answer": "完整预填充的 Query 和 Key 都从第一个位置开始，方形下三角掩码正好禁止读取未来。但增量解码只有一行 Query，它代表最后一个位置。PyTorch 的 SDPA 在非方形输入上使用左上对齐的因果掩码，形状为 `1×4` 时只让第一列通过，相当于把最后一个位置当成了第一个。\n\n我让所有打分都是 0，四个 Value 依次是 1、2、3、10。开着这个掩码得到 1，关闭后四个位置等权，结果是 4。这里能关闭的前提是传入的 K/V 恰好只包含有效历史和当前词元。若缓存里有填充或还没写入的槽，就得另加有效位置掩码。一次解多个新位置时，还得防止新位置彼此看见未来。",
+          "research_query": "site:docs.pytorch.org scaled_dot_product_attention non square causal upper left is_causal KV cache single token wrong mask",
+          "references": [
+            {
+              "title": "PyTorch · SDPA 教程中的左上与右下因果掩码",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/scaled_dot_product_attention_tutorial.html"
+            }
+          ]
+        },
+        {
+          "question": "第一个生成词完全一致，第二个就不一样。除了掩码，怎么用一个小实验验证是不是位置编号错了？",
+          "answer": "第一个词是从提示的最后一个位置预测出来的，直到把它送回模型时，才真正走到复用缓存的分支。长度 128 的无填充提示使用位置 0 到 127，第一个新输入应该用位置 128。若每次都按这次输入的长度重新从零排，它就会拿到第 0 个位置的表示。\n\n这个小模型用的是可学习的绝对位置向量。我保存正确结果后，故意把第 128 个位置的向量复制成第 0 个，再固定相同历史重放。第一次预测仍选编号 887，第二次从 612 变成 712，分数最大差约 2.44。排查时我会在第一次增量前向打印有效历史长度、写入槽位和位置编号。实际模型用了左填充或滑窗时，这三个量可能并不相同。",
+          "research_query": "site:huggingface.co transformers cache_position absolute position previous length input_ids incremental position_ids prefilled cache",
+          "references": [
+            {
+              "title": "Caching · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/v4.57.1/cache_explanation"
+            }
+          ]
+        },
+        {
+          "question": "128 个提示词元再生成 32 个，缓存版到底少给多少个位置做了投影？为什么不是按 160 个位置算？",
+          "answer": "先把模型调用展开。第一次送 128 个提示，得到第一个输出。第二次送到第 129 个位置，得到第二个输出。最后一次预测第 32 个输出时，输入里只有 128 个提示和前 31 个生成词元。如果到这里结束，最后采出来的词还没被送回模型，不会为它计算下一步的 K/V。\n\n全前缀重算时，每层处理的位置总数是 `128+129+…+159=4592`。缓存版只处理 `128+31=159` 个位置，每层少了 4433 个位置的 Q/K/V 投影和前馈计算。但新的 Query 仍要读历史，且两条路径都要做 32 次最终采样。按位置数量得出的比例，不能直接拿来当整段推理的加速比。",
+          "research_query": "site:arxiv.org KV cache inference decoding memory bandwidth FLOPs roofline long sequence prefill linear LLM inference survey evaluation | site:huggingface.co/docs transformers cache explanation complexity token past sequence recompute projections",
+          "references": [
+            {
+              "title": "How caching works · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/main/cache_explanation"
+            }
+          ]
+        },
+        {
+          "question": "你的实验每一步都在 torch.cat 历史 K/V。已经有缓存了，为什么每次还要搬一遍旧数据？",
+          "answer": "这个实现优先让复用逻辑容易核对。`torch.cat` 把旧张量和新位置拼成一个更长的结果，通常要重新写出旧内容。两层模型每个位置保存 `2 层×2 份 K/V×4 头×32 维×4 字节=2048` 字节。最后 159 个位置的有效缓存只有 318 KiB，但后 31 步拼接结果累计写出 `4464×2048` 字节，约 8.72 MiB。\n\n可以预先给每层留一段空间，每次只写入新槽位，读取时严格限定有效长度。比如预留 512 个位置，这条序列就占 1 MiB 的额定空间。固定形状有利于复用已编译的执行路径，却要为未用部分付出容量。要比较缓存布局本身，我会固定注意力计算和输入，单独计时拼接、写入与读取。",
+          "research_query": "site:huggingface.co/docs transformers KV cache static cache dynamic cache preallocated memory wasted masking unused slots trade off",
+          "references": [
+            {
+              "title": "Cache strategies · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/en/kv_cache"
+            }
+          ]
+        },
+        {
+          "question": "基线每次都重新拼输入，你报的六倍提升有没有可能主要是省掉了 Python 循环里的拼接和采样？",
+          "answer": "我做了第二组对照。先把基线生成的 32 个词元和提示拼成一条固定序列，计时区间里不再拼输入，也不做贪心选择。全量版每次只取这条序列的前缀视图，缓存版只切出对应的新位置。两边都从预填充结束开始计时，仍然执行同样数量的前向和最后一个位置的词表投影。\n\n这个版本交替测 12 轮，后 31 次前向的中位总耗时约为 73.27 和 11.66 毫秒，仍相差约 6.28 倍。可见这个小实验的差距并不依赖于输入拼接和选词。不过缓存路径内部还在拼接 K/V，设备上的矩阵尺寸也变了。这个结果说明移除那两项后差距仍存在，无法单独推出每个算子的贡献。",
+          "research_query": "site:docs.pytorch.org torch.utils.benchmark blocked_autorange warmup variability overhead short kernel timing statistical replicate CPU",
+          "references": [
+            {
+              "title": "Benchmark Utils - torch.utils.benchmark — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/benchmark_utils.html"
+            }
+          ]
+        },
+        {
+          "question": "如果简历上只写“推理提速 6.24 倍”，一个只返回一个分类词的业务会得到同样收益吗？",
+          "answer": "不会。这个数字的分母和分子只覆盖第一个输出之后的 31 次解码。若分类只生成一个词元，预填充的最后一个位置已经足以给出结果，连第二次模型调用都没有。此时为后续准备 K/V 可能只多花了存储和写入，根本没有机会读回来。\n\n还可以用 Amdahl 定律把局部结果换成整条链路的估计。假设原来 100 毫秒里，后续解码只占 40 毫秒，其他 60 毫秒完全不变。即使这 40 毫秒快到原来的 6.24 倍，新的总耗时仍约 `60+40/6.24=66.4` 毫秒，端到端约快 1.51 倍。所以我会在项目里写清加速的区间，再给业务全程的独立测量。",
+          "research_query": "site:arxiv.org analytical model roofline inference transformer decode batch latency memory bandwidth weight reuse KV cache long prompt speedup | site:docs.nvidia.com CUDA Amdahl law speedup fraction unaffected code parallel best practices",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/"
+            },
+            {
+              "title": "Memory-Bound but Not Bandwidth-Limited: The Physical AI Inference Gap in Batch-1 LLM Decode",
+              "url": "https://arxiv.org/abs/2605.30571"
+            }
+          ]
+        },
+        {
+          "question": "你只测了一条固定长度的输入。把 3 个词和 30 个词的请求放进同一批，最值得补哪几个正确性用例？",
+          "answer": "我先让两条请求各自单跑，保存每一步分数，合批后用它们作为参考。若短请求在右边补到 30，直接取 `logits[:,-1]` 可能取到填充位置。左侧补齐时也要确认有效内容的相对位置和注意力掩码都正确。最简单的检查是只改填充位置的编号，短请求在有效位置上的分数不该变化。\n\n接着让短请求提前结束，把新请求放进空出来的位置。长请求的后续分数要和从头到尾单跑一致，新请求也不应受旧内容影响。再交换两条请求的批次顺序，改变填充长度，比较同一个请求在不同批次里的结果。这样能把单条序列的数学正确性和缓存随批次重排时的管理问题分开。",
+          "research_query": "site:docs.pytorch.org SDPA grouped query multi query batch variable lengths left padding attention mask position ids cache generation batch correctness | site:huggingface.co/docs/transformers llm tutorial left padding decoder generation attention_mask batch shorter sequences",
+          "references": [
+            {
+              "title": "Preprocess · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/main/preprocessing"
+            },
+            {
+              "title": "MultiheadAttention — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.MultiheadAttention"
+            }
+          ]
+        },
+        {
+          "question": "这组实验会不会特意挑了最有利的 128 词元输入？把提示长度拉开，结果怎么变？",
+          "answer": "我保持同一个随机初始化模型，每次都生成 32 个词元，只改提示长度，每档交替测 12 轮。看首词之后的 31 步，输入长 16 时，全量与缓存路径的中位总耗时约 20.02 和 10.31 毫秒。长 256 时约 165.17 和 14.18 毫秒。长 512 时约 315.82 和 17.30 毫秒。这三档独立贪心生成的 32 个词元都逐个一致。\n\n这里有两条趋势。提示越长，全量重算每一步重复做的旧位置越多，所以缓存相对它的收益变大。缓存版自己也从 10.31 毫秒涨到 17.30 毫秒，因为每个新 Query 需要读更长的历史，而且这个实现还在拼接缓存。若对比的是两个都已复用历史的生产引擎，差距就不能沿用这些数字。",
+          "research_query": "site:huggingface.co/docs transformers kv cache benchmark sequence length static dynamic caching prefill and decode time generation longer contexts",
+          "references": [
+            {
+              "title": "Cache strategies · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/kv_cache"
+            }
+          ]
+        },
+        {
+          "question": "随机权重模型连一句有意义的话都说不出来，拿它做的对照能支撑真实的部署结论吗？还差哪些证据？",
+          "answer": "它能回答的是一件很具体的事，在给定实现里复用 K/V 后，逐步计算和全量计算是否一致，节省的时间在哪个阶段。随机权重同样会做注意力、位置编码和前馈计算，适合找掩码错位、漏写缓存这类错误。但它既没有学会任务，也没有真实服务里的上下文分布和调度压力。\n\n如果简历项目是长文摘要，我会用同一个训练好的检查点和固定评测集，先比生成分数和停止位置，再比较摘要覆盖要点的情况、ROUGE 以及人物和数字是否忠实于原文。随后在实际硬件上回放长短混合请求，报相同质量门槛下的首字、出字间隔、完成吞吐和峰值显存。项目的加速结论要来自这次对照。",
+          "research_query": "site:mlcommons.org MLPerf inference LLM accuracy target ROUGE latency throughput quality checks benchmark Llama summary",
+          "references": [
+            {
+              "title": "Benchmarks and models - MLPerf Endpoints — Submitter Documentation",
+              "url": "https://docs.mlcommons.org/endpoints-submission-docs/reference/benchmarks/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:huggingface.co docs transformers cache explanation attention past_key_values cache position mask incremental generation caching inference | site:docs.pytorch.org torch SDPA is_causal non square upper left bias inference_mode eval torch benchmark",
+      "references": [
+        {
+          "title": "How caching works · Hugging Face",
+          "url": "https://huggingface.co/docs/transformers/main/cache_explanation"
+        },
+        {
+          "title": "CausalVariant — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.attention.bias.CausalVariant.html"
+        }
+      ],
+      "spoken": "我会用同一套权重做两条推理路径。基线每一步把提示和已有回答重新过一遍模型，优化版第一次算完整提示，此后只送进一个新词元，每层复用之前的 K/V。先喂同样的历史逐步比较下一词分数，再让两边独立生成。测速时把首词元和后续步骤分开，才能看出节省的时间究竟来自哪里。",
+      "detail": "我在 PyTorch 2.8 的 CPU 单线程上做了一个机制实验。两层随机权重解码器，隐藏维度 128，4 个头，FP32，输入 128 个词元后贪心生成 32 个。两边 32 个词元完全一致，固定相同历史重放时，所有位置的输出分数最大绝对差约 `4.77×10⁻⁷`。\n\n预热后交替测 12 轮，后 31 步的中位总耗时从 73.42 毫秒降到 11.77 毫秒，约快 6.24 倍。第一步两边仍需处理全部提示。这组数字验证了两条实现的差异，随机权重测不了任务质量。要写进实际项目简历，我还会用线上模型和请求样本，重新测并发下的时延、显存和任务得分。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q46067"
+      ]
+    },
+    {
+      "prompt": "比较 TensorRT-LLM、AGI 和 vLLM 的源码，你会从哪几个函数开始，怎样看出它们是怎么把一条请求跑起来的？",
+      "title": "沿一次推理请求比较框架源码",
+      "probes": [
+        {
+          "question": "翻到 vLLM 的 schedule，注释说没有单独的预填充阶段和解码阶段。那它怎么知道一条请求这次该算多少个位置？",
+          "answer": "它用两个计数统一表示进度。`num_tokens_with_spec` 把提示、已有输出和草稿词元加在一起，`num_computed_tokens` 表示已经完成计算的位置。先取差值，就知道还有多少个位置能向前推进，再受到本轮预算、单请求分块限制和缓存空间的约束。\n\n比如一条 1000 词元的新提示已算完 768 个，还差 232 个。另一条有 100 个提示和 7 个已选输出，但只算到 106 个位置，最后一个选出来的词还没送回去，所以只差 1 个。调度器可以把两者安排进同一轮。两种工作在计算上仍有区别，统一的是进度和预算的表达。",
+          "research_query": "site:docs.vllm.ai v0.10.0 scheduler no decoding phase prefilling phase num_computed_tokens schedule token budget",
+          "references": [
+            {
+              "title": "vllm.v1.core.sched.scheduler - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.10.0/api/vllm/v1/core/sched/scheduler.html"
+            },
+            {
+              "title": "vLLM v0.10.0 · Scheduler.schedule 的计数规则",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/v1/core/sched/scheduler.py"
+            }
+          ]
+        },
+        {
+          "question": "TensorRT-LLM 里 num_fitting_requests 明明是 20，这轮执行的 batch_size 却只有 12。中间那 8 条去哪儿了？",
+          "answer": "要看两个计数取自哪一步。v1.0.0 的 `SimpleScheduler.schedule_request()` 先调用容量调度器，得到当前资源条件下能容纳的请求、分离部署时需要初始化的请求和需要暂停的请求。接着微批调度器再从可容纳集合里选出本轮上下文请求与生成请求，还会拿到正在执行的请求编号。\n\n返回结果里的 `num_fitting_requests` 取自前一步集合的长度，实际送给执行器的是后面选中的批次。我会对照两步各自的请求 ID、微批上限以及在途集合，再检查有无后续的注意力数据并行均衡。仅凭 20 和 12 的差，不能断言另外 8 条都遭到了抢占，更不能认定它们丢了。",
+          "research_query": "site:github.com/NVIDIA/TensorRT-LLM pyexecutor _schedule num_fitting_reqs capacity_scheduler micro_batch_scheduler max_num_tokens",
+          "references": [
+            {
+              "title": "TensorRT-LLM v1.0.0 · SimpleScheduler.schedule_request",
+              "url": "https://raw.githubusercontent.com/NVIDIA/TensorRT-LLM/v1.0.0/tensorrt_llm/_torch/pyexecutor/scheduler.py"
+            },
+            {
+              "title": "TensorRT-LLM v1.0.0 · PyExecutor._schedule",
+              "url": "https://raw.githubusercontent.com/NVIDIA/TensorRT-LLM/v1.0.0/tensorrt_llm/_torch/pyexecutor/py_executor.py"
+            }
+          ]
+        },
+        {
+          "question": "vLLM 每轮只把请求的一部分信息发给执行进程。请求被抢占又恢复时，为什么不能一直把新块号接在旧列表后面？",
+          "answer": "第一次安排请求时，执行进程需要知道提示词元、采样参数、块表和已有进度。后面同一请求继续生成，这些信息很多都没变，所以调度器可以只传这轮新分到的块等增量。比如原来逻辑块映射到物理块 `[7,11]`，正常增长再得到 16，就可以更新成 `[7,11,16]`。\n\n抢占时，旧物理块可能已经还给池子，甚至被别的请求使用。v0.10.0 的 `CachedRequestData` 有 `resumed_from_preemption` 标记，恢复时传来的新块号应当替换原列表。若新列表是 `[3,5]`，继续把它接在 `[7,11]` 后面，逻辑位置零还会指向失效的 7。我会在测试里主动制造一次抢占，再核对恢复前后的块表和输出。",
+          "research_query": "site:docs.vllm.ai v0.10.0 SchedulerOutput scheduled_new_reqs scheduled_cached_reqs CachedRequestData block_ids resumed_from_preemption",
+          "references": [
+            {
+              "title": "vLLM v0.10.0 · NewRequestData、CachedRequestData 与 SchedulerOutput",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/v1/core/sched/output.py"
+            }
+          ]
+        },
+        {
+          "question": "在 TensorRT-LLM 的重叠循环里，为什么当前批已经开始执行了，CPU 才处理上一批的返回？下一词不是必须依赖上一词吗？",
+          "answer": "生成的词之间确实有依赖，下一步前向需要拿到上一步选出的词元。但把这个结果整理成用户响应、检查取消和更新部分管理信息，不必都堵在下一次设备工作之前。只要下一步真正读取输入时，设备端需要的数据已经就绪，CPU 就能把其他工作放到 GPU 执行的这段时间里。\n\n在 v1.0.0 的 `_executor_loop_overlap()` 里可以跟踪 `previous_batch`。处理上一批的函数会检查取消、处理响应，并用上一批记录的请求集合更新资源。调试时我会给每批附上轮次，分别看前向、采样完成和返回处理，特别检查刚结束的请求。不能因为 CPU 晚一轮看到结束标记，就把已经多安排的结果也发给用户。",
+          "research_query": "site:github.com/NVIDIA/TensorRT-LLM PyExecutor _executor_loop_overlap sample_state previous batch process outputs overlap scheduler runtime",
+          "references": [
+            {
+              "title": "TensorRT-LLM v1.0.0 · PyExecutor 的 previous_batch 处理流程",
+              "url": "https://raw.githubusercontent.com/NVIDIA/TensorRT-LLM/v1.0.0/tensorrt_llm/_torch/pyexecutor/py_executor.py"
+            },
+            {
+              "title": "TensorRT-LLM/docs/source/features/overlap-scheduler.md at main · NVIDIA/TensorRT-LLM · GitHub",
+              "url": "https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/features/overlap-scheduler.md"
+            }
+          ]
+        },
+        {
+          "question": "如果我在 vLLM 的 EngineCore 里打日志，有一次调用已经提交了模型执行，却返回了空结果，应该从哪里判断是不是丢了请求？",
+          "answer": "先看选中的是普通 `step()` 还是 `step_with_batch_queue()`。v0.10.0 的队列路径优先填充在途批次。队列没满时会尝试调度，拿到非空工作后调用执行器，把代表未来结果的 `future` 和这一批的调度信息一起入队。这个调用返回时，可以有新批次已经提交，却暂时没有要往外发的输出。\n\n例如第一次送入 A，第二次送入 B，等队列满了或者没有新的批次可发，才从队头取出 A 并等待它的结果，再用 A 对应的调度信息更新请求。我会按批次核对提交、出队和状态更新，最终检查每个请求是完成、取消还是错误退出。不能要求每次进入引擎循环都刚好吐出一个新词。",
+          "research_query": "site:docs.vllm.ai v0.10.0 engine core step_with_batch_queue future batch queue pipeline parallel popping oldest futures",
+          "references": [
+            {
+              "title": "vLLM v0.10.0 · EngineCore.step_with_batch_queue",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/v1/engine/core.py"
+            }
+          ]
+        },
+        {
+          "question": "块表已经有了，为什么执行前还要再算一份 slot_mapping？能手算出新词元写到哪儿吗？",
+          "answer": "块表回答一个请求的第几个逻辑块放在哪个物理块。写入 K/V 的内核面对的却是这一批新词元，每个词元都得知道自己的具体写入位置。v0.10.0 的 GPUModelRunner 在准备输入时，会把批次里的请求行号与各自的逻辑位置传给 `compute_slot_mapping()`。\n\n设每块 16 个位置，某请求的块表是 `[7,2,9]`，新词元逻辑位置从零开始算为 35。先求 `35//16=2`，查第 2 号逻辑块得到物理块 9，块内偏移 `35%16=3`，于是写槽是 `9×16+3=147`。读完整历史还需要块表，写这一个位置用槽号更直接。批次重排后要核对请求行号有没有同步改变，否则同一逻辑位置就可能查到别人的表。",
+          "research_query": "site:docs.vllm.ai v0.10.0 GPUModelRunner _prepare_inputs block_table slot_mapping positions num_computed_tokens cached slot mapping",
+          "references": [
+            {
+              "title": "vLLM v0.10.0 · GPUModelRunner 的输入准备",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/v1/worker/gpu_model_runner.py"
+            },
+            {
+              "title": "vLLM v0.10.0 · BlockTable.compute_slot_mapping",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/v1/worker/block_table.py"
+            }
+          ]
+        },
+        {
+          "question": "看到 TensorRT-LLM 的暂停函数里调用了 _terminate_request，你会判断这条请求已经永久结束了吗？",
+          "answer": "我会先看被调函数究竟改了什么。在 v1.0.0 的 PyExecutor 里，`_pause_requests()` 先调用请求自己的 `pause(max_input_len)`，再进入 `_terminate_request()`。后一个函数体调用的是资源管理器的 `free_resources(request)`。仅凭这个名字还不能推出客户端已经收到了最终结果，也不能推出请求以后绝不会再调度。\n\n取消流程另有入口。它会处理等待队列里的取消记录，再检查活跃请求，子请求还会依据父请求的编号匹配取消信号。我会把一个请求的逻辑状态、占用的缓存块和对外结束事件分别记录下来，分别触发暂停和主动取消。只有这样才能看清哪一步释放物理资源，哪一步使业务请求真正结束。",
+          "research_query": "site:github.com/NVIDIA/TensorRT-LLM py_executor _pause_requests resource_manager free_resources _handle_canceled_requests",
+          "references": [
+            {
+              "title": "TensorRT-LLM v1.0.0 · _pause_requests、_terminate_request 与 _handle_canceled_requests",
+              "url": "https://raw.githubusercontent.com/NVIDIA/TensorRT-LLM/v1.0.0/tensorrt_llm/_torch/pyexecutor/py_executor.py"
+            }
+          ]
+        },
+        {
+          "question": "vLLM 的推理核心还说这条请求没结束，输出处理器却已经发了 STOP，还把它放进待取消列表。这是同一条请求结束了两次吗？",
+          "answer": "两边能看到的条件不同。核心执行完一轮拿到的是词元编号，输出处理器还要把它们拼成文字。比如停止条件是一个由几个词元组成的字符串，前面几轮只出现了开头，这一轮刚好补完整。核心可能还没因结束词元或长度上限停下，文本侧却已经能判断命中了停止串。\n\nv0.10.0 的 `OutputProcessor.process_outputs()` 在反分词之后会更新结束原因，构造最后一份输出，再清理本地请求状态。如果这时候核心仍标成未完成，就把编号放进 `reqs_to_abort`，通知它后面别再计算。一次是给用户交付终态，一次是让内部执行跟上这个决定。测试时要数真正对外发出了几次终止事件。",
+          "research_query": "site:docs.vllm.ai v0.10.0 v1 engine output_processor detokenizer stop string abort_reqs process_outputs finished update",
+          "references": [
+            {
+              "title": "vllm.v1.engine.output_processor - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.10.0/api/vllm/v1/engine/output_processor.html"
+            },
+            {
+              "title": "vLLM v0.10.0 · 输出处理器中的文本停止条件",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/v1/engine/output_processor.py"
+            }
+          ]
+        },
+        {
+          "question": "两个框架都能约束输出格式。沿源码怎么证明它们在选词之前就限制了候选，而非等整段文字生成完再修？",
+          "answer": "我会从采样函数接收的分数往上追。TensorRT-LLM v1.0.0 的重叠执行循环先做 `_forward_step()`，把得到的 logits 交给 `_execute_guided_decoder()`，然后才调用 `_sample_async()`。vLLM v0.10.0 的 GPUModelRunner 在调度结果带有 `grammar_bitmask` 时，先调用 `apply_grammar_bitmask()`，再进入采样分支。\n\n验证这段逻辑，可以造一个只允许少数候选的状态，让原本分数最高的词恰好不合法。记录约束前后的候选以及最后选中的编号。还要在同一批里混进一条没有约束的请求，检查它的候选分数没有被一并改掉。这样就能验证控制流实际生效，并能查出掩码是否套错了行。",
+          "research_query": "site:github.com NVIDIA TensorRT-LLM PyExecutor guided_decoder logits sampler execute after forward before sample vLLM grammar bitmask GPUModelRunner",
+          "references": [
+            {
+              "title": "TensorRT-LLM v1.0.0 · _execute_guided_decoder 与 _sample_async",
+              "url": "https://raw.githubusercontent.com/NVIDIA/TensorRT-LLM/v1.0.0/tensorrt_llm/_torch/pyexecutor/py_executor.py"
+            },
+            {
+              "title": "vLLM v0.10.0 · GPUModelRunner.apply_grammar_bitmask",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/v1/worker/gpu_model_runner.py"
+            }
+          ]
+        },
+        {
+          "question": "读完一圈调用链，发现 A 的 Python 调度函数只跑 80 微秒，B 要 150 微秒。你凭什么判断这 70 微秒影响了用户？",
+          "answer": "我会先对齐函数里真正做的事情。A 可能只把工作放进队列，B 还顺手收了上一轮的结果。一个函数计时短不一定代表下一批更早开始。我会给调度、准备输入、设备提交、采样和结果处理加上可关联的批次编号，用 NVTX 标记主机区间，在 Nsight Systems 里看对应的 GPU 工作何时真正发射和完成。\n\n如果 B 多出来的 70 微秒完全被上一批的 GPU 计算覆盖，下一轮开始时间就不受影响。反过来，若每轮内核结束后设备都要等 CPU 调度结束才有活可做，这段时间才可能直接进入出字间隔。最后还要关闭细粒度追踪，重放同一批请求核对差异，避免把日志和采样本身的开销算成框架成本。",
+          "research_query": "site:docs.nvidia.com Nsight Systems NVTX CUDA correlation CPU API GPU kernels ranges Python profiling overhead enqueue",
+          "references": [
+            {
+              "title": "User Guide — Nsight Systems",
+              "url": "https://docs.nvidia.com/nsight-systems/UserGuide/index.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "\"TensorRT-LLM\" \"AGI\" \"vLLM\" 源码 推理优化 腾讯 校招 面经 AIInfraGuide",
+      "references": [
+        {
+          "title": "原题 · 腾讯 AI Infra 校招一二面第 17 行",
+          "url": "https://raw.githubusercontent.com/caomaolufei/AIInfraGuide/c09d2914b82d7613b1460eff3e260c8bbc5df5bb/docs/interview/%E8%85%BE%E8%AE%AF-AI-Infra-%E6%A0%A1%E6%8B%9B-%E4%B8%80%E4%BA%8C%E9%9D%A2-1.md"
+        },
+        {
+          "title": "vLLM v0.10.0 · EngineCore.step",
+          "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/v1/engine/core.py"
+        },
+        {
+          "title": "TensorRT-LLM v1.0.0 · PyExecutor._executor_loop",
+          "url": "https://raw.githubusercontent.com/NVIDIA/TensorRT-LLM/v1.0.0/tensorrt_llm/_torch/pyexecutor/py_executor.py"
+        }
+      ],
+      "spoken": "我会先请面试官给出 AGI 对应的仓库名或入口类，因为缩写本身无法唯一定位实现。比较源码时我会固定版本，拿两条长短不同的请求去追，观察谁决定这轮运行哪些位置，谁分配缓存，谁把模型输出写回请求。这样即使几个项目给同一个动作起了不同名字，也能比较具体行为。",
+      "detail": "例如 vLLM v0.10.0 的 V1 普通路径，从 `EngineCore.step()` 进去，先看 `scheduler.schedule()` 交出的调度结果，再看执行器怎样运行模型，最后由 `update_from_output()` 把结果写回调度状态。\n\nTensorRT-LLM v1.0.0 的 PyTorch 后端可以从 `PyExecutor._executor_loop()` 进入。它调用 `_prepare_and_schedule_batch()`，调度批次里能直接看到上下文请求、生成请求和暂停请求。前者可以沿每个请求本轮要算多少词元来追，后者可以沿批次里各类请求的状态转换来追。若要解释性能差异，我还会确认运行时究竟进入普通循环还是重叠执行的分支。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG141-Q01"
+      ]
+    },
+    {
+      "prompt": "同一个 ONNX 模型，分别用 TensorRT 和 OpenVINO 部署，从读入模型到拿到结果有哪些相同点和不同点？",
+      "title": "从同一个 ONNX 模型看 TensorRT 和 OpenVINO",
+      "probes": [
+        {
+          "question": "开发机生成的 TensorRT plan 文件能不能直接塞进镜像，发到不同型号的 GPU 上？",
+          "answer": "默认构建出来的引擎已经对具体的运行环境做了选择。它可能用到某种设备才有的内核或资源配置，不能只靠两台机器都支持 CUDA 就判断可移植。我会先核对操作系统平台、TensorRT 运行时版本、GPU 架构以及引擎依赖的插件。版本兼容选项解决的是允许哪些运行时加载，硬件兼容选项解决的是哪些 GPU 能运行，两者各管一件事。\n\n若一批机器型号固定，可以在代表机上提前构建并验证。若跨多种卡型，就按支持范围选择兼容构建或分开生成引擎。扩大兼容范围可能会排除某些高性能实现，所以即使都能反序列化，也要在各目标设备重测速度和显存。我会把 ONNX、构建参数和插件版本一起保存，便于重建。",
+          "research_query": "site:docs.nvidia.com TensorRT engine plan portability version compatible hardware compatibility Ampere plus same compute capability platform engine",
+          "references": [
+            {
+              "title": "Support Matrix — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/latest/getting-started/support-matrix.html"
+            }
+          ]
+        },
+        {
+          "question": "OpenVINO 的 XML 和 BIN 两个文件合起来，是不是就等于 TensorRT 的 plan？",
+          "answer": "XML 和 BIN 通常是一份 OpenVINO IR。XML 描述计算图及其连接，BIN 保存权重等二进制数据。加载这份 IR 后还要指定目标设备进行编译，同一份图可以尝试交给不同的设备插件。TensorRT 的 plan 已经走过引擎构建，里面包含针对执行环境作出的选择，因此两个产物处在不同阶段。\n\n更接近 plan 的是 OpenVINO 对已编译模型做 `export_model()` 得到的设备相关数据。我把小卷积网络的 CPU 编译结果导出，得到 26193 字节，再由 `Core.import_model` 交给同一台机器的 CPU 插件。八份输入的结果都与导出前一致。这证明了这一环境下能复用编译结果。换到另一个设备时，应保留原图重新编译的能力。",
+          "research_query": "site:docs.openvino.ai OpenVINO IR vs compiled blob export_model import_model CPU specific device XML BIN device plugin portable",
+          "references": [
+            {
+              "title": "Plugin — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2026/documentation/openvino-extensibility/openvino-plugin-library/plugin.html"
+            }
+          ]
+        },
+        {
+          "question": "输入尺寸已经固定，输出为什么还可能没法提前分配？两个框架分别怎么处理？",
+          "answer": "拿返回非零坐标的 `NonZero` 举例。输入固定是 2×3，输出的第一维是坐标轴数 2，第二维却取决于有几个非零元素。我在 OpenVINO 的同一个 CPU 请求上依次送入全零、三个非零和全非零矩阵，读到的输出形状分别是 `[2,0]`、`[2,3]` 和 `[2,6]`。输入形状没有变，变化的是输入内容。\n\n在 OpenVINO 中可以让请求管理输出，推理结束再通过 `get_output_tensor()` 读取当次形状。在 TensorRT 中，若输出只依赖输入尺寸，先设定执行上下文的输入形状，再查询输出尺寸即可。若依赖实际数据，可以提供 `IOutputAllocator` 处理分配和形状通知，或者按可靠上界预留空间，并在返回时只使用有效区域。",
+          "research_query": "site:docs.nvidia.com tensorrt dynamically shaped outputs NonZero IOutputAllocator notifyShape reallocateOutput set_input_shape | site:docs.openvino.ai dynamic shapes infer_request output tensors get_shape after inference nonzero dynamic output memory",
+          "references": [
+            {
+              "title": "Dynamic Shapes: Core Concepts — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/10.x.x/inference-library/dynamic-shapes-basics.html"
+            },
+            {
+              "title": "OpenVINO™ Inference Request — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-request.html"
+            }
+          ]
+        },
+        {
+          "question": "ONNX 里有一个自己写的激活函数，两边都不认识。是不是一定得写两套底层内核？",
+          "answer": "先把它的数学定义摊开。比如自定义节点实际做的是 `y=x×sigmoid(x)`，就可以改写成标准的 Sigmoid 和 Mul，让两个后端都能理解，编译器还有机会把它重新融合。改写后要检查广播、输出类型和极端输入的数值，尤其注意原实现有没有做截断或特殊近似。\n\n如果无法用已有算子表达，TensorRT 可以实现插件并注册创建器，让解析器或网络构建代码把这个节点接进来。OpenVINO 可以先用前端转换扩展把源算子映射成已有子图，必要时再实现自定义操作并解决目标设备上的执行问题。我要先区分“读取器不认识这个名字”和“设备没有合适的执行实现”，两者要改的代码量差很多。",
+          "research_query": "site:docs.openvino.ai custom operations extensions frontend conversion OpenVINO unsupported ONNX operator decomposition custom op CPU evaluate | site:docs.nvidia.com TensorRT custom layers ONNX parser plugin creator IPluginV3 plugin registry import unsupported operator",
+          "references": [
+            {
+              "title": "OpenVINO Extensibility Mechanism — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2026/documentation/openvino-extensibility.html"
+            },
+            {
+              "title": "Adding Custom Layers Using the C++ API — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/latest/inference-library/plugins-cpp.html"
+            }
+          ]
+        },
+        {
+          "question": "OpenVINO 能把 GPU 不支持的那一层交给 CPU。只有一层回退，为什么整网反而可能比纯 CPU 还慢？",
+          "answer": "要看这一层卡在哪里、两侧的数据有多大。假设中间一个只在 CPU 上执行的操作，输入和输出都是 `1×256×128×128` 的 FP32 特征图，每个约 16 MiB。前后又都在 GPU 上执行，那么这两个边界要让两侧分别访问这么大的张量，还可能发生格式转换、复制和等待。即便是共享物理内存的核显，也不能假设同步和重排都免费。\n\n我会先用 `query_model` 看各设备的支持范围，再检查 HETERO 实际切出的子图和执行轨迹。若一个很便宜的操作打断了整段设备计算，可以试着用目标设备支持的算子改写它，或者把附近一小段一起放在 CPU 上。比较结果时以整张图的完成时间为准，算子支持比例很容易掩盖切分成本。",
+          "research_query": "site:docs.openvino.ai HETERO heterogeneous execution device partition model GPU CPU fallback subgraphs copies query_model",
+          "references": [
+            {
+              "title": "Heterogeneous Execution — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/hetero-execution.html"
+            }
+          ]
+        },
+        {
+          "question": "一台机器上同时处理四路视频，模型权重只能放得下一份。四个线程能不能共用同一个执行对象？",
+          "answer": "可以共享相同的模型产物，但同时在执行的任务要有各自的状态。TensorRT 常见做法是一份引擎配多个执行上下文，每条并发路径使用自己的 CUDA 流和输入输出缓冲。动态形状还要检查所用版本对优化配置的并发要求。多个线程同时改同一个上下文的输入形状和地址，很容易让一帧覆盖另一帧。\n\nOpenVINO 可以从同一份 `CompiledModel` 创建多个 `InferRequest`，用请求池分发帧，按视频编号和帧号接回结果。两者都要计算额外的激活空间和工作区，所以权重只存一份不等于四路并发也放得下。我会依次测 1、2、4 个在途任务，检查总帧率提高时每路最慢帧有没有超时。",
+          "research_query": "site:docs.nvidia.com tensorRT multiple execution contexts multiple CUDA streams concurrent inference same engine thread safety | site:docs.openvino.ai create multiple infer requests same compiled model parallel async workflow | site:docs.nvidia.com/deeplearning/tensorrt/ \"execution context\" concurrent thread safety different contexts streams inference -RTX",
+          "references": [
+            {
+              "title": "Optimizing TensorRT Performance — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/10.x.x/performance/optimization.html"
+            },
+            {
+              "title": "Advanced Throughput Options: Streams and Batching — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2024/openvino-workflow/running-inference/optimize-inference/optimizing-throughput/advanced_throughput_options.html"
+            },
+            {
+              "title": "How TensorRT Works — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/latest/architecture/how-trt-works.html"
+            }
+          ]
+        },
+        {
+          "question": "同一份带 Q/DQ 节点的 INT8 ONNX 模型能在两边成功加载，能就此认定卷积都在跑 INT8 吗？",
+          "answer": "Q/DQ 定义的是数值在哪里量化、按什么比例还原。拿有符号八位、零点为 0、步长 0.1 举例，`x=1.23` 会量化成 12，还原成约 1.2。后端可以把这段逻辑和卷积合到低精度内核里，也可能把部分值还原为浮点再计算。仅看文件里有没有量化节点，无法知道实际采用了哪种实现。\n\n我会先检查权重按哪个轴量化、激活比例和零点是否被目标后端支持，再看 TensorRT 引擎层信息和 OpenVINO 编译后的执行图，核对主要卷积的实际精度以及相邻转换。最后用相同输入比较输出误差和性能。如果频繁跨精度转换，哪怕部分卷积确实用上了 INT8，整网也未必更快。",
+          "research_query": "site:docs.nvidia.com tensorrt explicit quantization Q DQ quantize dequantize scale per channel INT8 symmetric rounding onnx | site:onnx.ai operators QuantizeLinear saturation scale zero point nearest even axis | site:docs.openvino.ai INT8 low precision transformation supported operations quantized network float precision unsupported convolution",
+          "references": [
+            {
+              "title": "QuantizeLinear - ONNX 1.25.0 documentation",
+              "url": "https://onnx.ai/onnx/operators/onnx__QuantizeLinear.html"
+            },
+            {
+              "title": "Low Precision IR (INT8 Inference) — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2025/documentation/openvino-ir-format/intermediate-representation-int8-inference.html"
+            },
+            {
+              "title": "NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/archives/tensorrt-803/pdf/TensorRT-Developer-Guide.pdf#page=57"
+            }
+          ]
+        },
+        {
+          "question": "同事把 TensorRT 的 timing cache 当作部署文件交付了，说 OpenVINO 也能靠缓存加速启动。拿到这份文件能直接推理吗？",
+          "answer": "TensorRT 的 timing cache 记录了构建时为某些层比较候选实现得到的计时信息。遇到相同的层配置时，Builder 可以复用这些结果，少做一次搜索。它很适合同一类模型反复构建，但单有这份计时记录，运行时还没有拿到一份完整的可执行模型。常见部署路径要交付的是构建完成的序列化引擎及所需依赖。\n\nOpenVINO 的模型缓存可以按设备插件保存编译后的模型或内核，后续加载相同模型时复用，具体内容由插件决定。为了验证缓存到底省了什么，我会分别计时从原图构建、从已有产物加载以及第一次推理，再记录缓存是否命中。只看文件名都叫 cache，很容易把节省构建时间和节省启动时间混为一谈。",
+          "research_query": "site:docs.nvidia.com TensorRT timing cache engine builder optimization tactic profiling reuse cache different from serialized engine | site:docs.openvino.ai 2026 model caching compiled model skip compilation cache_dir model caching openvino runtime",
+          "references": [
+            {
+              "title": "Optimizing Builder Performance — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/10.x.x/performance/builder-performance.html"
+            },
+            {
+              "title": "Model Cache — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2026/model-server/ovms_docs_model_cache.html"
+            }
+          ]
+        },
+        {
+          "question": "模型只编译了批量 1 到 8，恰好来了 9 张图片。动态形状会不会自动替你拆批？",
+          "answer": "动态形状表示某个执行配置能处理一段形状范围，拆批得由服务调度或调用方安排。TensorRT 的优化配置有最小、最优和最大形状，超出范围要选择能覆盖的配置，或换一批合法输入。OpenVINO 也能用 `Dimension(1,8)` 限定批量。我会在调用前先检查输入是否和编译模型的形状兼容，再核对返回样本数。\n\n我用同一个 OpenVINO 请求依次跑 1、5、8、2、1 张不同图片，逐项对照单张运行都一致。遇到 9 张时，入口先拒绝整批，再拆成 8 张和 1 张，按原顺序拼回 9 份结果，和逐张推理的最大差为零。这里能拆的前提是每张图独立，如果模型在批内做交互，拆分就可能改变计算。",
+          "research_query": "site:docs.nvidia.com tensorrt input tensor shape profile dynamic axes set_input_shape min opt max workaround dynamic input batch shape range | site:docs.openvino.ai bounded dynamic shapes ov.Dimension min max reshape [1,8] OpenVINO Python",
+          "references": [
+            {
+              "title": "Dynamic Shapes — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2025/openvino-workflow/running-inference/model-input-output/dynamic-shapes.html"
+            },
+            {
+              "title": "Dynamic Shapes: Core Concepts — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/10.x.x/inference-library/dynamic-shapes-basics.html"
+            }
+          ]
+        },
+        {
+          "question": "同一张图片在 TensorRT 和 OpenVINO 上分类不同，怎么找出从哪一层开始算岔了？",
+          "answer": "我会把一份已经完成预处理的数值张量保存下来，直接喂给两边，同时保留原训练框架或 ONNX Runtime 的参考结果。若差异消失，就回到图片解码、颜色通道、缩放插值和归一化里查。若差异还在，先比分类前的分数，区分前两名几乎打平和整组分数已经明显偏移。\n\n定位网络内部时，先选几个两边都能对应的阶段输出，比如每个残差块的出口，找到第一次超过误差容限的区间，再往里面缩小。优化后多个原始节点可能合成一个执行单元，增加中间输出也可能打断融合，所以调试图只用于定位。改好后要把额外输出去掉，重新用正式执行图跑同一批样本，看分类差异和耗时是否一起恢复。",
+          "research_query": "site:docs.nvidia.com tensorrt onnx diagnose accuracy intermediate output tensors polygraphy compare layer outputs precision inference correctness",
+          "references": [
+            {
+              "title": "Optimizing TensorRT Performance — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/11.5.1/performance/optimization.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com tensorrt inference python workflow ONNX network build_serialized_network deserialize_cuda_engine execution_context execute_async_v3 | site:docs.openvino.ai openvino deployment Core read_model compile_model infer_request ONNX IR CPU GPU NPU workflow",
+      "references": [
+        {
+          "title": "Python API Documentation — NVIDIA TensorRT",
+          "url": "https://docs.nvidia.com/deeplearning/tensorrt/10.x.x/inference-library/python-api-docs.html"
+        },
+        {
+          "title": "Conventional AI Workflow — OpenVINO™ documentation",
+          "url": "https://docs.openvino.ai/2026/openvino-workflow.html"
+        }
+      ],
+      "spoken": "两者都会读模型的计算图，结合目标设备选择算子实现，能合并的操作尽量合并，最后执行推理。区别主要在目标硬件和程序管理执行的方式。手上是 NVIDIA GPU，我会优先测试 TensorRT。要在 Intel CPU、核显或 NPU 上运行同一份模型，我会先用 OpenVINO 分别编译到对应设备。",
+      "detail": "以 TensorRT 10 的常见用法为例，ONNX Parser 把模型读进网络定义，Builder 根据精度、输入范围和可用资源构建序列化引擎。运行端反序列化得到引擎，创建执行上下文，准备张量地址和 CUDA 流，再提交执行。\n\nOpenVINO 可以通过 `Core.read_model()` 直接读取 ONNX，再用 `compile_model(model, \"CPU\")` 等调用选择设备，创建 `InferRequest` 交付输入并取结果。也可以把中间表示提前存成 IR。选型时我会保留同一份原始输入和参考输出，先核对预处理、精度和算子语义，再把首次准备和稳定执行的成本分开量。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG149-Q03"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "vLLM架构概览",
+      "https://docs.vllm.ai/en/latest/design/arch_overview.html"
+    ],
+    [
+      "vLLM生产指标",
+      "https://docs.vllm.ai/en/latest/usage/metrics.html"
+    ],
+    [
+      "SGLang基础用法概览",
+      "https://docs.sglang.ai/docs/basic_usage/overview"
+    ],
+    [
+      "SGLang服务器参数",
+      "https://docs.sglang.ai/docs/advanced_features/server_arguments"
+    ],
+    [
+      "TensorRT-LLM功能概览",
+      "https://nvidia.github.io/TensorRT-LLM/overview.html"
+    ],
+    [
+      "OpenVINO GenAI推理",
+      "https://docs.openvino.ai/2025/openvino-workflow-generative/inference-with-genai.html"
+    ],
+    [
+      "ONNX Runtime GenAI架构",
+      "https://onnxruntime.ai/docs/genai/"
+    ],
+    [
+      "AI-Infra-101 · 100 Questions",
+      "https://github.com/ShengxuanQiu/AI-Infra-101/blob/main/interview/100-questions.md"
+    ],
+    [
+      "vLLM · Architecture Overview",
+      "https://docs.vllm.ai/en/latest/design/arch_overview/"
+    ]
+  ]
+}

@@ -1,1 +1,1080 @@
-@site/data/infra/pec53a185692218426224.json
+{
+  "id": "point:pec53a185692218426224",
+  "title": "Docker 构建运行与隔离",
+  "questions": [
+    {
+      "prompt": "拿一个依赖 PostgreSQL 的 API 服务举例，从本地开发、联调到发布，你会怎么使用 Docker？哪些东西放进镜像，哪些留到启动时再提供？",
+      "title": "用 Docker 把 API 和数据库从本地联调带到发布",
+      "probes": [
+        {
+          "question": "数据库配了 15432:5432，宿主机用 localhost:15432 能连，API 容器里照抄这个地址为什么不通？",
+          "answer": "在默认的 Compose 网络下，API 容器有自己的网络命名空间，localhost 指向它自己的回环接口。`15432:5432` 表示把宿主机的 15432 端口转到数据库容器的 5432 端口。同一网络里的两个容器已经可以直接通信，因此 API 应该连接 `db:5432`，其中 db 是数据库服务名。\n\n排查时可以先从 API 容器解析 db，确认两个服务确实属于同一网络，再检查数据库进程是否监听容器网络接口上的 5432。如果只有应用需要访问数据库，可以完全省掉这个宿主机端口映射。若开发机上的客户端也需要访问，可以只绑定到宿主机的回环地址。",
+          "research_query": "site:docs.docker.com compose networking service name host port container port localhost default network DNS project",
+          "references": [
+            {
+              "title": "Networking in Compose | Docker Docs",
+              "url": "https://docs.docker.com/compose/how-tos/networking"
+            }
+          ]
+        },
+        {
+          "question": "加了 depends_on，API 第一次启动还是偶尔报连接拒绝，手动重启就好了。能把依赖关系写得更准确一些吗？",
+          "answer": "短写的 depends_on 可以安排容器启动顺序，数据库进程刚启动时却可能仍在恢复数据。可以给数据库加健康检查，让 API 等到它能接受连接再启动。下面是合并到原 Compose 文件里的片段，沿用原来设置的数据库用户和库名。\n\n```yaml\nservices:\n  db:\n    healthcheck:\n      test: [\"CMD-SHELL\", \"pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}\"]\n      interval: 5s\n      timeout: 3s\n      retries: 12\n  api:\n    depends_on:\n      db:\n        condition: service_healthy\n```\n\n双美元符让变量留到容器内再展开。能接收连接也不代表迁移已经完成。应用还需要处理运行途中连接中断，启动顺序只覆盖第一次建连的等待。",
+          "research_query": "site:docs.docker.com compose startup order depends_on condition service_healthy pg_isready healthcheck service_started",
+          "references": [
+            {
+              "title": "Control startup and shutdown order in Compose | Docker Docs",
+              "url": "https://docs.docker.com/compose/how-tos/startup-order/"
+            }
+          ]
+        },
+        {
+          "question": "我把 .env 里的连接池大小从 10 改到 20，容器里为什么还是 10？.env、env_file 和 environment 有什么关系？",
+          "answer": "Compose 先在宿主机解析配置，再按解析结果给容器设置环境。例如文件里写了 `POOL_SIZE: ${POOL_SIZE:-10}`，Compose 会从当前 shell 和相应的变量文件取值。若 shell 已经导出 10，就可能覆盖 .env 的 20。只是在项目目录放了一份 .env，也不会让里面所有变量自动进入容器。\n\n服务级的 env_file 用来给容器提供一组变量，environment 里明确设置的同名值优先。排查时先用 `docker compose config` 检查合并结果，再从运行中进程确认实际值。若配置已经变成 20，旧容器仍是 10，还要重建应用容器，让它使用新的创建参数。",
+          "research_query": "site:docs.docker.com compose environment variables interpolation shell .env env_file environment precedence config --environment",
+          "references": [
+            {
+              "title": "Environment variables precedence in Docker Compose | Docker Docs",
+              "url": "https://docs.docker.com/compose/how-tos/environment-variables/envvars-precedence/"
+            }
+          ]
+        },
+        {
+          "question": "这次只修了 API 的一个接口，数据库里还有联调数据。怎样单独发布 API，能做到请求完全不中断吗？",
+          "answer": "如果镜像已经在构建系统里生成，我会先把 Compose 中 api 的镜像引用更新到这次发布的摘要，再执行 `docker compose pull api` 和 `docker compose up -d --no-deps api`。这样 Compose 可以用新镜像重建应用容器，不会顺便重建它依赖的 db。简单执行 restart 只是在原容器上重启进程。\n\n单实例被替换时，旧进程退出到新进程就绪之间仍可能有空档。要减少中断，可以在另一个服务名和端口启动新实例，先对它做一次真实读写验证，再把反向代理的新请求切过去，让旧连接处理完后退出。两版并存期间要保证数据库结构兼容。",
+          "research_query": "site:docs.docker.com compose restart environment changes up recreate force-recreate --no-deps pull existing image service update | site:docs.docker.com compose use production no-deps rebuild single service only web command",
+          "references": [
+            {
+              "title": "Use Compose in production | Docker Docs",
+              "url": "https://docs.docker.com/compose/how-tos/production/"
+            },
+            {
+              "title": "docker compose restart | Docker Docs",
+              "url": "https://docs.docker.com/reference/cli/docker/compose/restart/"
+            }
+          ]
+        },
+        {
+          "question": "把项目目录换了个名字，重新启动后数据库像是全空了。我明明用了命名卷，数据去哪了？",
+          "answer": "Compose 默认会根据项目目录推导项目名，普通命名卷的实际名称也带项目名前缀。比如清单里一直写的是 `pgdata`，原目录产生 `demo_pgdata`，换到新目录以后可能创建了 `release_pgdata`。PostgreSQL 看到空目录会初始化一个新库，于是表现得像数据被清空了。\n\n我会先列出现有卷，再从数据库容器的 Mounts 核对它到底挂了哪一个。确认旧卷存在后，检查数据版本和备份，避免两个数据库进程同时写同一份文件。长期使用可以固定 Compose 项目名，或者把这份卷声明为 external 并显式指定实际名称，让它独立于应用目录。",
+          "research_query": "site:docs.docker.com compose project name volume naming existing volumes external top level name data postgres directory change | site:docs.docker.com compose volumes top-level name scoped project external volume existing platform",
+          "references": [
+            {
+              "title": "Specify a project name | Docker Docs",
+              "url": "https://docs.docker.com/compose/how-tos/project-name/"
+            },
+            {
+              "title": "Define and manage volumes in Docker Compose | Docker Docs",
+              "url": "https://docs.docker.com/reference/compose-file/volumes"
+            }
+          ]
+        },
+        {
+          "question": "数据库密码通过 Compose secret 挂进去了。我更新文件并重建容器后，为什么应用用新密码还是登录不了？",
+          "answer": "这里涉及两个状态。Compose 可以把授予服务的密码文件挂到 `/run/secrets/`，PostgreSQL 官方镜像支持通过 `POSTGRES_PASSWORD_FILE` 读取初始化密码。但已有命名卷里存的是一个初始化完成的数据库，重新启动不会再执行一遍首次建库逻辑，数据库里的角色凭据也不会自动跟着文件更新。\n\n轮换时需要通过数据库自身的账号管理流程更新应用角色，并协调应用读取新凭据、重建连接池。旧连接可能仍然可用，所以要专门用一次新连接验证。若业务要求连续服务，可以先让新旧两套受限账号短暂并存，切完客户端后再撤销旧账号。",
+          "research_query": "site:docs.docker.com compose secrets /run/secrets POSTGRES_PASSWORD_FILE service secrets file mount build ARG ENV | site:hub.docker.com postgres docker official image environment variables empty data directory POSTGRES_PASSWORD_FILE existing unchanged",
+          "references": [
+            {
+              "title": "Manage secrets securely in Docker Compose | Docker Docs",
+              "url": "https://docs.docker.com/compose/how-tos/use-secrets/"
+            },
+            {
+              "title": "postgres - Official Image | Docker Hub",
+              "url": "https://hub.docker.com/_/postgres"
+            }
+          ]
+        },
+        {
+          "question": "有三份 API 实例同时起来，每份启动前都跑一次建表脚本。怎么避免它们抢着改同一张表？",
+          "answer": "我会把迁移做成一个独立的一次性服务 migrate，和 API 复用同一版本的应用镜像，但启动命令只执行数据库迁移。它先等 db 达到 service_healthy。API 则依赖 migrate，并把条件设为 `service_completed_successfully`。这样当前这次启动中，迁移失败就不会让后面的实例带着错误的表结构接流量。\n\n还要考虑两条发布流水线同时运行或者有人重试迁移的情况。Compose 的依赖顺序只解决这一组服务的启动关系。因此迁移工具还应记录已完成的版本，并在数据库里协调并发迁移。若新旧 API 要共存一段时间，先做兼容的新增字段，等旧实例退出后再清理旧字段。",
+          "research_query": "site:docs.docker.com compose profiles service_completed_successfully one-shot migrations depends_on docker compose run --rm",
+          "references": [
+            {
+              "title": "Control startup and shutdown order in Compose | Docker Docs",
+              "url": "https://docs.docker.com/compose/how-tos/startup-order/"
+            }
+          ]
+        },
+        {
+          "question": "单独 docker run 能启动，一加上开发环境的源码挂载，就提示找不到镜像里明明装好的依赖。重建镜像为什么没用？",
+          "answer": "假设镜像把 Python 虚拟环境装在 `/srv/.venv`，开发配置又把宿主机项目根目录整个挂到 `/srv`。容器看到的这个目录现在来自宿主机，镜像里原有的 .venv 被遮住了。即使反复构建，启动时同一个挂载还会把它盖住。若宿主机带的是其他操作系统的虚拟环境，直接带进去也可能无法执行。\n\n可以把依赖放到 `/opt/venv`，只挂载 `/srv/app` 这一段业务源码。另一种选择是用 Compose Watch 同步源码，依赖清单变化时再触发重建。排查时对比同一镜像有挂载和无挂载时的目录、解释器路径和已加载包位置，很容易定位差异。",
+          "research_query": "site:docs.docker.com docker compose watch sync rebuild sync+restart bind mounts obscure files source dependencies node modules | site:docs.docker.com bind mounting over existing data obscured files container non empty directory",
+          "references": [
+            {
+              "title": "Bind mounts | Docker Docs",
+              "url": "https://docs.docker.com/engine/storage/bind-mounts/"
+            },
+            {
+              "title": "docker compose watch | Docker Docs",
+              "url": "https://docs.docker.com/reference/cli/docker/compose/watch/"
+            }
+          ]
+        },
+        {
+          "question": "API 的日志都写到标准输出了，容器里也没有日志文件。为什么宿主机磁盘还在持续涨？",
+          "answer": "标准输出只是应用把日志交给容器运行环境的入口。Docker 的日志驱动可以在宿主机上把这些内容写到文件里。常用默认驱动 json-file 如果没有配置轮转，访问日志和重复错误会一直积累。比如一个服务每秒写 1 MB，一天光原始文本就有 86.4 GB，还没算包装字段。\n\n我会先核对运行中容器实际使用的日志驱动和选项，区分日志增长、容器可写层增长和数据库卷增长。可以为 json-file 设置单文件大小及保留数量，或使用带轮转的 local 驱动。修改守护进程默认配置后，还要检查现有容器是否已按新策略重建。",
+          "research_query": "site:docs.docker.com container logs json-file local logging driver rotation disk fills stdout stderr docker compose logs --tail",
+          "references": [
+            {
+              "title": "Configure logging drivers | Docker Docs",
+              "url": "https://docs.docker.com/engine/logging/configure/"
+            }
+          ]
+        },
+        {
+          "question": "单机上想把 API 从一份扩成三份，执行 --scale api=3 后报名字或端口冲突。三个实例不能都监听 8000 吗？",
+          "answer": "三个容器各自有网络命名空间，内部可以都监听 8000。冲突来自共同使用的宿主机资源。若每个容器都配置 `8000:8000`，它们会争同一个宿主机地址和端口。若服务还显式设置了 container_name，Compose 也无法为这一份固定名字再建两个同名实例。\n\n我会去掉 API 的固定容器名，让 Compose 自动生成各自的名字。只给入口代理发布一个宿主机端口，代理在项目网络里发现各个 API 后端，分别请求它们的容器端口。扩成三份后也要核算数据库连接数，例如每份连接池上限为 20，三个进程就可能占到 60 条数据库连接。",
+          "research_query": "site:docs.docker.com docker compose scale api replicas published port conflict container_name compose --scale network reverse proxy | site:docs.docker.com compose \"does not scale\" container_name more than one container",
+          "references": [
+            {
+              "title": "Networking overview | Docker Docs",
+              "url": "https://docs.docker.com/engine/network/"
+            },
+            {
+              "title": "Define services in Docker Compose | Docker Docs",
+              "url": "https://docs.docker.com/reference/compose-file/services/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.docker.com compose production build image environment secrets services volumes deployment single server compose.override | site:docs.docker.com compose getting started postgres named volume db postgres:16 database service pgdata path docker compose up",
+      "references": [
+        {
+          "title": "Use Compose in production | Docker Docs",
+          "url": "https://docs.docker.com/compose/how-tos/production/"
+        },
+        {
+          "title": "Manage secrets securely in Docker Compose | Docker Docs",
+          "url": "https://docs.docker.com/compose/how-tos/use-secrets/"
+        },
+        {
+          "title": "docker compose up | Docker Docs",
+          "url": "https://docs.docker.com/reference/cli/docker/compose/up"
+        }
+      ],
+      "spoken": "我会把 API 代码、依赖和默认启动命令做成一个镜像，用 Compose 把它和 PostgreSQL 放进同一个项目。数据库用独立容器，数据目录挂命名卷。API 通过服务名 `db` 连接数据库，地址和连接池大小随环境传入，密码从授权给这个服务的 secret 文件读取。",
+      "detail": "本地联调可以用 `docker compose up --build` 起整套环境，开发配置额外挂载源码以便热更新。我会从 API 创建一条记录，重建应用容器后再把它查出来，同时确认服务能在数据库短暂重启后重新连接。\n\n发布时用测试过的镜像摘要，去掉开发目录挂载和调试端口，避免同一份镜像在两台机器上被不同的宿主机文件覆盖。若用单机 Compose 更新，先拉取目标镜像，再只重建 API 服务。数据库结构变更要单独安排，尤其要让前一版代码在回退时仍读得懂新数据。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q18347",
+        "local:Q25080",
+        "local:Q25116",
+        "local:Q27509",
+        "local:Q50245"
+      ]
+    },
+    {
+      "prompt": "两份 Linux 容器运行在同一台机器上，为什么都能有自己的 PID 1、根目录和网卡？Docker 的隔离边界和虚拟机差在哪里？",
+      "title": "Linux 容器怎样隔离进程、文件、网络和资源",
+      "probes": [
+        {
+          "question": "容器内的服务说自己是 PID 1，宿主机上却显示它是 23841。真有两个进程吗？怎么确认是同一个？",
+          "answer": "同一个进程可以在不同层级的 PID 命名空间里拥有不同编号。外层命名空间能看见自己下面的子命名空间进程，因此宿主机可以给这个进程分配 23841。它在新建的容器 PID 命名空间里是第一个进程，所以自己调用 getpid 时得到 1。兄弟容器里另一个 PID 1 则属于另一套编号空间。\n\n在使用宿主机 procfs 且有读取权限时，可以查看 `/proc/23841/status` 里的 NSpid 字段。若只有这两层，就能看到外层编号和内层编号依次出现。还可以对照运行时记录的容器主进程 PID，排除只是碰到了同名的服务进程。",
+          "research_query": "site:man7.org pid_namespaces Linux namespace PID 1 parent process visible NSpid proc status descendants",
+          "references": [
+            {
+              "title": "pid_namespaces(7) - Linux manual page",
+              "url": "https://man7.org/linux/man-pages/man7/pid_namespaces.7.html"
+            }
+          ]
+        },
+        {
+          "question": "同一个服务在终端收到 SIGTERM 能正常退出，放进容器后总要等到超时才被杀掉。PID 1 在这里有什么特殊之处？",
+          "answer": "Docker 正常停止容器时会先把配置的停止信号发给主进程，常见是 SIGTERM。若 Dockerfile 用 shell 形式启动，PID 1 可能是 `/bin/sh -c`，真正的服务在它下面。这个 shell 若没有转发信号，服务自己的退出处理就根本没机会运行。\n\n我会先检查进程树，把入口改成 exec 形式，或者让启动脚本完成初始化后用 `exec` 替换自己。应用作为命名空间里的 PID 1 时还要显式处理停止信号，不能只依赖普通进程的默认动作。如果它会派生很多子进程又没有正确回收，可以用 `--init` 引入轻量初始化进程负责信号转发和子进程回收。",
+          "research_query": "site:docs.docker.com docker run --init PID 1 handles signals zombie processes docker stop sigterm entrypoint exec form | site:docs.docker.com multi service container --init reap processes init PID1 child processes",
+          "references": [
+            {
+              "title": "JSONArgsRecommended | Docker Docs",
+              "url": "https://docs.docker.com/reference/build-checks/json-args-recommended/"
+            },
+            {
+              "title": "Run multiple processes in a container | Docker Docs",
+              "url": "https://docs.docker.com/engine/containers/multi-service_container/"
+            }
+          ]
+        },
+        {
+          "question": "容器有独立的挂载命名空间，为什么它往 /data 里改一个配置文件，宿主机上的文件也跟着变了？",
+          "answer": "挂载命名空间隔离的是目录树里有哪些挂载、它们出现在什么路径。假设宿主机的 `/srv/config` 被可写地绑定到容器的 `/data`，两边名字不同，最终访问的还是同一套文件。容器通过这个路径修改内容，宿主机再读当然能看见。这个行为与容器独立可写层里的普通文件不同。\n\n还要区分文件内容和挂载事件的传播。把挂载传播设成 private，主要影响随后创建或移除的子挂载是否传到另一侧，无法把已有文件变成副本。若只想给服务读取配置，应只挂载所需目录并设为只读，把输出和临时文件放在另一处。",
+          "research_query": "site:man7.org mount_namespaces private shared propagation mounts views file writes filesystem isolation mount namespace | site:docs.docker.com bind mount host files modifications writable readonly rprivate propagation",
+          "references": [
+            {
+              "title": "Bind mounts | Docker Docs",
+              "url": "https://docs.docker.com/engine/storage/bind-mounts/"
+            },
+            {
+              "title": "mount_namespaces(7) - Linux manual page",
+              "url": "https://man7.org/linux/man-pages/man7/mount_namespaces.7%40%40man-pages.html"
+            }
+          ]
+        },
+        {
+          "question": "把一个容器限制成 1 个 CPU，它怎么还会同时在四个核上跑，然后突然停一段时间？",
+          "answer": "CPU 配额限制的是一个周期里能消耗的 CPU 时间总量。以 cgroup v2 的 `cpu.max` 为 `100000 100000` 为例，每 100 毫秒有约 100 毫秒的 CPU 时间预算。四个计算线程若分别在四个核上同时跑，理想情况下 25 毫秒就能耗完这一期预算，然后要等下一个周期补充。\n\n可以看 `cpu.stat` 里发生限流的周期数和累计受限时间是否随着延迟尖峰一起增长。若需求是只允许在某一个逻辑核上运行，要用 cpuset 限定可运行的 CPU 集合。配额管理用量，cpuset 管理位置，两者还可以一起设置。",
+          "research_query": "site:kernel.org cgroup v2 cpu.max quota period cpuset.cpus cpu.stat nr_throttled throttling",
+          "references": [
+            {
+              "title": "Control Group v2 — The Linux Kernel documentation",
+              "url": "https://cdn.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html"
+            }
+          ]
+        },
+        {
+          "question": "宿主机明明还剩几十 GB 内存，一个 2 GB 限额的容器为什么会先变慢，后来又被 OOM 杀掉？",
+          "answer": "可用内存要结合进程所在 cgroup 的限制判断。使用 cgroup v2 时，如果配置了 memory.high，超过这个软边界会给分配内存的进程施加回收压力，它可能花很多时间在直接回收上。继续增长到 memory.max 附近，若回收无法满足新的分配，就可能在这个组内触发 OOM，即使整机还有可用内存。\n\n我会对照 `memory.current`、`memory.stat` 和 `memory.events`，区分匿名页、文件缓存以及 high、max、oom_kill 事件的增长。若只设置了硬上限，就不能把所有卡顿都归因于 memory.high。还要看上级 cgroup 的限制，父组内的其他任务也可能占走共享预算。",
+          "research_query": "site:docs.kernel.org cgroup v2 memory.high memory.max memory.events oom_kill memory.current memory.stat file anon",
+          "references": [
+            {
+              "title": "Control Group v2 — The Linux Kernel documentation",
+              "url": "https://docs.kernel.org/admin-guide/cgroup-v2.html"
+            }
+          ]
+        },
+        {
+          "question": "Dockerfile 里写 USER 10001，开启 userns-remap，或者让 Docker 用 rootless 模式运行，这三种方案保护的是同一层吗？",
+          "answer": "`USER 10001` 改的是镜像默认用哪个身份启动应用，服务本身可以不以容器内的 root 运行。userns-remap 则把容器内的 UID、GID 映射到宿主机另一段编号。即使容器里显示 UID 0，访问宿主机文件时也可能对应一个普通的宿主机 UID。此时 Docker 守护进程本身仍可以以 root 身份运行。\n\nrootless 又把守护进程和容器的运行环境放在非特权用户之下。选用映射后，挂载目录的权限要按映射到宿主机的实际身份核对。一个常见现象是容器里看着有写权限，挂进来的目录却拒绝写入，原因就在于两边采用的身份编号不同。",
+          "research_query": "site:docs.docker.com engine security userns-remap rootless daemon user namespace difference root uid mapping bind mount",
+          "references": [
+            {
+              "title": "Rootless mode | Docker Docs",
+              "url": "https://docs.docker.com/engine/security/rootless/"
+            }
+          ]
+        },
+        {
+          "question": "容器内进程已经是 root，为什么某些操作还是返回 Operation not permitted？权限到底还受哪些限制？",
+          "answer": "Linux 把很多原来集中在超级用户身上的特权拆成了不同的 capability。运行时通常只保留应用需要的一部分。进程执行一项特权操作时，即便 UID 为 0，缺少对应能力也可能被内核拒绝。若还使用了用户命名空间，能力的生效范围也跟所属命名空间有关。\n\n除此之外，seccomp 可以限制允许发起的系统调用及部分参数，AppArmor 等机制还会按配置约束访问。排查时先确认应用想完成的具体操作，检查文件属主、只读挂载和相关审计日志，再对照部署声明的权限。常规服务若只是要写缓存，通常调整可写目录就够了，无需赋予整个容器额外的系统管理权限。",
+          "research_query": "site:docs.docker.com engine security seccomp default profile capabilities AppArmor docker container system call policy | site:docs.docker.com apparmor docker default security policy file access profile kernel capabilities",
+          "references": [
+            {
+              "title": "Seccomp security profiles for Docker | Docker Docs",
+              "url": "https://docs.docker.com/engine/security/seccomp"
+            },
+            {
+              "title": "AppArmor security profiles for Docker | Docker Docs",
+              "url": "https://docs.docker.com/engine/security/apparmor/"
+            }
+          ]
+        },
+        {
+          "question": "在 Linux 上把一个容器改成 host 网络，为什么它和宿主机服务抢同一个端口，却仍然有自己的文件系统？",
+          "answer": "各类命名空间可以分别配置。host 网络让容器进程使用宿主机的网络命名空间，它看到相同的网络接口和回环地址，也使用同一套端口绑定空间。若宿主机服务已经占用所有地址上的 TCP 8000，容器进程再尝试以普通独占方式绑定同一端口，就会收到地址已在使用的错误。\n\n这种模式下，容器没有单独的网络地址，原来的 `-p` 端口发布也不会再起到桥接转发的作用。挂载和 PID 命名空间仍可保持独立，所以它可以共享网络却看到另一套根目录和进程编号。判断隔离程度时要逐项查看实际共享了哪些命名空间。",
+          "research_query": "site:docs.docker.com networking host driver container shared network namespace no own ip port published discarded host linux",
+          "references": [
+            {
+              "title": "Host network driver | Docker Docs",
+              "url": "https://docs.docker.com/engine/network/drivers/host"
+            }
+          ]
+        },
+        {
+          "question": "既然容器要共享宿主机内核，为什么我在 Windows 上也能直接启动一个 Ubuntu 容器？",
+          "answer": "在 Windows 上用 Docker Desktop 跑 Linux 容器时，中间通常还有一层提供 Linux 内核的运行环境。例如 WSL 2 后端在轻量虚拟机中运行真正的 Linux 内核。Ubuntu 镜像提供根文件系统、命令和用户态库，容器里的 Linux 进程实际由这一层 Linux 内核执行。\n\n可以把 Ubuntu 和 Alpine 两个容器放在同一个后端里比较。它们的 `/etc/os-release` 会显示不同发行版，`uname -r` 却通常报告同一套内核版本。每个容器无须再各自启动一台完整的虚拟机。Windows 文件能出现在容器的挂载目录里，也依赖桌面运行环境提供的文件共享机制。",
+          "research_query": "site:docs.docker.com desktop linux vm windows mac docker containers share linux kernel virtualization uname kernel | site:docs.docker.com desktop windows WSL 2 Linux kernel Linux containers virtual machine",
+          "references": [
+            {
+              "title": "Virtual Machine Manager | Docker Docs",
+              "url": "https://docs.docker.com/desktop/features/vmm/"
+            },
+            {
+              "title": "FAQs for Docker Desktop for Linux | Docker Docs",
+              "url": "https://docs.docker.com/desktop/troubleshoot-and-support/faqs/linuxfaqs/"
+            }
+          ]
+        },
+        {
+          "question": "同一镜像启动两个容器，为什么改了其中一份的 /etc 配置，另一份没变？给它们各复制了一套完整的系统目录吗？",
+          "answer": "以 overlay2 为例，两个容器可以共享底下只读的镜像层，各自另有独立的可写层。读取普通镜像文件时，若自身上层没有这个文件，就从下层读取。容器 A 第一次修改下层文件内容时，会先把文件复制到自己的上层再修改。此后 A 读到上层版本，B 仍然读原始镜像里的内容。\n\n所以启动十个容器并不需要先复制十份完整根目录。代价会在第一次修改较大的镜像文件时出现，即使只改其中很小一段，也可能触发整份文件的复制。这个解释针对普通镜像路径。如果两个容器主动挂了同一份可写配置卷，修改就可能被另一边看见。",
+          "research_query": "site:docs.docker.com storage drivers copy-on-write container writable layers overlayfs files shared lower layer modifies copy_up",
+          "references": [
+            {
+              "title": "OverlayFS storage driver | Docker Docs",
+              "url": "https://docs.docker.com/engine/storage/drivers/overlayfs-driver/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.docker.com engine security namespaces cgroups capabilities Linux kernel containers isolation virtual machines | site:docs.docker.com containers versus virtual machines own kernel isolation host kernel container process",
+      "references": [
+        {
+          "title": "Docker Engine security | Docker Docs",
+          "url": "https://docs.docker.com/engine/security/"
+        },
+        {
+          "title": "Isolation layers | Docker Docs",
+          "url": "https://docs.docker.com/sandboxes/security/isolation/"
+        }
+      ],
+      "spoken": "在原生 Linux 上，普通容器里的应用仍是宿主机内核调度的进程。运行时为它配置不同的命名空间。PID 命名空间决定它能看到哪些进程、编号从哪里开始，挂载命名空间配合容器根文件系统决定路径指向哪里，网络命名空间让它有自己的接口、路由和端口。",
+      "detail": "隔离视图还不够，两个进程仍会争同一批 CPU 和内存。cgroup 把进程归组，记录并限制资源消耗。进程能对内核做什么操作，还受用户身份、Linux capabilities、seccomp 和宿主机安全策略约束。\n\n虚拟机则通过虚拟化层获得虚拟硬件，运行独立的客户机内核。容器调用系统接口，通常直接进入共享的 Linux 内核，省去了每份环境单独启动一套内核的成本。若任务要求不同内核版本，或者需要把不互信的工作负载隔在独立内核边界内，我会考虑把容器放在不同虚拟机里。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q25200"
+      ]
+    },
+    {
+      "prompt": "给一个有 go.mod 和 go.sum 的 HTTP 服务写一份生产用 Dockerfile。哪些步骤只在构建阶段需要？怎样让日常改代码时不必重新下载全部依赖？",
+      "title": "用多阶段 Dockerfile 构建 Go 服务镜像",
+      "probes": [
+        {
+          "question": "我只改了 README，Go 代码一行没动，为什么构建日志里还是重新执行了 go build？只改文件时间也会触发吗？",
+          "answer": "示例里的 `COPY . .` 把所有未忽略的上下文文件都当成输入，其中也包括 README。文档内容变了，这个复制步骤的缓存就可能失效，后面的编译步骤也要重新判断。构建器并不知道这份文档有没有被 `go:embed` 引用，所以不能仅凭扩展名断定它和二进制无关。\n\nDocker 对 COPY 的缓存检查会看相关文件内容和元数据，仅修改 mtime 通常不会让缓存失效。确定文档没参与构建后，可以把它列入 .dockerignore，或只复制服务实际需要的目录。即便重新执行 go build，包级缓存仍可能复用已编译的结果。",
+          "research_query": "site:docs.docker.com build cache invalidation COPY checksum mtime file metadata file modification time changes cache",
+          "references": [
+            {
+              "title": "Build cache invalidation | Docker Docs",
+              "url": "https://docs.docker.com/build/cache/invalidation"
+            }
+          ]
+        },
+        {
+          "question": "既然 Docker 已经能缓存构建层，为什么 go build 前面还要挂一个 type=cache 的目录？它能跟着最终镜像发布吗？",
+          "answer": "两层缓存解决的粒度不同。构建步骤的输入完全一致时，BuildKit 可以直接使用上次产物，连 go build 都不用运行。某个处理函数改动后，这个步骤需要重新执行。此时 Go 编译器仍可以从 `/root/.cache/go-build` 找到没有变化的包，只重新编译受影响的部分并链接。\n\ncache mount 由构建器维护，它的内容不随该步骤写进镜像层。示例把真正需要发布的产物放在挂载点之外的 `/api`，再从构建阶段复制。换构建机或者缓存被清理后，应该仍然能从空缓存构建成功。如果把最终二进制只写到缓存挂载里，后面的阶段就可能找不到它。",
+          "research_query": "site:docs.docker.com cache mounts shared across builds if empty gc buildkit go build cache mount persistence run",
+          "references": [
+            {
+              "title": "Optimize cache usage in builds | Docker Docs",
+              "url": "https://docs.docker.com/build/cache/optimize/"
+            }
+          ]
+        },
+        {
+          "question": "把 Dockerfile 从仓库根目录移到 deploy 之后，COPY go.mod 就找不到文件了。相对路径到底是相对谁？",
+          "answer": "普通的 COPY 源路径从构建上下文的根开始解析，目的路径若是相对路径，才受当前 WORKDIR 影响。比如在仓库根执行 `docker build -f deploy/Dockerfile .`，最后那个点表示整个仓库是上下文，仍能读到根目录的 go.mod。若改成把 deploy 目录本身当上下文，父目录里的模块清单就没有被提供给构建器。\n\n如果命令里的上下文是对的，还要查根目录 .dockerignore 和针对这份 Dockerfile 的忽略文件，确认没有排除 go.mod、go.sum 或编译所需的资源。不要为了让构建成功就把整个上级工作区都发给构建器，应只包含项目所需的文件。",
+          "research_query": "site:docs.docker.com build context dockerignore patterns excluded not sent Dockerfile-specific ignore Go .git",
+          "references": [
+            {
+              "title": "Build context | Docker Docs",
+              "url": "https://docs.docker.com/build/concepts/context/"
+            },
+            {
+              "title": "CopyIgnoredFile | Docker Docs",
+              "url": "https://docs.docker.com/reference/build-checks/copy-ignored-file/"
+            }
+          ]
+        },
+        {
+          "question": "go mod download 要访问公司私有仓库。反正构建阶段不会复制到最终镜像，能直接把仓库令牌写到 ARG 里吗？",
+          "answer": "多阶段构建能控制最终复制哪些文件，但关联的构建记录、中间缓存和命令输出仍可能留下敏感信息。更合适的方式是让构建系统单独提供凭据，只在下载步骤临时挂载。假设私有模块代理支持通过 netrc 认证，可以这样写。\n\n```dockerfile\nRUN --mount=type=secret,id=netrc,target=/root/.netrc,required=true \\\n    go mod download\n```\n\n构建端通过 `--secret id=netrc,src=...` 指向受控文件。挂载在这条指令结束后消失，下载脚本仍然要避免把内容打印到日志或复制到其他目录。最终阶段只需要编译产物，不需要访问模块仓库的权限。",
+          "research_query": "site:docs.docker.com build secrets mount id secret required private dependencies ARG ENV private Go modules",
+          "references": [
+            {
+              "title": "Build secrets | Docker Docs",
+              "url": "https://docs.docker.com/build/building/secrets/"
+            }
+          ]
+        },
+        {
+          "question": "最终镜像里确实有 /api，也有执行权限，为什么在 scratch 里启动却报 no such file or directory？",
+          "answer": "Linux 执行文件时可能还要找另一个文件。若二进制动态链接，ELF 头会指定用哪个动态加载器来启动程序。构建镜像里有这个加载器，scratch 的空白文件系统里却没有，内核就可能对一个确实存在的 `/api` 返回 ENOENT。脚本首行指定的解释器缺失也有类似现象。\n\n我会在构建阶段检查目标文件类型和 `readelf -l /api` 中的解释器信息。上面的纯 Go 示例关闭了 cgo，目的是避免引入额外的 C 运行库依赖。若业务依赖实际调用本地 C 库，就应选择带相应加载器和动态库的运行镜像，并对照目标架构检查依赖。",
+          "research_query": "site:go.dev cmd go cgo CGO_ENABLED pure Go static binary dynamic linker go dependencies stdlib Linux cross compilation | site:man7.org execve ENOENT ELF interpreter does not exist | site:docs.docker.com scratch base image binary dynamic libraries ca certificates dependencies",
+          "references": [
+            {
+              "title": "execve(2) - Linux manual page",
+              "url": "https://www.man7.org/linux/man-pages/man2/execve.2%40%40man-pages.html"
+            },
+            {
+              "title": "Base images | Docker Docs",
+              "url": "https://docs.docker.com/build/building/base-images/"
+            }
+          ]
+        },
+        {
+          "question": "程序已经静态编译了，为什么最终阶段还要额外复制一份 ca-certificates.crt？",
+          "answer": "静态编译解决的是可执行代码要链接哪些库。服务作为 HTTPS 客户端访问外部 API 时，还得判断对方的证书链是否能追溯到自己信任的根。Go 在 Linux 上会从系统证书文件和目录中查找信任根。空白镜像没有这些数据，因此服务可能正常监听端口，却在第一次向外发 HTTPS 请求时报告未知签发机构。\n\n示例从构建阶段复制的是系统信任根集合，里面不包含服务的私钥。如果上游由企业内部证书机构签发，还要按部署要求加入受信的内部根，并验证目标域名和证书链。这样能保留对服务端身份的检查，也可以独立更新信任数据。",
+          "research_query": "site:go.dev crypto/x509 root_linux.go ca-certificates.crt system roots scratch TLS certificate trusted roots",
+          "references": [
+            {
+              "title": "Go 标准库源码 · Linux 上加载系统根证书的位置",
+              "url": "https://go.dev/src/crypto/x509/root_linux.go"
+            }
+          ]
+        },
+        {
+          "question": "构建机是 x86，部署机有一半是 ARM。怎么改这份 Dockerfile，避免 ARM 节点上出现 exec format error？",
+          "answer": "可以让构建阶段使用构建机原生架构的 Go 工具链，再显式为目标架构交叉编译。把第一个 FROM 改成 `FROM --platform=$BUILDPLATFORM golang:1.24-bookworm AS build`，并在该阶段内重新声明 `ARG TARGETOS` 和 `ARG TARGETARCH`，让后面的 RUN 能读到它们。\n\n编译时设置 `CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH`。用 Buildx 指定 `--platform linux/amd64,linux/arm64`，分别生成两份产物，并把它们发布成同一个多平台镜像索引。还要在两种架构上分别启动检查，尤其注意是否额外复制了只支持构建机架构的工具。",
+          "research_query": "site:docs.docker.com build building multi platform cross compilation automatic platform args TARGETOS TARGETARCH BUILDPLATFORM Golang",
+          "references": [
+            {
+              "title": "Dockerfile reference | Docker Docs",
+              "url": "https://docs.docker.com/reference/dockerfile"
+            }
+          ]
+        },
+        {
+          "question": "已经提交了 go.sum，也指定了 golang 的版本标签，为什么同一个提交隔一周重建，镜像摘要还会变？",
+          "answer": "标签可以重新指向包含系统更新的镜像，同一个 Go 版本标签下面的证书包或构建工具可能已经变了。go.sum 记录模块内容的校验信息，控制不了基础镜像、构建时间、仓库里额外的未跟踪文件，以及编译脚本主动写入的版本时间戳。\n\n我会先比较两次生成的 `/api` 和证书文件。如果可执行文件已不同，先查工具链、构建参数、目标架构和源文件。如果文件相同，再看镜像层元数据、时间戳和镜像配置。正式构建可以锁定基础镜像摘要、固定依赖和时间输入，按计划显式升级。要把同一版本推广到多个环境，直接使用同一份已验证的产物最稳妥。",
+          "research_query": "site:docs.docker.com image pin base digest reproducibility update tags versions Docker build best practices digest supply chain",
+          "references": [
+            {
+              "title": "Reproducible builds | Docker Docs",
+              "url": "https://docs.docker.com/build/building/reproducible-builds/"
+            }
+          ]
+        },
+        {
+          "question": "我在 build 和最终阶段中间插了一个 test 阶段，故意写了失败的单测，为什么 BuildKit 还是成功构建了镜像？",
+          "answer": "BuildKit 会从目标阶段反向寻找它依赖的构建阶段。如果 test 是 `FROM build AS test` 再运行测试，最终阶段却仍然 `COPY --from=build /api /api`，那么 test 和最终阶段只是共享同一个上游。生成运行镜像并不需要 test 的任何结果，构建器就可以跳过它。\n\n一种改法是让最终阶段从通过测试的阶段复制 `/api`，把测试变成构建依赖。另一种是在持续集成里显式执行 `docker build --target test .`，测试通过后才允许发布。若测试读取会变化的外部服务，还要判断是否允许使用旧测试结果的缓存。",
+          "research_query": "site:docs.docker.com build multi stage BuildKit target test stage skipped dependency test go test build CI",
+          "references": [
+            {
+              "title": "Multi-stage builds | Docker Docs",
+              "url": "https://docs.docker.com/build/building/multi-stage"
+            }
+          ]
+        },
+        {
+          "question": "镜像能构建、服务也能访问，但我加的 HEALTHCHECK 每次都失败。scratch 里该怎么做健康检查？",
+          "answer": "如果健康检查写的是 `CMD curl ...`，它通常要依赖 shell 和 curl。这个最终镜像只有 API 二进制和证书，连 `/bin/sh` 都没有。即便改成 exec 形式，直接执行一个根本没复制进来的 curl 也不会成功。构建配置检查通过，并不能说明运行时存在这些程序。\n\n我会给 API 增加一个独立的 `healthcheck` 子命令，使用短超时访问本机的健康接口，成功返回退出码 0，失败返回 1。Dockerfile 里可以写 `HEALTHCHECK CMD [\"/api\",\"healthcheck\"]`。如果由 Kubernetes 管理，也可以让 kubelet 直接做 HTTP 探测，镜像里无需再带一个独立的 HTTP 客户端。",
+          "research_query": "site:docs.docker.com build checks --check Dockerfile BuildKit lint checks build validation does not run healthcheck scratch curl exec",
+          "references": [
+            {
+              "title": "Dockerfile reference | Docker Docs",
+              "url": "https://docs.docker.com/reference/dockerfile/"
+            },
+            {
+              "title": "Checking your build configuration | Docker Docs",
+              "url": "https://docs.docker.com/build/checks/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.docker.com guides golang build multi-stage Dockerfile scratch distroless nonroot go mod download copy cache CGO_ENABLED | site:docs.docker.com go build CGO_ENABLED=0 cache go.mod go.sum container Go service nonroot | site:docs.docker.com builds optimize cache layers COPY package files ordering dependency",
+      "references": [
+        {
+          "title": "Multi-stage builds | Docker Docs",
+          "url": "https://docs.docker.com/build/building/multi-stage"
+        },
+        {
+          "title": "Optimize cache usage in builds | Docker Docs",
+          "url": "https://docs.docker.com/build/cache/optimize"
+        },
+        {
+          "title": "Cache management with GitHub Actions | Docker Docs",
+          "url": "https://docs.docker.com/build/ci/github-actions/cache"
+        }
+      ],
+      "spoken": "我会分成编译和运行两个阶段。第一阶段有 Go 工具链，先只复制模块清单下载依赖，之后再复制业务代码编译。第二阶段只带运行需要的文件。这里假设入口在 `cmd/api`，依赖支持关闭 cgo，服务监听 8080，需要访问 HTTPS，但不依赖系统命令、外部模板或本地写目录。",
+      "detail": "```dockerfile\n# syntax=docker/dockerfile:1\nFROM golang:1.24-bookworm AS build\nWORKDIR /src\nCOPY go.mod go.sum ./\nRUN go mod download\nCOPY . .\nRUN --mount=type=cache,target=/root/.cache/go-build \\\n    CGO_ENABLED=0 go build -mod=readonly -trimpath -o /api ./cmd/api\n\nFROM scratch\nCOPY --from=build /api /api\nCOPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt\nUSER 10001:10001\nEXPOSE 8080\nENTRYPOINT [\"/api\"]\n```\n\n只改业务代码时，前面的 `go mod download` 仍可复用，编译时还可以复用未变化的包缓存。最终镜像里没有编译器、源码和模块下载目录。这里用有版本号的构建镜像便于阅读，正式发布会选与项目匹配、仍受维护的工具链并锁定镜像摘要。若服务需要临时文件，就要额外准备可写目录，空白根文件系统不会替应用创建它。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q25898",
+        "local:Q41296"
+      ]
+    },
+    {
+      "prompt": "在 Linux 上执行 docker run -d -p 8080:80 nginx，谁把镜像变成了一个运行中的进程？另一台机器上的容器怎样访问它？",
+      "title": "从 docker run 到第一个可访问的服务进程",
+      "probes": [
+        {
+          "question": "把 docker run 拆成 docker create 和 docker start，两条命令之间到底已经有了什么？此时能收到 HTTP 请求吗？",
+          "answer": "create 完成以后，Docker 已经有一个带 ID 的容器对象，知道要基于哪个镜像、执行什么命令、挂哪些卷、发布什么端口，还为它准备了可写层。用 `docker ps -a` 可以看到 Created 状态，`docker inspect` 可以查看保存下来的配置。\n\n此时容器应用尚未开始执行。即使配置里能看到端口映射，也没有 Nginx 进程在容器里处理请求。执行 start 后才进入实际运行阶段。如果把已经停止的同一个容器再次 start，它沿用这个容器的配置和可写层。再执行一次 run 则是根据镜像重新创建一个容器，两次得到的 ID 和可写层都不同。",
+          "research_query": "site:docs.docker.com docker container create run start difference created status writable layer docker create stopped",
+          "references": [
+            {
+              "title": "docker container create | Docker Docs",
+              "url": "https://docs.docker.com/reference/cli/docker/container/create/"
+            }
+          ]
+        },
+        {
+          "question": "镜像同时写了 ENTRYPOINT 和 CMD，我在镜像名后面又加一串参数。最后进程实际收到的 argv 是什么？",
+          "answer": "看 exec 形式的例子。镜像把 `ENTRYPOINT` 设为 `[\"/api\"]`，`CMD` 设为 `[\"serve\",\"--port\",\"80\"]`。直接运行镜像，最终参数就是 `[\"/api\",\"serve\",\"--port\",\"80\"]`。若改成 `docker run myapi serve --port 9000`，镜像名后面的参数会整体替换原来的 CMD，再接到入口程序之后。\n\n容易出错的是只追加 `--port 9000`，以为会保留 serve。实际入口收到的第一个参数已经变成 --port。要连入口程序一起换，可以显式指定 `--entrypoint`。如果镜像用的是 shell 形式入口，还要考虑命令由 shell 解释时的参数传递行为。",
+          "research_query": "site:docs.docker.com docker run command image entrypoint CMD exec arguments override dockerfile runtime command",
+          "references": [
+            {
+              "title": "Running containers | Docker Docs",
+              "url": "https://docs.docker.com/engine/containers/run/"
+            }
+          ]
+        },
+        {
+          "question": "如果我把 nginx 镜像的几个压缩层交给 runc，它能直接像 docker run 一样把服务拉起来吗？",
+          "answer": "runc 面向的是 OCI 运行时配置。一个典型的运行时 bundle 包含 `config.json`，以及配置引用的、已经准备好的容器根文件系统。这里需要有最终的进程参数、工作目录、用户、挂载和 Linux 隔离设置。几份压缩层只描述文件变化，缺少合并后的目录视图和这一次启动的具体参数。\n\n上层组件还要负责选择平台、获取镜像内容、按顺序应用各层，再把镜像默认值与用户设置组合起来。比如同一镜像可以启动两个进程，一个监听 80，另一个只执行配置检查。底层运行时收到的是这两次各自的执行配置，无需自行猜测用户打算运行哪一种。",
+          "research_query": "site:github.com opencontainers runtime-spec runtime.md OCI created running state bundle config json linux namespaces hooks start process | site:github.com opencontainers runtime-spec bundle config.json rootfs runtime process args",
+          "references": [
+            {
+              "title": "runtime-spec/bundle.md at main · opencontainers/runtime-spec · GitHub",
+              "url": "https://github.com/opencontainers/runtime-spec/blob/main/bundle.md"
+            },
+            {
+              "title": "runtime-spec/runtime.md at main · opencontainers/runtime-spec · GitHub",
+              "url": "https://github.com/opencontainers/runtime-spec/blob/main/runtime.md"
+            }
+          ]
+        },
+        {
+          "question": "宿主机上一直能看到 containerd-shim，却很难在进程列表里看到 runc。容器究竟靠谁维持运行？",
+          "answer": "在常见的 `containerd-shim-runc-v2` 实现里，containerd 向 shim 发任务管理请求，shim 再调用 runc 执行创建、启动等操作。runc 完成启动动作后可以退出，应用已经成为内核调度的独立进程，后续执行不需要 runc 留在旁边逐条解释它的指令。\n\nshim 会保留与运行任务相关的管理通道，处理进程退出、状态上报和标准输入输出等工作。因此排查退出问题时，可以沿着容器 ID 核对运行任务、shim 和应用进程的关系。仅仅看不到一个常驻的 runc，不能据此判断容器已经停止，也不能用 shim 的存在代替应用健康检查。",
+          "research_query": "site:containerd.io runtime v2 shim survives containerd daemon restart parent container process stdio exit status reaping",
+          "references": [
+            {
+              "title": "containerd docs – Runtime V2",
+              "url": "https://containerd.io/docs/main/runtime-v2/"
+            }
+          ]
+        },
+        {
+          "question": "既然 runc 启动完就能退出，重启 Docker 守护进程时，正在服务的容器也一定不会中断吗？",
+          "answer": "不能从 runc 的生命周期推出这个结论。一个进程在技术上能独立运行，和管理它的守护进程关闭时会采取什么动作，是两件事。Docker 默认在守护进程正常停止时会关闭运行中的容器。对于支持的 Linux 容器场景，可以配置 live-restore，使守护进程不可用期间的应用进程继续运行。\n\n还要看重启后的守护进程能否按原配置重新接管。若关键存储或网络参数改变，重新连接可能失败。守护进程长时间不可用时，输出日志的缓冲管道也可能被写满，阻塞正在写日志的进程。因此验证维护方案时，我会让外部客户端持续请求服务，同时观察重启后任务是否能重新管理。",
+          "research_query": "site:docs.docker.com live restore containers daemon restart default shutdown logging FIFO buffer live-restore Linux daemon upgrade",
+          "references": [
+            {
+              "title": "Live restore | Docker Docs",
+              "url": "https://docs.docker.com/engine/daemon/live-restore/"
+            }
+          ]
+        },
+        {
+          "question": "两台机器先后执行同一条 docker run nginx，为什么启动的版本不一样？省略标签时会每次都去拉最新镜像吗？",
+          "answer": "省略标签时通常会用名为 latest 的标签，默认拉取策略却是 missing。如果 A 机器两周前就缓存了这份镜像，再次创建容器时会直接复用。B 机器本地没有镜像，就会去仓库获取现在这个标签指向的内容。两条命令完全相同，镜像 ID 仍可能不同。\n\n如果目的是每次创建前检查仓库当前版本，可以使用 `--pull=always`。若要让两台同架构机器严格运行同一份内容，就应指定经验证的镜像摘要，核对容器实际使用的镜像 ID。之后再把另一个镜像拉到本机，并不会替换已经创建好的容器根文件系统。",
+          "research_query": "site:docs.docker.com docker run image pull policy missing always never local latest new registry image digest does not update existing container",
+          "references": [
+            {
+              "title": "docker container run | Docker Docs",
+              "url": "https://docs.docker.com/reference/cli/docker/container/run"
+            }
+          ]
+        },
+        {
+          "question": "在流水线里前台执行 docker run，分别拿到 125、126、127 三种退出码。怎样初步判断错误发生在应用启动前还是启动后？",
+          "answer": "按 Docker 对前台 run 的约定，125 通常表示 Docker 自身没能完成这次运行请求，例如命令参数不合法。126 表示找到了要执行的命令，但无法调用，例如把一个目录当成可执行文件。127 通常表示找不到指定命令。这几类都应该先看 Docker 报错、入口路径和执行权限。\n\n如果入口已经成功运行，其他退出码通常来自容器命令本身。这里存在一个容易混淆的情况，入口 shell 调用内部工具失败，也可能自己返回 127。所以要结合标准错误和容器状态定位。若用了 `-d`，启动命令成功后还得另外等待容器结束，才能拿到业务进程的最终结果。",
+          "research_query": "site:docs.docker.com run docker exit code 125 126 127 command not found cannot be invoked exit status application",
+          "references": [
+            {
+              "title": "Running containers | Docker Docs",
+              "url": "https://docs.docker.com/engine/containers/run/"
+            }
+          ]
+        },
+        {
+          "question": "docker exec 进去开了一个 shell，改了环境变量再退出，为什么 Nginx 还在运行，配置却一点没变？换 attach 会怎样？",
+          "answer": "exec 让运行时在已有容器环境里启动另一个进程。这个 shell 和原来的 Nginx 可以看见同一套容器文件系统，但它们有各自的进程环境。shell 里 export 的变量会传给它后续创建的子进程，无法反过来改动已经启动的主进程。退出这个新 shell，原服务自然继续运行。\n\nattach 则把终端连接到现有容器的输入输出流，不会额外创建一个命令解释器。主进程是 Nginx 时，连上去可能只看到日志。要改变服务行为，应按服务支持的方式更新配置并触发重载，或者修改容器启动配置再重建，不能把交互 shell 当成持久配置入口。",
+          "research_query": "site:docs.docker.com docker container exec new process docker attach main process stdio env changes not persist | site:docs.docker.com docker container attach stdio running container main process bind console",
+          "references": [
+            {
+              "title": "docker container exec | Docker Docs",
+              "url": "https://docs.docker.com/reference/cli/docker/container/exec/"
+            },
+            {
+              "title": "docker container attach | Docker Docs",
+              "url": "https://docs.docker.com/reference/cli/docker/container/attach"
+            }
+          ]
+        },
+        {
+          "question": "服务只要异常退出就希望自动拉起，但运维手动停掉它以后，希望机器重启也别再启动。选哪种重启策略？",
+          "answer": "若是长期运行的服务，通常会选 `unless-stopped`。它会在正常运行的容器意外退出后尝试重启，也会记住人工停止的意图。选择 always 时，人工停止暂时抑制自动拉起，但守护进程下次重启后容器可能再次启动。两者在计划停机后是否恢复这一点上不同。\n\n如果要求严格限定为退出码非零才重试，比如运行一次就应结束的数据导入任务，我会改用 `on-failure:3`，限制失败重试次数。它不会因为 Docker 守护进程重启就自动把任务再跑一遍。还要检查进程是否真的退出，单纯健康状态变成 unhealthy 不会触发普通 Docker 的退出重启策略。",
+          "research_query": "site:docs.docker.com containers start automatically restart policies unless-stopped on-failure manual stop daemon restart",
+          "references": [
+            {
+              "title": "Start containers automatically | Docker Docs",
+              "url": "https://docs.docker.com/engine/containers/start-containers-automatically"
+            }
+          ]
+        },
+        {
+          "question": "Nginx 已经启动，本机访问 8080 正常，另一台机器的容器却访问不到。怎样判断问题出在端口发布还是网络路径？",
+          "answer": "我会先确认本机测的是 `127.0.0.1:8080` 还是主机对外的实际地址。如果 `docker port` 显示只绑定到 `127.0.0.1:8080`，常规远端访问就没有对应的对外入口。若业务确实需要跨机访问，应发布在获准提供服务的内网地址上，并核对协议和目标容器端口。\n\n接下来在调用方主机和它的容器里分别请求相同的目标地址。主机能通而容器不通，重点查调用方的容器路由、DNS 解析和出站限制。两边都不通，再沿两台机器之间的路径检查网络策略与主机防火墙。这样可以把服务进程、发布地址和跨机连通性逐段分开。",
+          "research_query": "site:docs.docker.com docker port publishing host binding 127.0.0.1 localhost remote hosts bridge published TCP UDP port mapping external host",
+          "references": [
+            {
+              "title": "Port publishing and mapping | Docker Docs",
+              "url": "https://docs.docker.com/engine/network/port-publishing/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.docker.com docker engine architecture docker run creates pulls container network read write process daemon Docker client | site:containerd.io runtime v2 shim runc container process lifecycle create start API OCI | site:docs.docker.com get-started docker overview architecture run ubuntu example Docker creates container assigns IP | site:docs.docker.com network bridge port publishing DNAT Docker host addresses",
+      "references": [
+        {
+          "title": "Running containers | Docker Docs",
+          "url": "https://docs.docker.com/engine/containers/run/"
+        },
+        {
+          "title": "containerd docs – Runtime V2",
+          "url": "https://containerd.io/docs/main/runtime-v2/"
+        },
+        {
+          "title": "Port publishing and mapping | Docker Docs",
+          "url": "https://docs.docker.com/engine/network/port-publishing/"
+        }
+      ],
+      "spoken": "命令行先把请求交给 Docker 守护进程。按默认拉取策略，若本地没有这个镜像，守护进程会先取回匹配当前平台的镜像层和配置。随后创建容器记录，准备基于镜像的根文件系统和可写层，结合镜像的默认启动命令与这次指定的端口、挂载和资源限制，得到运行配置。",
+      "detail": "在常见的 Linux Docker Engine、containerd 和 runc 组合里，containerd 通过 shim 调用底层运行时。运行时根据 OCI 配置准备命名空间、挂载、进程身份和资源约束，最终让容器内的入口进程开始执行。`-d` 让命令行返回容器 ID，服务能否接请求还要等 Nginx 真正监听 80 端口。\n\n假设使用默认桥接网络，`-p 8080:80` 把宿主机的 8080 转到容器的 80。另一台机器的容器只要能路由到这台主机、端口也允许访问，就能请求 `http://主机地址:8080`。两台机器各自的本地桥接网络不会因为容器重名就自动互通。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q31257"
+      ]
+    },
+    {
+      "prompt": "两台 Linux 主机各跑一个 Docker 容器，不想把每个内部服务都发布成宿主机端口。能否让它们直接按服务名通信？数据包跨主机时是怎么走的？",
+      "title": "跨主机容器用服务名通信和 Overlay 数据路径",
+      "probes": [
+        {
+          "question": "两台机器都创建了叫 backend 的 bridge，连子网也都配成 172.20.0.0/16。既然地址看上去在同一网段，为什么还不通？",
+          "answer": "两个本地 bridge 是分别由两台 Docker 主机创建的二层网络。名字只在各自管理范围内有意义，配上相同的地址段也没有把它们的广播域连接起来。源容器认为目标就在本地链路，可能直接发出邻居解析请求，这个请求却到不了另一台机器的桥上。\n\n重复网段还会给后续路由带来歧义。同一个目标地址可能在两边都被分配了，甚至访问到了同机的另一个容器。若准备用三层路由打通，就让每台主机使用不同且不重叠的容器网段并安排双向路由。若希望保留一个逻辑网络，就用真正跨节点的网络驱动。",
+          "research_query": "site:docs.docker.com network bridge same host user defined bridges different hosts routing containers same name scope",
+          "references": [
+            {
+              "title": "Bridge network driver | Docker Docs",
+              "url": "https://docs.docker.com/engine/network/drivers/bridge/"
+            }
+          ]
+        },
+        {
+          "question": "两个容器都由 docker run 启动，不想把它们改写成 Swarm service。能演示怎么验证它们确实跨机连通吗？",
+          "answer": "可以让独立容器加入允许手工接入的 overlay。假设 A 是管理节点，B 已加入同一个 Swarm，两边都有下面用到的镜像。先在 A 建网并启动一个只在网络内部提供 HTTP 的容器。\n\n```sh\ndocker network create --driver overlay --attachable backend\ndocker run -d --name demo-web --network backend nginx:alpine\n```\n\n等 Nginx 启动后，在 B 上执行一次请求。\n\n```sh\ndocker run --rm --network backend busybox:1.36 wget -qO- http://demo-web:80/\n```\n\n如果拿到欢迎页，说明在这个例子里容器名解析和跨机 HTTP 路径都有效。命令没有给 Nginx 发布宿主机端口，连接使用的是服务容器实际监听的 80。",
+          "research_query": "site:docs.docker.com overlay attachable network docker network create -d overlay --attachable standalone swarm containers name dns example",
+          "references": [
+            {
+              "title": "docker network create | Docker Docs",
+              "url": "https://docs.docker.com/reference/cli/docker/network/create/"
+            }
+          ]
+        },
+        {
+          "question": "我把 API 改成了三个 Swarm 任务，DNS 却只返回一个地址。它怎样把流量交给三个后端，什么时候要改成 DNSRR？",
+          "answer": "默认的 VIP 模式会给服务提供一个稳定的虚拟地址。客户端连接这个地址后，由服务负载均衡机制为连接挑选运行中的任务。扩缩容时变化的是这个虚拟地址后面的任务集合，客户端不必自己持续维护所有容器 IP。只查到一个地址，并不能说明服务只有一个实例。\n\nDNSRR 让 DNS 返回多个可直连的任务地址，适合调用方已经有自己的代理或客户端调度，比如要根据活跃请求量选择后端。使用它的一方要负责刷新解析结果、避开已退出的任务并处理连接失败。若前面另有外部负载均衡器，还要核对发布端口模式是否与所选发现方式兼容。",
+          "research_query": "site:docs.docker.com swarm network discovery VIP DNSRR endpoint mode DNS round robin load balancing connections",
+          "references": [
+            {
+              "title": "Use Swarm mode routing mesh | Docker Docs",
+              "url": "https://docs.docker.com/engine/swarm/ingress/"
+            }
+          ]
+        },
+        {
+          "question": "外部负载均衡器把请求发到了没有 API 任务的节点 C，居然也收到了响应。是谁把请求送到 A、B 的？",
+          "answer": "Swarm 服务用默认 ingress 方式发布端口时，路由网格可以让每个节点接受这个服务的连接。C 收到发往发布端口的流量后，选择一个真实任务。例如任务在 A，就经过 ingress 网络把流量送到 A 上的目标端口。C 没有应用进程直接监听那个端口，也可能承担了入口转发。\n\n如果希望外部负载均衡器直接挑选实际运行任务的节点，可以考虑按 host 模式发布端口，由它跟踪后端任务的位置。这样少一次跨节点转发的机会，但外部后端列表必须随任务迁移更新。固定宿主机端口还会限制同一节点能同时运行几份相同服务。",
+          "research_query": "site:docs.docker.com ingress routing mesh publish port any node no task host mode bypass target published",
+          "references": [
+            {
+              "title": "Use Swarm mode routing mesh | Docker Docs",
+              "url": "https://docs.docker.com/engine/swarm/ingress/"
+            }
+          ]
+        },
+        {
+          "question": "节点已经成功加入 Swarm，容器也能解析出对方地址，同机访问正常，只有跨机请求一直超时。还可能是哪一段不通？",
+          "answer": "加入 Swarm、发现成员和传输容器流量走的链路不同。默认情况下，管理通信使用 TCP 2377，节点发现涉及 TCP 和 UDP 7946，VXLAN 数据路径通常使用 UDP 4789。管理节点能看到工作节点，只说明管理链路已建立。若节点间的数据报文被拦截，名字仍可能解析成功，真正发过去的业务数据却没有到达。\n\n我会核对集群实际配置的数据地址和端口，检查受信节点之间的双向路由与策略。若启用了加密 overlay，还要考虑 ESP。检查范围限定在集群内部参与通信的节点，业务需要对外服务时单独发布入口，不应把内部隧道端口暴露到公网。",
+          "research_query": "site:docs.docker.com swarm networking ports 4789 UDP 7946 TCP UDP 2377 multicast network overlay trusted hosts",
+          "references": [
+            {
+              "title": "Getting started with Swarm mode | Docker Docs",
+              "url": "https://docs.docker.com/engine/swarm/swarm-tutorial/"
+            }
+          ]
+        },
+        {
+          "question": "小的健康检查一直成功，一传图片或者返回大段结果就卡住。Overlay 为什么会让原来合适的 MTU 变得过大？",
+          "answer": "假设底层链路允许的 IP 包最大是 1,500 字节，外层使用没有额外选项的 IPv4，内层没有 VLAN 标签。封装以后要给外层 IP 头留 20 字节、UDP 留 8 字节、VXLAN 留 8 字节，再装入 14 字节的内层以太网头。留给内层 IP 包的空间只剩 `1500−20−8−8−14=1450` 字节。\n\n较小报文一直低于这个上限，只有发满尺寸数据段时才会暴露问题。若路径 MTU 发现也没有顺利工作，就可能持续重传。我会按实际封装核算开销，逐步增大测试报文并查看重传，检查是否还叠加了 IPv6、加密或其他隧道。",
+          "research_query": "site:rfc-editor.org VXLAN 50 bytes overhead MTU encapsulation IPv4 header UDP ethernet 1500 RFC7348",
+          "references": [
+            {
+              "title": "RFC 7348 · VXLAN 帧格式及路径 MTU 要求",
+              "url": "https://www.rfc-editor.org/rfc/rfc7348.html"
+            }
+          ]
+        },
+        {
+          "question": "机房网络已经能给每台主机分配独立的容器网段，还需要再套一层 VXLAN 吗？",
+          "answer": "可以选择直接路由。假设 A 管理 `10.10.1.0/24`，B 管理 `10.10.2.0/24`。底层网络知道去往前一个网段的下一跳是 A，去往后一个网段的下一跳是 B。两端宿主机具备转发能力，再按 Docker 的桥接网关模式和防火墙规则放行业务端口，就能把包路由到真实的容器地址。\n\n这种做法省去额外隧道头，但要确保地址规划不重叠、双向路由可达，容器网段迁移时也要同步路由。Docker 的普通桥接网络默认还有端口过滤等约束，仅在上游路由器增加一条路由未必足够。服务发现仍要另外解决，路由只负责把包送到指定地址。",
+          "research_query": "site:docs.docker.com network bridge direct routing trusted_host_interfaces gateway mode routed allow-direct-routing published ports NAT",
+          "references": [
+            {
+              "title": "Port publishing and mapping | Docker Docs",
+              "url": "https://docs.docker.com/engine/network/port-publishing/"
+            }
+          ]
+        },
+        {
+          "question": "机器有一张管理网卡和一张高速业务网卡，集群管理正常，跨机模型数据却一直走慢网卡。Swarm 从哪里选的这条路？",
+          "answer": "Swarm 默认可以把管理和容器数据流量放到同一个网络接口。加入集群时指定的 `--advertise-addr` 告诉其他节点该从哪里联系本节点。如果没有另外指定数据路径，容器之间的大流量可能也使用这个地址，机器里安装高速网卡并不会自动让 overlay 改走它。\n\n规划节点时可以分别指定管理地址和 `--data-path-addr`，让隧道端点使用业务网络。还要确认所有参与节点的这些地址能双向到达、MTU 一致。验证时持续在不同主机间传一批已知大小的数据，对比两张接口上的字节增长与实际路由，确认变化发生在数据路径上。",
+          "research_query": "site:docs.docker.com swarm networking --data-path-addr --advertise-addr separate control plane management application traffic interface",
+          "references": [
+            {
+              "title": "Manage swarm service networks | Docker Docs",
+              "url": "https://docs.docker.com/engine/swarm/networking/"
+            }
+          ]
+        },
+        {
+          "question": "节点加入 Swarm 时已经建立了受保护的管理连接，服务之间直接发送 HTTP，传输内容也会自动保密吗？",
+          "answer": "不能这样推断。节点之间用来交换集群状态和管理指令的通信，与两个业务容器之间的 HTTP 流量属于不同路径。默认 overlay 的 VXLAN 封装提供逻辑网络标识和跨机传送能力，单靠封装不能为业务内容提供保密性。\n\nLinux 节点上的用户定义 overlay 可以在创建网络时选择加密，保护相应的跨主机数据流量。默认 ingress 网络要另外考虑。若服务还要求校验对端身份，或一条请求会经过其他网络和代理，则应在相应的应用连接上配置 TLS。启用后需要用同一批真实负载复测吞吐和尾延迟，新增的处理和封装都有成本。",
+          "research_query": "site:docs.docker.com swarm overlay encrypted default management plane mutual TLS application data traffic not encrypted performance penalty",
+          "references": [
+            {
+              "title": "Manage swarm service networks | Docker Docs",
+              "url": "https://docs.docker.com/engine/swarm/networking/"
+            }
+          ]
+        },
+        {
+          "question": "服务迁移到另一台主机后，名字没有变，新客户端访问也正常。老客户端为什么还会连续报连接失败？",
+          "answer": "要看老客户端保留了什么。若它直接按名字解析容器地址，连接池里可能缓存了迁移前的 IP。新的解析结果不会自动改写已经建立的 TCP 连接。即使服务前面是一个稳定 VIP，原连接对应的任务退出后，那条连接上的应用状态也不会自行搬到另一台机器。\n\n我会对照老客户端当前的解析结果、连接池里实际使用的远端地址和出错时刻。迁移后要让连接失败可被及时发现，移除失效连接，按服务名重新解析和建连。对于只读请求可以设置有限次数的重试，修改状态的调用则要先确认上一次是否已被执行，避免网络恢复后重复提交。",
+          "research_query": "site:docs.docker.com networking compose updating containers dynamic IP connections closed service name resolve retry",
+          "references": [
+            {
+              "title": "Networking in Compose | Docker Docs",
+              "url": "https://docs.docker.com/compose/how-tos/networking"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.docker.com overlay network driver attachable swarm standalone containers service discovery communication distributed VXLAN | site:docs.docker.com overlay networking tutorial attach standalone containers ping alpine docker create attachable swarm DNS | site:rfc-editor.org RFC7348 VXLAN tunnel endpoint encapsulation inner MAC UDP network identifier",
+      "references": [
+        {
+          "title": "Overlay network driver | Docker Docs",
+          "url": "https://docs.docker.com/engine/network/drivers/overlay/"
+        },
+        {
+          "title": "Manage swarm service networks | Docker Docs",
+          "url": "https://docs.docker.com/engine/swarm/networking/"
+        },
+        {
+          "title": "RFC 7348 · VXLAN 封装与隧道端点",
+          "url": "https://www.rfc-editor.org/info/rfc7348/"
+        }
+      ],
+      "spoken": "可以。若两台 Docker 主机已经加入同一个 Swarm，我会让调用方和服务端加入同一个用户定义的 overlay 网络。服务端在容器内监听 8000，调用方用 `http://api:8000` 访问。服务名在这个网络里解析，内部通信无需给每个容器再分配一组宿主机对外端口。",
+      "detail": "看一次跨机发送。调用方先得到 api 的虚拟服务地址或任务地址。若使用服务虚拟 IP，网络层还要为这条连接选一个后端。目标在另一台主机时，源主机把内部以太网帧封装成 VXLAN 报文，外层地址是两台主机的隧道端点，网络标识 VNI 用来区分逻辑网络。\n\n底层网络按外层地址把包送到目标主机，目标端解封装，再交给对应容器。若两边跑的是独立 `docker run` 容器，创建网络时还要允许手工接入，通常使用 `--attachable`。如果没有 Swarm 或其他跨主机网络，两台主机各建一个同名 bridge 并不能建立这条路径。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q31257"
+      ]
+    },
+    {
+      "prompt": "在一台装好 Docker 的 Linux VPS 上，怎样启动 Nginx 提供静态网页？关闭 SSH 后服务要继续运行，主机重启后也要能恢复。",
+      "title": "在 VPS 上启动 Nginx 并让网页持续可用",
+      "probes": [
+        {
+          "question": "同一条 -p 80:80 在两台 VPS 上都失败，一台报地址已使用，另一台报没有权限。该分别怎么处理？",
+          "answer": "前一种说明宿主机的目标地址和端口已有监听者。先查已有 Web 服务、反向代理和其他容器的端口发布情况。如果已有代理在统一处理几个站点，可以让新容器只发布 `127.0.0.1:8080:80`，由现有入口按域名转发，就不必和它争 80 端口。\n\n后一种要确认是不是使用了 rootless Docker。某些 Linux 主机默认不允许普通用户绑定低于 1024 的特权端口，容器内部能监听 80，并不代表外层也能占用宿主机的 80。改用获准的高位端口，再通过已有的受管入口对外提供服务即可。",
+          "research_query": "site:docs.docker.com rootless mode exposing privileged ports port 80 bind rootless unprivileged port 8080",
+          "references": [
+            {
+              "title": "Troubleshooting | Docker Docs",
+              "url": "https://docs.docker.com/engine/security/rootless/troubleshoot/"
+            }
+          ]
+        },
+        {
+          "question": "我用 -v 挂载单个 nginx.conf，启动报 not a directory，回到宿主机发现 nginx.conf 居然是一个目录。怎么来的？",
+          "answer": "绑定挂载的短写 `-v` 遇到不存在的宿主机源路径时，Docker 可以自动创建一个目录，哪怕最后一段名字叫 nginx.conf。若把这个目录挂到镜像里原本是普通文件的 `/etc/nginx/nginx.conf` 上，两侧文件类型不匹配，运行时就会在应用启动前失败。\n\n我会先检查源路径是文件还是目录，确认没有拼错工作目录，并核对它是否位于 Docker 守护进程实际运行的那台机器。准备好真正的配置文件后再挂载。单文件配置我更倾向用 `--mount type=bind`，默认找不到源路径就会直接报错，问题能在第一次启动时暴露出来。",
+          "research_query": "site:docs.docker.com run bind mounts --mount source path does not exist -v automatically directory mounting nginx.conf not a directory",
+          "references": [
+            {
+              "title": "Bind mounts | Docker Docs",
+              "url": "https://docs.docker.com/engine/storage/bind-mounts/"
+            }
+          ]
+        },
+        {
+          "question": "还没挂网页目录时能看到欢迎页，一挂上去访问根路径就变成 403。是只读挂载把读取也禁止了吗？",
+          "answer": "只读挂载限制写入，Nginx 仍然可以读取权限允许的文件。更常见的是挂载目录遮住了镜像自带的 index.html。比如构建产物实际位于 `/srv/site/dist/index.html`，却把 `/srv/site` 挂成站点根目录。请求 `/` 时找不到指定的首页，默认又不开放目录列表，就可能返回 403。\n\n我会看错误日志是提示目录索引被禁止，还是文件访问被拒绝。前者检查 root、index 和实际挂载层级，后者检查 worker 用户能否穿过每层父目录并读取文件。直接请求一个已知存在的静态资源，也能帮助区分是整个目录不可读还是仅缺少首页。",
+          "research_query": "site:nginx.org docs http index module root directory index.html autoindex 403 forbidden static serving | site:nginx.org autoindex off directory default directory listing index files",
+          "references": [
+            {
+              "title": "Module ngx_http_index_module",
+              "url": "https://nginx.org/en/docs/http/ngx_http_index_module.html"
+            },
+            {
+              "title": "Module ngx_http_autoindex_module",
+              "url": "https://nginx.org/en/docs/http/ngx_http_autoindex_module.html"
+            }
+          ]
+        },
+        {
+          "question": "只改了反向代理配置，不想重建容器、也不想让正在下载文件的用户断开。怎样让新配置生效？",
+          "answer": "前提是已经把配置目录挂进容器，容器确实能看到新文件。我会先执行 `docker exec web nginx -t`，检查语法和引用文件能否打开。通过后再执行 `docker exec web nginx -s reload`。若怀疑改错了配置文件，可以用 `nginx -T` 在受控终端检查完整展开的配置。\n\n重载时 master 会尝试应用新配置，成功后启动新的 worker，并让旧 worker 停止接受新连接、继续处理已有请求。若新配置无法应用，master 可以继续沿用旧配置。最后我会用新建连接访问改动的路由，核对响应并查看错误日志。单纯修改同一路径的静态文件通常不需要重载配置。",
+          "research_query": "site:nginx.org docs nginx command line -t -T reload HUP master old worker processes graceful configuration error",
+          "references": [
+            {
+              "title": "Controlling nginx",
+              "url": "https://nginx.org/en/docs/control.html"
+            },
+            {
+              "title": "Command-line parameters",
+              "url": "https://nginx.org/en/docs/switches.html"
+            }
+          ]
+        },
+        {
+          "question": "用 VPS 的 IP 访问出现了 Nginx 默认页，访问自己的域名却是另一个页面。怎么在域名解析切换前确认新站是否正确？",
+          "answer": "同一个监听地址和端口下可以有多个 server 块。普通 HTTP 请求到达后，Nginx 会根据 Host 选择匹配的 server_name。直接访问 IP 时，Host 往往就是那个 IP，未匹配时请求会交给该监听端口的默认站点。所以看到默认页只能证明有一个站点回应了请求。\n\n可以从 VPS 本机执行 `curl -H \"Host: site.example.com\" http://127.0.0.1/`，把域名替换成配置的实际值。这样请求仍然发到本机，却按目标域名匹配路由。若返回正确的页面，再从外部用指定目标地址的方式重复测试，就能把 DNS 切换和站点配置分开验证。",
+          "research_query": "site:nginx.org docs http request processing server_name listen default_server Host curl nginx shows welcome page wrong domain",
+          "references": [
+            {
+              "title": "How nginx processes a request",
+              "url": "https://nginx.org/en/docs/http/request_processing.html"
+            }
+          ]
+        },
+        {
+          "question": "网页能打开，代理到后端的 /api/users 一直是 404。把 proxy_pass 最后那个斜杠删掉就好了，为什么？",
+          "answer": "假设是普通前缀匹配 `location /api/`，没有额外重写。写 `proxy_pass http://backend:8000/` 时，地址后面包含了 URI 部分 `/`。Nginx 会把请求中匹配的 `/api/` 前缀替换成 `/`，于是原来的 `/api/users` 到达后端时变成 `/users`。\n\n改成 `proxy_pass http://backend:8000` 就没有指定替换用的 URI，普通情况下会把原请求路径 `/api/users` 交给后端。后端若注册的路由本来就带 /api 前缀，后者才能匹配。排查时可以对比代理入口记录和后端收到的实际路径，判断 404 是哪一层返回的。",
+          "research_query": "site:nginx.org docs proxy_pass trailing slash replaces URI prefix location /api/ request nginx proxy_pass",
+          "references": [
+            {
+              "title": "Module ngx_http_proxy_module",
+              "url": "https://nginx.org/en/docs/http/ngx_http_proxy_module.html"
+            }
+          ]
+        },
+        {
+          "question": "直连模型接口时文字逐段出来，经过 Nginx 却等很久才一下子跳出一整段。先查转发里的哪个设置？",
+          "answer": "我会先用 `curl -N` 分别访问上游和代理地址，记录第一段数据到达时间和后续间隔。若上游一直在发 SSE 事件，经过代理后却攒成一批，先检查响应缓冲。可以只在流式接口对应的 location 里设 `proxy_buffering off`，或者让上游返回 `X-Accel-Buffering: no`，并确认代理没有忽略这个头。\n\n如果现象是沉默一段时间后连接被关闭，还得看 `proxy_read_timeout`。它约束的是连续两次从上游读取之间允许等待的时间。长时间没有输出的工具调用可以定期发合法的心跳事件，同时设置符合真实业务时长的超时。",
+          "research_query": "site:nginx.org nginx reverse proxy SSE proxy_buffering X-Accel-Buffering no proxy_read_timeout two successive read operations",
+          "references": [
+            {
+              "title": "Module ngx_http_proxy_module",
+              "url": "https://nginx.org/en/docs/http/ngx_http_proxy_module.html"
+            }
+          ]
+        },
+        {
+          "question": "宿主机上的证书已经续期，浏览器为什么还看到昨天那张旧证书？容器里怎样让续期真正生效？",
+          "answer": "先确认 HTTPS 实际在哪一步终止。如果前面还有云负载均衡或 CDN，浏览器看到的可能是入口设备使用的证书。若确实由这个 Nginx 负责，检查容器中配置引用的证书链和私钥路径，确认更新后的文件在挂载目录里可读，尤其注意符号链接是否指向了没有挂进去的目录。\n\n对普通静态证书路径，磁盘文件更新后还要让 Nginx 重新加载配置。可以用 Certbot 的部署钩子在成功续期后执行配置检查，通过后再重载服务。接着用带正确域名的新 TLS 连接核对证书序列号和到期时间。私钥只授予所需进程读取权限，避免随镜像分发。",
+          "research_query": "site:nginx.org docs HTTPS server certificate chains private key permissions certificate reload nginx ssl_certificate fullchain | site:eff-certbot.readthedocs.io renew deploy hook certbot nginx live archive symlinks",
+          "references": [
+            {
+              "title": "Configuring HTTPS servers",
+              "url": "https://nginx.org/en/docs/http/configuring_https_servers.html?authuser=0"
+            },
+            {
+              "title": "Certbot Documentation",
+              "url": "https://eff-certbot.readthedocs.io/_/downloads/en/stable/pdf/#page=41"
+            }
+          ]
+        },
+        {
+          "question": "访问日志里偶尔有 502 和 504，怎么判断是连后端都没连上，还是后端计算耗时太长？",
+          "answer": "我会让日志带上实际的 `$upstream_addr`、`$upstream_status`、`$upstream_connect_time`、`$upstream_header_time` 和 `$upstream_response_time`。例如错误日志出现连接被拒绝，首部时间为空，就先核对所选后端是否仍在监听对应端口。502 也可能来自上游异常关闭或响应格式错误，不能只凭状态码定位。\n\n若连接几毫秒就建立，随后长时间拿不到响应头，错误日志明确写了读取上游响应头超时，就去对照后端的请求入队和计算开始时刻。一次请求若经历了多次上游尝试，相关字段会有多组值，要按相同次序与地址配对，再判断是哪一次耗掉了时间。",
+          "research_query": "site:nginx.org docs variables upstream_status upstream_connect_time request_time upstream_response_time access log 502 504",
+          "references": [
+            {
+              "title": "Module ngx_http_upstream_module",
+              "url": "https://nginx.org/en/docs/http/ngx_http_upstream_module.html"
+            }
+          ]
+        },
+        {
+          "question": "部署单页应用后，从首页点进 /questions/42 没问题，直接刷新这个地址却是 404。Nginx 里应该怎么改？",
+          "answer": "从首页点击时，浏览器已经加载了前端路由代码，它可以自己解释 `/questions/42`。刷新时浏览器向服务器发出一次完整的 HTTP 请求，Nginx 会根据 root 寻找实际文件。构建产物通常只有一个 index.html，没有名为 42 的文件，所以直接查找会失败。\n\n可以在确定属于前端的路径下配置 `try_files $uri $uri/ /index.html`，先尝试现有文件和目录，找不到再把入口页面交给浏览器解析。API 路由应有独立的代理规则，静态资源目录也可单独设置找不到就返回 404。否则脚本路径写错时可能收到一份 HTML，浏览器报出的就变成难以理解的脚本解析错误。",
+          "research_query": "site:nginx.org docs serving static content location try_files index html fallback single page app frontend history 404",
+          "references": [
+            {
+              "title": "Module ngx_http_core_module",
+              "url": "https://nginx.org/en/docs/http/ngx_http_core_module.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:hub.docker.com official nginx image docker run share static content /usr/share/nginx/html daemon off nginx configuration | site:docs.docker.com restart unless-stopped after daemon restart docker run -d detached command | site:docs.nginx.com installing nginx open source docker static content docker run mapping volume html image",
+      "references": [
+        {
+          "title": "Nginx 官方镜像说明 · 发布静态文件和端口",
+          "url": "https://raw.githubusercontent.com/docker-library/docs/master/nginx/content.md"
+        },
+        {
+          "title": "Start containers automatically | Docker Docs",
+          "url": "https://docs.docker.com/engine/containers/start-containers-automatically/"
+        },
+        {
+          "title": "docker container run | Docker Docs",
+          "url": "https://docs.docker.com/reference/cli/docker/container/run/"
+        }
+      ],
+      "spoken": "假设 VPS 的 80 端口空闲，网页已放在 `/srv/site/index.html`，并且确实要向外提供 HTTP 服务。我会把网页目录以只读方式挂进 Nginx，让 Docker 在后台管理容器，同时保留镜像默认的前台 Nginx 进程。这样 SSH 断开不会影响服务。",
+      "detail": "```sh\ndocker run -d --name web --restart unless-stopped \\\n  -p 80:80 \\\n  --mount type=bind,src=/srv/site,dst=/usr/share/nginx/html,readonly \\\n  nginx:alpine\ndocker exec web nginx -t\ncurl -fsS http://127.0.0.1/\n```\n\n`-d` 让客户端返回，不用 nohup。容器内部的主进程仍要保持运行，如果入口命令只负责把 Nginx 放到后台就退出，容器也会随之结束。`unless-stopped` 允许 Docker 在守护进程重启后恢复之前运行的容器，并保留人工停机的意图。还要确认 Docker 随主机启动、网页目录在开机时可用，再从外部访问域名核对页面内容。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q52178"
+      ]
+    },
+    {
+      "prompt": "同一份 Linux 程序，在宿主机直接执行与放进 Docker 运行，有哪些能实际观察到的区别？容器退出以后，它写的文件还在吗？",
+      "title": "同一程序在宿主机和容器里运行的实际差别",
+      "probes": [
+        {
+          "question": "一次性任务跑完就退出了，忘记挂输出卷。现在进不了容器，还能把报告取出来吗？",
+          "answer": "先用 `docker ps -a` 确认那一个容器是否还在，并核对执行时间和 ID，避免选到后来重跑的同名任务。如果状态只是 Exited，可以用 `docker diff <容器ID>` 查可写层里新增或修改的路径。找到报告后，用 `docker cp <容器ID>:/out/report.json ./report.json` 复制出来，不需要先把任务重新启动。\n\n如果启动时带了 `--rm`，程序退出后原容器已经自动删除，就不能靠同一个镜像重新拿回这份运行时文件。还要确认输出是否其实写进了单独的卷或外部存储。对于必须留存的产物，之后应把目录挂到独立存储，并在任务完成前核实写入结果。",
+          "research_query": "site:docs.docker.com docker container diff cp stopped container recover files /out report read filesystem before remove | site:docs.docker.com container diff additions changes deletions writable layer command docker diff",
+          "references": [
+            {
+              "title": "docker container cp | Docker Docs",
+              "url": "https://docs.docker.com/reference/cli/docker/container/cp/"
+            },
+            {
+              "title": "docker container diff | Docker Docs",
+              "url": "https://docs.docker.com/reference/cli/docker/container/diff/"
+            }
+          ]
+        },
+        {
+          "question": "配置文件已经复制到镜像的 /app，入口也明明是 /app/server。为什么程序读取 ./config.yaml 仍然报不存在？",
+          "answer": "可执行文件所在目录和进程当前工作目录是两个独立概念。内核可以从绝对路径 `/app/server` 加载程序，进程打开 `./config.yaml` 时却会以当前工作目录为起点。假设工作目录是 `/`，实际查找的文件就成了 `/config.yaml`，不会自动跟到程序所在位置。\n\n我会核对镜像的 WORKDIR、运行时是否用 `-w` 覆盖，以及入口脚本有没有切换目录。可以把默认目录明确设为 `/app`，也可以通过参数传绝对路径。还有个细节是启动时指定的工作目录若不存在，Docker 可能为它新建空目录，所以目录存在也不代表配置文件已正确放在那里。",
+          "research_query": "site:docs.docker.com WORKDIR docker run -w --workdir default working directory path environment relative files",
+          "references": [
+            {
+              "title": "docker container run | Docker Docs",
+              "url": "https://docs.docker.com/reference/cli/docker/container/run/"
+            }
+          ]
+        },
+        {
+          "question": "宿主机和容器看到的 uname -r 相同，为什么把宿主机编译的二进制放进容器，还是会报 GLIBC 版本找不到？",
+          "answer": "`uname -r` 反映的是内核版本，glibc 是用户态库。动态链接的程序在编译和链接时可能引用某个较新版本才提供的符号。容器里也有 libc.so.6，但如果镜像带的库较旧，加载器虽然找到了文件，却找不到二进制要求的符号版本，程序在进入 main 之前就可能失败。\n\n我会对照目标文件的版本依赖和运行镜像内实际解析到的库，检查 RUNPATH、加载器缓存和环境变量是否改变了搜索结果。通常在与目标发行版兼容的构建阶段编译，或者选用匹配的运行镜像。直接把宿主机的库目录整体挂进容器，反而可能打乱原本配套的依赖。",
+          "research_query": "site:man7.org linux ld.so dynamic library search paths RPATH RUNPATH LD_LIBRARY_PATH /etc/ld.so.cache glibc versions",
+          "references": [
+            {
+              "title": "ld.so(8) - Linux manual page",
+              "url": "https://man7.org/linux/man-pages/man8/ld.so.8.html"
+            }
+          ]
+        },
+        {
+          "question": "同样的压力测试，宿主机能撑住，容器里一千多条连接就开始报 Too many open files。应该先增加内存吗？",
+          "answer": "我会先查应用进程自己的 `RLIMIT_NOFILE`。在 Linux 上套接字也占文件描述符，一个反向代理请求还可能同时占住一条客户端连接和一条上游连接。假设软限制是 1,024，还要扣掉日志、监听套接字和其他文件，能够服务的并发连接数可能远低于预期。\n\n用 `/proc/<进程号>/limits` 对照宿主机和容器里的实际资源上限，再观察 fd 目录里的打开数是否会在请求结束后下降。若连接数正常回落但上限确实过低，可以按容量设置容器的 `--ulimit nofile=软限制:硬限制`。若负载已经掉下来，描述符还只增不减，先查连接或文件是否漏关。",
+          "research_query": "site:docs.docker.com ulimit nofile docker run default inherited daemon open files container --ulimit Linux too many open files",
+          "references": [
+            {
+              "title": "docker container run | Docker Docs",
+              "url": "https://docs.docker.com/reference/cli/docker/container/run"
+            }
+          ]
+        },
+        {
+          "question": "Python 直接在终端运行时每秒都有输出，放进后台容器后 docker logs 却隔一阵才跳出一大段。日志驱动出了问题吗？",
+          "answer": "先看应用什么时候真正写出了数据。Python 连接交互终端时，标准输出通常按行缓冲。后台容器没有分配终端时，输出可能连接到管道，标准输出改为块缓冲。即使程序每秒执行一次 print，文字也可能还留在进程自己的缓冲区里，Docker 暂时拿不到它。\n\n可以只把一处关键输出改成 `print(value, flush=True)`，或者用 `python -u` 启动进行对照。若这行立刻出现，说明延迟发生在应用提交输出之前。若进程已及时刷新，仍要过很久才能看到，再看日志驱动、转发队列和采集端的刷新周期。",
+          "research_query": "site:docs.python.org stdout non interactive block buffered interactive line buffered PYTHONUNBUFFERED logging container python -u",
+          "references": [
+            {
+              "title": "sys — System-specific parameters and functions — Python 3.15.0 documentation",
+              "url": "https://docs.python.org/3/library/sys.html"
+            }
+          ]
+        },
+        {
+          "question": "宿主机和容器的日志总差八个小时，两个进程共享内核，难道系统时钟还能差这么多？",
+          "answer": "先比较同一事件的 Unix 时间戳。如果时间戳相同，只是一个显示 UTC 的 04 点，另一个显示上海时间的 12 点，那么表示的是同一时刻。容器镜像可以有不同的 `/etc/localtime`、TZ 环境变量和日志格式配置。宿主机配置了本地时区，容器里的程序并不一定跟着使用。\n\n例如 Python 的 `ZoneInfo(\"Asia/Shanghai\")` 会到系统时区数据库或 tzdata 包里寻找规则。精简镜像若两种数据都没有，可能直接报找不到时区。跨服务记录最好带明确的 UTC 偏移或直接记录 UTC，再在展示端转换。若原始时间戳也相差八小时，才继续查时间解析和重复转换。",
+          "research_query": "site:docs.python.org zoneinfo ZoneInfoNotFoundError missing tzdata minimal docker image system time zone database",
+          "references": [
+            {
+              "title": "zoneinfo — IANA time zone support — Python 3.15.3 documentation",
+              "url": "https://docs.python.org/3/library/zoneinfo.html"
+            }
+          ]
+        },
+        {
+          "question": "宿主机能按 db.internal 访问内网数据库，容器里直接用 IP 也能连，偏偏按名字就失败。两边的域名解析配置是同一份吗？",
+          "answer": "先确认宿主机的名称从哪里解析出来。若管理员只在宿主机 `/etc/hosts` 里手工写了 db.internal，Docker 默认不会把这些自定义条目原样复制进每个容器。在用户定义的 Docker 网络里，容器还可能先查询内置 DNS，由它处理服务名并转发外部查询。\n\n我会对比两边 `getent hosts db.internal` 的结果，再查各自的 hosts 和 resolv.conf，确认容器所在网络能到达正确的内网 DNS。若临时测试需要固定映射，可以在启动配置中声明单独的主机条目。长期运行的数据库地址可能发生变化，更合适的是接入统一维护的内部域名解析服务。",
+          "research_query": "site:docs.docker.com networking dns default bridge custom embedded dns /etc/hosts custom entries not inherited host hosts file",
+          "references": [
+            {
+              "title": "Networking overview | Docker Docs",
+              "url": "https://docs.docker.com/engine/network"
+            }
+          ]
+        },
+        {
+          "question": "容器里用 ps 只看见四个进程，程序创建线程却报 Resource temporarily unavailable。怎么会用完进程名额？",
+          "answer": "Linux 的 cgroup 进程数控制器会统计内核任务，线程也占用计数。四个看起来独立的应用进程，如果每个都开了几十个线程，再加上数值计算库创建的线程池，就可能碰到容器配置的 pids.max。只看默认进程列表会严重低估实际任务数量。\n\n我会用能展示线程的进程视图，再核对 `pids.current`、`pids.max` 和 `pids.events`。如果失败时上限命中次数同步增长，先检查是否每个 worker 都按宿主机总核数重复开了线程池。可以让请求级并发与算子内部并行共享一个线程预算，避免单纯放大任务数上限后又出现大量上下文切换。",
+          "research_query": "site:docs.kernel.org cgroup v2 pids.max fork EAGAIN threads PID limit processes Linux container tasks",
+          "references": [
+            {
+              "title": "Control Group v2 — The Linux Kernel documentation",
+              "url": "https://docs.kernel.org/admin-guide/cgroup-v2.html"
+            }
+          ]
+        },
+        {
+          "question": "你说重启同一个容器还能读到文件，可我的程序重启后 /tmp 下什么都没了。这个结论有什么前提？",
+          "answer": "要确认那个路径确实落在容器可写层。若启动配置把 `/tmp` 挂成 tmpfs，进程写的是这一次运行期间的临时文件系统，容器停止后挂载被移除。下次启动重新得到一块空的临时空间，即使容器 ID 没有变化，原来的临时文件也不会回来。\n\n我会先核对容器挂载和启动参数，再看入口脚本有没有主动清理临时文件。可以在普通可写层、tmpfs 和命名卷中各写一个内容不同的标记文件，对照同一容器停启和替换容器两种情况。需要跨运行保存的报告应写到持久目录，把可随时重建的中间结果留给 tmpfs。",
+          "research_query": "site:docs.docker.com tmpfs mounts stop removed Linux memory temporary data tmpfs volume Docker restart",
+          "references": [
+            {
+              "title": "tmpfs mounts | Docker Docs",
+              "url": "https://docs.docker.com/engine/storage/tmpfs/"
+            }
+          ]
+        },
+        {
+          "question": "在宿主机上看进程 RSS 是 900 MiB，docker stats 却显示 1.4 GiB，直接读 memory.current 又更大。哪个数能说明程序用了多少内存？",
+          "answer": "这三个数统计的对象不同。单进程 RSS 反映它当前驻留的页面，无法覆盖同一容器的其他 worker 和全部内核开销。cgroup v2 的 memory.current 统计整个组及其后代当前记账的内存，包含匿名页、归入该组的文件缓存等。Linux 上 Docker CLI 展示用量时还会扣除一部分缓存，在 cgroup v2 下使用 inactive_file。\n\n比如组内记账 2 GiB，其中 inactive_file 约 0.6 GiB，命令行显示 1.4 GiB 就很合理。判断是否接近容器上限时要对照同一组的 memory.current、memory.max 和回收事件。若想找某个进程是不是泄漏，则继续看它的私有内存和堆分配随时间的变化。",
+          "research_query": "site:docs.docker.com docker stats linux memory usage cache difference CLI cgroup memory.current inactive_file cpu host process performance",
+          "references": [
+            {
+              "title": "docker container stats | Docker Docs",
+              "url": "https://docs.docker.com/reference/cli/docker/container/stats/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.docker.com containers process image writable layer container stopping persists removing container data host running executable runtime | site:docs.docker.com containers isolated process host kernel files networks running overrides workdir env user",
+      "references": [
+        {
+          "title": "Running containers | Docker Docs",
+          "url": "https://docs.docker.com/engine/containers/run/"
+        },
+        {
+          "title": "Storage | Docker Docs",
+          "url": "https://docs.docker.com/engine/storage"
+        }
+      ],
+      "spoken": "假设程序启动时读 `./config.yaml`，连 `localhost:5432`，最后把结果写入 `/out/report.json`。在宿主机和普通 Linux 容器中，CPU 指令都由同一台机器执行，系统调用也由同一个内核处理。但三处操作的目标都可能不同，程序表现就会变。",
+      "detail": "相对路径从进程工作目录解析，容器里可能由镜像的 WORKDIR 指定。回环地址属于当前网络命名空间，容器里的 localhost 通常到不了宿主机上的数据库。写结果时若 `/out` 没挂卷，数据会进入这一个容器的可写层。进程还可能因用户身份、内存配额或文件描述符上限不同，遇到宿主机直接运行时没有的错误。\n\n普通容器停止后，可写层还在，重新 start 同一个容器仍能读回结果。删除容器再用同一镜像新建，就没有原来的文件。要让报告跨容器替换保留，可以把 `/out` 绑定到指定宿主目录，或者使用独立的持久卷。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q55316"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "Docker Engine 安全",
+      "https://docs.docker.com/engine/security/"
+    ],
+    [
+      "Docker 构建最佳实践",
+      "https://docs.docker.com/build/building/best-practices/"
+    ],
+    [
+      "Docker 端口发布与网络",
+      "https://docs.docker.com/engine/network/"
+    ],
+    [
+      "Docker 资源约束",
+      "https://docs.docker.com/engine/containers/resource_constraints/"
+    ],
+    [
+      "Docker 构建密钥挂载",
+      "https://docs.docker.com/build/building/secrets/"
+    ],
+    [
+      "OCI Runtime Specification",
+      "https://github.com/opencontainers/runtime-spec"
+    ],
+    [
+      "Docker Overlay 网络",
+      "https://docs.docker.com/engine/network/drivers/overlay/"
+    ],
+    [
+      "Docker 容器运行参考",
+      "https://docs.docker.com/reference/cli/docker/container/run/"
+    ],
+    [
+      "Docker 端口发布",
+      "https://docs.docker.com/engine/network/port-publishing/"
+    ],
+    [
+      "NVIDIA NCCL Developer Guide",
+      "https://docs.nvidia.com/deeplearning/nccl/"
+    ],
+    [
+      "vLLM · Automatic Prefix Caching",
+      "https://docs.vllm.ai/en/stable/features/automatic_prefix_caching/"
+    ]
+  ]
+}

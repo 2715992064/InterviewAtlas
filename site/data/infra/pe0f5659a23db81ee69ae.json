@@ -1,1 +1,905 @@
-@site/data/infra/pe0f5659a23db81ee69ae.json
+{
+  "id": "point:pe0f5659a23db81ee69ae",
+  "title": "量化性能与硬件加速",
+  "questions": [
+    {
+      "prompt": "AWQ 把权重压成 4 位，算矩阵乘前还要反量化，为什么有时更快，有时反而变慢？预填充和解码有什么不同？",
+      "title": "AWQ 多做反量化为什么仍有机会提速",
+      "probes": [
+        {
+          "question": "你刚才说 32 MiB 可以变成 8 MiB。把量化参数算上，实际还能压到四分之一吗？",
+          "answer": "以每 128 个权重一组、每组额外存一个 FP16 尺度和一个打包后的 4 位零点为例。每组数据本身是 `128×4=512` 位，加上 20 位元数据，相当于每个权重平均 `4+20/128=4.15625` 位。相对原来的 16 位，理想压缩倍数是 `16/4.15625≈3.85`。\n\n4096×4096 的权重共有 131072 组，尺度需要 256 KiB，零点需要 64 KiB，加上 8 MiB 数据，总计 8.3125 MiB。这里维度恰好能整除分组和打包宽度。若还要补齐、重排保留副本，或者模型里有嵌入层和输出层继续使用高精度，整个进程的显存降幅就会更小。",
+          "research_query": "site:arxiv.org AWQ per group 128 zero point scaling metadata memory overhead W4A16 4 bit compression",
+          "references": [
+            {
+              "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration",
+              "url": "https://arxiv.org/abs/2306.00978"
+            },
+            {
+              "title": "vLLM v0.10.0 · AWQ 的打包权重、零点和尺度",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/model_executor/layers/quantization/awq.py"
+            }
+          ]
+        },
+        {
+          "question": "不用先跑程序，能不能从矩阵形状看出哪一档更容易卡在读权重上？",
+          "answer": "把乘法写成 `X[M,K]×W[K,N]`，算一次乘加按两次浮点运算，主要工作量约为 `2MKN`。假设权重只从显存读一遍，先忽略输入和输出。FP16 权重要读 `2KN` 字节，所以每读一字节大约做 M 次浮点运算。理想 4 位权重只需 `KN/2` 字节，这个比值就接近 `4M`。\n\n若一台设备在目标精度上的可用算力与带宽之比约为每字节 200 次浮点运算，M=1 时两条路径都离 200 很远，节省权重读取很有价值。M=128 时，低位路径的简化估计已到 512，得重点看计算和解包。这个估计忽略了尺度、激活流量、缓存复用以及真实内核效率，只能帮忙选出值得细测的形状。",
+          "research_query": "site:arxiv.org MARLIN weight-only quantization arithmetic intensity 16 4 bandwidth compute batch size roofline mixed precision",
+          "references": [
+            {
+              "title": "MARLIN: Mixed-Precision Auto-Regressive Parallel Inference on Large Language Models",
+              "url": "https://arxiv.org/abs/2408.11743"
+            }
+          ]
+        },
+        {
+          "question": "为什么同一层 AWQ，255 个词元和 256 个词元时，性能轨迹里出现了完全不同的内核？",
+          "answer": "可以直接查 vLLM v0.10.0 的 `AWQLinearMethod.apply()`。这条实现把输入最后一维当作 K，其余维度的乘积当作本轮的行数。行数小于 256 时调用 `ops.awq_gemm`，达到 256 时先调用 `ops.awq_dequantize` 还原权重，再用 `torch.matmul` 做矩阵乘。跨过阈值后，轨迹里多出单独的反量化操作是这段代码明确做出的选择。\n\n这里要数的是实际送入这一层的总位置。比如输入形状 `[8,32,4096]`，只有 8 条序列，行数也已经是 256。若实际使用了其他后端、不同版本或经过重新打包的内核，分支就可能不同。排查时先确认运行的线性层实现，再扫阈值两边的耗时。",
+          "research_query": "site:docs.vllm.ai v0.10.0 AWQLinearMethod apply FP16_MATMUL_HEURISTIC_CONDITION awq_gemm 256",
+          "references": [
+            {
+              "title": "vLLM v0.10.0 · awq.py 第 196 到 209 行",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/model_executor/layers/quantization/awq.py"
+            }
+          ]
+        },
+        {
+          "question": "所谓融合反量化到底融合在哪儿？每个 4 位权重最后不是照样要变回浮点吗？",
+          "answer": "以 vLLM 这条 AWQ CUDA 实现为例，线程读一个 32 位打包值，其中有 8 个 4 位权重。代码把它们解成成对的半精度值，减去相应的零点，再乘分组尺度。一个量化码 q=11，零点 z=8，尺度 s=0.25，还原出来就是 `(11−8)×0.25=0.75`。后续矩阵乘仍能使用半精度输入。\n\n融合省的是把全矩阵的浮点结果作为中间产物写出、再交给下一个内核读入的过程。每个线程块只准备当前要用的那一小片，参与计算后就能复用片上空间。它并没有让解包和乘尺度消失。如果这些指令占用了太多寄存器，或者访存和计算没能重叠，融合路径同样可能跑不过分开的高效矩阵乘。",
+          "research_query": "site:github.com vllm-project vllm awq gemm dequantize_s4_to_fp16x2 shared memory dequantization fused register cuda awq kernel",
+          "references": [
+            {
+              "title": "vLLM v0.10.0 · AWQ CUDA 权重解包与融合乘法",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/csrc/quantization/awq/gemm_kernels.cu"
+            },
+            {
+              "title": "vllm/vllm/model_executor/layers/quantization/awq_triton.py at main · vllm-project/vllm · GitHub",
+              "url": "https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/awq_triton.py"
+            }
+          ]
+        },
+        {
+          "question": "产品页写 GPU 的 INT4 峰值算力很高，为什么跑 W4A16 时看不到对应的整数矩阵乘指令？",
+          "answer": "W4A16 说的是权重用 4 位、激活保留 16 位。它没有规定硬件一定拿两个 4 位整数做点积。比如一种常用实现把打包权重解成 FP16，与原来的 FP16 激活做乘法。这样能减少权重的存储和读取，真正执行点积的却仍然可以是浮点矩阵指令。\n\n如果想利用整数点积，还得看激活有没有量化成硬件支持的输入类型、打包顺序和维度是否满足指令要求。W8A8 路径可能还要为激活计算尺度，并把整数累加结果缩放回下一层需要的表示。我会看编译出的指令和实际执行的内核，分别统计读了多少字节、哪种乘法占了多长时间，而不会直接拿产品页上的 INT4 峰值去算 W4A16 的延迟。",
+          "research_query": "site:docs.nvidia.com TensorRT INT4 weight only dequantize high precision activations GEMM W4A16 INT8 weights activations tensor cores",
+          "references": [
+            {
+              "title": "Working with Quantized Types — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/10.x.x/inference-library/work-quantized-types.html"
+            }
+          ]
+        },
+        {
+          "question": "AWQ 从激活里挑重要通道，为什么最后改的却是权重？把权重放大再除回来，量化误差不也跟着回去了吗？",
+          "answer": "不经过取整时确实等价。对一个通道，把权重 w 乘以 s，输入 x 除以 s，乘积仍然是 xw。但取整发生在这两个操作之间，还原到原尺度的权重相当于 `Q(sw)/s`。激活很大的通道，哪怕权重只有一点误差，乘上 x 后也会对输出产生明显影响。\n\n假设同一组里还有更大的权重决定范围，量化步长暂时保持 0.1。原权重 0.03 直接取最近值会变成 0。先放大 4 倍得到 0.12，取整到 0.1，再折回原尺度相当于 0.025，误差从 0.03 降到 0.005。实际放大也可能抬高全组步长，连累其他通道，所以要用代表性激活比较整个线性层的输出误差。",
+          "research_query": "site:arxiv.org AWQ activation aware weight quantization saliency channels scaling math equivalent transform divide activation scale error",
+          "references": [
+            {
+              "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration",
+              "url": "https://arxiv.org/abs/2306.00978"
+            }
+          ]
+        },
+        {
+          "question": "同一个 4 位模型，短问答比原来快很多，换成八路长文对话就没什么优势了。除了批量，还该算哪笔账？",
+          "answer": "要算每一步读历史 K/V 的量。假设模型有 32 层，每层 8 个 K/V 头，头维度 128，K/V 仍为 2 字节。一个历史位置跨全模型占 `2×32×8×128×2=131072` 字节，即 128 KiB。一条 8192 词元的历史就有 1 GiB，八条互不共享的历史合起来有 8 GiB。\n\n普通全注意力每次解码都要用到这些历史，实际从显存读多少还取决于缓存命中和内核复用。AWQ 只压了权重，这 8 GiB 历史并没有随之缩小。我会保持并发不变逐步拉长上下文，比较线性层和注意力各自占时。若后者已经主导，就应进一步评估 K/V 的精度和读取方式。",
+          "research_query": "site:arxiv.org long context LLM inference KV cache bandwidth decode bottleneck weight only quantization long context KIVI",
+          "references": [
+            {
+              "title": "KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache",
+              "url": "https://arxiv.org/abs/2402.02750"
+            }
+          ]
+        },
+        {
+          "question": "Profiler 显示量化后 DRAM 带宽利用率从 80% 掉到 40%，这是优化成功了还是退化了？",
+          "answer": "只知道百分比还分不出来。假设硬件可用峰值是每秒 1 TB，原来读写 80 MB 用 100 微秒，平均每秒 800 GB。优化后只搬 20 MB，用 50 微秒，平均每秒 400 GB。带宽比例减半，但同一份工作也快了一倍。反过来，如果仍搬 80 MB 却用 200 微秒，带宽比例同样会降到 40%。\n\n我会先对齐统计范围，把反量化和矩阵乘分开执行时产生的临时张量也算上，再看整段耗时和实际 DRAM 字节数。若字节少了却没提速，就沿 L2、共享内存、指令吞吐和寄存器占用继续查。Nsight Compute 的综合内存吞吐还可能由其他层级决定，不能把它直接当成 DRAM 的数字。",
+          "research_query": "site:docs.nvidia.com nsight compute memory workload analysis tensor throughput DRAM bytes L2 roofline kernel profiling dequantization bottleneck",
+          "references": [
+            {
+              "title": "3. Compute Triage Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/"
+            }
+          ]
+        },
+        {
+          "question": "为什么换一套号称也支持 AWQ 的内核，加载时还要专门把 4 位权重重排一次？只要每个数都是 4 位不就够了吗？",
+          "answer": "4 位只决定一个量化码占几位，没规定一个机器字里的这些码分别属于哪一行、哪一列。比如 MIT 的 AWQ 实现有一步把 8 个局部位置排成 `[0,2,4,6,1,3,5,7]`，还会把多行交织存放。这样一条加载指令拿到的几个数更接近解包和矩阵乘指令希望的排列，能减少运行时的交换工作。\n\n重排通常可以在导出或模型加载时做一次，多轮推理反复使用。若两个内核对顺序的约定不同，直接复用旧文件就可能把权重乘到错误的输入通道上，张量形状仍然完全合法。我会给每个逻辑位置填入可辨认的测试值，先验证打包后按新格式还原能对上，再比较真实权重下的输出。",
+          "research_query": "site:arxiv.org AWQ TinyChat edge LLM GEMM GEMV weight packing parallel dequantization instruction overhead reordering fused | site:github.com mit-han-lab llm-awq pack_intweight reorder weights 0 2 4 6 weight layout interleave",
+          "references": [
+            {
+              "title": "MIT HAN Lab · AWQ 的 pack_intweight 与量化线性层",
+              "url": "https://raw.githubusercontent.com/mit-han-lab/llm-awq/main/awq/quantize/qmodule.py"
+            },
+            {
+              "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration",
+              "url": "https://arxiv.org/abs/2306.00978"
+            }
+          ]
+        },
+        {
+          "question": "压测报告说 AWQ 让服务吞吐翻倍，单个线性层却只快了 10%。你会怎么拆开这两份收益？",
+          "answer": "我会先把两版服务限制在相同的活跃序列数和词元预算，重放相同的提示与生成长度。对比预填充和逐步解码分别快了多少，并核对线性层在原来整轮里占了多少时间。如果它只占一半，即使这一半快 10%，其他部分都不变，整轮也只会快到 `1/(0.5+0.5/1.1)≈1.048` 倍。\n\n第二轮才允许量化版把省下的权重显存用于历史缓存和更大的活跃批次。比如原来只能同时放 12 条长请求，新版能放 28 条，吞吐就可能明显增加。把两轮的实际批量、抢占次数和按时完成的输出放在一起，才能说明收益来自内核执行、可服务容量，还是两者共同作用。",
+          "research_query": "site:docs.vllm.ai GPU quantization benchmark AWQ quality evaluation accuracy vllm benchmark throughput latency serving quantized model",
+          "references": [
+            {
+              "title": "Benchmark CLI - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/benchmarking/cli/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org AWQ activation aware weight quantization on device LLM inference memory bandwidth weight dequantization kernel fuse TinyChat | site:arxiv.org Marlin fp16 int4 mixed precision inference batch sizes bandwidth roofline quantized matmul dequantization",
+      "references": [
+        {
+          "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration",
+          "url": "https://arxiv.org/abs/2306.00978"
+        },
+        {
+          "title": "MARLIN: Mixed-Precision Auto-Regressive Parallel Inference on Large Language Models",
+          "url": "https://arxiv.org/abs/2408.11743"
+        },
+        {
+          "title": "vLLM v0.10.0 · AWQLinearMethod.apply 的两条执行路径",
+          "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/model_executor/layers/quantization/awq.py"
+        }
+      ],
+      "spoken": "反量化确实多做了运算，但省下了从显存读取权重的时间。逐步解码时，若一轮只有几个新词元，读完一大块权重只做很少几行矩阵乘，设备往往在等数据。把权重按 4 位存，读进片上再解包、缩放并直接参与乘法，只要多做的工作比省掉的搬运便宜，整体就会更快。",
+      "detail": "举个 W4A16 的例子。一个 4096×4096 的矩阵，FP16 权重占 32 MiB，4 位数据本身只占 8 MiB，另外还有分组尺度和零点。若内核先把整个矩阵还原成 FP16 写回显存，再读出来相乘，就多了一次大张量的写入和读取，节省的带宽可能被抵消。\n\n预填充可能一次送入数千个位置，同一份权重被很多行复用，计算占比上升。此时成熟的 FP16 矩阵乘有时更有优势。我会固定输入和输出维度，单独改变本轮参与矩阵乘的行数，看实际选中的内核和反量化耗时在哪一档发生变化。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0835",
+        "infra:IG155-Q03"
+      ]
+    },
+    {
+      "prompt": "让你从零写一个 4 位权重的 GEMM，输入、权重和输出的维度会怎么变？怎样证明你把每个权重读对了？",
+      "title": "手写四位权重矩阵乘，分清逻辑维度和存储维度",
+      "probes": [
+        {
+          "question": "你按每行补齐到一个字节，那直接把 ONNX 里的 INT4 原始数据传给这个内核行不行？",
+          "answer": "K 为奇数时很可能不行。ONNX 规定把整个扁平数组中相邻的两个元素放进一个字节，总元素数为奇数才在最后补四位。参考内核却让每行都从新字节开始。比如 N=2、K=3，总共有 6 个数，ONNX 连续打包只要 3 字节，参考格式每行 2 字节，总共要 4 字节。\n\n如果数据依次为 1 到 6，ONNX 的三个字节是 `0x21,0x43,0x65`。按行补零则是 `0x21,0x03,0x54,0x06`。可以加载时重新打包，也可以改成先求 `i=nK+k`，再用 `i//2` 找字节、`i%2` 选高低位。能直接复用的前提还包括行列顺序、符号和分组方式一致。",
+          "research_query": "site:onnx.ai int4 technical row major tensor consecutive flatten odd elements pad low bits packing odd K",
+          "references": [
+            {
+              "title": "4 bit integer types - ONNX 1.25.0 documentation",
+              "url": "https://onnx.ai/onnx/technical/int4.html"
+            }
+          ]
+        },
+        {
+          "question": "一个字节是 0x8F，照你的代码读出来两个数各是多少？把它直接转成 int8_t 再右移有什么问题？",
+          "answer": "低四位是 `1111`，按无符号读是 15，按四位补码是 −1。高四位是 `1000`，按无符号读是 8，按四位补码是 −8。所以这一对权重依次为 −1 和 −8。代码先用无符号右移和 `&15` 把位段提取成 0 到 15 的数，再对大于等于 8 的值减 16，明确完成符号扩展。\n\n直接把整个字节当成八位有符号数，符号位取自第 7 位。算术右移四位能够得到高半字节的有符号值，但低半字节自己的符号位在第 3 位，单做掩码仍会得到正的 15。我把 256 种字节逐个输入，分别用 `[1,0]` 和 `[0,1]` 选中一个权重，核对两种符号位都能正确还原。",
+          "research_query": "site:docs.nvidia.com CUDA signed int4 unpack two complement signed shift nibble sign extension 4 bit tensor core s4",
+          "references": [
+            {
+              "title": "1. Introduction — PTX ISA 9.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/parallel-thread-execution/index.html"
+            }
+          ]
+        },
+        {
+          "question": "G 设成 3 时，同一个字节里的两个权重可能用不同的尺度吗？怎么处理最后不满一组的部分？",
+          "answer": "会。按从 0 开始的 K 方向编号，位置 2 和 3 分别在第二个字节的低四位和高四位，但 `2//3=0`、`3//3=1`，它们已经跨过了分组边界。假设两个量化码都是 4，前一组的尺度是 0.25，后一组是 0.5，那么还原后应该是 1 和 2。给整个字节只读一次尺度就会算错。\n\n这个参考实现按逻辑位置找尺度。K=7、G=3 时，每行共 `⌈7/3⌉=3` 个尺度，最后一组只有位置 6，最后一个字节的高四位不参与计算。测试时我故意把无效的高四位留成全 1，防止多算一项却因为补值恰好是零而没被发现。生产内核如果限制分组必须对齐，可在入口明确校验。",
+          "research_query": "site:onnx.ai onnx dequantizelinear blocked quantization axis block_size scale tensor dimensions K group weight per block",
+          "references": [
+            {
+              "title": "QuantizeLinear - 10 vs 23 - ONNX 1.25.0 documentation",
+              "url": "https://onnx.ai/onnx/operators/text_diff_QuantizeLinear_10_23.html"
+            }
+          ]
+        },
+        {
+          "question": "循环里每次都乘一个尺度很浪费。可以等整个 K 维累加完，最后只乘一次吗？有零点时又怎么办？",
+          "answer": "若某个输出通道的所有 K 位置共用同一个尺度，就能把尺度提到点积外面。分组量化时只能先在组内合并。举例，两组的未缩放点积分别是 10 和 −10，尺度为 0.1 和 0.2。正确结果是 `10×0.1−10×0.2=−1`。若先把两组的整数结果加到零，再乘任何一个尺度都恢复不了。\n\n若每组还有零点 z，可以将这一组对输出的贡献写成 `s×(Σ xₖqₖ−z×Σ xₖ)`，两项求和只遍历本组有效位置。同一行输入的组内和有机会被多个输出通道复用。代价是多维护一些部分和，而且改变累加顺序会影响浮点舍入，所以优化后要重新比较结果与执行时间。",
+          "research_query": "site:arxiv.org quantized matmul per group partial sums group scale after reduction asymmetric zero point GEMM GPTQ kernel",
+          "references": [
+            {
+              "title": "DequantizeLinear - ONNX 1.25.0 documentation",
+              "url": "https://onnx.ai/onnx/operators/onnx__DequantizeLinear.html"
+            }
+          ]
+        },
+        {
+          "question": "你把每个线程分给一个输出元素。大家同时读取第 k 个权重时，显存访问是连续的吗？",
+          "answer": "按这段代码，线程沿 x 方向改变输出列 n，权重的地址是 `n×pitch+k//2`。若 K=4096，pitch 就是 2048 字节，同一行输出里相邻线程读的权重相距 2048 字节。用 16×8 的线程块，一个 warp 覆盖两行、每行 16 列，固定 k 时两行会重复读取同一组 16 个分散地址。输出写回倒是每行连续的。\n\n我会把负责搬权重的线程和最终负责哪个输出的线程分开安排。让一组线程沿 K 连续读入多个打包字节，再在寄存器或共享内存里重新排列，供不同的输出行复用。另一种做法是离线把权重按内核消费顺序排好。验证时看实际访存指令覆盖多少个 32 字节扇区，同时检查重排有没有把开销转移到共享内存。",
+          "research_query": "site:docs.nvidia.com CUDA coalesced global memory access adjacent threads 32 byte sectors matrix transpose strided access best practices",
+          "references": [
+            {
+              "title": "2.2. Writing CUDA SIMT Kernels — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/13.1.1/cuda-programming-guide/02-basics/writing-cuda-kernels.html"
+            }
+          ]
+        },
+        {
+          "question": "想把循环里的乘加直接换成 m16n8k64 的 4 位整数 Tensor Core 指令，你这个内核还缺哪几步？",
+          "answer": "这条整数 MMA 要求两个输入片段都按指定的 4 位格式准备，结果用 32 位整数累加。当前 X 是浮点数，只有权重是 INT4，不能原样替换。要么把权重还原为半精度配合浮点 MMA，要么把激活也量化，处理两边的尺度和零点，并按一个 warp 内各线程的片段布局准备寄存器。\n\n以有符号的 `m16n8k64` 为例，一个 warp 合作计算 16×8 的输出块，K 方向一次推进 64。每个线程持有 4 个 32 位 A 寄存器、2 个 B 寄存器和 4 个累加值。我单独编译了这条 PTX，SM80 反汇编可见 `IMMA.16864.S4.S4`。这说明指令可用，实际接入还得验证尾块、反缩放和输出排列。",
+          "research_query": "site:docs.nvidia.com PTX ISA mma.sync.aligned.m16n8k64 row col s32 s4 s4 warp SM80 shapes integer matrix multiply",
+          "references": [
+            {
+              "title": "NVIDIA PTX ISA · Warp 级 mma 的整数操作数与形状",
+              "url": "https://docs.nvidia.com/cuda/parallel-thread-execution/"
+            }
+          ]
+        },
+        {
+          "question": "如果输入和权重都用有符号 INT4，INT32 累加肯定不会溢出吗？能给出一个明确的上界吗？",
+          "answer": "先假设零点为 0、初始累加值也为 0，整个 K 维用同一尺度。每个有符号 INT4 取值从 −8 到 7，两个数相乘最大正值是 `(-8)×(-8)=64`，最小负值是 −56。为保证对任何输入都不越过有符号 32 位正上限，需要 `64K≤2³¹−1`，所以 K 最大是 33554431。常见的几千或几万维点积远低于这个界。\n\n这个推导不能原样套在所有实现上。如果先减非零零点，有效整数的绝对值可能超过 8。若把偏置、其他分块结果或补偿项一起累加，也要为它们预留范围。实际测试我会构造最大同号乘积和正负交替两组输入，用更宽的整数做参考，检查中间累加和最终缩放。",
+          "research_query": "site:docs.nvidia.com PTX ISA signed 4 bit accumulation s32 overflow wrap saturate mma integer accumulation finite",
+          "references": [
+            {
+              "title": "PTX ISA",
+              "url": "https://docs.nvidia.com/cuda/pdf/ptx_isa_8.7.pdf#page=391"
+            }
+          ]
+        },
+        {
+          "question": "解码时 M=1，N=1024，K=32768。只按输出矩阵分块，GPU 可能吃不满，你会怎么把 K 维也并起来？",
+          "answer": "比如一个线程块负责 128 个输出列，M 又只有一行，沿输出平面一共才有 8 个块。可以把 K 方向再拆成 16 份，每份 2048 个位置，让 128 个块分别计算部分和。最后再沿这 16 份做一次归约。若用 FP32 保存中间结果，这个例子需要 `16×1024×4=64 KiB` 的临时空间。\n\n量化矩阵乘还要让每个分块找到正确的尺度。若 G=128，2048 正好对齐 16 组，各块可以在局部完成反缩放再相加。若切点落在组内，组号必须继续按全局 k 计算。多拆几份虽然增加并行度，也增加中间结果读写和归约成本，因此要比较包含最后一次合并的完整执行时间。",
+          "research_query": "site:docs.nvidia.com CUDA cutlass GEMM split K parallel reduction partial outputs workspace split K small m n precision",
+          "references": [
+            {
+              "title": "Efficient GEMM in CUDA — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/4.3.1/media/docs/cpp/efficient_gemm.html"
+            }
+          ]
+        },
+        {
+          "question": "你说六组输入都和参考结果完全相等。浮点乘加还有舍入误差，为什么这次敢直接判相等？",
+          "answer": "这是专门为检查索引设计的数据。CPU 对照里，输入取小整数乘 `1/8`，尺度取 1 到 32 的整数乘 `1/32`，权重是 −8 到 7。每个乘积都是 `1/256` 的整数倍。最大测试长度只有 129，按这些范围把分子绝对值加起来仍不到 `2²⁴`，所以在普通 FP32 下这些部分和可以精确表示。这样若一处不相等，先查符号位、行跨距和分组索引会更直接。\n\n换成真实量化参数，就要用高精度反量化参考值，按绝对和相对误差检查。CPU 模拟也覆盖不了真实 GPU 的并发执行。上设备后我会对奇数宽度、尾块和不同步长运行 Compute Sanitizer，另外核对数值结果。",
+          "research_query": "site:docs.nvidia.com compute sanitizer memory correctness testing matrix multiply CUDA memory checker unit testing numerical accuracy known good outputs tolerance",
+          "references": [
+            {
+              "title": "Compute Sanitizer — Compute Sanitizer",
+              "url": "https://docs.nvidia.com/compute-sanitizer/ComputeSanitizer/"
+            }
+          ]
+        },
+        {
+          "question": "如果拿到一张真实 GPU，你会用什么对照来证明这个低比特内核值得继续优化？",
+          "answer": "先固定相同的量化码和尺度，保留三条路径。第一条把权重预先还原好，用成熟的浮点 GEMM 单测乘法。第二条每次先反量化到临时张量，再调同一个 GEMM。第三条边读打包权重边还原计算。三者先按同一个参考结果验算。第二条和第三条的差能看出省掉中间张量值不值，第一条给出不含反量化成本的对照。\n\n我会用解码的小 M 和预填充的大 M 分别测，预热后多次计时。若矩阵能全部留在 L2，就增加轮换的权重工作集，分开报告热缓存和轮换结果。说明打包是在部署时做一次还是每次都做，也要把额外的分块归约算进去。最后再和目标设备已有的同格式优化内核对比，确定手写实现还有多少差距。",
+          "research_query": "site:docs.nvidia.com cuda CUTLASS GEMM performance comparison baseline benchmark validating throughput FLOPs int4 bandwidth kernel warmup cuda event profiler",
+          "references": [
+            {
+              "title": "CUTLASS Operator API Profiler — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/latest/operators/cutlass/profiler/README.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com TensorRT int4 packing two values byte first low 4 bits block quantization weight matrix dimensions K N | site:onnx.ai technical int4 data type packing low nibble INT4 two complement sign extension int4 odd padding",
+      "references": [
+        {
+          "title": "4 bit integer types - ONNX 1.25.0 documentation",
+          "url": "https://onnx.ai/onnx/technical/int4.html"
+        },
+        {
+          "title": "Quantization Schemes — NVIDIA TensorRT",
+          "url": "https://docs.nvidia.com/deeplearning/tensorrt/latest/inference-library/quantized-types-schemes.html"
+        }
+      ],
+      "spoken": "量化不改变矩阵乘的逻辑维度。以线性层为例，输入 X 是 M×K，权重 W 按 N×K 存，计算 `Y=XWᵀ`，输出仍是 M×N。我会先写一个有符号 4 位权重、浮点输入和累加的参考内核。把打包规则、尺度和转置关系逐个验证，再考虑怎样让一个线程块共同读一片数据。",
+      "detail": "约定沿每行的 K 方向打包，偶数位置占低四位，奇数位置占高四位。每行单独补齐到字节，所以权重缓冲形状是 `[N,⌈K/2⌉]`，每 G 个位置共用一个尺度，尺度表是 `[N,⌈K/G⌉]`，要求 G 为正，零点为 0。下面用一个线程计算一个输出，线程块可取 16×8。\n\n```cuda\nextern \"C\" __global__ void linear_i4(\n    const float* x, const unsigned char* w,\n    const float* s, float* y,\n    int M, int N, int K, int G) {\n    long long n = blockIdx.x * blockDim.x + threadIdx.x;\n    long long m = blockIdx.y * blockDim.y + threadIdx.y;\n    if (m >= M || n >= N) return;\n    long long pitch = (K + 1LL) / 2;\n    long long groups = (K + 1LL * G - 1) / G;\n    float acc = 0.f;\n    for (int k = 0; k < K; ++k) {\n        unsigned b = w[n * pitch + k / 2];\n        int u = (b >> (4 * (k & 1))) & 15;\n        int q = u < 8 ? u : u - 16;\n        float a = q * s[n * groups + k / G];\n        acc += x[m * K + k] * a;\n    }\n    y[m * N + n] = acc;\n}\n```\n\n这段代码用 NVRTC 按 SM80 编译通过。我还把同一段索引和运算放在 CPU 上模拟线程执行，对照未打包矩阵乘，覆盖 256 种字节组合和 6 组形状。确认的是打包、寻址与尾部处理，GPU 吞吐要另行实测。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG041-Q11",
+        "infra:IG142-Q02"
+      ]
+    },
+    {
+      "prompt": "只量化权重有哪些常见做法？如果为 FP16 激活和 INT4 权重写 CUDA 内核，Marlin 怎样让访存与计算重叠？",
+      "title": "沿 Marlin 内核看只量化权重的访存设计",
+      "probes": [
+        {
+          "question": "拿到一个 4 位 GPTQ 或 AWQ 检查点，能直接把权重指针交给原版 Marlin 吗？",
+          "answer": "先核对量化的数学约定。原版 `Layer.pack()` 按尺度除权重、取整、加 8 再限制到 0 至 15，解包时相当于减去固定偏移 8。若检查点每组有不同零点，直接搬过去就会平移整组数值。有的格式还会调整输入通道顺序，尺度和分组索引也要一起对应。\n\n再看具体版本的布局要求。原仓库这个封装只接受整列共用尺度或每组 128，输入维度要能被 128 整除，输出维度要能被 256 整除。语义一致、只有排列不同，可以做无损重排。若零点约定不同而内核根本不支持，就要选支持该格式的实现，或者重新量化并检查误差。其他项目扩展过的 Marlin 可能有不同支持范围。",
+          "research_query": "site:arxiv.org AWQ GPTQ Marlin kernel supported formats symmetric group size packing activation order checkpoint",
+          "references": [
+            {
+              "title": "原版 Marlin · Layer 初始化限制与 pack 实现",
+              "url": "https://raw.githubusercontent.com/IST-DASLab/marlin/master/marlin/__init__.py"
+            },
+            {
+              "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration",
+              "url": "https://arxiv.org/abs/2306.00978"
+            }
+          ]
+        },
+        {
+          "question": "一个输入维度 4096、输出维度 11008 的线性层，为什么打包后的 B 变成了 256×22016？最后一维看起来还翻倍了。",
+          "answer": "这里 B 的元素类型是 32 位整数，每个元素能装 8 个 4 位权重。原版封装先按 16×16 的小块组织逻辑上的 K×N 权重，再把 K 方向的 16 行并进后面的存储维度，最后按每 8 个量化码合成一个整数。所以形状是 `[K/16,N×16/8]`，代入就是 `[256,22016]`。\n\n可以反算检查，`256×22016×8=4096×11008`，权重数量完全一致，数据部分占 21.5 MiB。如果每 128 个输入位置共用一个尺度，还需要一张 `[32,11008]` 的半精度尺度表，占 688 KiB。运行时输出列数由逻辑 N 决定，不能直接拿打包缓冲区的最后一维给输出分配空间。",
+          "research_query": "site:github.com IST-DASLab marlin kernel packed weight tiles B scale permutation 16x16 tensor core layout",
+          "references": [
+            {
+              "title": "原版 Marlin · B 和 s 缓冲区形状及布局变换",
+              "url": "https://raw.githubusercontent.com/IST-DASLab/marlin/master/marlin/__init__.py"
+            }
+          ]
+        },
+        {
+          "question": "GPU 缓存越多通常越好，为什么这里反而给权重设置了优先驱逐的提示？",
+          "answer": "小批量解码时，不同输出列都会使用同一个输入向量。比如 M=1、K=4096，半精度输入只有 8 KiB，而一个 4096×11008 的四位权重矩阵就有 21.5 MiB。许多线程块要重复读那 8 KiB 的激活，自己负责的权重却可能只用这一次。两者用同样的保留优先级，大量流过的权重可能把更值得留下的激活挤掉。\n\n原版内核在部分异步复制里用 `L2::evict_first` 创建缓存策略，告诉硬件替换时可以优先考虑这类数据。这是提示，并不保证权重完全绕过 L2。若换成权重很小、能反复命中的场景，我会重新比较策略开关下激活的命中和整层耗时。",
+          "research_query": "site:docs.nvidia.com PTX cp.async.cg shared global L2 evict_first policy cache streamed weights reuse activations",
+          "references": [
+            {
+              "title": "PTX ISA",
+              "url": "https://docs.nvidia.com/cuda/pdf/ptx_isa_9.0.pdf#page=266"
+            },
+            {
+              "title": "Marlin CUDA · 带 L2 驱逐提示的 16 字节异步搬运",
+              "url": "https://raw.githubusercontent.com/IST-DASLab/marlin/master/marlin/marlin_cuda_kernel.cu"
+            }
+          ]
+        },
+        {
+          "question": "代码里既有 cp.async.wait_group 又有 __syncthreads，留一个不就够了吗？",
+          "answer": "`cp.async.commit_group` 按发出复制的线程把先前操作组成一组。该线程执行 `wait_group 1`，允许最多还剩最近一组未完成，之前的组必须完成。它解决的是这个线程发出去的异步复制进行到了哪里。单靠线程块的普通屏障，不能替代对这些异步事务完成状态的等待。\n\n另一方面，某个线程等完自己的复制，也不能保证隔壁线程已经把它负责的部分搬好。若后续计算要交叉读取其他线程写入的共享内存，通常还得让相关线程在正确位置汇合。比如两组复制已经提交，第一组给当前计算用，第二组预取下一片，各线程等第一组后再做块内同步，就能一边用第一片，一边让第二片继续搬。",
+          "research_query": "site:docs.nvidia.com cp.async commit_group wait_group pending stages __syncthreads cross thread shared memory CUDA PTX ISA",
+          "references": [
+            {
+              "title": "PTX ISA",
+              "url": "https://docs.nvidia.com/cuda/pdf/ptx_isa_9.2.pdf#page=329"
+            },
+            {
+              "title": "Marlin CUDA · 异步复制等待与块内同步",
+              "url": "https://raw.githubusercontent.com/IST-DASLab/marlin/master/marlin/marlin_cuda_kernel.cu"
+            }
+          ]
+        },
+        {
+          "question": "反量化代码里有个 0x64006400。它怎么就能把几个整数变成 FP16，为什么还要减 1032？",
+          "answer": "把其中一个 16 位部分 `0x6400` 按 FP16 解释，值恰好是 1024。在这个数量级，相邻的可表示数相差 1。用位操作把四位码 u 放进最低四位，新的浮点数就是 `1024+u`。原版 Marlin 用固定偏移 8 表示有符号值，所以减 `1032=1024+8`，正好得到 `u−8`。重复两份常数是为了同时处理两个半精度值。\n\n高半字节也有个技巧。保留它原来的位移，构造出来的是 `1024+16u`，用半精度乘加做 `(1024+16u)/16−72`，同样得到 `u−8`。我用全部 16 个编码验证过，两条路径都依次还原为 −8 到 7。之后还要乘量化尺度才是真正用于计算的权重。",
+          "research_query": "site:github.com IST-DASLab marlin dequant half2 lop3 prmt 0x6400 0x64006400 int4 magic number fp16 fast",
+          "references": [
+            {
+              "title": "原版 Marlin · dequant 函数中的半精度位操作",
+              "url": "https://raw.githubusercontent.com/IST-DASLab/marlin/master/marlin/marlin_cuda_kernel.cu"
+            }
+          ]
+        },
+        {
+          "question": "权重已经离线重排过，为什么激活写进共享内存还要做一次 XOR？这里的 int4 也是四位数吗？",
+          "answer": "CUDA 里的 `int4` 是四个 32 位整数构成的向量类型，总共 16 字节。这里用它表示一次搬运的数据块，可以装 8 个 FP16 激活。它和权重压缩所说的 INT4 是两件不同的事。权重的离线重排解决了权重怎么进寄存器，激活还有自己独立的一套访问顺序。\n\n激活写进去时希望相邻线程能高效搬运，取出来时又要按矩阵指令的片段排列。若行跨距让多行的相同列落在相同几组 bank，就可能产生冲突。原版 Marlin 用行号参与异或来错开物理位置，写入和读出都使用一致的地址变换。由于内核展开后很多偏移不再变化，还可以提前算好变换后的读写索引，减少主循环里的地址计算。",
+          "research_query": "site:github.com IST-DASLab Marlin CUDA shared memory activation XOR transform bank conflicts ldmatrix registers warp load",
+          "references": [
+            {
+              "title": "Marlin CUDA · transform_a 和共享内存读写地址预计算",
+              "url": "https://raw.githubusercontent.com/IST-DASLab/marlin/master/marlin/marlin_cuda_kernel.cu"
+            }
+          ]
+        },
+        {
+          "question": "让一个 warp 算完一块输出最省事。为什么 Marlin 有时让几个 warp 算同一块，最后还得用共享内存归约？",
+          "answer": "小批量时输出平面很窄。如果为了让一个线程块容纳更多 warp 而不断扩大输出块，整个网格里可分出去的块数就会减少，最后一些计算单元可能分不到活。另一种办法是保持输出块大小，让几个 warp 在 K 方向上分工。这样既能保留足够的独立工作，也能在等待数据时切换到其他已就绪的 warp。\n\n例如两个 warp 分别算一个点积的前后半段，结果是 `p₀+p₁`。一个 warp 把部分和写到共享内存，块内正确同步后，另一个读取并加到自己的累加值上，就不必双方都把结果往返写一遍。原版 `thread_block_reduce` 还会按归约规模展开步骤。若 K 很短，额外同步可能比隐藏的等待还贵。",
+          "research_query": "site:arxiv.org marlin FP16 INT4 warp threadblock multiple warps output tile partial reduction stripes parallelism kernels",
+          "references": [
+            {
+              "title": "Marlin CUDA · thread_block_reduce 的块内部分和合并",
+              "url": "https://raw.githubusercontent.com/IST-DASLab/marlin/master/marlin/marlin_cuda_kernel.cu"
+            }
+          ]
+        },
+        {
+          "question": "Marlin 论文里的条带划分和把每个输出块固定切成两份 Split-K 有什么区别？",
+          "answer": "可以把每个输出列块沿 K 的工作依次排成一条长队，再按接近相等的工作量切给各个线程块。假设有 A 到 E 五个列块，每个要做 4 小段，一共 20 段，分给 4 个线程块。第一个拿完 A 再拿 B 的第一段，第二个拿 B 剩下三段和 C 的前两段，第三个接着拿 C 后两段和 D 前三段，最后一个拿 D 最后一段和整个 E。\n\n这样每个线程块拿到 5 段，只有 B、C、D 跨越分界，需要合并部分和。若每个输出都固定切成两份，则五个都得合并。原版还要考虑尺度组的对齐和分片完成顺序。它用 `slice_count` 判断一个列块是否跨多个线程块，再决定是否需要跨块归约。",
+          "research_query": "site:github.com IST-DASLab marlin striped partitioning global reduction L2 slice count lock output fp16 accumulators",
+          "references": [
+            {
+              "title": "marlin/README.md at master · IST-DASLab/marlin · GitHub",
+              "url": "https://github.com/IST-DASLab/marlin/blob/master/README.md"
+            },
+            {
+              "title": "Marlin CUDA · init_slice、slice_count 与锁管理",
+              "url": "https://raw.githubusercontent.com/IST-DASLab/marlin/master/marlin/marlin_cuda_kernel.cu"
+            }
+          ]
+        },
+        {
+          "question": "明明 MMA 用的是 FP32 累加，为什么换一种跨块划分方式，最后几个小数位就对不上了？",
+          "answer": "要分清乘加指令内部用什么精度，和一个线程块把部分和交给另一个线程块时用什么格式。原版 Marlin 的 `global_reduce` 为了直接复用输出缓冲区，会把部分结果以 FP16 写出，取回来再做 FP32 加法。中间经历一次 FP16 舍入，后面升回 FP32 也找不回那部分低位。\n\n举个放大现象的例子，两个部分和是 4097 和 −4096。FP32 直接相加得到 1，第一个数先存成 FP16 就会变成 4096，读回再加只剩 0。实际比较时我会固定量化后的权重和输入，把只在块内累加、跨块存半精度、跨块保留 FP32 三种路径分开，区分量化误差、归约顺序和中间存储精度造成的差异。",
+          "research_query": "site:arxiv.org MARLIN kernel FP16 partial accumulation global reduction errors per channel vs group quantization numerical tests",
+          "references": [
+            {
+              "title": "Marlin CUDA · global_reduce 的中间存储格式",
+              "url": "https://raw.githubusercontent.com/IST-DASLab/marlin/master/marlin/marlin_cuda_kernel.cu"
+            },
+            {
+              "title": "MARLIN: Mixed-Precision Auto-Regressive Parallel Inference on Large Language Models",
+              "url": "https://arxiv.org/abs/2408.11743"
+            }
+          ]
+        },
+        {
+          "question": "原仓库说批量到 16 或 32 时仍能接近 3.87 倍加速。这个 3.87 是怎样算出来的，能把它写成端到端加速吗？",
+          "answer": "在只考虑权重读取、两边都能接近相同有效带宽的情况下，每个 FP16 权重要读 16 位。原版若每 128 个四位权重只用一个 16 位尺度，平均每个权重还要分摊 `16/128=0.125` 位。于是理想比值是 `16/(4+0.125)≈3.88`，仓库里用约 3.87 倍表示这一量级。这个格式的固定偏移无需每组另存一个零点。\n\n仓库的结果对应特定 GPU、矩阵形状和内核基线。批量越大，每次读权重对应的矩阵乘越多，这个读带宽模型就越难直接预测耗时。完整模型还有注意力、采样和调度，长提示阶段也有不同的行数分布。所以我会把单层、整个解码步和整条请求的加速比分开给。",
+          "research_query": "site:arxiv.org 2408.11743 MARLIN batch 16 32 speedup compression metadata bandwidth FP16 peak",
+          "references": [
+            {
+              "title": "原版 Marlin · A10 上的矩阵乘与实际线性层测试",
+              "url": "https://raw.githubusercontent.com/IST-DASLab/marlin/master/README.md"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:github.com/IST-DASLab/marlin FP16 int4 optimizations activation shared memory L2 weights async instructions striped | site:arxiv.org GPTQ Accurate Post-training quantization second order weights low bits large language models",
+      "references": [
+        {
+          "title": "IST-DASLab · Marlin 原始设计与访存策略",
+          "url": "https://raw.githubusercontent.com/IST-DASLab/marlin/master/README.md"
+        },
+        {
+          "title": "Marlin CUDA 内核 · 异步复制及 FP16 矩阵乘",
+          "url": "https://raw.githubusercontent.com/IST-DASLab/marlin/master/marlin/marlin_cuda_kernel.cu"
+        },
+        {
+          "title": "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers",
+          "url": "https://arxiv.org/abs/2210.17323"
+        }
+      ],
+      "spoken": "只量化权重可以选 W8A16 或 W4A16，激活保留半精度。权重可以直接按组取最近值，也能用 GPTQ 补偿量化误差，或用 AWQ 保护对输出影响大的通道。Marlin 解决的是另一件事，给它一份符合布局要求的低位权重，怎样让 GPU 一边搬运和解包，一边做浮点矩阵乘。",
+      "detail": "以原版 Marlin 的 FP16×INT4 内核为例，权重和尺度提前重排。运行时把后面要用的压缩权重异步搬入共享内存，当前片段则进入寄存器，解出与 Tensor Core 输入布局匹配的 FP16 数值。它还安排两套寄存器交替接收共享内存里的数据，让当前乘法有机会盖住下一次读取。\n\n激活会参与多个输出列的计算，值得留在缓存和寄存器里多用几次。只扫一遍的大权重则尽量减少对热点数据的挤占。最终要看每一小片的权重是否在乘法需要它之前到达，以及解包指令会不会让矩阵乘单元等数据。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG004-Q06"
+      ]
+    },
+    {
+      "prompt": "同一个大模型在 A100 和 H100 上部署，你为什么会考虑 INT8？和只压权重、改用 FP8 相比，GPU 实际做的运算和开销有什么变化？",
+      "title": "A100 和 H100 上的低精度计算选择",
+      "probes": [
+        {
+          "question": "有人拿 H100 的 3958 TOPS 除以 A100 的 624 TOPS，说同样跑 INT8 能快六倍多。这个比法哪里有问题？",
+          "answer": "这两个数的稀疏条件不同。A100 80GB SXM 的 INT8 稠密峰值是 624 TOPS，支持的结构化稀疏运算可以写成 1248 TOPS。H100 SXM 表中带星号的 3958 TOPS 已经包含了稀疏收益。对于普通稠密权重，把它折回约 1979 TOPS，同口径的峰值比大约是 `1979/624≈3.17`。\n\n假如每步受读权重限制，这个比值也不适用。两张 SXM 卡的显存带宽分别约 2.039 和 3.35 TB/s，读取相同字节数的理想带宽比只有 1.64。哪怕两边都叫 INT8，也得看实际内核有没有使用结构化稀疏格式、矩阵够不够大、数据是从缓存还是显存读出，才能解释测到的差距。",
+          "research_query": "site:nvidia.com A100 80GB SXM 624 INT8 312 FP16 H100 3958 FP8 1979 dense sparse | site:nvidia.com/en-us/data-center/h100 H100 SXM INT8 3958 tensor core sparsity",
+          "references": [
+            {
+              "title": "NVIDIA A100 | NVIDIA",
+              "url": "https://www.nvidia.com/en-us/data-center/a100//"
+            },
+            {
+              "title": "NVIDIA H100 GPU Datasheet",
+              "url": "https://resources.nvidia.com/en-us-gpu-resources/h100-datasheet-24306?xs=443990"
+            }
+          ]
+        },
+        {
+          "question": "我在模型文件里看到 INT8 权重，怎么确定 A100 真在做整数乘法？能从一条指令讲到输出吗？",
+          "answer": "要找到这个线性层实际执行的内核，再看它的机器指令。比如把 `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` 编到 sm_80，可以在反汇编里看到 `IMMA.16832.S8.S8`。一个 warp 协作让 16×32 的有符号字节矩阵乘上 32×8 的字节矩阵，结果加进 16×8 的 INT32 累加块。K=4096 时，沿归约维要覆盖 128 段这样的 32 项内积。\n\n如果激活每行一个尺度、权重每列一个尺度，最后才把对应累加值转成浮点、乘回两份尺度，再加浮点偏置。若看到的是解包和浮点转换后接半精度 HMMA，权重文件依然能省空间，实际乘法走的却是另一条路径。离线编译能说明指令可用，线上是否选中还要看运行时的内核。",
+          "research_query": "site:docs.nvidia.com PTX ISA mma s8 s32 int8 m16n8k32 signed multiply accumulate",
+          "references": [
+            {
+              "title": "NVIDIA PTX ISA 8.8 · Matrix Multiply-Accumulate",
+              "url": "https://docs.nvidia.com/cuda/pdf/ptx_isa_8.8.pdf#page=518"
+            }
+          ]
+        },
+        {
+          "question": "激活在这一层几乎都是正数，改用带零点的非对称量化，原来的整数点积还能直接乘尺度吗？",
+          "answer": "少了零点修正。设一行和一列的整数编码分别是 `aₖ、bₖ`，零点是 `zₐ、zᵦ`。还原后的内积是 `sₐsᵦ(Σaₖbₖ−zₐΣbₖ−zᵦΣaₖ+Kzₐzᵦ)`。第一项可以照旧用矩阵乘，后面三项来自把两个括号展开。如果激活只占正半轴，挪动零点能让更多码值覆盖有效范围，代价就体现在这些附加项里。\n\n实际常让权重保持对称，`zᵦ=0`，这样只剩 `−zₐΣbₖ`。每个输出通道的权重和固定，可以打包时预存。比如激活编码 `[5,7]`、零点 5，权重 `[2,3]`，原始点积是 31，修正后是 `31−5×5=6`。如果按 token 动态选零点，修正系数也得随行变，不能一次性全塞进固定偏置。",
+          "research_query": "site:onnxruntime.ai quantization int8 zero point scale dynamic quantization static activation linear formula",
+          "references": [
+            {
+              "title": "Quantize ONNX models | onnxruntime",
+              "url": "https://onnxruntime.ai/docs/performance/quantization"
+            }
+          ]
+        },
+        {
+          "question": "激活按 token 动态量化，范围总比离线定一个尺度更贴合。为什么还值得保留静态方案？",
+          "answer": "动态方案得先看到整行才能确定步长。对称 INT8 常取 `sᵢ=maxⱼ|xᵢⱼ|/127`，然后把 `xᵢⱼ/sᵢ` 四舍五入并截到有效区间。全零行可以选一个非零尺度，编码全写零。若不同 token 的幅值分别是 0.5 和 50，用同一个覆盖 50 的尺度，前一行的很多细节就挤在零附近几个整数里。动态定标能救回这类细节。\n\n开销在行内归约和等待结果。4096 个半精度数占 8 KiB，归约后还要用每个原值，放不下就得重读。能和前面的归一化融合时，可以留住行数据，直接写字节和尺度。否则单个 token 多发一次小内核可能抵掉收益。离线尺度足够稳定时，静态路径可以省掉运行时归约，尤其值得拿短请求单独比较。",
+          "research_query": "site:docs.nvidia.com TensorRT dynamic double quantization per token runtime reductions rounding static int8 activations | site:github.com/vllm-project/vllm dynamic_scaled_int8_quant_kernel per token absmax quantized layernorm | site:arxiv.org ZeroQuant per-token dynamic activation quantization kernel fusion quantization overhead",
+          "references": [
+            {
+              "title": "ZeroQuant: Efficient and Affordable Post-Training Quantization for Large-Scale Transformers",
+              "url": "https://arxiv.org/abs/2206.01861"
+            },
+            {
+              "title": "Accuracy Considerations — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/11.5.1/inference-library/accuracy-considerations.html"
+            }
+          ]
+        },
+        {
+          "question": "H100 上 INT8 和 FP8 都占一个字节。给你一行既有 100 又有 0.1 的激活，你会怎么比较它们的误差？",
+          "answer": "先让两边都覆盖这行的最大幅度。对称 INT8 取 `s=100/127≈0.7874`，0.1 除以步长只有 0.127，舍入后就变成零。若用最大有限值 448 的 E4M3，取还原尺度 `100/448`，把 0.1 放大为 0.448。附近能表示 0.4375，缩回去约 0.09766，小信号保住了。浮点的指数让不同量级享有不同的间距。\n\n但靠近 100 的地方，E4M3 编码 416 和 448 之间没有别的值，换回原量纲间隔约 7.14。比如 97 会被舍入成 100，INT8 却能还原到约 96.85。要看这一层的输出对哪组误差更敏感。可以取真实输入代入两种模拟量化，把 `XW` 输出和半精度参考逐行比较，尤其检查高幅值通道权重也很大的情况。",
+          "research_query": "site:docs.nvidia.com transformer engine FP8 E4M3 E5M2 448 57344 exponent format scaling amax",
+          "references": [
+            {
+              "title": "FP8 Current Scaling — Transformer Engine 2.14.0 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/transformer-engine-releases/release-2.14/user-guide/features/low_precision_training/fp8_current_scaling/fp8_current_scaling.html"
+            }
+          ]
+        },
+        {
+          "question": "你说 A100 没有原生 FP8 矩阵乘，可我确实在这张卡上加载了一个 FP8 检查点，为什么能跑？",
+          "answer": "检查点规定的是怎么保存权重。运行时只要认识编码和尺度，就能选择合适的消费方式。一个具体例子是 vLLM 0.5.4 的 FP8 文档，它给 Ampere 列出的方案是 Marlin 的 W8A16。权重以 FP8 形式读进来，激活仍是 16 位，内核按需转换权重，用硬件支持的精度完成点积。小批量时读的字节少，仍可能获得收益。\n\n另一种实现可以在加载时把所有权重先展开成半精度，那就连常驻显存的节省也可能消失。区分它们时，我会挑一个没有张量并行切分的 4096×4096 层，看打包后常驻数据接近 16 MiB 还是 32 MiB，再检查加载日志和算子的实际输入类型。还得单独看 KV Cache 的格式，权重文件名对它没有约束。",
+          "research_query": "site:docs.nvidia.com cuda fp8 conversion __nv_fp8_e4m3 A100 emulation FP8 tensor core Hopper compute capability 8.0 | site:docs.vllm.ai fp8 Ampere Marlin W8A16 FP8 computation quantized weights fp8",
+          "references": [
+            {
+              "title": "FP8 — vLLM",
+              "url": "https://docs.vllm.ai/en/v0.5.4/quantization/fp8.html"
+            },
+            {
+              "title": "3.13. FP8 Conversion and Data Movement — CUDA Math API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-math-api/cuda_math_api/group__CUDA__MATH__FP8__MISC.html"
+            }
+          ]
+        },
+        {
+          "question": "实测只有几个输入通道总是出现异常大值，能保留这几个通道的半精度计算，让其余通道继续用 INT8 吗？",
+          "answer": "可以沿着内积求和的维度拆。记异常特征下标为 O，剩余下标为 R，原式就等于 `X[:,R]W[R,:]+X[:,O]W[O,:]`。第一项做向量级 INT8 量化，第二项用半精度，第一项恢复到可相加的量纲后再合并。LLM.int8() 就使用了这种混合精度分解。要从主分支去掉异常项，否则会把它算两遍。偏置也只加一次。\n\n比如 K=4096，挑 8 个特征走半精度，单看点积，额外高精度部分占比只有约 0.2%。但 8 这么窄的归约维很难打满矩阵单元，还要收集这些列、取出匹配的权重行、合并结果。如果每个批次异常列集合都变，预排权重也不容易。先看异常通道跨样本有多稳定，再比较这条分支相对整层保持半精度究竟省了多少。",
+          "research_query": "site:arxiv.org LLM.int8 vector-wise decomposition outliers FP16 INT8 0.1% features Dettmers",
+          "references": [
+            {
+              "title": "LLM.int8(): 8-bit Matrix Multiplication for Transformers at Scale",
+              "url": "https://arxiv.org/abs/2208.07339"
+            }
+          ]
+        },
+        {
+          "question": "能不能粗算一下，一层 4096×4096 的 W8A8 线性层在 A100 上，要同时处理多少个 token 才有机会把算力用起来？",
+          "answer": "先算参考分界。A100 80GB SXM 取稠密 INT8 峰值 624 TOPS、显存带宽 2.039 TB/s，得到约 306 次操作每字节。假定激活和权重各读一遍，每个输入一字节，结果融合还原后按两字节写出。M 行输入的算术强度就是 `2M×4096²/(4096²+3M×4096)`。只算权重会得到 `2M≈306`，即 153 行。把输入输出也算上，约 173 行才到分界。\n\n这里 M 是这一次矩阵乘处理的 token 行数。单条长提示词也能凑出几百行，逐字解码则可能要合并很多条请求。实际还会有尺度访问、激活量化、缓存复用和分块浪费，所以 173 只能指导挑选测试形状。我会在 128、192、256 行测同一层，观察时间随 M 变化和显存读写量。",
+          "research_query": "site:docs.nvidia.com deep learning performance matrix multiplication arithmetic intensity example M N K A100 memory bound GEMV",
+          "references": [
+            {
+              "title": "Matrix Multiplication Background User's Guide",
+              "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/"
+            }
+          ]
+        },
+        {
+          "question": "INT8 点积累加到 INT32 就一定不会溢出吗？能给一个具体的安全上限吗？",
+          "answer": "先约定输入是有符号字节、累加从零开始。如果允许 −128，那么 `(-128)×(-128)=16384`，这是最大的正乘积。INT32 正上界为 `2³¹−1`，所以最坏情形下，连续累加 `⌊(2³¹−1)/16384⌋=131071` 项一定能装下，再多一项就可以构造出溢出。若量化器两边都限制在 ±127，单项上界变成 16129，4096 项的绝对值至多 66064384。\n\n这个界只管原始整数点积。非零初始累加值、把偏置量化进来、非对称量化的零点修正都要另算中间范围。支持饱和的指令可以把溢出结果截到边界，仍然丢失真实和。K 特别大时可分段累加，再用更宽的类型归并，并用全负极值相乘的输入做针对性测试。",
+          "research_query": "site:docs.nvidia.com PTX .satfinite integer MMA overflow wraps 32 bit accumulators s8",
+          "references": [
+            {
+              "title": "PTX ISA 9.2 · Integer matrix accumulator overflow",
+              "url": "https://docs.nvidia.com/cuda/pdf/ptx_isa_9.2.pdf#page=619"
+            }
+          ]
+        },
+        {
+          "question": "我把所有线性层换成 INT8，单测每个 GEMM 都更快，串成一个带残差的 Transformer 块怎么反而慢了？",
+          "answer": "先把计时边界扩到残差输入和下一层归一化之间。假如两条分支各自带尺度 `s₁、s₂`，输出需要尺度 `sₒ`，忽略零点时要算 `round((s₁q₁+s₂q₂)/sₒ)` 并截断。直接把两个整数相加，只有在尺度等条件匹配时才对。图里若先各自反量化、写两份半精度结果，再做加法和下一次量化，搬数和内核启动很容易吃掉省下的时间。\n\n我会对照优化后的引擎层信息和时间线，看量化、反量化这些图节点有没有真的变成独立内核，是否还有布局转换。先试让 GEMM 的输出处理顺手完成还原和残差相加，在下一处确实需要 INT8 的入口再量化。比较前后相同输入的块输出、独立转换次数和整个块耗时，就能判断删掉的是冗余开销还是必要的精度边界。",
+          "research_query": "site:docs.nvidia.com tensorrt quantization explicit Q/DQ propagation fusion residual performance example extra quantization boundaries",
+          "references": [
+            {
+              "title": "TensorRT 10.1 Developer Guide · Q/DQ Layer Placement",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/archives/tensorrt-1010/pdf/TensorRT-Developer-Guide.pdf#page=85"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:developer.nvidia.com H100 A100 INT8 FP8 FP16 peak dense table tensor core architecture | site:arxiv.org SmoothQuant W8A8 faster activation weights outlier inference 2211.10438 | site:docs.nvidia.com tensorrt mixed precision INT4 weight only INT8 block quantization GEMM",
+      "references": [
+        {
+          "title": "NVIDIA Hopper Architecture In-Depth | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/"
+        },
+        {
+          "title": "SmoothQuant: Accurate and Efficient Post-Training Quantization for Large Language Models",
+          "url": "https://arxiv.org/abs/2211.10438"
+        },
+        {
+          "title": "Quantization Schemes — NVIDIA TensorRT",
+          "url": "https://docs.nvidia.com/deeplearning/tensorrt/latest/inference-library/quantized-types-schemes.html"
+        }
+      ],
+      "spoken": "如果要在两种卡上用同一条低精度矩阵乘路径，我会先试权重和激活都量成 INT8 的 W8A8。两代卡都有原生 INT8 Tensor Core。小批量逐字生成主要花时间读权重，我还会试 W4A16。到了 H100，大批量预填充可以再直接比较 FP8，它有原生浮点矩阵乘，A100 没有这条指令路径。",
+      "detail": "拿 `Y=XW` 举例，X 有 M 行，W 是 K×N。一次矩阵乘约有 `2MKN` 次运算。只算读一次权重，FP16、INT8、打包 INT4 分别要 `2KN、KN、KN/2` 字节。M 很小时，每读一个权重就用一两次，W4A16 即使要边解包边转成半精度，也可能最省时。M 增大，一块权重被很多行复用，矩阵乘本身的吞吐变得重要。\n\n对称 W8A8 可以把激活按行、权重按输出列缩放，用整数点积累加到 INT32，再乘两个尺度还原。它额外要处理激活的范围统计、取整和饱和。FP8 则在缩放后做低精度浮点乘法，动态范围和舍入误差都变了。最终我会在相同模型上分开测单步解码和整段预填充，把量化转换计入层耗时，并拿长上下文和异常值样本比对原模型的输出质量。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG120-Q05",
+        "infra:IG142-Q03",
+        "infra:IG162-Q03"
+      ]
+    },
+    {
+      "prompt": "要把模型里的 nn.Linear 换成能跑 AWQ W4A16 的层，从选择量化方案、导出权重到验证推理结果，你会怎么实现？",
+      "title": "从 nn.Linear 到可验证的 AWQ 推理层",
+      "probes": [
+        {
+          "question": "手里只有训练好的模型和几百条业务输入，为什么先试 AWQ？如果四位效果不行，下一步一定要重新训练吗？",
+          "answer": "AWQ 属于训练后量化，能用前向计算收集的激活来选择通道缩放，不要求把原训练过程再跑一遍。对于权重放不进显存、同时希望保留半精度激活的场景，可以先用一部分样本做缩放搜索，留一批没参与搜索的样本检验实际能力。样本要覆盖输入类型和长度，不能只取模型容易答对的短问句。\n\n四位不达标时，我会先定位误差集中在哪些层。可以减小分组、让敏感层保留高精度，或改试有硬件支持的八位方案。若这些都超出显存限制，手上又有训练数据和预算，才考虑量化感知训练。训练时在前向模拟舍入和截断，让参数适应目标误差。最后仍要导出真实打包格式并跑目标内核，模拟量化本身并不会把模型自动变快。",
+          "research_query": "site:docs.pytorch.org quantization post training static dynamic quantization aware training fake quant observer methods",
+          "references": [
+            {
+              "title": "ExecuTorch Concepts — ExecuTorch 0.5 documentation",
+              "url": "https://docs.pytorch.org/executorch/0.5/concepts.html"
+            }
+          ]
+        },
+        {
+          "question": "Q、K、V 三个投影共用同一个归一化输出。我只想保护 Q 的几个通道，能把逆缩放直接折进前面的 RMSNorm 吗？",
+          "answer": "设归一化输出为 X，要把第 j 个输入特征对应的 Q 权重放大 d 倍，需让送进 Q 的 `X[:,j]` 同时除以 d，浮点结果才不变。RMSNorm 的仿射权重也按通道作用，确实可以把这一项除法折进去。但这样改了共享输出，K 和 V 都会读到变小的值。如果只补偿 Q，即使还没做量化，注意力分数和读出的内容也变了。\n\n可以把三路作为一组搜索共同的正尺度向量，把归一化的增益除以它，三个投影权重各自的对应输入列都乘回去。若前一层还有仿射偏置也要一起除。必须使用不同尺度时，保留未改的共享输出，在分支入口分别做变换。先关闭四位舍入，比较三路浮点输出，能很快发现漏补偿的分支。",
+          "research_query": "site:github.com mit-han-lab llm-awq auto_scale.py prev_op scales q_proj k_proj v_proj layernorm scale_ln_fcs",
+          "references": [
+            {
+              "title": "llm-awq/awq/quantize/auto_scale.py at main · mit-han-lab/llm-awq · GitHub",
+              "url": "https://github.com/mit-han-lab/llm-awq/blob/main/awq/quantize/auto_scale.py"
+            }
+          ]
+        },
+        {
+          "question": "输入是 [2,3,4096]，输出宽度 11008，分组大小 128。请把替换前后每个张量的形状和显存算出来。",
+          "answer": "原层权重 `[11008,4096]`，按 FP16 存就是 `11008×4096×2=86 MiB`，这里单独算权重，先不算偏置。按 vLLM 普通 AWQ 的布局，转成输入维在前，每八个输出通道打包到一个 int32。`qweight` 是 `[4096,1376]`，占 21.5 MiB。沿输入维分出 32 组，`qzeros` 是 `[32,1376]` 的 int32，占 172 KiB，`scales` 是 `[32,11008]` 的 FP16，占 688 KiB。\n\n三块加起来约 22.34 MiB，总体压缩约 3.85 倍。若有 11008 个半精度偏置，两种实现都再加 21.5 KiB。前向把输入看成 `[6,4096]`，输出先得到 `[6,11008]`，对每行广播同一个偏置，再还原 `[2,3,11008]`。这里 6 是 token 行数，和权重按 128 分组是两件独立的事。",
+          "research_query": "site:docs.pytorch.org torch.nn.Linear shape input in_features out_features weight F.linear transpose",
+          "references": [
+            {
+              "title": "Linear — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.Linear.html"
+            }
+          ]
+        },
+        {
+          "question": "我把第 0 到第 7 列从低位起顺着塞进一个 int32，解出来八个值都在 0 到 15，为什么推理结果像是把列换了位置？",
+          "answer": "合法的四位数只能说明掩码取对了。以 AutoAWQ 的 GEMM 导出为例，低位到高位存的是逻辑列 `[0,2,4,6,1,3,5,7]`。所以逻辑列 1 在第 16 位开始，逻辑列 2 才在第 4 位。给八列写入各自的列号，正确打包应得到 `0x75316420`，顺着写则是 `0x76543210`。把这一个字打印出来就能识别差别。\n\n下面按逻辑列顺序读出，末尾 `& 15` 也会去掉有符号右移扩展出来的高位。权重码和打包零点都要按对应约定读，未打包的尺度直接按逻辑列取。换成 GEMV 或其他重排格式前，要重新对照它的写入顺序。\n\n```python\ndef unpack(w):\n    shifts = torch.tensor([0,16,4,20,8,24,12,28], device=w.device)\n    return ((w.to(torch.int64)[..., None] >> shifts) & 15).flatten(-2)\n```",
+          "research_query": "site:github.com/casper-hansen/AutoAWQ awq linear gemm order_map 0 2 4 6 1 3 5 7 qzeros",
+          "references": [
+            {
+              "title": "AutoAWQ/awq/modules/linear/gemm.py at main · casper-hansen/AutoAWQ · GitHub",
+              "url": "https://github.com/casper-hansen/AutoAWQ/blob/main/awq/modules/linear/gemm.py"
+            }
+          ]
+        },
+        {
+          "question": "如果暂时拿不到 GPU，只给你一个导出的 GEMM 格式检查点，你怎么写一个能用于对拍的前向？",
+          "answer": "我会用前面按逻辑列解码的 `unpack`，把每个输入位置和它的分组参数显式配对。不复用推理内核的指针计算，这样它把某个步长写错时，参考实现不容易跟着错。这里约定连续分组，`g` 是正的组大小，零点按原值存储。\n\n```python\ndef reference(x, qw, qz, s, g, bias=None):\n    q, z = unpack(qw), unpack(qz)\n    idx = torch.arange(q.shape[0], device=q.device) // g\n    b = (q - z[idx]).float() * s[idx].float()\n    y = x.float() @ b\n    return y if bias is None else y + bias.float()\n```\n\n先让输入只有一个位置 k 为 1，其余为 0，不加偏置。输出应当恰好是解码矩阵的第 k 行。取 `g−1` 和 `g` 两行，让相邻组的尺度差一倍、零点也不同，就能查出组号越界或错位。最后换成随机多维输入并加上偏置，检查广播。这个参考会展开整层并用 FP32 乘，适合核对数值，不用来预测速度。",
+          "research_query": "site:github.com vllm awq triton awq_dequantize group_size zeros scales reverse_awq_order tests",
+          "references": [
+            {
+              "title": "vllm/vllm/model_executor/layers/quantization/awq_triton.py at main · vllm-project/vllm · GitHub",
+              "url": "https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/awq_triton.py"
+            }
+          ]
+        },
+        {
+          "question": "显卡规格表里没找到想要的 INT4 乘法指令，W4A16 就一定部署不了吗？具体要查哪些条件？",
+          "answer": "先读目标内核让哪些类型相乘。W4A16 中的四位数可以只负责存放权重，内核用位操作取出编码，结合零点和尺度转成半精度，然后和半精度激活相乘。这样的路径不要求存在“四位整数直接乘半精度”的专用指令。它依赖的是正确的解包、转换和后续矩阵乘支持。\n\n以 vLLM 0.10.1.1 普通 AWQConfig 为例，代码给出的最低计算能力是 7.5，支持的激活类型是 `torch.half`。即便卡支持 BF16，也不能据此认定这条实现接受 BF16 输入。部署时还要核对安装包是否编了目标架构、模型分组和分片形状能否走选定内核。我会从模型中挑一个真实投影尺寸，打印最终选中的实现，先跑一次加载和前向，避免直到整模启动才遇到类型不匹配。",
+          "research_query": "site:docs.vllm.ai awq AWQConfig get_min_capability supported_act_dtypes 75 half vllm",
+          "references": [
+            {
+              "title": "vllm.model_executor.layers.quantization.awq - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.10.1.1/api/vllm/model_executor/layers/quantization/awq.html"
+            }
+          ]
+        },
+        {
+          "question": "同一份权重单卡能加载，张量并行从两卡改四卡就报分组不对齐。原矩阵明明能整除 128，问题出在哪儿？",
+          "answer": "看实际切的是哪条轴。比如一个下投影把 11008 个输入特征映射到 4096 维，沿输入切分时，整层有 `11008/128=86` 组。两卡各拿 5504 个输入，正好 43 组。四卡各拿 2752 个输入，变成 21 组半。普通 AWQ 实现要求每卡都有完整的组，切到半组时就会在创建权重时拒绝加载。\n\n如果沿输出切，关键则是本地列数能否按八个四位数打包，具体内核可能还有更严的块对齐要求。这里可以回到两卡，或用 64 的组大小重新量化导出，四卡各有 43 组。只改配置文件里的 128 不行，原来的尺度和零点仍按 128 个数计算，组数、存储形状和码值含义都对不上。",
+          "research_query": "site:github.com/vllm-project/vllm \"output size is not aligned\" \"group size\" AWQ input_size_per_partition tensor parallel",
+          "references": [
+            {
+              "title": "vLLM 0.10.0 · create_weights 的分片对齐检查",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/model_executor/layers/quantization/awq.py"
+            }
+          ]
+        },
+        {
+          "question": "我在时间线上看到短输入只有 awq_gemm，输入多一点就多出一次完整反量化。是哪儿把融合弄丢了吗？",
+          "answer": "在 vLLM 0.10.0 的普通 `AWQLinearMethod.apply` 里，这是显式分支，0.14.0 的同名实现也能看到。判断量是 `x.shape[:-1].numel()`，也就是把最后一维以外的尺寸相乘。输入 `[1,255,K]` 走 `awq_gemm`，换成 `[2,128,K]` 就达到 256 行，先调 `awq_dequantize`，再交给 `torch.matmul`。\n\n行数少时，额外写出和读回整块半精度矩阵很贵。行数多时，同一块展开的权重能被很多输入反复使用，高效的通用 GEMM 可能抵消这笔开销。这个数字是特定实现的经验阈值。我会在 255、256、257 行分别强制两条可用路径，预热后把反量化和乘法一起计时，同时看峰值显存，确认在这张卡和这一层阈值是否合适。",
+          "research_query": "site:docs.vllm.ai AWQ apply num_tokens 256 awq_dequantize FP16_MATMUL_HEURISTIC_CONDITION",
+          "references": [
+            {
+              "title": "awq - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.14.0/api/vllm/model_executor/layers/quantization/awq/"
+            }
+          ]
+        },
+        {
+          "question": "自己写 PyTorch 量化层时，qweight 只是推理用的常量。直接赋给 self.qweight 有什么隐患？",
+          "answer": "假如右边只是普通 Tensor，直接赋值可以在当前设备上算通，模块却不会把它当作需要管理的权重或缓冲区。结果是 `state_dict()` 保存后找不到它，或者模型迁到 GPU 时它还留在 CPU。纯推理层可以用 `self.register_buffer(\"qweight\", packed)` 注册持久缓冲区，对打包零点、尺度也做相应处理。专用分布式加载器若依赖参数的切分标记，则要保留它所要求的参数类型。\n\n我会做一次保存、重建空层、严格加载的往返测试。核对打包字和零点逐位相等，换设备时检查它们仍是 int32。`module.to(dtype=...)` 会转换浮点尺度，若内核要求 FP16，要在入口核实类型。组大小、列的打包顺序等普通 Python 配置也要随模型保存，因为权重字典未必包含这些信息。",
+          "research_query": "site:docs.pytorch.org register_buffer persistent state_dict nn module parameter pytorch conversion device model int dtype",
+          "references": [
+            {
+              "title": "Module — PyTorch 2.8 documentation",
+              "url": "https://docs.pytorch.org/docs/2.8/generated/torch.nn.Module.html"
+            }
+          ]
+        },
+        {
+          "question": "最后生成的句子从第十个字开始不同。怎么判断是四位量化的正常损失，还是你写的层算错了？",
+          "answer": "先固定前九个 token，把第十步的输入完全对齐。自由生成一旦选到不同的字，后面的上下文就变了，继续比较整段文本很难定位。记录这一位置的 logits、前两名分差和各层输出，再对第一个明显偏离的线性层保存同一份输入。\n\n我会算三份结果。A 是原浮点子图，B 是把打包权重独立解码后用参考矩阵乘得到的子图，C 是部署内核。比较 B 和 C 时，先查整数码和零点，再按累加精度检查浮点绝对、相对误差。若每隔八列或每到组边界就出现大偏差，应优先查布局。若 B 和 C 很接近而 A 和 B 已有明显差距，就回到缩放和分组。原来前两名只差 0.001 时，微小误差也可能改变选词，最后还需要留出集上的任务得分来判断影响。",
+          "research_query": "site:docs.pytorch.org numerical accuracy batched computations floating point GEMM compare torch.testing.assert_close tolerance",
+          "references": [
+            {
+              "title": "Numerical accuracy — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/notes/numerical_accuracy.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:github.com vllm awq.py AWQLinearMethod input_size_per_partition qzeros scales pack_factor apply 0.10 | site:arxiv.org AWQ activation-aware quantization salient weights W4A16",
+      "references": [
+        {
+          "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration",
+          "url": "https://arxiv.org/abs/2306.00978"
+        },
+        {
+          "title": "vLLM 0.10.0 · AWQLinearMethod 源码",
+          "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/model_executor/layers/quantization/awq.py"
+        }
+      ],
+      "spoken": "我会先在真实提示词上收集每层输入，用 AWQ 找到对输出影响大的通道，做等价缩放后把权重按组量到 4 位。推理层保留原来 Linear 的输入输出接口，内部存打包权重、零点和尺度，让 16 位激活直接走支持这种布局的内核。验证时先查打包和计算是否正确，再看这次量化损失了多少模型能力。",
+      "detail": "PyTorch 的权重是 `[N,K]`，前向做 `XWᵀ+b`。设转置后的矩阵是 B，按 K 方向每 G 个数共享一组参数，每个输出列分别定标。带零点的编码是 `q=clip(round(B/s)+z,0,15)`，恢复值是 `B̂[k,n]=(q[k,n]−z[⌊k/G⌋,n])s[⌊k/G⌋,n]`。只把浮点数转成整数还没节省到四位，必须按目标内核的顺序把八个码装进一个 32 位字。\n\n例如 vLLM 0.10.0 的普通 AWQ 线性层把输入前几维展成行，取出本卡对应的三块数据，按行数选融合乘法或先解包再矩阵乘，最后加一次偏置并恢复原来前几维。先独立解出 B̂，在相同缩放后的输入上用 `X B̂+b` 对拍内核。再把包含缩放的完整子图与原始浮点子图比较，才看得出是实现有错还是四位近似带来的差异。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG009-Q08",
+        "infra:IG135-Q04",
+        "infra:IG142-Q04",
+        "infra:IG173-Q04"
+      ]
+    },
+    {
+      "prompt": "GPTQ 和 SmoothQuant 都要拿校准样本跑前向，各自在解决什么误差？部署时怎么选？",
+      "title": "GPTQ 的权重补偿与 SmoothQuant 的通道缩放",
+      "probes": [
+        {
+          "question": "GPTQ 常被叫作二阶方法。校准时明明没给标签，也没有跑反向传播，这个二阶信息是从哪里来的？",
+          "answer": "先看一个输出通道，把原权重写成列向量 w，候选权重为 v。用浮点层自己的输出当目标，就有 `L(v)=‖Xv−Xw‖²=(v−w)ᵀXᵀX(v−w)`。一次求导得到 `2XᵀX(v−w)`，再求导就是 `H=2XᵀX`。给定这一层的输入，重建目标本身是二次函数，曲率可以直接算，不需要标注或反传整个模型。\n\nH 的对角项反映各特征在样本上的能量，非对角项反映特征间的关联。多个输出通道共享同一个 X，所以这份矩阵也能共享。论文常把样本排成列，式子会写成 `2XXᵀ`，两种记号最终都是输入维度乘输入维度。这里得到的是该层输出重建的曲率，最终任务损失还要另行评估。",
+          "research_query": "site:arxiv.org/pdf/2210.17323 GPTQ Hessian 2XXT layer wise reconstruction weights inverse error",
+          "references": [
+            {
+              "title": "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers",
+              "url": "https://arxiv.org/abs/2210.17323"
+            }
+          ]
+        },
+        {
+          "question": "一个权重从 0.6 舍入到 1，别的权重又没算错，为什么还要改它们？能给个两维的例子吗？",
+          "answer": "假设校准时两列输入经常一起变化。取 `x₁=[1,1]ᵀ`，`x₂=[1,0.5]ᵀ`。第一个权重增加 0.4 后，两个样本的输出都多了 0.4，平方误差和是 0.32。若第二个权重还能调 δ，目标变成 `(0.4+δ)²+(0.4+0.5δ)²`，求导得 `δ=−0.48`。输出误差变成 −0.08 和 0.16，平方和降到 0.032。\n\n这个连续解告诉我们第二个权重应该往哪边移动，再把移动后的值放到它自己的量化网格上。比如原值 0.6，取整数网格，直接舍入会变 1，补偿后 0.12 则会变 0。后一步也会产生误差，因此不能把 0.032 当作最终结果。若两列正交，第一列的误差无法靠第二列抵消，对应的补偿就是零。",
+          "research_query": "site:github.com/IST-DASLab/gptq gptq.py err1 w-q Hinv column update fasterquant",
+          "references": [
+            {
+              "title": "GPTQ 原始实现 · fasterquant 的误差更新",
+              "url": "https://raw.githubusercontent.com/IST-DASLab/gptq/main/gptq.py"
+            }
+          ]
+        },
+        {
+          "question": "有一层在做 Cholesky 分解时报矩阵不正定。XᵀX 不是天然半正定吗，为什么还会报错？",
+          "answer": "半正定允许存在零特征值，普通 Cholesky 分解和求逆需要正定。比如一层有 4096 个输入特征，只采到 512 个 token 行，`rank(XᵀX)≤512`，即便数据完全正常也有大批零方向。重复样本、始终不激活的列以及有限精度误差还会加重问题。\n\n我会先看 X 有没有非有限值，按足够精度累加，并检查哪些列的对角项为零。GPTQ 原实现会单独处理这些列，再给对角线加 `λ=percdamp×mean(diag(H))`。这样每个特征值都上移，弱约束方向也不容易被放大。λ 过大会压制特征之间的补偿，把解拉向少改权重，所以还要用独立样本比较重建误差。校准中从没出现过的通道，最好追查数据覆盖，别仅凭零对角项认定业务永远用不到它。",
+          "research_query": "site:github.com IST-DASLab GPTQ damp percdamp cholesky dead H diagonal positive definite gptq.py",
+          "references": [
+            {
+              "title": "GPTQ · 阻尼与 Cholesky 分解代码",
+              "url": "https://raw.githubusercontent.com/IST-DASLab/gptq/main/gptq.py"
+            }
+          ]
+        },
+        {
+          "question": "打开 act-order 后只是换了离线量化的顺序，怎么有人说推理也会变慢？static-groups 改变了哪一步？",
+          "answer": "按 PyTorch `[输出,输入]` 的权重布局看，act-order 根据校准输入的能量调整处理列的先后，让重要列早些定下来，后面还剩较多自由度可以补偿。问题出在分组。如果照处理顺序每两列定一套尺度，处理顺序 `[2,0,3,1]` 会把原列 2 和 0 分成一组，3 和 1 分成另一组。即便最后把权重排回原位，按原列号除以 2 也找不到正确的组了。\n\n这时推理需要组索引、重排或适配这种布局的内核。原仓库的 static-groups 先按原始列区间算好量化网格，之后即使先处理第 2 列，也使用原来 `[2,3]` 那组参数。导出时可以恢复连续分组。代价是网格不会随着前面列的补偿动态重算，质量要在自己的模型上复测。",
+          "research_query": "site:github.com/IST-DASLab/gptq act-order static-groups true-sequential inference groupsize",
+          "references": [
+            {
+              "title": "GPTQ · 原仓库对 act-order 和 static-groups 的说明",
+              "url": "https://github.com/ist-daslab/gptq"
+            }
+          ]
+        },
+        {
+          "question": "代码里 blocksize 和 groupsize 都能填 128。这两个 128 是同一个意思吗？把前者改小，模型文件也会变大吗？",
+          "answer": "groupsize 决定多少个权重共享一套尺度和零点，影响量化网格和导出数据。比如每行有 4096 个权重，组大小 128 时每行 32 套参数，改成 64 就要 64 套。权重码依然四位，但要多存一倍的分组参数。\n\nblocksize 是离线求解时一次放在一起处理的列数。当前块内，刚确定一列的舍入误差就修正后续列，下一列要用这些新值。至于块外的列，在进入下一块之前还不需要消费，可以把这一块积下的误差组成矩阵，用一次乘法统一更新，少反复搬动大矩阵。改变块大小会影响工作区和矩阵乘效率，数值顺序也可能略变。只要导出分组、位宽和格式没变，就不会因为求解块缩小而多存尺度。",
+          "research_query": "site:arxiv.org GPTQ lazy batch updates blocksize 128 memory bandwidth Cholesky reformulation",
+          "references": [
+            {
+              "title": "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers",
+              "url": "https://arxiv.org/abs/2210.17323"
+            },
+            {
+              "title": "GPTQ · 块内逐列补偿与块外矩阵更新",
+              "url": "https://raw.githubusercontent.com/IST-DASLab/gptq/main/gptq.py"
+            }
+          ]
+        },
+        {
+          "question": "SmoothQuant 里那个 α 调大，究竟是哪一边在承担误差？假如某个通道的激活峰值是 100，权重峰值是 0.04，怎么算？",
+          "answer": "令这两个峰值分别为 A、B，取 `d=A^α/B^(1−α)`，激活除以 d，权重乘以 d。变换后的峰值为 `A/d=(AB)^(1−α)` 和 `Bd=(AB)^α`。这里 AB 为 4，α 取 0.5 时 d 等于 50，激活和权重的峰值都变成 2。α 取 1 时 d 为 100，激活峰值归到 1，权重峰值变成 4。α 取 0 则两者分别为 4 和 1。\n\n更一般地说，α 越靠近 1，越倾向于把各激活通道的峰值拉齐，原来通道间的差距更多地留给权重。峰值相等不代表舍入误差一样，后面按整张张量、按行还是按列量化都会改变步长。我会固定部署用的粒度，用持出样本比较一组 α 对层输出和任务得分的影响。",
+          "research_query": "site:proceedings.mlr.press SmoothQuant migration strength alpha max activation weight formula 0.5 xiao23c pdf",
+          "references": [
+            {
+              "title": "SmoothQuant: Accurate and Efficient  Post-Training Quantization for Large Language Models",
+              "url": "https://proceedings.mlr.press/v202/xiao23c/xiao23c.pdf#page=4"
+            }
+          ]
+        },
+        {
+          "question": "我只做了浮点缩放，还没上 INT8，模型就出现了 inf。公式是等价的，哪里还能出问题？",
+          "answer": "等价式要求每个尺度都有限、非零，而且中间值能表示。校准时一列激活始终为零，α 大于零就可能得到零分子。某列权重全零则可能出现零分母。原仓库先给通道权重峰值加下界，再给计算出的尺度加下界，代码里两处都能看到 `clamp(min=1e-5)`。\n\n还要检查变换后的参数。比如某个归一化增益是 1，除以 `10⁻⁵` 得到 100000，已经超过 FP16 最大有限值 65504。即使把尺度算得再精确，写回半精度时仍会溢出。我会在 FP32 里算出候选尺度，分别检查增益、偏置和相乘后的权重转回目标类型是否有限。对没有可靠统计的通道可先设 d=1，或者收窄尺度范围，两边都用修正后的同一个 d，再对拍浮点子图。",
+          "research_query": "site:github.com mit-han-lab smoothquant smooth.py smooth_ln_fcs clamp min act_scales weight_scales smooth_lm",
+          "references": [
+            {
+              "title": "smoothquant/smoothquant/smooth.py at main · mit-han-lab/smoothquant · GitHub",
+              "url": "https://github.com/mit-han-lab/smoothquant/blob/main/smoothquant/smooth.py"
+            }
+          ]
+        },
+        {
+          "question": "校准集加了十倍，SmoothQuant 在代码补全上的表现却变差了。校准样本多还有坏处吗？",
+          "answer": "先把统计方式拆开看。取每个输入通道的绝对最大值时，增加样本只能让观测峰值不变或升高。如果新增数据包含极少数幅度极大的特殊格式，它可能显著改变某些通道的平滑系数。若随后还使用静态激活尺度，更大的覆盖区间又会加粗步长。比如覆盖幅值从 4 提到 40，按 127 档算，步长就从约 0.031 变成 0.315。\n\n我会冻结同一批代码样本做评估，分别保留旧的平滑系数或旧的激活定标，观察是哪一步引起退化。再追溯峰值来自哪条输入，检查截断长度、模板和填充位置。若真实业务确实存在这样的峰值，可以比较按 token 定标或局部保留高精度。若只是两批样本的语言比例变了，按真实业务比例重采样会更有意义。",
+          "research_query": "site:github.com mit-han-lab SmoothQuant calibration get_act_scales num_samples seq_len max values calibration.py",
+          "references": [
+            {
+              "title": "smoothquant/examples/generate_act_scales.py at main · mit-han-lab/smoothquant · GitHub",
+              "url": "https://github.com/mit-han-lab/smoothquant/blob/main/examples/generate_act_scales.py"
+            },
+            {
+              "title": "SmoothQuant · 线性层输入统计源码",
+              "url": "https://raw.githubusercontent.com/mit-han-lab/smoothquant/main/smoothquant/calibration.py"
+            }
+          ]
+        },
+        {
+          "question": "读 SmoothQuant 论文时看到 O1、O2、O3。它们都做过逐通道平滑，为什么 O3 又能只用一个激活尺度？",
+          "answer": "这里有两套用途不同的数。逐通道平滑向量是离线改写浮点网络用的，能折进相邻参数，主要让原来幅度差很多的通道变得接近。真正把平滑后的激活映射成 INT8 时，还需要决定多大范围共享一个量化步长。前一步按通道，并不要求后一步也按通道。\n\n按论文里的实验设置，三档都用逐张量权重量化。对一块 `[512,4096]` 的激活，O1 动态算 512 个逐 token 尺度，O2 运行时取整块的一个尺度，O3 直接用校准得到的固定尺度。若其中一行幅度突然增大，O1 只改变该行，O2 会让其余行的分辨率也下降，O3 的大值可能被截断。O3 省掉了在线范围统计，能不能用要看输入分布变化有多大。",
+          "research_query": "site:arxiv.org SmoothQuant O1 O2 O3 static per token quantization W8A8 activation quantization level inference",
+          "references": [
+            {
+              "title": "SmoothQuant: Accurate and Efficient  Post-Training Quantization for Large Language Models",
+              "url": "https://proceedings.mlr.press/v202/xiao23c/xiao23c.pdf"
+            }
+          ]
+        },
+        {
+          "question": "为了省校准时间，先用原模型跑一遍，缓存每层输入，后面各层各自做 GPTQ 就行了吗？",
+          "answer": "可以当成快速基线，风险是深层看到的输入不对。以注意力输出投影为例，若 Q、K、V 都已被四位权重近似，经过点积、Softmax 和加权求和后，进入输出投影的特征已经变了。沿用原来浮点输入算出的 `XᵀX`，可能把补偿能力放在部署时并不重要的方向上。\n\n原仓库 LLaMA 的 `true_sequential` 会在同一个块里分组推进。先处理共用输入的 Q、K、V，再用更新后的前向收集输出投影的输入，随后处理 MLP 的 up 和 gate，最后处理 down。块结束后再把更新后的输出传给下一块。这样需要多跑几次校准前向。我会在相同样本数和位宽下，对比两种方法在深层的输出偏差和留出文本的困惑度，再决定额外的离线计算是否值得。",
+          "research_query": "site:github.com IST-DASLab gptq true sequential layers calibration GPTQ sequential quantization inputs previous layers quantized llama",
+          "references": [
+            {
+              "title": "GPTQ 原仓库 · LLaMA 的 true_sequential 路径",
+              "url": "https://raw.githubusercontent.com/IST-DASLab/gptq/main/llama.py"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org GPTQ accurate post-training calibration Hessian quantization transformers weights Frantar 2210.17323 | site:proceedings.mlr.press SmoothQuant activation outliers W8A8 2023",
+      "references": [
+        {
+          "title": "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers",
+          "url": "https://arxiv.org/abs/2210.17323"
+        },
+        {
+          "title": "SmoothQuant: Accurate and Efficient Post-Training Quantization for Large Language Models",
+          "url": "https://proceedings.mlr.press/v202/xiao23c.html"
+        }
+      ],
+      "spoken": "GPTQ 关心的是一个权重被舍入以后，能否调一调还没量化的权重，让这层的输出尽量不变。SmoothQuant 关心的是少数激活通道特别大，害得其他通道用 INT8 时几乎只剩零。它把这些通道的幅度压低，在权重上做相反的缩放，让两边都更容易量化。",
+      "detail": "设输入按行堆成 X，线性层是 `XW`。GPTQ 在校准输入上尽量减小 `‖X(W−Ŵ)‖²_F`，从 `XᵀX` 得到哪些特征可以相互补偿的信息。常见部署把权重压到四位，激活继续用半精度。SmoothQuant 先选对角矩阵 D，让 `XW=(XD⁻¹)(DW)`，浮点下输出不变，再分别量化这两个因子，典型目标是 W8A8。\n\n如果单卡容量紧、每步读权重的成本高，我会先测 GPTQ 四位权重能否放得下。若主要工作是成批处理长提示词，硬件又有成熟的 INT8 矩阵乘，我会看 SmoothQuant 能否让激活也降到八位。比较时固定相同输入和任务质量要求，单独计入解包或激活量化成本。校准方法决定怎样控制误差，实际速度还取决于导出格式和推理实现。",
+      "format": "independent-v2",
+      "origins": [
+        "web:aiinfra-010"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "vLLM Documentation",
+      "https://docs.vllm.ai/en/stable/"
+    ],
+    [
+      "面栈 · AI Infra vLLM 面经",
+      "https://mianstack.com/interview/mj-nc-2026-1345/?view=questions"
+    ],
+    [
+      "牛客 · 科大讯飞推理工程部面经",
+      "https://www.nowcoder.com/discuss/944282956095320064?sourceSSR=post"
+    ],
+    [
+      "GPTQ",
+      "https://arxiv.org/abs/2210.17323"
+    ],
+    [
+      "SmoothQuant",
+      "https://arxiv.org/abs/2211.10438"
+    ],
+    [
+      "vLLM · Architecture Overview",
+      "https://docs.vllm.ai/en/latest/design/arch_overview/"
+    ],
+    [
+      "PyTorch · DTensor",
+      "https://docs.pytorch.org/docs/main/distributed/tensor.html"
+    ]
+  ]
+}

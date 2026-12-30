@@ -1,1 +1,347 @@
-@site/data/infra/p141bcd623eaed37370ef.json
+{
+  "id": "point:p141bcd623eaed37370ef",
+  "title": "算子性能分析与优化",
+  "questions": [
+    {
+      "prompt": "拿到一个跑得慢的 CUDA 算子，你会怎样用 Roofline 找出瓶颈，再从访存、GEMM 分块一路查到寄存器压力？",
+      "title": "从 Roofline 定位到具体的 CUDA 改动",
+      "probes": [
+        {
+          "question": "一个 FP32 向量加法，读两个数组、写一个数组。给你 2 TB/s 带宽，处理一亿个元素最少要多久？",
+          "answer": "按两个输入各读一次、输出写一次计算，每个元素搬 `4+4+4=12` 字节，只做一次加法，算术强度为 `1/12≈0.083` FLOP/字节。一亿个元素共搬 1.2 GB。若数据需要从显存来回、带宽真能达到 2 TB/s，搬运下界是 `1.2×10⁹/(2×10¹²)=0.6` 毫秒。\n\n假设测到 0.75 毫秒，有效带宽就是 1.6 TB/s，已达到标称值的 80%。如果下一步马上对结果做逐元素激活，单独再跑一次还要额外读写结果，可以试把激活合进同一个内核。这样改善的是每个元素需要搬的字节数，即使带宽百分比不再提高，总时间也可能下降。",
+          "research_query": "site:docs.nvidia.com CUDA best practices guide requested effective bandwidth vector addition memory bound calculation read write bytes",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/"
+            }
+          ]
+        },
+        {
+          "question": "同样一份 4,096×4,096 的 FP16 权重，乘一行输入和乘 256 行输入，理想算术强度能差多少？",
+          "answer": "对 `[M,K]×[K,N]`，乘加算两次运算，`F≈2MNK`。假设 A、B 和输出都用 FP16，结果直接覆盖，两个输入各从显存读一次，输出写一次，理想搬运量为 `2(MK+KN+MN)` 字节。令 `K=N=4096`，就得到 `I=4096M/(4096+2M)`。\n\nM 为 1 时约为 1 FLOP/字节，M 为 256 时约为 227.6 FLOP/字节。差别来自读入的同一份权重可以被更多行重复利用。实际实现若把相同输入在多个线程块中重复取回，测出的强度会降低。若表达式里还有非零的 `βC`，还要多算一次旧输出的读取。",
+          "research_query": "site:docs.nvidia.com deep learning performance GEMM arithmetic intensity ideal bytes beta zero M N K formula bandwidth",
+          "references": [
+            {
+              "title": "Matrix Multiplication Background User's Guide",
+              "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html"
+            }
+          ]
+        },
+        {
+          "question": "GEMM 的块大小有 M、N、K 三个方向。既然大块能提高复用，把 K 方向翻倍也能把算术强度翻倍吗？",
+          "answer": "设一个线程块计算 m×n 个输出，一次向共享内存搬进 `m×k` 的 A 和 `k×n` 的 B。输入元素各占 b 字节，这一小段要做 `2mnk` 次浮点操作，输入搬运量是 `bk(m+n)`，两者相除得到 `2mn/[b(m+n)]`。忽略最终写回与边界时，k 在分子分母中约掉了。\n\n把 k 翻倍，每轮多做一倍乘加，也多装一倍输入。它可能减少循环控制和同步次数，或让异步拷贝更有效，但同时会占用更多共享内存。增大 m 或 n 才能直接提高一块 B 或 A 被复用的次数。选择时我会把 K 方向的流水效率和输出平面的复用收益分开测。",
+          "research_query": "site:docs.nvidia.com cutlass GEMM threadblock tiling reuse threadblock shape M N K shared memory tiles parallelism",
+          "references": [
+            {
+              "title": "CuTe dense matrix-matrix multiply tutorial — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/latest/media/docs/cpp/cute/0x_gemm_tutorial.html"
+            }
+          ]
+        },
+        {
+          "question": "为什么某个版本每线程只多用了一个寄存器，同一 SM 能同时驻留的线程块却少了一半？",
+          "answer": "寄存器按完整线程块的需求分配。假设某个 SM 有 65,536 个 32 位寄存器，每块 512 个线程，其他资源都允许两块同时驻留。每线程使用 64 个时，一块用 `512×64=32768` 个，两块正好放下。改成 65 个后，两块至少要 `2×512×65=66560` 个，第二块必须等第一块结束。\n\n这个例子解释了为什么变化是阶梯状的。实际硬件还会按分配粒度取整，共享内存和线程上限也会共同限制驻留数。我会对照编译器报告和 Nsight Compute 的资源限制。如果新版本用更多寄存器换来了更少的访存和更多独立乘加，即便同时驻留的块数变少，实际执行时间也可能更短。",
+          "research_query": "site:docs.nvidia.com cuda programming guide register allocation 64 65 registers occupancy 512 threads block SM spill local memory",
+          "references": [
+            {
+              "title": "2.3. Writing SIMT Kernels — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html"
+            }
+          ]
+        },
+        {
+          "question": "用 maxrregcount 把寄存器数压下来，占用率升了，算子却变慢。怎样证明是不是寄存器溢出造成的？",
+          "answer": "编译相同架构和优化选项的两个版本，只改变寄存器限制。用 `-Xptxas=-v` 对照每个内核的寄存器数、spill stores 和 spill loads，再看反汇编与性能计数里循环热点的局部内存访问。如果本来要反复使用的累加器被移出寄存器，每轮都要重新读写，即便有缓存命中也会增加指令和依赖等待。\n\n局部内存流量还可能来自线程私有的大数组，所以要结合编译报告和对应源码确认。若没有明显溢出，继续检查编译器是否减少了展开、增加了重复计算或压低了指令级并行。可以缩小每线程维护的输出块、缩短临时变量生命周期，再比较吞吐和实际执行时间。",
+          "research_query": "site:docs.nvidia.com nvcc ptxas verbose spill stores spill loads maxrregcount occupancy local memory Nsight Compute | site:docs.nvidia.com/cuda/cuda-compiler-driver-nvcc maxrregcount register usage verbose register count",
+          "references": [
+            {
+              "title": "1. Introduction — NVIDIA CUDA Compiler Driver 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/"
+            },
+            {
+              "title": "CUDA COMPILER DRIVER NVCC",
+              "url": "https://docs.nvidia.com/cuda/archive//9.2/pdf/CUDA_Compiler_Driver_NVCC.pdf#page=43"
+            }
+          ]
+        },
+        {
+          "question": "把 GEMM 的全局内存读取改成异步拷贝，为什么还要做双缓冲？一块共享内存反复用不行吗？",
+          "answer": "一块缓冲可以保证正确，但要等当前乘加把它用完，才敢用下一批数据覆盖它。双缓冲让阶段交错，线程在读取缓冲 A 做第 t 段乘加时，把第 t+1 段的输入异步搬到缓冲 B。下一轮交换两块缓冲的角色，读之前确认搬运已经完成，重新写之前确认上一轮消费者已经结束。\n\n假设一段加载耗时 4 微秒，计算耗时 6 微秒，串行需要约 10 微秒。理想情况下稳定阶段可接近每段 6 微秒，头尾仍有启动和排空开销。如果 K 很短，只有一两段可以交错，或者双缓冲把共享内存占用翻倍导致驻留块太少，新增同步与资源压力就可能抵消收益。",
+          "research_query": "site:docs.nvidia.com CUDA best practices asynchronous copy global memory shared memory overlap pipeline memcpy_async double buffering register pressure",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "如果热点是卷积，刚才的矩阵乘分析还怎么用？为什么显式做一次 im2col 有时就把收益吃掉了？",
+          "answer": "对普通稠密卷积，批量 N、输出高宽 P 和 Q、输入通道 C、输出通道 K、卷积核 R×S。每个输出位置可以看成一个长度为 `CRS` 的局部输入向量，它与 K 个卷积核分别做点积。因此前向等价于 `[NPQ,CRS]` 乘 `[CRS,K]`，乘加计算量、分块对齐和并行度都可以用这组形状估算。\n\n若先把所有窗口展开写到显存，步长为 1 的 3×3 卷积会让内部像素在多个窗口中重复出现。后面的矩阵乘还得把这些副本读回来。隐式 GEMM 在需要某个输入块时才计算地址和取数，避免完整展开。比较实现时，我还会把额外的通道布局转换时间算进去。",
+          "research_query": "site:docs.nvidia.com convolution performance implicit gemm mapping NHWC NCHW cuDNN transpose filter NPQ CRS",
+          "references": [
+            {
+              "title": "Convolutional Layers User's Guide",
+              "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-convolutional/"
+            }
+          ]
+        },
+        {
+          "question": "同事说自己手写的固定形状 GEMM 比 cuBLAS 快 20%。要把官方库作为公平基线，你会怎样配？",
+          "answer": "先确认双方做的是同一个表达式，矩阵形状、转置、步长、输入精度、累加类型和 `α、β` 都一致。若手写版本还把偏置和激活一起做了，就给 cuBLASLt 也尝试等价的尾处理，或比较从相同输入到相同输出的完整时间。不能把库额外做的布局转换只算在一边。\n\n对固定形状，我会在同样的临时空间预算下让 cuBLASLt 返回多个适用算法，预热并实际测过，复用选出的算法，避免每次都重新做启发式选择。再比较偏小或不整齐的相邻形状，看看收益是否只来自特定尺寸。若一次性数据重排很贵，还得按真实复用次数摊回每次调用。",
+          "research_query": "site:docs.nvidia.com cublaslt heuristic algorithm selection workspace tuning shape epilogue bias gelu algorithm benchmarking",
+          "references": [
+            {
+              "title": "1. Introduction — cuBLAS 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cublas/index.html?highlight=64%2520bit"
+            }
+          ]
+        },
+        {
+          "question": "替换成高性能库后，常用形状全都过了，只有 127、129 这种长度偶尔错几个元素。单测还缺什么？",
+          "answer": "我会围绕实际分块边界构造输入。例如块宽 128，就测 1、127、128、129 和多个完整块再加一个尾块。分别让 M、N、K 只在一个方向出现尾块，再组合测试。还要覆盖带步长的切片、非零存储偏移和不同批量，因为向量化加载可能默认地址对齐或最后一段有足够空间。\n\n把偏差按输出坐标画出来，若只在右边界或底边出现，优先查尾块读写。用 Compute Sanitizer 的 memcheck 检查越界和未对齐访问，racecheck 看共享内存读写冲突，synccheck 看同步使用。若每次结果都稳定却与高精度参考略有差别，再按累加顺序和输入范围设定绝对与相对容差。",
+          "research_query": "site:docs.nvidia.com compute-sanitizer memcheck racecheck synccheck initcheck CUDA memory misaligned out of bounds tests",
+          "references": [
+            {
+              "title": "Compute Sanitizer",
+              "url": "https://docs.nvidia.com/cuda/compute-sanitizer/index.html"
+            }
+          ]
+        },
+        {
+          "question": "单卡微基准里内核从 6 毫秒降到 3 毫秒，换到多卡训练后整步反而慢了。除了算子占比小，还有什么可能？",
+          "answer": "我会检查优化有没有改变通信开始的时刻。例如旧内核分块产生梯度，从第 2 毫秒起就能交给另一条流做 5 毫秒的归约。计算在第 6 毫秒结束，通信在第 7 毫秒结束。新版本若把多个步骤融合成一个 3 毫秒的内核，直到结束才能交出完整梯度，通信就可能推迟到第 8 毫秒才结束。\n\n用 Nsight Systems 对齐各卡的生产内核、事件记录、NCCL 实际执行和下一层消费，核对第一块结果何时可用。还要看新内核占用更多 SM 或带宽后，原来能同时跑的通信有没有被挤慢。若差异来自交付粒度，可以缩小融合范围或按通信桶分段交付，再测完整训练步。",
+          "research_query": "site:docs.nvidia.com nsight systems NCCL overlap CUDA trace stream critical path kernel collective communication distributed training",
+          "references": [
+            {
+              "title": "User Guide — Nsight Systems",
+              "url": "https://docs.nvidia.com/nsight-systems/UserGuide/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com nsight compute roofline ridge point arithmetic intensity speed of light memory workload analysis compute throughput | site:docs.nvidia.com cutlass efficient gemm threadblock tile register pressure occupancy pipelined shared memory",
+      "references": [
+        {
+          "title": "2. Profiling Guide — NsightCompute",
+          "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+        },
+        {
+          "title": "Efficient GEMM in CUDA — NVIDIA CUTLASS Documentation",
+          "url": "https://docs.nvidia.com/cutlass/4.3.3/media/docs/cpp/efficient_gemm.html"
+        }
+      ],
+      "spoken": "先拿真实形状和精度，在整网时间线上确认哪些算子确实挡住了下一步。选中一个热点后，用 F 表示浮点操作数，M 表示它实际穿过显存接口的字节数。算术强度是 `I=F/M`，Roofline 给出的性能上限是 `min(P峰值, I×BW峰值)`。要看算子落在哪一边，还要看实测离那条上限有多远。",
+      "detail": "假设对应精度的算力是 120 TFLOP/s，显存带宽是 2 TB/s，交点为 60 FLOP/字节。若算子只有 12 FLOP/字节，上限就是 24 TFLOP/s。实测已经有 22 时，继续调算术指令的空间很小，应该设法减少数据搬运。如果只跑到 6，就先用 Nsight Compute 看访存是否合并、是否有足够指令等待发射，以及线程是否经常卡在同步上。\n\n以 GEMM 为例，增大输出块能让多个乘加复用同一批输入，但累加器也会占用更多寄存器。我会在同一形状上对照不同块大小的实际字节数、每线程寄存器数、溢出访存和执行时间，再把获胜版本放回整网，连同必要的布局转换和数值误差一起验证。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0825",
+        "infra:IG001-Q01",
+        "infra:IG001-Q04",
+        "infra:IG002-Q08",
+        "infra:IG010-Q26",
+        "infra:IG010-Q27",
+        "infra:IG011-Q04",
+        "infra:IG011-Q05",
+        "infra:IG018-Q02",
+        "infra:IG023-Q06",
+        "infra:IG032-Q09",
+        "infra:IG035-Q05",
+        "infra:IG036-Q01",
+        "infra:IG038-Q12",
+        "infra:IG039-Q01",
+        "infra:IG049-Q01",
+        "infra:IG053-Q01",
+        "infra:IG064-Q04",
+        "infra:IG065-Q10",
+        "infra:IG071-Q18",
+        "infra:IG081-Q02",
+        "infra:IG084-Q02",
+        "infra:IG094-Q06",
+        "infra:IG095-Q02",
+        "infra:IG099-Q02",
+        "infra:IG106-Q02",
+        "infra:IG108-Q03",
+        "infra:IG120-Q16",
+        "infra:IG145-Q02",
+        "infra:IG146-Q03",
+        "infra:IG155-Q01",
+        "infra:IG156-Q06",
+        "infra:IG159-Q02",
+        "infra:IG165-Q03",
+        "infra:IG170-Q01",
+        "infra:IG173-Q03",
+        "infra:IG173-Q07",
+        "infra:IG181-Q05"
+      ]
+    },
+    {
+      "prompt": "用 Triton 或 CUDA 写 LayerNorm、大矩阵求和和 online softmax，哪些归约技巧可以共用？三种算子分别还要处理什么？",
+      "title": "LayerNorm、矩阵求和与在线 softmax 的归约",
+      "probes": [
+        {
+          "question": "一行有 1,000 个数，Triton 用 1,024 个位置处理。我把多出的 24 个位置都填成零，LayerNorm 的均值和方差就都对了吗？",
+          "answer": "均值这一步，额外的零不影响求和，但分母必须是 1,000。算方差时，若对填充位置也执行 `x−mean`，这 24 个零就变成 24 个 `−mean`，平方以后每项都产生错误贡献。应该在中心化后再用有效位置掩码把无效偏差设为零，或直接用掩码限定归约范围。\n\n拿常数行最容易测出来。假设真实输入全是 5，正确均值是 5、方差为零。错误实现会多算 `24×25/1000=0.6` 的方差。检查中间均值和倒标准差比只看最终输出更可靠，因为常数行中心化以后本来就是零，哪怕分母算错了，最后乘出来也可能还是零。",
+          "research_query": "site:triton-lang.org layer normalization forward mean variance xbar mask cols eps N implementation biased variance",
+          "references": [
+            {
+              "title": "Layer Normalization — Triton documentation",
+              "url": "https://triton-lang.org/main/getting-started/tutorials/05-layer-norm.html"
+            }
+          ]
+        },
+        {
+          "question": "一行被拆到两个线程块，分别算出了均值和方差。直接按各自的元素个数对方差加权平均可以吗？",
+          "answer": "只平均块内方差会漏掉两个块均值之间的距离。比如第一块是 `[1,1]`，第二块是 `[3,3]`，各自方差都为零，合起来均值是 2，按总体方差定义却得到 1。这一部分变化完全来自两个局部均值的差。\n\n并行合并时保存每块的数量 n、均值 μ 和离差平方和 M₂。记 `δ=μ_B−μ_A`、`n=n_A+n_B`，新均值为 `μ_A+δn_B/n`，新离差平方和为 `M₂_A+M₂_B+δ²n_A n_B/n`。最后按 LayerNorm 需要除以总元素数 n。若某块全是无效位置，直接采用另一块状态，避免在空块上做除法。",
+          "research_query": "site:github.com pytorch Welford combine n mean m2 variance CUDA reduction SharedReduceOps",
+          "references": [
+            {
+              "title": "pytorch/aten/src/ATen/native/SharedReduceOps.h at main · pytorch/pytorch · GitHub",
+              "url": "https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/native/SharedReduceOps.h"
+            }
+          ]
+        },
+        {
+          "question": "LayerNorm 用 E[x²]−E[x]² 可以一次把两个和都算出来。为什么有的实现宁愿多做一遍中心化？",
+          "answer": "这个公式在实数里成立，但均值很大、波动很小时，会用两个几乎相等的大数相减。取 FP32 输入 `[9999,10001]`，均值是 10000，真实的平方均值是 100000001。这个量级下 FP32 已经分不清末尾的 1。用两项相减的方式在这个例子里得到 0，先减均值再平方则得到正确的 1。\n\n行能放在寄存器里时，可以先求均值，直接对已经加载的数据再做一遍中心化归约，未必需要多读显存。长行也可以用 Welford 的分块合并。最后核对参考实现的方差分母和 ε 放置位置，`√(var+ε)` 与 `√var+ε` 在小方差输入上差别尤其明显。",
+          "research_query": "site:docs.pytorch.org LayerNorm unbiased false biased variance numerical stability eps forward algorithm torch variance | site:docs.nvidia.com variance cancellation mean squares floating point catastrophic cancellation subtract large values computing variance",
+          "references": [
+            {
+              "title": "LayerNorm — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.LayerNorm.html"
+            },
+            {
+              "title": "5.6. Floating-Point Computation — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/mathematical-functions.html"
+            }
+          ]
+        },
+        {
+          "question": "一个 warp 最后只剩 19 个有效元素，能不能让其余 13 个线程直接 return，再用全掩码做 shuffle 求和？",
+          "answer": "要区分数据是否有效和执行归约的线程是否存在。若完整的 32 个线程都已启动，最简单的办法是让前 19 个线程读取数据，其他线程把局部和设为 0，大家一起执行偏移 16、8、4、2、1 的 `__shfl_down_sync` 和累加。这样每次读取的源通道都在参与，最终由第 0 个线程拿到结果。\n\n若只让一部分线程进入归约，单纯把掩码换成低 19 位也不能保证正确。某一步要读取的源通道可能不在参与集合，读到的值就不能拿来累加。应先确定参与集合，并检查每轮来源是否有效，或使用支持部分线程组的归约实现。后面还有块级同步时，也要保证相应线程的控制流正确。",
+          "research_query": "site:developer.nvidia.com using cuda warp level primitives shuffle down partial warp synchronized ballot mask reduction",
+          "references": [
+            {
+              "title": "Using CUDA Warp-Level Primitives | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/using-cuda-warp-level-primitives/"
+            }
+          ]
+        },
+        {
+          "question": "大矩阵只求一个总和，每个 block 算完后 atomicAdd 到同一个地址，为什么跑几次末尾几位不一样？结果丢了吗？",
+          "answer": "原子加能保证每次读改写作为一个整体生效，但不同线程块到达该地址的顺序可能变化。浮点加法不满足严格结合律。以 FP32 为例，`(10⁸−10⁸)+1` 得到 1，而先把 `−10⁸` 和 1 加起来时，很小的 1 会被舍入掉，再加回 `10⁸` 可能得到 0。每项都参与了，结果依然不同。\n\n若同一设备上需要可重复结果，可以让每块把部分和写到固定下标，下一次内核按固定的树形顺序合并，或选择有相应确定性保证的库实现。若只是希望更接近真实值，还要和高精度参考比较。固定顺序能提高可复现性，未必让数值误差最小。",
+          "research_query": "site:docs.nvidia.com CUB DeviceReduce determinism floating point atomic reduce run to run two pass tree reduction GPU | site:developer.nvidia.com floating point determinism CUB reduction atomic single pass run GPU to GPU",
+          "references": [
+            {
+              "title": "NVIDIA CCCL · CUB 浮点归约的确定性选项",
+              "url": "https://developer.nvidia.com/blog/nvidia-cuda-13-1-powers-next-gen-gpu-programming-with-nvidia-cuda-tile-and-performance-gains?linkId=100000395864222&ncid=so-link-804172"
+            }
+          ]
+        },
+        {
+          "question": "矩阵按行连续存放，现在要给每一列求和。为了让读取连续，必须先把整张矩阵转置一遍吗？",
+          "answer": "可以直接改变工作分配。假设一行有 4,096 列，如果一个 warp 的 32 个线程沿同一列各读一行，相邻线程就会隔开 4,096 个元素。换成让这 32 个线程分别负责连续 32 列，每轮一起读某一行里的 32 个相邻数，各线程把自己这一列的结果累加在寄存器里，然后共同移到下一行。\n\n矩阵很高时，可以再沿行方向切段，不同线程块分别得到一行局部列和，最后按列合并。这样多写的是少量局部结果。若完整转置一次，则要额外读写整张矩阵，除非后面还有许多操作可以复用转置布局，否则这笔开销未必划算。",
+          "research_query": "site:docs.nvidia.com CUDA matrix transpose shared memory bank conflicts column sums coalesced row reduction matrix contiguous access",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html?highlight=bank"
+            }
+          ]
+        },
+        {
+          "question": "online softmax 是顺着数据更新最大值的，怎么还可以并行做树形归约？能用两个块算一遍吗？",
+          "answer": "每个块只保留 `m=max(x)` 和 `l=Σexp(x−m)`。合并 A、B 时取 `M=max(m_A,m_B)`，再算 `l=l_A exp(m_A−M)+l_B exp(m_B−M)`。两个局部和现在都相对于同一个最大值，合并后的状态恰好就是两块数据放在一起计算的状态。\n\n例如 A 是 `[0,0]`，状态为 `(0,2)`，B 是 `[ln 2,ln 2]`，状态为 `(ln 2,2)`。统一到 `ln 2` 后，A 的贡献是 1，B 的贡献是 2，总和为 3。整行概率就是两个 `1/6` 和两个 `1/3`。因为每次合并都保留相同含义，精确算术下可以按树形分组，浮点下则要容许末位舍入差异。",
+          "research_query": "site:arxiv.org online normalizer softmax algorithm parallel reduction associativity maximum exponent block normalizer Milakov",
+          "references": [
+            {
+              "title": "Online normalizer calculation for softmax",
+              "url": "https://arxiv.org/abs/1805.02867"
+            }
+          ]
+        },
+        {
+          "question": "在线算法一次就能得到分母，那独立的 softmax 算子是不是一定只需要读一遍输入？",
+          "answer": "一次扫描能确定整行最大值和指数和，但每个输出还需要原来对应的 `xᵢ`。如果读到第一个数时就把它丢掉，到行尾才知道最终的分母，就没法再写出第一个位置的概率。行很长、片上装不下全部输入时，常见做法是第一遍求统计量，第二遍重读输入、计算归一化值并写回。\n\n若整行可以暂存在寄存器或片上存储，Triton 的一个 program 就能把输入从显存读一次，在片上做完最大值和求和后写回。还有一种情况是后续只要概率乘 V 的加权和。那就能同步维护输出向量的累加器，根本不需要逐项返回概率。这三种场景的访存次数不能混用。",
+          "research_query": "site:triton-lang.org fused softmax rows bandwidth one pass load store naive softmax triton row fit SRAM",
+          "references": [
+            {
+              "title": "Fused Softmax — Triton documentation",
+              "url": "https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html"
+            }
+          ]
+        },
+        {
+          "question": "LayerNorm 前向让一个 program 算一行挺自然，为什么反向算 γ 和 β 的梯度时会碰到写冲突？",
+          "answer": "设归一化后的特征为 `x̂ᵢⱼ`，输出 `yᵢⱼ=γⱼx̂ᵢⱼ+βⱼ`，上游梯度为 g。每一行都使用同一组缩放和平移参数，所以 `dγⱼ=Σᵢgᵢⱼx̂ᵢⱼ`，`dβⱼ=Σᵢgᵢⱼ`。前向的统计量按行算，参数梯度却要跨行累计。如果每个 program 独立覆盖同一列的梯度，别的行产生的贡献就会丢失。\n\n一种实现是把各行分给若干累加缓冲区，同一缓冲区的更新用锁或合适的原子操作保护，再启动一次归约把各缓冲区合并。缓冲区太少，竞争严重。太多又会增加临时空间和第二次读取量。行数和隐藏宽度会共同决定合适的分组。",
+          "research_query": "site:triton-lang.org LayerNorm backward dw db locks partial buffers reduce dx normalized row tutorial",
+          "references": [
+            {
+              "title": "Layer Normalization — Triton documentation",
+              "url": "https://triton-lang.org/main/getting-started/tutorials/05-layer-norm.html"
+            }
+          ]
+        },
+        {
+          "question": "一个用原子加的求和内核平时结果正确，一开 Triton autotune，第一次得到的值就大了好多倍，后面又正常。你先查哪里？",
+          "answer": "自动调优遇到新的调优键时，会为了比较不同配置多次执行同一个内核。若每次都把局部和原子累加到同一块输出内存，后一次试跑可能接着前一次的结果往上加。等配置选好以后，正常调用只运行一次，于是容易出现首次错误、之后看起来正常的现象。\n\n我会先用全 1 输入检查结果是不是有效元素总数的多倍，再让每个候选从相同的初始状态开始。对于本应从零累计的输出，可以按参数名设置 `reset_to_zero`。若运算需要保留原来的非零起始值，则应恢复输入副本或使用 `restore_value`。最后更换一个未见过的形状，重新触发调优，确认首轮也正确。",
+          "research_query": "site:triton-lang.org triton.autotune config num_warps key reset_to_zero accumulation output evaluated multiple benchmarks",
+          "references": [
+            {
+              "title": "triton.autotune — Triton documentation",
+              "url": "https://triton-lang.org/main/python-api/generated/triton.autotune.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:triton-lang.org tutorial layer normalization Welford large rows mean variance mask multiple blocks | site:developer.nvidia.com faster parallel reductions GPU warp block reduction shuffle input CUDA | site:arxiv.org Online normalizer calculation for softmax Milakov Gimelshein algorithm",
+      "references": [
+        {
+          "title": "Layer Normalization — Triton documentation",
+          "url": "https://triton-lang.org/main/getting-started/tutorials/05-layer-norm.html"
+        },
+        {
+          "title": "Faster Parallel Reductions on Kepler | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/faster-parallel-reductions-kepler/"
+        },
+        {
+          "title": "Online normalizer calculation for softmax",
+          "url": "https://arxiv.org/abs/1805.02867"
+        }
+      ],
+      "spoken": "三者共同的问题是很多线程分别读到一部分输入，怎样用尽量少的数据搬运得到全体统计量。我会先确定沿哪一维归约，让相邻线程尽量读连续地址，每个线程在寄存器里先合并几项，再做 warp 内归约。跨 warp 只交换局部统计量，跨线程块时再考虑临时数组和第二次归约。",
+      "detail": "矩阵全局求和只需维护局部和，合并完成就得到了输出。LayerNorm 要为每行得到均值和方差，再用它们变换这一行的每个元素。行很长时，可以用 Welford 的计数、均值和离差平方和合并统计量。在线 softmax 则保存当前最大值 m 和相对它的指数和 l，合并不同片段前先换到同一个最大值基准。\n\n行能放进片上空间时，Triton 可以让一个 program 处理一行，加载一次后做归约和逐元素输出。若一行太长，硬塞进一个 program 可能导致寄存器溢出。这时我会分段计算统计量，再决定是保留输入还是重新读一次。决定能省几次访存的关键，是最终还需不需要为每个输入生成一个输出。",
+      "format": "independent-v2",
+      "origins": [
+        "web:aiinfra-025"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C Programming Guide",
+      "https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html"
+    ],
+    [
+      "面栈 · AI Infra 推理方向面经",
+      "https://mianstack.com/interview/mj-nc-2026-1344/?view=questions"
+    ],
+    [
+      "AI-Infra-101 · 100 Questions",
+      "https://github.com/ShengxuanQiu/AI-Infra-101/blob/main/interview/100-questions.md"
+    ],
+    [
+      "AIInfraGuide · 综合面经题库",
+      "https://caomaolufei.github.io/AIInfraGuide/interview/ai-infra-%E7%BB%BC%E5%90%88%E9%9D%A2%E7%BB%8F%E9%A2%98%E5%BA%93-1/"
+    ],
+    [
+      "PyTorch · DTensor",
+      "https://docs.pytorch.org/docs/main/distributed/tensor.html"
+    ],
+    [
+      "Triton Tutorials",
+      "https://triton-lang.org/main/getting-started/tutorials/"
+    ]
+  ]
+}

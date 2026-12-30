@@ -1,1 +1,716 @@
-@site/data/infra/p1641f74e07652d87a10d.json
+{
+  "id": "point:p1641f74e07652d87a10d",
+  "title": "算子融合",
+  "questions": [
+    {
+      "prompt": "做算子融合时，你怎么选值得融合的几步计算？能举例说明它到底省了多少工作，又可能在哪儿变慢吗？",
+      "title": "算子融合省下的访存和启动开销",
+      "probes": [
+        {
+          "question": "优化器里有几百个互相独立的小参数张量，它们之间没有中间结果可复用，为什么也能做融合？",
+          "answer": "这属于横向融合。假设每个参数各启动一次内核更新动量，小张量可能只够分给一两个线程块，GPU 上大部分执行单元闲着。把很多参数分成小段，给每个线程块一个张量编号和段内偏移，就能在一次发射中并行处理许多张量，减少启动次数，也增加可同时执行的工作。\n\n纵向融合则沿着同一参数的更新顺序，把读梯度、更新两份矩和计算新参数串起来。PyTorch 优化器的 foreach 路径利用多张量操作，fused 实现还可以把连续步骤合并。两者对临时张量和启动次数的影响并不相同。",
+          "research_query": "site:pytorch.org blog horizontal fusion foreach optimizer vertical fusion multi tensor apply GPU | site:docs.pytorch.org AdamW fused vertical horizontal fusion foreach",
+          "references": [
+            {
+              "title": "torch.foreach — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/foreach.html"
+            },
+            {
+              "title": "torch.optim — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/optim.html?highlight=adam"
+            }
+          ]
+        },
+        {
+          "question": "全连接后面紧跟偏置和 ReLU，为什么常把它们放进 GEMM 的收尾阶段？能在每算完一段 K 时就做吗？",
+          "answer": "矩阵乘沿 K 维累加。一个输出元素最终是 `max(0, Σₖ AᵢₖBₖⱼ+bⱼ)`，收尾阶段手里已经有完整的累加值，可以加载对应列的偏置、做激活，再转成输出精度写出。这样不必把整个矩阵先写出去，另外发射内核读回来。\n\n若两段部分和分别为 −5 和 4，偏置为零，先相加再 ReLU 得到 0，分别做 ReLU 再相加却得到 4。偏置若在每段都加，也会被重复计算。因此 split-K 跨块并行时，通常让合并部分和的最后一步负责这些操作。",
+          "research_query": "site:docs.nvidia.com cutlass epilogue fusion bias activation accumulator memory matrix multiplication",
+          "references": [
+            {
+              "title": "Epilogue Fusion Configuration (EFC) — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/guides/epilogue_fusion_configuration.html"
+            }
+          ]
+        },
+        {
+          "question": "融合 Softmax 的实现从 4,096 列换成 4,097 列，耗时突然上升。只多一个数，怎么会差那么多？",
+          "answer": "一种常见的 Triton 写法是每个程序处理一行，把内部块宽向上取到二的幂。4,096 列正好填满，4,097 列就可能需要按 8,192 个位置组织向量和归约。无效位置由掩码挡住，取最大值时填负无穷，指数化后贡献零。\n\n掩码能避免越界读写，却不保证向量运算、归约和寄存器占用都按有效长度计费。如果跨过资源门槛，每个 SM 同时驻留的程序还会变少。可以比较临界点前后的编译资源报告，再测试分段计算行统计量的实现，看多一次遍历能否换回更高并行度。",
+          "research_query": "site:triton-lang.org fused softmax tutorial rows fit SRAM power of two bandwidth",
+          "references": [
+            {
+              "title": "Fused Softmax — Triton documentation",
+              "url": "https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html"
+            }
+          ]
+        },
+        {
+          "question": "同一份中间结果既要送进激活函数，又要走残差支路。是不是只要有两个消费者，就不能融合了？",
+          "answer": "可以选三种数据流。若两个分支按同一索引访问，线程算出中间值后可以同时算两路，直接写两个最终输出。若残差要留到后面才用，也可以一边把原值写给残差，一边就地算激活，这样至少省掉激活分支对中间值的一次读取。\n\n还有一种办法是让两个消费者各自重算前一步。对一次标量乘法，重算可能比保存再读更便宜。如果上游是一次大型矩阵乘，复制整段计算就很难划算。应比较重复的算术量、额外写出的数据量，以及两个分支能不能采用同一个线程布局。",
+          "research_query": "site:openxla.org gpu multi output fusion duplication multiple users producer consumer expensive recomputation",
+          "references": [
+            {
+              "title": "From HLO to Thunks  |  OpenXLA Project",
+              "url": "https://openxla.org/xla/hlo_to_thunks"
+            }
+          ]
+        },
+        {
+          "question": "按刚才的例子，融合应该少读写 80 MB，为什么用 Nsight Compute 看 DRAM 流量却只少了几十 MB？",
+          "answer": "80 MB 计算的是程序里少发出的一次中间写和一次中间读。全局内存地址在缓存层级里也可能命中。假设第一步写出的数据有一部分还留在 L2，第二个内核读取它时就不会把同样多的字节再从 DRAM 搬一次。实际事务还会受访问对齐和扇区利用率影响。\n\n我会把拆分版本两次内核的读写计数相加，依次看全局访存请求、L2 扇区和 DRAM 字节数，再与融合版比较。把输入规模从明显小于缓存逐步增大到远超缓存，若流量差距随之变大，就能检验缓存复用这个解释。",
+          "research_query": "site:docs.nvidia.com Nsight Compute Memory Workload Analysis L2 hit global load dram bytes sectors",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html?highlight=cu+da+ProfilerStart"
+            }
+          ]
+        },
+        {
+          "question": "把三段计算放进一个内核后，每个线程用了 80 个寄存器，原来只用 48 个。这足以解释变慢吗？",
+          "answer": "还要结合线程块大小和硬件的寄存器总量。举个简化例子，每个 SM 有 65,536 个 32 位寄存器，每块 256 线程。忽略分配粒度和其他限制，48 个寄存器时按容量最多放 5 块，80 个时只能放 3 块。遇到访存等待时，可切换的线程束就可能变少。\n\n如果原本共享内存就只允许驻留两块，寄存器增加其实没有改变驻留块数。还要看 ptxas 报告有没有 spill load 和 store，以及运行时局部内存访问有没有增多。贸然强压寄存器上限，反而可能制造更多溢出。",
+          "research_query": "site:docs.nvidia.com CUDA compiler register spilling local memory occupancy ptxas verbose register pressure kernel",
+          "references": [
+            {
+              "title": "CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.6.0/cuda-c-programming-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "torch.compile 加上 fullgraph=True 后能正常执行，能证明整个前向只发射了一个融合内核吗？",
+          "answer": "fullgraph 约束的是图捕获。一次调用能被完整捕获，说明相应路径没有发生需要退回 Python 的图断裂。后端仍会对图进行调度，例如把矩阵乘交给库、把几步逐元素计算合起来、再用另一个内核做归约。它们完全可以出现在同一张图里。\n\n要确认某两步是否真的合并，可以打开 `TORCH_LOGS=output_code` 查看生成的调用和内核体，找中间缓冲是否还被写出再读入。再用预热后的时间线核对实际执行的内核数，避免把第一次编译时用来选择实现的多次试跑也算进去。",
+          "research_query": "site:docs.pytorch.org torch.compile debug fusion generated code output_code graph breaks fullgraph | site:docs.pytorch.org TORCH_LOGS output_code kernel_code inductor generated kernels",
+          "references": [
+            {
+              "title": "Use fullgraph=True to Identify and Eliminate Graph Breaks — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/compile/programming_model.fullgraph_true.html"
+            },
+            {
+              "title": "tlparse / TORCH_TRACE — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/compile/programming_model.observability.html"
+            }
+          ]
+        },
+        {
+          "question": "KV Cache 已经压到四位了，为什么把反量化单独做成一步，解码反而可能比直接读 FP16 还慢？",
+          "answer": "KV Cache 让解码复用历史的键和值，量化减少这些历史数据占用的字节。可如果先用独立内核把整个缓存还原成 FP16，再让注意力读取，平均每个数要先读 0.5 字节、写 2 字节、再读 2 字节。忽略尺度和缓存命中，合计 4.5 字节，已经多于直接读取 FP16 的 2 字节。\n\n可以在注意力内核中按块读入压缩数据和尺度，解包后就地参与点积或加权求和，避免写出完整的高精度副本。接下来要看解包指令和额外寄存器占用是否抵消了节省的访存时间。",
+          "research_query": "site:arxiv.org QServe quantization dequantization fusion KV cache attention fused kernel memory overhead",
+          "references": [
+            {
+              "title": "QServe: W4A8KV4 Quantization and System Co-design for Efficient LLM Serving",
+              "url": "https://arxiv.org/abs/2405.04532"
+            }
+          ]
+        },
+        {
+          "question": "推理时能把卷积和 BatchNorm 合进一组权重，训练时为什么不能照搬？如果只想少存一份激活呢？",
+          "answer": "推理使用固定的均值和方差时，每个输出通道的 BatchNorm 都是一个固定仿射变换。令 `a=γ/√(σ²+ε)`，就能把卷积权重改成 `aW`、偏置改成 `a(b−μ)+β`。训练时统计量依赖当前批次，而且梯度还要经过均值和方差的计算，预先折叠就改变了函数。\n\n如果问题在于保存激活，可以保留卷积输入，在反向需要 BatchNorm 输入时重做一次卷积。这样少保留一份卷积输出，代价是额外计算。峰值若恰好发生在重算时，还要实测它与其他梯度张量的同时占用。",
+          "research_query": "site:pytorch.org tutorial custom function fusing convolution batch norm memory recomputation backward fusion",
+          "references": [
+            {
+              "title": "Fusing Convolution and Batch Norm using Custom Function — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/custom_function_conv_bn_tutorial.html"
+            }
+          ]
+        },
+        {
+          "question": "如果已经用 CUDA Graph 一次提交整段计算，继续花时间做融合还有收益吗？",
+          "answer": "看时间线里剩下的时间花在哪儿。CUDA Graph 可以把多次主机提交变成图重放，减少 GPU 等待 CPU 下发下一步的空档。图里原来两次内核之间通过全局内存传递的中间张量，通常还在。若它很大，融合仍可能通过减少读写缩短设备执行时间。\n\n可以把原实现和融合版分别在普通提交、图重放下测一遍。若普通提交时差距很大，图重放后几乎持平，收益很可能主要来自减少启动空档。如果两种提交下都能缩短大张量的设备时间，再对照内存流量，就更能说明融合本身有价值。",
+          "research_query": "site:docs.nvidia.com CUDA graphs overhead launch graph kernels fusion reduce launch overhead",
+          "references": [
+            {
+              "title": "Quantitative Benefits — CUDA Graph Best Practices for PyTorch",
+              "url": "https://docs.nvidia.com/dl-cuda-graph/latest/cuda-graph-basics/quantitative-benefits.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:openxla.org XLA GPU fusion no intermediate values HBM single kernel",
+      "references": [
+        {
+          "title": "XLA:GPU Architecture Overview  |  OpenXLA Project",
+          "url": "https://openxla.org/xla/gpu_architecture"
+        }
+      ],
+      "spoken": "我会先画出中间张量由谁产生、接着被谁读取。如果同一线程刚算出一个数，下一步马上拿它做激活，就可以让这个数留在寄存器里，用完只写回最后的结果。这省掉了一次中间张量的写和读，还少启动一次 GPU 内核。",
+      "detail": "例如 `t=x+y` 后接 `z=max(t,0)`，三个向量都用 FP32。分开做时，每个元素要读 x、y，写 t，再读 t、写 z，共 20 字节。合起来只读 x、y 和写 z，共 12 字节。处理一千万个元素可以少发出约 80 MB 的全局内存访问。若两边都受相同的带宽限制，纯访存时间之比约为 `20/12≈1.67`。\n\n实际收益会受缓存和启动开销影响。遇到需要整行统计的归约，先看同一个线程块能否持有整行数据。如果融合迫使大量中间值同时存活，寄存器溢出后又要访问内存，就要重新比较两种实现的耗时。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0506",
+        "infra:IG006-Q03",
+        "infra:IG016-Q02",
+        "infra:IG022-Q06",
+        "infra:IG023-Q02",
+        "infra:IG024-Q09",
+        "infra:IG036-Q07",
+        "infra:IG084-Q03",
+        "infra:IG181-Q06"
+      ]
+    },
+    {
+      "prompt": "给 Transformer 写融合内核时，你会先试编译器、Triton、CuTe DSL 还是手写 CUDA？拿一个实际算子说说怎么选。",
+      "title": "从残差加法和归一化出发选择融合实现",
+      "probes": [
+        {
+          "question": "下一层还需要加完残差、没有做归一化的那份数据。融合后只返回 RMSNorm 的结果会出什么问题？",
+          "answer": "这里实际有两个输出。一路把 `u=x+r` 继续传给残差支路，另一路把 `RMSNorm(u)` 交给下一段子网络。只返回后者，后续若把归一化结果当成残差，向量长度和各维的缩放都变了，整层计算也随之改变。即便当前层归一化输出完全正确，也发现不了这类错误。\n\n内核可以先从寄存器里的和计算平方和，同时把 u 写给残差缓冲。等归约结束，再输出归一化结果。与分开实现相比仍可少读一次 u。若打算覆盖旧的 r，还得确认其他分支都已经读完旧值，并且两个输出没有错误地指向同一片存储。",
+          "research_query": "site:docs.vllm.ai fused_add_rms_norm residual in place output residual input variance epsilon",
+          "references": [
+            {
+              "title": "layernorm - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.22.0/api/vllm/ir/ops/layernorm/"
+            }
+          ]
+        },
+        {
+          "question": "隐藏维度是 3,072，Triton 用 4,096 个位置做归约。把多出的槽位填零以后，为什么输出仍然整体偏大？",
+          "answer": "要检查平方和最后除的数。补零不改变平方和，但分母里的有效元素个数仍是 3,072。若误除以 4,096，均方会变成正确值的四分之三。忽略很小的 ε，输出就整体放大 `√(4096/3072)≈1.155` 倍。这样的固定倍数比零散的浮点误差更像计数出了问题。\n\n可以把残差设成零，输入和权重都填一，正确输出应接近一。加载 x 和 r 时都用 `mask=col<H, other=0.0`，平方和用 FP32 累加，并按 H 求均值。最后两路输出的写入都要加同一个有效范围掩码。",
+          "research_query": "site:triton-lang.org triton language load mask other reduction sum arange stores vector add tutorial | site:triton-lang.org triton.language.load mask other undefined",
+          "references": [
+            {
+              "title": "triton.language.load — Triton documentation",
+              "url": "https://triton-lang.org/main/python-api/generated/triton.language.load.html"
+            },
+            {
+              "title": "triton.language.sum — Triton documentation",
+              "url": "https://triton-lang.org/main/python-api/generated/triton.language.sum.html"
+            }
+          ]
+        },
+        {
+          "question": "明明平方和用 FP32 累加了，输入里出现 300 时 RMSNorm 输出却全变成零。这种情况可能发生吗？",
+          "answer": "可能，关键在于乘法发生在哪种精度。300 的平方是 90,000，超过 FP16 最大有限值 65,504。如果先让平方结果落成 FP16，再转换为 FP32 归约，拿到的已经是正无穷。均方的倒数平方根变成零，同一行有限的输入乘上它也都会变成零。\n\n我会先把残差和提升到 FP32，再做平方、行归约和求倒数平方根。测试时用 `[300,0,0,0]`、单位权重和很小的 ε，正确的首项应接近 2。还要和目标框架约定一致，确认残差和是否要先按原精度舍入、权重是在转换前还是转换后乘。",
+          "research_query": "site:github.com huggingface transformers LlamaRMSNorm float32 variance hidden_states pow mean dtype",
+          "references": [
+            {
+              "title": "transformers/docs/source/en/modular_transformers.md at main · huggingface/transformers · GitHub",
+              "url": "https://github.com/huggingface/transformers/blob/main/docs/source/en/modular_transformers.md"
+            }
+          ]
+        },
+        {
+          "question": "如果改成手写 CUDA，让 256 个线程处理一行，八个 warp 各自求完平方和以后，怎样把同一个分母交给全块？",
+          "answer": "每个线程先对自己负责的列累加，在 warp 内用 shuffle 做树形归约。八个 warp 的首线程分别写一个共享内存槽。做一次块同步，第一组 32 个线程读取这八个部分和，其余 24 个位置补零，继续做一次完整 warp 的归约。\n\n由线程 0 写回 `rsqrtf(total/H+eps)`，再做一次块同步，所有线程就能读同一个系数。第一次同步防止读取尚未写好的部分和，第二次防止其他 warp 抢在系数算好前使用它。没有有效列的线程也应以零参与，不能让它们提前返回后仍按全掩码做 shuffle。",
+          "research_query": "site:docs.nvidia.com CUDA warp shuffle xor sync reduction full warp shared memory __syncthreads block sum",
+          "references": [
+            {
+              "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+            }
+          ]
+        },
+        {
+          "question": "一行太长，要切给四个线程块。让各块把平方和 atomicAdd 到同一地址，然后原地等四块都到齐，行不行？",
+          "answer": "原子加能保证这四次更新不会互相覆盖，却不保证四个块会同时被调度。普通内核中，先运行的块如果占满驻留资源又一直自旋等待，后面的块可能根本没有机会启动。即使没有卡住，也得保证计数通知和数据写入的可见顺序。\n\n更容易写对的方案是第一步分别输出各段平方和，下一步在同一流中读取这四个值，合成行系数后再处理各列。中间只需存四个标量。若确有必要在一次内核中跨块同步，可以评估协作启动和网格同步，同时检查设备支持与整个网格的驻留限制。",
+          "research_query": "site:docs.nvidia.com cuda cooperative groups grid sync cooperative launch synchronize thread blocks global memory",
+          "references": [
+            {
+              "title": "6.16. Execution Control — CUDA Driver API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__EXEC.html"
+            }
+          ]
+        },
+        {
+          "question": "用 CuTe 描述输入布局时，明明两个张量的形状都是 4×8，为什么同一个内核一个算对、一个读错？",
+          "answer": "形状只说明有多少个逻辑坐标。CuTe 的 Layout 还要把坐标映射成元素偏移。例如行连续布局的步长是 `(8,1)`，坐标 `(2,3)` 对应偏移 19。若另一个张量是从 8×4 连续矩阵转置出来的视图，步长为 `(1,4)`，同一坐标对应偏移 14。\n\n如果融合内核把最后一维写死成连续向量读取，就会在第二个张量上拿到错误元素。可以构造每个位置值都不同的小矩阵，逐项核对地址，再决定传入真实步长、为两种布局分别编译，还是先做一次连续化并把拷贝成本算进去。",
+          "research_query": "site:docs.nvidia.com cutlass CuTe layout shape stride column major coordinate mapping tiling thread layout",
+          "references": [
+            {
+              "title": "Types — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/4.5.0/media/docs/pythonDSL/cute_dsl_general/types.html"
+            }
+          ]
+        },
+        {
+          "question": "我把残差做成原地累加，固定 Triton 配置时结果正确，打开 autotune 后第一次调用就错了。为什么只有第一次错？",
+          "answer": "出现新的调优键时，Triton 会试跑多组配置，还可能对每组重复计时。如果每次都执行 `r←r+x`，后一次试跑读到的就是上一次改过的 r。最终选中的内核再执行时，残差可能已经被加了很多遍。后续命中配置缓存，不需要重新试跑，现象就不同了。\n\n可以让输入全为一、初始残差全为三，观察第一次结束后对应位置是否恰好为四。调优时应为 r 配置 `restore_value` 或在副本上试跑。`reset_to_zero` 适合初值为零的累加缓冲，直接用于非零残差会把原始输入也清掉。",
+          "research_query": "site:triton-lang.org autotune reset_to_zero restore_value mutated tensor benchmarking multiple configs key",
+          "references": [
+            {
+              "title": "triton.autotune — Triton documentation",
+              "url": "https://triton-lang.org/main/python-api/generated/triton.autotune.html"
+            }
+          ]
+        },
+        {
+          "question": "这个推理内核要接进训练，前向两路输出都对，反向还需要补上哪条容易漏掉的梯度？",
+          "answer": "设归一化结果为 `y=f(u)`，另一路直接输出 `u=x+r`。上游可能同时给出 `gᵧ` 和 `gᵤ`。传回 x、r 的梯度各是 `J_f(u)ᵀgᵧ+gᵤ`，只写 RMSNorm 的导数就会漏掉直接经过残差支路的那一项。γ 的梯度则来自归一化支路。\n\n我会先用非原地版本保存反向所需的 u 和倒数均方根，通过自定义算子的自动微分注册接入框架。做一个只对第二路输出求和的损失，此时 x 和 r 的梯度应该全是一。再用两路各自不同的随机上游梯度，与框架组合实现对照。",
+          "research_query": "site:docs.pytorch.org triton_op register_autograd torch.library opcheck gradcheck custom kernels mutation torch.compile",
+          "references": [
+            {
+              "title": "Adding Training and Other Registrations to Python Custom Operators — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/advanced/python_custom_ops_registrations.html"
+            }
+          ]
+        },
+        {
+          "question": "自定义算子已经通过 torch.library.opcheck，能不能删掉参考实现和数值对照测试？",
+          "answer": "我会保留。opcheck 检查的是算子和框架接口是否配合正确，例如声明会不会修改输入、假张量给出的形状和步长是否一致、自动微分有没有按要求注册。一个把 ε 加在平方根外面的错误公式，完全可能返回正确的形状、类型和别名关系。\n\n可以专门构造接近零的输入，把 `u/√(m+ε)` 和 `u/(√m+ε)` 的差异放大，再用高精度参考实现比较两路输出。对支持双精度的可微路径用 gradcheck 校验导数。若设备内核只支持半精度，则固定上游梯度，对照高精度参考算出的梯度并按精度设置误差范围。",
+          "research_query": "site:docs.pytorch.org torch.library.opcheck does not test mathematical correctness gradient gradcheck double precision",
+          "references": [
+            {
+              "title": "torch.library — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/library.html"
+            }
+          ]
+        },
+        {
+          "question": "手写内核每次比编译器版本快 3 微秒，但新形状要多花 150 毫秒编译。你会默认启用吗？",
+          "answer": "先看每个新形状能复用多少次。假设额外编译时间都在请求关键路径上，且每次确实节省 3 微秒，抵消 150 毫秒需要 `150000/3=50000` 次调用。固定隐藏维度、每层反复使用的模型可能很快达到这个次数，低频的新形状则可能一直收不回成本。\n\n测量时我会分开记录冷启动和预热后的执行。GPU 是异步的，可以用带同步的计时工具连续测多轮，并把额外的布局转换、调度和缓冲分配也放进对比范围。常见形状可以预编译，偶尔出现的形状沿用已有实现。",
+          "research_query": "site:docs.pytorch.org benchmark timer CUDA synchronize warmup triton kernel latency small inputs torch.utils.benchmark",
+          "references": [
+            {
+              "title": "Benchmark Utils - torch.utils.benchmark — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/utils/benchmark.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:triton-lang.org tutorial layer normalization triton fused forward backward limit 64 KB | site:docs.nvidia.com cutlass CuTe DSL Python layout thread fragment tensor tiling | site:docs.nvidia.com \"CuTe DSL\" \"layouts\" abstractions overview C++",
+      "references": [
+        {
+          "title": "Layer Normalization — Triton documentation",
+          "url": "https://triton-lang.org/main/getting-started/tutorials/05-layer-norm.html"
+        },
+        {
+          "title": "Types — NVIDIA CUTLASS Documentation",
+          "url": "https://docs.nvidia.com/cutlass/4.5.0/media/docs/pythonDSL/cute_dsl_general/types.html"
+        },
+        {
+          "title": "Overview — NVIDIA CUTLASS Documentation",
+          "url": "https://docs.nvidia.com/cutlass/4.5.2/media/docs/pythonDSL/overview.html"
+        }
+      ],
+      "spoken": "以残差加法接 RMSNorm 为例，我会先把两个操作用框架写清楚，测编译器能做到什么程度。如果还有一次整行中间结果的写回和重读，且每行宽度适中，我倾向先写 Triton。一行对应一个程序，加载两路输入、相加、归约平方和，再乘缩放系数，这和它的块编程方式很合拍。",
+      "detail": "设 `u=x+r`，第 j 个输出是 `yⱼ=uⱼγⱼ/√(Σᵢuᵢ²/H+ε)`。这里最重要的实现选择是能否一直留住 u，直到整行的分母算好。若 H 非常大，或者一个块要处理多行才能填满设备，我会先改变分块，再判断有没有必要手写 CUDA 控制线程束归约和共享内存。\n\n如果热点换成矩阵乘与后处理，问题更多在于怎么从 Tensor Core 累加器布局转换到输出布局。我会先找已有的 CUTLASS 实现，在 CuTe DSL 中改相应的分块与写回，让主循环沿用成熟方案。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0506",
+        "infra:IG006-Q03",
+        "infra:IG055-Q02",
+        "infra:IG164-Q06"
+      ]
+    },
+    {
+      "prompt": "有没有内核数变少了，算子融合后反而更慢的例子？拿一组具体数据说说你会怎样定位原因。",
+      "title": "从融合后的性能回退定位真正的瓶颈",
+      "probes": [
+        {
+          "question": "占用率已经从四成多提到了八成多，为什么发射指令的机会还是空着？怎么从报告里分辨线程到底在等什么？",
+          "answer": "占用率统计的是驻留在线程调度器里的活跃 warp。能发指令还要求下一条指令的数据已经到齐、所需的执行单元可用，而且当前没有被同步挡住。即使有十几个 warp 驻留，它们一起在等同一次归约的结果，调度器这一拍也可能挑不出任何一个来发指令。\n\n在 Nsight Compute 的 Scheduler Statistics 里，我会把 Active、Eligible 和 Issued 放在一起看。活跃的很多、符合发射条件的很少时，再沿着采样位置去找长依赖和屏障等待。若符合条件的已经很多，调度器也一直在发指令，继续提高占用率通常解决不了当前问题。",
+          "research_query": "site:docs.nvidia.com Nsight Compute Warp Scheduler Statistics eligible warps active issued warps latency",
+          "references": [
+            {
+              "title": "Kernel Profiling Guide",
+              "url": "https://docs.nvidia.com/nsight-compute/pdf/ProfilingGuide.pdf#page=9"
+            }
+          ]
+        },
+        {
+          "question": "如果两个算子单独跑都要 2 毫秒，把一个线程块里的 warp 平分给它们，是不是就能同时做完？",
+          "answer": "单跑一样快，只说明两项工作在各自原来的启动配置下用时相近。缩减线程数量后，它们的耗时曲线可能差得很远。比如一个算子用四个 warp 就接近可用带宽上限，另一个算子要八个 warp 才有足够的独立计算。平分以后前者几乎按时结束，后者却拖出一段长尾。\n\n可以固定每块的总 warp 数，分别试 2∶6、4∶4 和 6∶2，保证各版本处理的总数据量相同。把最短总耗时和两组工作的结束间隔一起看。若两组更接近同时完成，且整段确实更快，就说明原来的分配没有让两路工作充分重叠。",
+          "research_query": "site:arxiv.org HFuse thread space partition kernel execution time ratio better interleave instructions horizontal fusion",
+          "references": [
+            {
+              "title": "Automatic Horizontal Fusion for GPU Kernels",
+              "url": "https://arxiv.org/abs/2007.01277"
+            }
+          ]
+        },
+        {
+          "question": "有人怀疑是融合内核顶层多了一个 if。怎么区分是这个分支拖慢了速度，还是两段工作本身在互相争资源？",
+          "answer": "看条件把哪些线程分到了一起。假设一维线程块有 256 个线程，按 `threadIdx.x<128` 分组，前四个 warp 整体走 A，后四个整体走 B。同一个 warp 在这个分支上只走一条路径。如果改成按奇偶线程分，每个 warp 就都要参与两条路径，两边执行时各有一半线程不做有效工作。\n\n我会先构造这两种工作量相同、访问地址同样连续的版本，比较每条指令的有效线程数和耗时。若整 warp 分工之后仍然慢，就接着查两路代码共用的寄存器预算、访存需求和同步。单看源码出现 if，无法判断它是否真的引发了 warp 内分歧。",
+          "research_query": "site:docs.nvidia.com cuda warp divergence branches instructions warp granularity blockIdx threadIdx divergent warp",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/"
+            }
+          ]
+        },
+        {
+          "question": "把两段原本各有 __syncthreads() 的 CUDA 代码放到不同 warp 里，有时慢得像卡住了。原来的同步能直接沿用吗？",
+          "answer": "原来每段代码各自拥有完整线程块，块级屏障等待的就是这段计算的所有参与者。融合以后，两组 warp 只占新块的一部分。若只有第一组进入某个分支并执行块级屏障，第二组仍在别处循环，这个同步就不满足 CUDA 对块内一致执行的要求，可能挂起，也可能读到错误的数据。\n\n先画清楚共享数据的生产和消费范围。若依赖只存在于一个 warp 内，可以用与参与者匹配的 warp 同步。若四个 warp 共同写一片共享内存，单个 warp 的同步又太窄，需要显式的组同步，或者让全块按一致顺序执行共同的屏障。修正同步语义后再比较耗时才有意义。",
+          "research_query": "site:docs.nvidia.com CUDA programming guide __syncthreads conditional code entire block identical barrier groups cooperative groups tiled_partition",
+          "references": [
+            {
+              "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+            }
+          ]
+        },
+        {
+          "question": "融合前后总共读取的元素个数一样，为什么一次全局加载涉及的扇区数会从 4 变成 32？",
+          "answer": "假设 32 个线程各读一个 FP32，首地址对齐，连续读取一共覆盖 128 字节，也就是四个 32 字节扇区。融合后为了让同一个线程接着做下一步，可能改成一个线程负责一行的同一列。若行距至少为八个 FP32，每个线程都会碰到一个不同扇区，这次请求便涉及 32 个扇区。\n\n有效数据仍是 128 字节，但这次请求覆盖的扇区总量达到 1,024 字节。缓存可能让后续列复用其中的数据，所以不能直接断言 DRAM 流量也变成八倍。我会把连续列重新分给相邻线程，必要时在片上交换数据，比较扇区数和内核时间能否一起降下来。",
+          "research_query": "site:docs.nvidia.com nsight compute memory workload analysis sectors request 32 bytes coalesced access stride uncoalesced",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "按你说的改成了连续读取，再把数据放进共享内存做转置。全局访存变好了，时间却更长，下一步看哪里？",
+          "answer": "先看交换数据时每个线程在读哪个共享内存 bank。对行优先的 `float tile[32][32]`，按四字节一个字、32 个 bank 来算，同一列的地址编号是 `32×行号+列号`。取模 32 后只剩列号。一个 warp 若读这一列的 32 个不同值，就要争同一个 bank，访问会被拆成多轮。\n\n把物理行距改成 33 后，映射变为 `(行号+列号) mod 32`，这 32 个线程恰好分散到不同 bank。一个这样的块只多占 128 字节。可以保持全局内存读写和计算不变，只改这一处行距，看共享内存冲突计数与耗时是否都回落。",
+          "research_query": "site:docs.nvidia.com nsight compute shared memory bank conflicts matrix transpose 32x33 padding | site:developer.nvidia.com efficient matrix transpose CUDA 32 33 padding shared memory bank conflicts",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+            },
+            {
+              "title": "An Efficient Matrix Transpose in CUDA Fortran | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/?p=579"
+            }
+          ]
+        },
+        {
+          "question": "融合版在大批量下更快，小批量下却突然落后。一共才多了几个线程块，怎么会差一大截？",
+          "answer": "可以把网格大小和设备一次能驻留的块数放在一起算。假设 80 个 SM 因为融合后每块共享内存较多，每个 SM 只能放一块。80 块可以大致同时开始，81 块里最后一块要等前面有块退出才能开始。如果每块用时接近，最后一块独自跑完时，大多数 SM 都在闲着。\n\n这是一个简化的尾波例子。实际块的结束时刻有差异，未必正好多一倍时间。我会围着这个批量连续扫几个相邻规模，结合 Waves Per SM 和时间线看有没有阶梯。如果减小块所占资源或把工作切成更小的块能让台阶消失，就找到了主要原因。",
+          "research_query": "site:docs.nvidia.com Nsight Compute tail effects waves per SM launch statistics partial wave occupancy",
+          "references": [
+            {
+              "title": "Kernel Profiling Guide",
+              "url": "https://docs.nvidia.com/nsight-compute/2022.3/pdf/ProfilingGuide.pdf#page=37"
+            }
+          ]
+        },
+        {
+          "question": "我用 Nsight Compute 看两个原始内核的耗时之和比融合版长，可实际运行却是拆开的更快，该信哪个结果？",
+          "answer": "先核对原来的两个内核是否处在不同流上。假设各自运行 40 和 50 微秒，中间有 30 微秒重叠，应用实际等的是 60 微秒。即使融合后只要 70 微秒，也比原来多等了 10 微秒。把两个孤立耗时直接相加，比较对象就已经变了。\n\n收集硬件计数时，分析工具还可能串行化内核、分轮重放，或者改变缓存状态。我会在不采集重型计数器的情况下，从两路工作共同的起点量到它们都完成的终点，再查看时间线。需要保留并发关系去查计数时，可以评估对整段工作使用 Range Replay。",
+          "research_query": "site:docs.nvidia.com nsight compute kernel replay cache control flushing serialization concurrent kernels range replay",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "把偏置和 GELU 放进 cuBLASLt 的矩阵乘收尾阶段，矩阵乘本身会换算法吗？怎么证明慢在这里？",
+          "answer": "会有这种可能。启用特定的收尾模式后，能够同时支持这组精度、布局、对齐和后处理的算法集合可能缩小，原来最快的矩阵乘算法未必还可用。即使选到相同的主循环，新的收尾实现也可能多用临时寄存器，拖慢整块计算。\n\n我会固定矩阵尺寸、转置、输入地址对齐和工作区上限，对普通乘法与带后处理的描述符分别查询候选，记录实际选用的算法和分块，再对可用候选分别计时。若能用同一个候选运行两种模式，就能更直接地估计收尾开销。最终仍应把普通乘法后面单独做偏置和 GELU 的时间加回去。",
+          "research_query": "site:docs.nvidia.com cublasLtMatmulAlgoGetHeuristic epilogue bias gelu restrictions alignment workspace available algorithms",
+          "references": [
+            {
+              "title": "1. Introduction — cuBLAS 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cublas/"
+            }
+          ]
+        },
+        {
+          "question": "同一个融合反向内核，单卡训练快了，多卡训练却慢了。没有改变梯度大小，为什么通信还会受影响？",
+          "answer": "DDP 的梯度按桶同步，一桶里需要的梯度都就绪之后才有机会发起对应的归约。原来前一层梯度在第 2 毫秒就能提交，通信花 4 毫秒，后面的反向计算到第 8 毫秒结束，通信完全藏在计算里。融合后若整组梯度都要等到第 6 毫秒才交给框架，归约就得等到第 10 毫秒才能完成。\n\n这里计算从 8 毫秒缩到 6 毫秒，整步反而多了 2 毫秒。对齐两版的梯度就绪时刻、集合通信起点和最后完成的时刻，就能区分通信本身变慢与开始得更晚。可以在影响首批归约的边界拆开融合，再看能否恢复重叠。",
+          "research_query": "site:docs.pytorch.org distributed data parallel gradient bucket allreduce overlap backward hook when ready bucket order",
+          "references": [
+            {
+              "title": "DistributedDataParallel — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "GPU horizontal kernel fusion performance degradation lower performance slowdown kernel fusion HFuse site:arxiv.org",
+      "references": [
+        {
+          "title": "HFuse 论文图 8、图 9 · 各内核与融合内核的实测比较",
+          "url": "https://arxiv.org/pdf/2007.01277"
+        }
+      ],
+      "spoken": "有个很典型的公开实验。HFuse 把两项独立工作放到一个 GPU 内核里，一部分线程做 BatchNorm，另一部分做上采样。在论文图 9 的 V100 测试中，不限制寄存器时，这组融合的加速率是 −37.4%。它少启动一次内核，但两项工作之间没有中间张量可以省，能否加速取决于线程能不能利用对方等待时空出来的执行资源。",
+      "detail": "看同一组计数，分开执行时指令发射槽的加权利用率是 41.69%，合在一起只有 25.93%。给融合版加上寄存器限制后，实际占用率从 42.9% 提到 83.2%，发射槽利用率却只升到 29.73%，加速率仍为 −28.9%。说明多放一些线程进来，仍填不满等待留下的空档。\n\n如果我来接着排查，会固定输入和分工，先比较限制前后的局部内存读写，检查有没有寄存器溢出。然后只改变两项任务的线程配比，观察是否一组线程早早结束，另一组独占剩下的大段时间。如果这两轮都追不上拆分版，就保留原来的两个内核。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG006-Q04",
+        "infra:IG055-Q03",
+        "infra:IG164-Q10"
+      ]
+    },
+    {
+      "prompt": "给一张按数据依赖连接的静态计算图，你会怎样实现算子融合算法？如果中间节点还有别的使用者，该怎么处理？",
+      "title": "从依赖图找出能一起执行的算子",
+      "probes": [
+        {
+          "question": "给你每个节点的后继列表，能写段代码找出上例中 a 的直接后支配点吗？如果模型有两个输出呢？",
+          "answer": "给所有对外返回的值加一条到虚拟出口的边。逆拓扑遍历时，一个节点必经的下游节点，就是各个后继必经集合的交集。把自身加回来，便得到了完整的后支配集合。下面约定 order 不含虚拟出口，且每条路径都通向某个返回值。\n\n```python\ndef immediate(order, succ, outputs):\n    end = object()\n    post = {end: {end}}\n    rank = {u: i for i, u in enumerate([*order, end])}\n    result = {}\n    for u in reversed(order):\n        children = set(succ.get(u, ()))\n        if u in outputs:\n            children.add(end)\n        common = set.intersection(*(post[v] for v in children))\n        nxt = min(common, key=rank.get)\n        result[u] = None if nxt is end else nxt\n        post[u] = common | {u}\n    return result\n```\n\n只返回 y 时，两条分支的共同必经点里 y 最早，所以得到 y。若 a 也对外返回，就多了一条绕过 y 的路径，此时函数给 a 返回 None。",
+          "research_query": "site:github.com apache tvm graph_partitioner.cc PostDominatorTree LeastCommonAncestor reversed topological order",
+          "references": [
+            {
+              "title": "tvm/docs/arch/fusion.rst at main · apache/tvm · GitHub",
+              "url": "https://github.com/apache/tvm/blob/main/docs/arch/fusion.rst"
+            }
+          ]
+        },
+        {
+          "question": "这段代码放到十万节点的长链上，为什么明明没有分支，内存却可能先撑不住？",
+          "answer": "长链的最后一个节点只需要保存自己和出口，倒数第二个还要再多保存一个节点，一直往前，最早的节点几乎要保存整条链。所有集合里的元素个数加起来接近 `N(N+1)/2`。十万节点大约是五十亿个条目，Python 集合本身还有相当多的额外开销。\n\n只需要最近的必经点时，可以改存后支配树的父指针和深度。逆拓扑处理节点，单后继直接挂在该后继下面，多后继则在已经建好的树里求它们的最近公共祖先。TVM 的实现就利用了这一点。长链只要向后接一个父指针，存储量随节点数线性增长。",
+          "research_query": "site:github.com apache tvm \"LeastCommonAncestor\" graph_partitioner dominator tree reverse topological order complexity LCA",
+          "references": [
+            {
+              "title": "TVM GraphPartitioner 源码 · 用最近公共祖先构造后支配树",
+              "url": "https://raw.githubusercontent.com/apache/tvm/main/src/relax/analysis/graph_partitioner.cc"
+            }
+          ]
+        },
+        {
+          "question": "原图是无环的，为什么把其中两个相邻的节点合成一个，也有可能制造出环？",
+          "answer": "设 A 的值既直接送给 C，也沿着 `A→B→C` 到达 C。如果只把 A、C 合成一次函数调用 F，把 B 留在外面，B 需要从 F 取得 A 的结果，F 又必须先拿到 B 的结果才能算 C。缩点以后就出现了 `F→B→F`，根本排不出合法顺序。即使把 A 也列为 F 的输出，这个环仍然存在。\n\n因此在提交融合前，我会检查有没有一条路径从候选组出发，经过组外节点又回到组内。可以用可达性查询提前排除，或临时缩点后做一次拓扑排序。若 B 也满足融合条件，就把整条路径一起收进来，否则拆开这一组。",
+          "research_query": "site:github.com openxla xla GPU fusion cycle check reachability fusion producer consumer cycles dependency | site:github.com openxla \"would create a cycle\" fusion reachability multioutput fusion",
+          "references": [
+            {
+              "title": "OpenXLA 源码 · MultiOutputFusionCreatesCycle",
+              "url": "https://raw.githubusercontent.com/openxla/xla/main/xla/service/instruction_fusion.cc"
+            }
+          ]
+        },
+        {
+          "question": "图上看不到一条从写操作到读操作的边，为什么你还不敢把两次读合并成一次？",
+          "answer": "两个变量名可能指向同一段底层存储。例如先用视图 v 读 `x[0]` 得到 a，接着对 x 做原地加一，再经 v 读同一个位置得到 b。假设最初是 5，原计算拿到 5 和 6。若把两次读提到一起，只读一次供两个分支复用，结果就变成了 5 和 5。\n\n纯粹的值依赖图没有记录这个先读、再写、再读的约束。我会查询每个操作对内存的读写效果，结合视图的偏移、范围和步长判断地址是否可能重合。可以证明互不重叠时才放开顺序，否则保留相应的依赖，或者先把原地更新改写成产生新值的操作。",
+          "research_query": "site:mlir.llvm.org side effects speculation rationale memory effects read write alias operation reordering",
+          "references": [
+            {
+              "title": "Side Effects & Speculation - MLIR",
+              "url": "https://mlir.llvm.org/docs/Rationale/SideEffectsAndSpeculation/"
+            }
+          ]
+        },
+        {
+          "question": "模式匹配已经找到了 MatMul、Add、ReLU 的连续子图，为什么还不能直接改成库里的带偏置矩阵乘？",
+          "answer": "Add 的另一个输入决定了这一步究竟在做什么。假设矩阵乘输出是 `[M,N]`，加一个 `[N]` 向量，每一行都会使用同一组偏置。加一个 `[M,N]` 张量时，每个位置都可能不同，这更像加残差。图的算子名字和连接方式完全一样，后者却不能改写成只接收 N 个偏置值的接口。\n\n我会让匹配器先保存矩阵、加数和激活节点，再在额外的检查函数里核对广播方向、数据类型、布局以及库支持的后处理方式。TVM 的 FusionPattern 允许在结构匹配后执行这样的检查。没有满足特定库约束时，仍可试通用的逐元素融合。",
+          "research_query": "site:github.com apache tvm Relax FuseOpsByPattern FusionPattern check function annotation composite external backend dtype layout",
+          "references": [
+            {
+              "title": "tvm/docs/deep_dive/relax/dpl.rst at main · apache/tvm · GitHub",
+              "url": "https://github.com/apache/tvm/blob/main/docs/deep_dive/relax/dpl.rst"
+            }
+          ]
+        },
+        {
+          "question": "编译时间只能留给一组候选。一条链有六个小算子，另一条只有两步但中间结果很大，你怎么决定先试哪条？",
+          "answer": "我会估计这段图在一次实际请求里能省多少时间。假设前一条链能少发射五个内核，每次可见的启动空档是 2 微秒，整条链每次请求出现十遍，单算空档就有 100 微秒。后一条链若只执行一次，消去一份 32 MB 中间结果的读和写，按 1 TB/s 的有效带宽估计，约省 64 微秒的搬运时间。\n\n这个例子里我会先测前者。如果前者已经被图重放覆盖，时间线上看不到那些空档，排序就要反过来。估算还要扣除仍需对外写出的结果和新增的重复计算，不能直接拿算子个数给收益排序。",
+          "research_query": "site:openxla.org xla gpu performance model cost analysis fusion duplication estimates runtime producer consumer HBM bandwidth",
+          "references": [
+            {
+              "title": "XLA:GPU Architecture Overview  |  OpenXLA Project",
+              "url": "https://openxla.org/xla/gpu_architecture"
+            }
+          ]
+        },
+        {
+          "question": "一份中间张量明明只被一个矩阵乘使用，融合进去以后为什么前面的计算还可能被重复执行？",
+          "answer": "图上一个消费者，对应的设备程序可能有很多线程块。假设 `U=exp(X)`，随后做 `Y=U×W`。计算 Y 时沿输出列切成八块。同一片 U 要和 W 的八个不同列块相乘，如果把 exp 直接塞进每个输出块的内部循环，八个块就可能各自算一次完全相同的指数。\n\n我会把每个输出块需要的输入切片反推出来，看不同块之间重叠多少。若上游只是乘一个常数，重算可能划算。遇到昂贵的指数运算，可以尝试让一块负责更多输出列、在块内复用算好的 U，或把 U 单独生成一次，比较重算成本和原有读写成本。",
+          "research_query": "site:mlir.llvm.org transform dialect tile and fuse producer into containing op slices recomputation reduction matmul",
+          "references": [
+            {
+              "title": "mlir.dialects.transform.structured - MLIR Python bindings documentation",
+              "url": "https://mlir.llvm.org/python-bindings/autoapi/mlir/dialects/transform/structured/index.html"
+            }
+          ]
+        },
+        {
+          "question": "如果用并查集维护融合分组，沿着菱形图查到第一条分支合法，能先把它和汇合节点合起来吗？",
+          "answer": "若当前决策是把整个菱形收进一个组，检查第一条分支时就修改并查集，会让后面的判断依赖遍历顺序。第二条分支若包含超出后端能力的归约，此时要么回退第一条分支，要么接受一个没有单独检查过的部分融合。带路径压缩的并查集也不适合随手撤销历史操作。\n\n更稳妥的实现是先做只读检查。遍历候选范围内所有路径，遇到已经合过的节点先找组代表，按组统计运算类型和参数数量。汇合处用访问标记避免重复计数。整组通过后再提交合并，若失败就针对较小的候选重新决策。",
+          "research_query": "site:github.com apache tvm graph partitioner checkpath visited commitfuse union find merge groups pattern kind",
+          "references": [
+            {
+              "title": "TVM 源码 · CheckPath 与 CommitFuse 的执行顺序",
+              "url": "https://raw.githubusercontent.com/apache/tvm/main/src/relax/analysis/graph_partitioner.cc"
+            }
+          ]
+        },
+        {
+          "question": "看编译器打印出来的图，三个算子已经变成一次函数调用。我从哪里看得出中间那块大缓冲到底省没省掉？",
+          "answer": "图层面的分组先解决哪些值放在同一个函数里计算。以 TVM 为例，FuseOps 会提取出一段 Relax 函数，FuseTIR 再把组里的底层计算合在一起。即使已经只剩一个函数，函数里面仍可能有两个完整的循环，第一个循环写满临时数组，第二个再去读取它。\n\n我会检查调度之后的循环和缓冲分配。若 `tmp[M,N]` 仍按完整形状分配，就沿着它的写入和读取查找能否内联。若已经缩到一个线程块的小片，或者变成线程局部标量，再去看生成代码中是否有对应的全局写回。这样可以定位到底是哪一步消掉了中间存储。",
+          "research_query": "site:github.com apache tvm FuseOps FuseTIR grouped Relax function intermediate buffers scheduling inline producer",
+          "references": [
+            {
+              "title": "TVM 编译流程 · 从 FuseOps 分组到 FuseTIR 合并函数",
+              "url": "https://github.com/apache/tvm/blob/main/docs/arch/fusion.rst?plain=1"
+            }
+          ]
+        },
+        {
+          "question": "图结构固定，但批量和序列长度都是运行时才知道的。这样的图还能在编译阶段决定融合吗？",
+          "answer": "可以先把与具体数值无关的条件证明掉。例如 `X[B,S,H]` 加一个长度为 H 的偏置再做激活，只要知道最后一维匹配，就能确定同一个元素如何访问偏置。B 和 S 只影响一共启动多少工作，运行时再从实际形状计算网格即可。\n\n有些实现则要求 H 能被向量宽度整除，或者要求一次归约能放进一个线程块。若形状推断不能证明这些条件，就把它们保留成运行时判断，符合时调用专门的融合版本，其他情况走支持尾部的通用路径。测试要覆盖刚好满足和刚好不满足条件的输入，尤其要检查最后几个元素。",
+          "research_query": "site:onnx.ai shape inference dynamic symbolic dimensions limitations broadcasting shape inference reshape graph optimization fusion",
+          "references": [
+            {
+              "title": "ONNX Shape Inference - ONNX 1.25.0 documentation",
+              "url": "https://onnx.ai/onnx/repo-docs/ShapeInference.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:github.com apache tvm graph_partitioner.cc post dominator fusion graph CheckPath CommitFuse",
+      "references": [
+        {
+          "title": "TVM Relax · 算子分类、后支配分析和融合分组",
+          "url": "https://github.com/apache/tvm/blob/main/docs/arch/fusion.rst"
+        }
+      ],
+      "spoken": "我会先把每个节点的输入、使用者和运算类型标在图上，按依赖关系做拓扑排序。找候选时，单条链只需要沿着唯一的使用者往下看。遇到分叉，我会找从这里通向输出的所有路径都必须经过的最近一个节点，叫直接后支配点。它给出了把这几条分支一起收进来的自然边界。",
+      "detail": "比如 `a=x+b`，接着两条分支分别计算 `p=relu(a)` 和 `q=a×s`，最后 `y=p+q`。a 虽然被用了两次，所有路径却都经过 y。如果形状相容，每个线程算出一个 a，就能接着算 p、q 和 y，三个中间张量都不用写回。\n\n实现时按 TVM 的思路，先检查候选范围内的每条路径。若都能使用同一套索引和同步方式，就用并查集合为一组，把来自组外的值做成参数、仍有外部使用者的值做成返回值，重连依赖。若 a 还直接作为模型输出，则需要额外返回它，原先估计能省的写回要扣掉。最后按常用形状的实测收益决定保留哪些分组。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG007-Q08",
+        "infra:IG156-Q04",
+        "infra:IG156-Q08"
+      ]
+    },
+    {
+      "prompt": "推理时怎样把 Conv 和 BatchNorm 合成一个卷积？请从每个输出通道的计算推导新权重和偏置，并说明等价条件。",
+      "title": "把推理态 BatchNorm 折叠进卷积参数",
+      "probes": [
+        {
+          "question": "训练时为了省参数把卷积的 bias 关掉了，BatchNorm 也设了 affine=False。折叠出来的新卷积还需要偏置吗？",
+          "answer": "通常需要。原卷积没有偏置可以代入 `b=0`。BatchNorm 关闭可学习的仿射参数，相当于 `γ=1、β=0`，它仍会减均值、除以标准差。折叠后的偏置就变成 `−μ/√(v+ε)`，只要运行均值非零，这个常数就不能丢。\n\n最直接的测试是输入全零。原卷积的输出全为零，但经过 BatchNorm 后，假设某通道的均值为 6，分母为 3，这个通道就应当处处等于 −2。若新卷积仍坚持 `bias=False`，输出只会是零。实现时应给新层创建偏置参数，或者在等价的后处理里保留这份常数。",
+          "research_query": "site:docs.pytorch.org fuse_conv_bn_weights conv_b None bn_w None bn_b bias affine",
+          "references": [
+            {
+              "title": "torch.nn.utils.fuse_conv_bn_weights — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.utils.fuse_conv_bn_weights.html"
+            }
+          ]
+        },
+        {
+          "question": "我已经调用 model.eval()，也用上了 no_grad，为什么有个 BatchNorm 还是没法提前折叠？",
+          "answer": "要看这个 BatchNorm 有没有跟踪运行统计量。PyTorch 在 `track_running_stats=False` 时不会积累 running_mean 和 running_var，评估模式下仍然用当前批次计算统计量。`no_grad` 只是让自动微分不记录这次前向，无法把随输入变化的分母变成常数。\n\n例如第一张图片始终全为 1，和全为 3 的图片放在一起时，这一通道的均值为 2。把同伴换成全为 −1 的图片，均值变成 0，第一张图的归一化结果甚至能从负变正。固定卷积对同一张图只能给出同一个结果。要保持这种批间依赖，就得保留运行时统计。",
+          "research_query": "site:docs.pytorch.org BatchNorm2d track_running_stats False evaluation batch statistics no_grad eval",
+          "references": [
+            {
+              "title": "BatchNorm2d — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.modules.batchnorm.BatchNorm2d.html"
+            }
+          ]
+        },
+        {
+          "question": "普通卷积、分组卷积和深度卷积的权重形状不一样。用 PyTorch 写折叠时，缩放向量到底往哪个轴广播？",
+          "answer": "对 `Conv2d`，权重按 `[Cout,Cin/groups,Kh,Kw]` 存放。分组改变的是每个输出能看到多少个输入通道，第一维始终枚举全部输出。因此把长度为 Cout 的缩放向量变成 `[Cout,1,1,1]`，同一个输出通道对应的所有卷积核系数都会乘上同一个数。\n\n例如输入 4 通道、输出 8 通道、groups 为 4，权重形状是 `[8,1,3,3]`。每个输入通道生成两个输出，这两个输出仍可以有完全不同的 BN 统计量。若只按 4 个输入组生成缩放系数并复制，就会错误地强迫一组里的两个输出使用相同缩放。",
+          "research_query": "site:docs.pytorch.org Conv2d weights out_channels in_channels groups depthwise weight shape",
+          "references": [
+            {
+              "title": "Conv2d — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.modules.conv.Conv2d.html"
+            }
+          ]
+        },
+        {
+          "question": "换成 groups=2 的转置卷积，照着普通卷积去乘第一维就错了。怎样改写权重，才能让每个输出通道乘到自己的系数？",
+          "answer": "PyTorch 的 `ConvTranspose2d` 把权重存成 `[Cin,Cout/G,Kh,Kw]`。第二维只表示组内的输出编号，单靠这个编号还不知道属于哪一组。可以先把第一维拆成组号和组内输入编号，再把缩放向量拆成组号和组内输出编号。\n\n```python\ndef scale_transposed(w, scale, groups):\n    ci, co_per_group, kh, kw = w.shape\n    wg = w.reshape(groups, ci // groups, co_per_group, kh, kw)\n    sg = scale.reshape(groups, 1, co_per_group, 1, 1)\n    return (wg * sg).reshape_as(w)\n```\n\n例如 4 入 6 出、两组时，前两个输入通道用前三个缩放系数，后两个用后三个。偏置已经按全部输出通道排列，直接套用偏置公式即可。",
+          "research_query": "site:docs.pytorch.org ConvTranspose2d weight in_channels out_channels groups transposed convolution",
+          "references": [
+            {
+              "title": "ConvTranspose2d — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.modules.conv.ConvTranspose2d.html"
+            }
+          ]
+        },
+        {
+          "question": "我拿训练最后一个批次的均值和方差做折叠，和原模型的 eval 输出对不上。两边方差的算法有什么区别？",
+          "answer": "PyTorch 的 BatchNorm 在训练前向时，用当前通道的样本数 m 作分母计算方差。更新 running_var 时，用的是按 `m−1` 作分母的无偏估计，还会按动量与先前的统计量混合。评估时默认读取后面这一份运行统计量，最后一个批次的前向方差不能直接替代它。\n\n拿通道里只有 1、3 两个数的例子，均值为 2，离差平方和为 2。训练前向使用方差 1，参与运行方差更新的估计值却是 2。即使把动量设为 1，两者也不同。要复现部署输出，应直接读取同一检查点的 running_mean、running_var 和该层实际的 ε。",
+          "research_query": "site:docs.pytorch.org torch.nn BatchNorm2d training variance unbiased False moving average unbiased estimator running_var",
+          "references": [
+            {
+              "title": "BatchNorm2d — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.modules.batchnorm.BatchNorm2d.html"
+            }
+          ]
+        },
+        {
+          "question": "如果顺序是 Conv、ReLU、BatchNorm，还能跳过中间的 ReLU，把 BN 吸收到前面的卷积里吗？",
+          "answer": "一般不能。把 BN 写成 `s×z+t` 后，原计算是 `s×max(0,z)+t`。若先把参数改到卷积里再执行 ReLU，就变成 `max(0,s×z+t)`。取 `z=−2、s=1、t=1`，前者得到 1，后者得到 0。一个输入就足以说明这种交换不普遍成立。\n\n只有在某些特殊条件下才能交换，例如 t 为零且 s 非负，ReLU 对非负缩放具有齐次性。实际部署遇到 Conv、BN、ReLU 的顺序，则可以先折叠相邻的 Conv 与 BN，再让 ReLU 作用在折叠结果上。把三步放在一次执行里也仍然要保留激活的正确位置。",
+          "research_query": "site:docs.pytorch.org torch.compile conv bn fuser relu order fuse pattern ReLU site:docs.pytorch.org",
+          "references": [
+            {
+              "title": "fuse_modules — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.ao.quantization.fuse_modules.fuse_modules.html"
+            }
+          ]
+        },
+        {
+          "question": "BN 在卷积前面时，我把它的平移量并进卷积偏置，图像中间都对，只有边缘一圈错了。这是怎么回事？",
+          "answer": "卷积如果在 BN 之后补零，图像外侧那些零没有经过 BN。假设 BN 给每个有效像素都加 1，后面是一个权重全为 1 的 3×3 卷积，步长为 1、四边补一圈零。内部窗口会多出 9，角落窗口却只有四个有效像素，只多出 4。给全图统一加一个偏置 9，角落就会多算 5。\n\n若卷积不补边、每个窗口都完整，平移贡献可以合成常数。需要补边时则要保留原始边界语义，例如单独计算边界修正量。还有些网络在设计分支时就让填充值等于 BN 作用在零输入上的结果，以便之后等价合并。",
+          "research_query": "site:arxiv.org RepVGG batch normalization preceding convolution zero padding boundary folding batch normalization before conv pad",
+          "references": [
+            {
+              "title": "Diverse Branch Block 官方实现 · BNAndPadLayer 的边缘填充值",
+              "url": "https://raw.githubusercontent.com/DingXiaoH/DiverseBranchBlock/main/diversebranchblock.py"
+            }
+          ]
+        },
+        {
+          "question": "RepVGG 里有 3×3 卷积、1×1 卷积和恒等三条分支，每条后面都跟着 BN。怎样最终只留一个 3×3 卷积？",
+          "answer": "先分别折叠三条分支的 BN。1×1 卷积核可以放到一个全零 3×3 核的中心。恒等分支在输入输出通道对应、步长为一时，也能写成卷积，做法是在中心位置放一张单位矩阵，其他位置填零。它也按自己的 BN 参数缩放并产生偏置。\n\n接下来把三个对齐后的卷积核相加，三个偏置也相加。因为它们作用在同一输入、滑窗中心一致，按卷积的线性性展开，结果等于三条分支相加。最后一次 ReLU 留在加和之后。若每条分支都先各自做 ReLU 再相加，就不能再靠核相加得到同一个函数。",
+          "research_query": "site:arxiv.org RepVGG identity BN branch structural reparameterization 3x3 1x1 kernel add inference",
+          "references": [
+            {
+              "title": "RepVGG: Making VGG-style ConvNets Great Again",
+              "url": "https://arxiv.org/abs/2101.03697"
+            }
+          ]
+        },
+        {
+          "question": "折叠前后浮点输出几乎一样，为什么用整层一个 INT8 尺度量化后，精度可能明显下降？",
+          "answer": "BN 的缩放因子按通道变化，折叠后不同通道的权重范围可能相差很远。假设一个通道的最大绝对值变成 12.7，另一个只有 0.03。对称 INT8 按整层最大值定尺度，步长是 `12.7/127=0.1`，后一个通道的所有权重按最近舍入就都变成零了。\n\n允许按输出通道量化时，第二个通道可以使用自己的 `0.03/127` 作为步长，保留小权重之间的差别。我会用最终折叠后的权重重新确定尺度，并在实际部署图上校准激活。若先量化再改权重，继续使用原来的尺度，也可能造成大面积截断。",
+          "research_query": "site:arxiv.org quantization inference batch normalization folding per channel weights quantization Jacob efficient integer only scale BN | site:arxiv.org whitepaper per channel quantization batch normalization folding weight ranges channels INT8 convolution",
+          "references": [
+            {
+              "title": "Quantization and Training of Neural Networks for Efficient Integer-Arithmetic-Only Inference",
+              "url": "https://arxiv.org/abs/1712.05877"
+            },
+            {
+              "title": "Quantizing deep convolutional networks for efficient inference: A whitepaper",
+              "url": "https://arxiv.org/abs/1806.08342"
+            }
+          ]
+        },
+        {
+          "question": "能写个小测试验证折叠结果吗？刚初始化的 BatchNorm 上对一次随机输入，为什么不太有说服力？",
+          "answer": "刚初始化时各个通道的均值通常为零、方差为一，缩放也接近相同。漏掉平移或者把通道顺序弄反，都可能碰巧得到相近的结果。我会手动给出不同的统计量和正负缩放，再分别试零输入与随机输入。\n\n```python\nimport torch\nfrom torch import nn\ntorch.manual_seed(7)\nconv = nn.Conv2d(4, 8, 3, padding=1, bias=False).double().eval()\nbn = nn.BatchNorm2d(8).double().eval()\nwith torch.no_grad():\n    bn.running_mean.normal_()\n    bn.running_var.uniform_(0.1, 2)\n    bn.weight.copy_(torch.linspace(-1, 1, 8))\n    bn.bias.normal_()\n    fused = nn.utils.fuse_conv_bn_eval(conv, bn)\n    x = torch.randn(2, 4, 7, 7, dtype=torch.double)\n    for u in (torch.zeros_like(x), x):\n        torch.testing.assert_close(fused(u), bn(conv(u)),\n                                   rtol=1e-10, atol=1e-12)\n```\n\n全零输入让没有偏置的原卷积输出零，可以单独核对新偏置。随机输入再检查每个卷积核的缩放。这里选 CPU 双精度是为了把代数实现错误和低精度舍入分开，部署到半精度时还要按实际输出范围重新确定容差。",
+          "research_query": "site:docs.pytorch.org nn.utils.fuse_conv_bn_eval torch.testing.assert_close numerical accuracy evaluation compare PyTorch convolution",
+          "references": [
+            {
+              "title": "torch.nn.utils.fuse_conv_bn_eval — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.utils.fuse_conv_bn_eval.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org tutorial fusing conv batch norm fuse_conv_bn_eval formula running statistics torch.sqrt eps",
+      "references": [
+        {
+          "title": "Building a Convolution/Batch Norm fuser with torch.compile — PyTorch Tutorials 2.16.0+cu132 documentation",
+          "url": "https://docs.pytorch.org/tutorials/intermediate/torch_compile_conv_bn_fuser.html"
+        },
+        {
+          "title": "torch.nn.utils.fuse_conv_bn_eval — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/2.15/generated/torch.nn.utils.fuse_conv_bn_eval.html"
+        }
+      ],
+      "spoken": "关键在于推理时 BatchNorm 使用固定的均值和方差。对同一个输出通道，它在每个空间位置上做的都是同一次缩放和平移。卷积原本就是加权求和再加偏置，把缩放分配到卷积核的每个系数上，把剩下的常数并进偏置，就可以在部署前改好参数，运行时只做卷积。",
+      "detail": "对输出通道 c，先写出 `z_c=Σᵢ W_ci xᵢ+b_c`，其中 i 枚举该位置感受野内的输入。归一化后 `y_c=γ_c(z_c−μ_c)/√(v_c+ε)+β_c`。令 `s_c=γ_c/√(v_c+ε)`，把 z 代进去展开，有 `y_c=Σᵢ(s_c W_ci)xᵢ+s_c(b_c−μ_c)+β_c`。\n\n因此 `W′_ci=s_c W_ci`，`b′_c=s_c(b_c−μ_c)+β_c`。例如某通道 `z=2x+3`，μ 为 1，根号里的量为 4，γ 为 6，β 为 −2，展开就是 `6x+4`。这要求两个算子直接相接，且统计量不随输入变化。若还有分支要使用原来的 z，就不能把那个分支也改接到折叠后的输出。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG010-Q32"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "Triton fused softmax 教程",
+      "https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html"
+    ],
+    [
+      "CUDA C++ Best Practices Guide",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+    ],
+    [
+      "PyTorch · DTensor",
+      "https://docs.pytorch.org/docs/main/distributed/tensor.html"
+    ],
+    [
+      "Triton Tutorials",
+      "https://triton-lang.org/main/getting-started/tutorials/"
+    ]
+  ]
+}

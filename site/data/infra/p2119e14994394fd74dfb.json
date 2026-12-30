@@ -1,1 +1,457 @@
-@site/data/infra/p2119e14994394fd74dfb.json
+{
+  "id": "point:p2119e14994394fd74dfb",
+  "title": "算子注册机制",
+  "questions": [
+    {
+      "title": "AI 框架注册机制",
+      "prompt": "AI 框架里的注册机制是什么，为什么很多实现要通过注册表和 dispatcher 接入？",
+      "spoken": "AI 框架的注册机制，本质上是把“算子接口、实现函数、适用的 DispatchKey 和元信息”登记到统一的 dispatcher。调用方只写一次 op，dispatcher 再根据设备、dtype、布局、Autograd、Fake/Meta 等运行时信息选择 kernel。这样新增 CPU、CUDA、量化或编译后端时，可以增加实现而不改所有调用点。",
+      "detail": "先把注册对象分成三层。第一层是 schema，它规定算子名称、参数类型、返回值、是否原地、是否 view 以及 alias/mutation 约束。第二层是实现，把同一个 schema 绑定到 CPU、CUDA、MPS、Quantized、Autograd、Meta/Fake 等 DispatchKey。第三层是辅助元信息，例如 shape 推导、fake tensor 行为、vmap 规则和 Python 绑定。调用 `op(x)` 时，dispatcher 先从输入 Tensor 的设备、layout、requires_grad 等属性形成 DispatchKeySet，再按优先级查找实现，必要时经过 Autograd 或 Functionalization 包装，最后进入真正 kernel。没有专门实现时，才允许落到明确声明的 composite 或 backend fallback。\n\n以 PyTorch 为例，C++ 扩展可以用 `TORCH_LIBRARY(ns, m)` 声明 schema，用 `TORCH_LIBRARY_IMPL(ns, CUDA, m)` 注册 CUDA kernel，Python 侧也能用 `torch.library` 定义算子和 fake/autograd 实现。注册动作通常发生在扩展模块加载或 `import torch` 过程中，因此动态库是否被加载、静态初始化是否执行、符号是否与当前 ABI 匹配，都会影响“注册表里有没有这个算子”。排查时要分别确认 schema 已存在、目标 DispatchKey 有 kernel、调用时实际命中的 key 正确，以及输入是否在进入 kernel 前被隐式拷贝或转换。\n\n工程上最容易混淆的是“类写出来了”和“算子已经可调用”。只有完成 schema、实现绑定、构建产物打包、模块加载和最小调用验证，才算接入。注册代码不应在 import 阶段初始化 CUDA 或导入重量级 DSL，避免 fork 语义被破坏。对自定义算子还要补齐 Meta/Fake、Autograd、序列化和版本兼容测试，否则 eager 能跑，编译、导出或训练反向仍可能失败。",
+      "probes": [
+        {
+          "question": "为什么只写一个 schema 还不够？",
+          "answer": "schema 只描述调用契约，不提供设备实现。以 CUDA 输入为例，若没有 CUDA key 的 kernel，dispatcher 只能报错或走明确的 fallback。上线前要同时检查 schema 是否可查、目标 key 是否有实现、Meta/Fake 和 Autograd 是否满足上层工具链。",
+          "interviewer_checks": "检查是否能从 schema、dispatcher、加载和验证四个层面闭环回答。",
+          "answer_route": "先给结论，再说明机制、排查步骤和边界。",
+          "detail": "schema 只描述调用契约，不提供设备实现。以 CUDA 输入为例，若没有 CUDA key 的 kernel，dispatcher 只能报错或走明确的 fallback。上线前要同时检查 schema 是否可查、目标 key 是否有实现、Meta/Fake 和 Autograd 是否满足上层工具链。"
+        },
+        {
+          "question": "DispatchKeySet 是怎样影响最终 kernel 的？",
+          "answer": "dispatcher 从输入 Tensor 的设备、requires_grad、布局等属性计算 key 集合，并按优先级逐层处理。Autograd 可能先包一层反向逻辑，随后再把调用转到 CUDA 或 CPU kernel。调试时不能只看设备名，要记录实际命中的 key 和是否发生过 wrapper。",
+          "interviewer_checks": "检查是否能从 schema、dispatcher、加载和验证四个层面闭环回答。",
+          "answer_route": "先给结论，再说明机制、排查步骤和边界。",
+          "detail": "dispatcher 从输入 Tensor 的设备、requires_grad、布局等属性计算 key 集合，并按优先级逐层处理。Autograd 可能先包一层反向逻辑，随后再把调用转到 CUDA 或 CPU kernel。调试时不能只看设备名，要记录实际命中的 key 和是否发生过 wrapper。"
+        },
+        {
+          "question": "自定义 CUDA 算子为什么经常 eager 能跑，compile 却失败？",
+          "answer": "很多扩展只注册了 CUDA eager kernel，没有 Meta/Fake 实现。编译器在不执行真实 CUDA kernel 的情况下需要用 FakeTensor 推导 shape、dtype 和别名关系，缺失后就无法追踪。应补充 fake 实现，并用 `torch.compile`、export 和动态 shape 测试。",
+          "interviewer_checks": "检查是否能从 schema、dispatcher、加载和验证四个层面闭环回答。",
+          "answer_route": "先给结论，再说明机制、排查步骤和边界。",
+          "detail": "很多扩展只注册了 CUDA eager kernel，没有 Meta/Fake 实现。编译器在不执行真实 CUDA kernel 的情况下需要用 FakeTensor 推导 shape、dtype 和别名关系，缺失后就无法追踪。应补充 fake 实现，并用 `torch.compile`、export 和动态 shape 测试。"
+        },
+        {
+          "question": "注册代码为什么要避免在 import 阶段初始化 CUDA？",
+          "answer": "扩展导入时如果调用会触发 `cuInit` 的 API，父进程随后 fork 可能继承不可安全复制的 CUDA 状态。官方 native-op 约定要求注册阶段只登记函数，重型 runtime 在真正执行 kernel 时惰性导入或初始化。",
+          "interviewer_checks": "检查是否能从 schema、dispatcher、加载和验证四个层面闭环回答。",
+          "answer_route": "先给结论，再说明机制、排查步骤和边界。",
+          "detail": "扩展导入时如果调用会触发 `cuInit` 的 API，父进程随后 fork 可能继承不可安全复制的 CUDA 状态。官方 native-op 约定要求注册阶段只登记函数，重型 runtime 在真正执行 kernel 时惰性导入或初始化。"
+        },
+        {
+          "question": "如何确认一个算子到底命中了哪个后端实现？",
+          "answer": "先查询 dispatcher 中的 schema 和 dispatch table，再用 profiler、日志或最小复现分别在 CPU、CUDA、Meta 上调用。若 CUDA 调用时间包含明显 H2D/D2H 拷贝，还要检查输入布局和 dtype 是否触发了转换。",
+          "interviewer_checks": "检查是否能从 schema、dispatcher、加载和验证四个层面闭环回答。",
+          "answer_route": "先给结论，再说明机制、排查步骤和边界。",
+          "detail": "先查询 dispatcher 中的 schema 和 dispatch table，再用 profiler、日志或最小复现分别在 CPU、CUDA、Meta 上调用。若 CUDA 调用时间包含明显 H2D/D2H 拷贝，还要检查输入布局和 dtype 是否触发了转换。"
+        },
+        {
+          "question": "重复注册同一个 schema 会发生什么？",
+          "answer": "同一 namespace 下重复定义相同 schema 通常会在注册阶段报冲突，重复实现也可能被拒绝或覆盖，取决于 API 和 key。工程上应让 schema 只有一个 owner，后端实现通过 `TORCH_LIBRARY_IMPL` 分开注册，并在 CI 中加载所有扩展做冲突检查。",
+          "interviewer_checks": "检查是否能从 schema、dispatcher、加载和验证四个层面闭环回答。",
+          "answer_route": "先给结论，再说明机制、排查步骤和边界。",
+          "detail": "同一 namespace 下重复定义相同 schema 通常会在注册阶段报冲突，重复实现也可能被拒绝或覆盖，取决于 API 和 key。工程上应让 schema 只有一个 owner，后端实现通过 `TORCH_LIBRARY_IMPL` 分开注册，并在 CI 中加载所有扩展做冲突检查。"
+        },
+        {
+          "question": "CompositeImplicitAutograd 和显式 backend kernel 怎么取舍？",
+          "answer": "Composite 适合由已有算子组合、且反向和多数后端都能复用的实现。若需要专门的 CUDA kernel、特殊内存布局或性能优化，就应注册显式 backend 实现，同时补齐 Autograd/Meta 语义，避免 composite 把性能路径悄悄覆盖。",
+          "interviewer_checks": "检查是否能从 schema、dispatcher、加载和验证四个层面闭环回答。",
+          "answer_route": "先给结论，再说明机制、排查步骤和边界。",
+          "detail": "Composite 适合由已有算子组合、且反向和多数后端都能复用的实现。若需要专门的 CUDA kernel、特殊内存布局或性能优化，就应注册显式 backend 实现，同时补齐 Autograd/Meta 语义，避免 composite 把性能路径悄悄覆盖。"
+        },
+        {
+          "question": "动态库已经编译成功，为什么运行时仍提示找不到算子？",
+          "answer": "编译只证明产物生成，运行时还要确认 `.so/.dll` 被 Python import 或显式加载，初始化函数被执行，依赖库可解析，且 ABI 与当前 PyTorch 版本一致。最小检查包括打印模块路径、查询 dispatcher、在目标设备调用并检查符号和加载日志。",
+          "interviewer_checks": "检查是否能从 schema、dispatcher、加载和验证四个层面闭环回答。",
+          "answer_route": "先给结论，再说明机制、排查步骤和边界。",
+          "detail": "编译只证明产物生成，运行时还要确认 `.so/.dll` 被 Python import 或显式加载，初始化函数被执行，依赖库可解析，且 ABI 与当前 PyTorch 版本一致。最小检查包括打印模块路径、查询 dispatcher、在目标设备调用并检查符号和加载日志。"
+        },
+        {
+          "question": "注册机制如何支持量化或特殊 dtype？",
+          "answer": "量化实现通常拥有独立 DispatchKey 或 dtype 分支，并需要明确输入、scale、zero point 和输出 dtype 的 schema。不能只把 float kernel 强行复用，否则数值范围和饱和行为没有契约。应对每种 dtype 做正确性、溢出和性能测试。",
+          "interviewer_checks": "检查是否能从 schema、dispatcher、加载和验证四个层面闭环回答。",
+          "answer_route": "先给结论，再说明机制、排查步骤和边界。",
+          "detail": "量化实现通常拥有独立 DispatchKey 或 dtype 分支，并需要明确输入、scale、zero point 和输出 dtype 的 schema。不能只把 float kernel 强行复用，否则数值范围和饱和行为没有契约。应对每种 dtype 做正确性、溢出和性能测试。"
+        },
+        {
+          "question": "框架升级后注册代码最先检查什么？",
+          "answer": "先核对 schema、DispatchKey 名称和注册 API 是否变化，再重新生成或编译扩展，最后用 dispatcher 表和端到端用例验证。若只重新编译不检查生成代码，可能出现符号存在但绑定到错误 schema 的隐蔽问题。",
+          "interviewer_checks": "检查是否能从 schema、dispatcher、加载和验证四个层面闭环回答。",
+          "answer_route": "先给结论，再说明机制、排查步骤和边界。",
+          "detail": "先核对 schema、DispatchKey 名称和注册 API 是否变化，再重新生成或编译扩展，最后用 dispatcher 表和端到端用例验证。若只重新编译不检查生成代码，可能出现符号存在但绑定到错误 schema 的隐蔽问题。"
+        }
+      ],
+      "origins": [
+        "infra:IG021-Q03",
+        "infra:IG021-Q04"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "注册机制把 schema、实现和 DispatchKey 组织成可查询的 dispatcher。调用方依赖稳定的算子接口，后端通过注册增加实现。"
+          },
+          {
+            "label": "原理链路",
+            "body": "schema 定义边界 → 注册表记录实现 → DispatchKeySet 选择路径 → Autograd/Functionalization 等包装 → kernel 执行 → fallback 或报错。"
+          },
+          {
+            "label": "工程落地",
+            "body": "分别验证 schema、目标 key、动态库加载、ABI、Meta/Fake、Autograd 和导出路径，避免把“编译成功”当成“已接入”。"
+          },
+          {
+            "label": "性能证据",
+            "body": "用 profiler 或 dispatcher 日志确认命中的 key、隐式拷贝和 kernel；再按 dtype、layout、batch、设备测端到端延迟和吞吐。"
+          },
+          {
+            "label": "故障边界",
+            "body": "常见问题包括模块未加载、重复 schema、错误 key、fallback 掩盖缺失 kernel、import 阶段初始化 CUDA 和 ABI 不匹配。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "统一 dispatcher 提高扩展性和可维护性，代价是注册顺序、版本兼容和调试路径更复杂，需要保留可观测性。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "platform",
+      "probe_subtype": "platform",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "PyTorch Torch Library API",
+          "url": "https://docs.pytorch.org/cppdocs/api/library/index.html",
+          "summary": "官方说明 Torch Library 是扩展算子和数据类型的主要注册入口。"
+        },
+        {
+          "title": "PyTorch Operator Registration",
+          "url": "https://docs.pytorch.org/cppdocs/api/library/registration.html",
+          "summary": "官方 API 说明 def、impl、TORCH_LIBRARY 和按 DispatchKey 注册实现。"
+        },
+        {
+          "title": "PyTorch torchgen gen.py",
+          "url": "https://github.com/pytorch/pytorch/blob/main/torchgen/gen.py",
+          "summary": "官方代码展示 native_functions.yaml 的解析、schema 校验和代码生成入口。"
+        },
+        {
+          "title": "PyTorch native ops README",
+          "url": "https://github.com/pytorch/pytorch/blob/main/torch/_native/README.md",
+          "summary": "官方说明 native op 必须接入 dispatcher，并讨论延迟导入和注册时避免 CUDA 初始化。"
+        }
+      ]
+    },
+    {
+      "title": "PyTorch YAML 算子生成",
+      "prompt": "PyTorch 如何用 YAML 配置描述并生成算子注册代码？",
+      "spoken": "PyTorch 的 YAML 不是运行时配置文件，而是算子 schema 和代码生成的输入。torchgen 解析 native_functions.yaml、tags.yaml 等描述，先做 schema 与别名约束校验，再生成 C++ 声明、dispatcher 入口、Python binding、Autograd/Meta 桥接和 backend dispatch 代码。CPU/CUDA 具体 kernel 仍可能由人工实现并通过 dispatch 表绑定。",
+      "detail": "生成链路可以拆成五步。第一步读取 `native_functions.yaml`，把函数名、参数类型、默认值、返回值、in-place/view 标记、tags、structured、dispatch 和 autograd 相关字段解析成 `NativeFunction` 等内部对象。第二步做跨条目校验，例如 overload 是否冲突、structured_delegate 是否存在、参数名是否为保留字、alias/mutation 标记是否自洽。第三步把同一个 schema 映射到 C++ API、dispatcher wrapper、Python 参数解析和返回值转换代码。第四步根据 dispatch 配置和 backend index 生成各后端的注册壳、redispatch 入口以及必要的 structured kernel 框架。第五步由构建系统编译这些生成文件，再把人工编写的 CPU/CUDA kernel 链接进来。\n\n要注意 YAML 描述的是“接口和生成规则”，不是把所有实现代码写进去。某个算子可以在 YAML 中声明 CPU/CUDA dispatch，具体实现放在 `aten/src/ATen/native`，也可以由 backend 扩展使用 `TORCH_LIBRARY_IMPL` 注册。生成器因此必须同时知道 schema、dispatch key 和实现符号，生成物里会出现 wrapper、注册调用、Python binding 和 autograd 连接代码。排查时要把 YAML、生成文件、编译命令和最终 dispatcher 表对起来。\n\n工程上改 YAML 后不能只运行 Python 单测。应先运行 torchgen 或项目的 codegen target，检查生成文件是否包含预期 schema，再编译目标库，最后在 CPU、CUDA、Meta/Fake、Autograd 及 Python binding 路径做最小调用。生成文件若没有更新，常见原因是增量构建缓存、输入 YAML 没被依赖图捕获、生成器版本与源码不匹配。",
+      "probes": [
+        {
+          "question": "native_functions.yaml 里最重要的字段有哪些？",
+          "answer": "至少要看函数 schema、参数和返回值、默认值、in-place/view 与 alias 标记、tags、structured/structured_delegate、dispatch 和 autograd 相关字段。字段共同决定生成的 binding、别名语义和后端入口，不能只看函数名。",
+          "interviewer_checks": "检查能否把 YAML 描述、torchgen、生成物、构建和运行时 dispatcher 串成一条可验证链路。",
+          "answer_route": "先说明字段或阶段，再给出验证方法和失败边界。",
+          "detail": "至少要看函数 schema、参数和返回值、默认值、in-place/view 与 alias 标记、tags、structured/structured_delegate、dispatch 和 autograd 相关字段。字段共同决定生成的 binding、别名语义和后端入口，不能只看函数名。"
+        },
+        {
+          "question": "为什么 YAML 改对了，生成文件却没变化？",
+          "answer": "常见原因是增量构建没有把 YAML 纳入依赖、生成器读取了另一份文件、生成缓存未失效，或使用了不同版本的 torchgen。应打印生成命令和输入路径，删除对应生成目录重跑，再 diff 生成文件确认。",
+          "interviewer_checks": "检查能否把 YAML 描述、torchgen、生成物、构建和运行时 dispatcher 串成一条可验证链路。",
+          "answer_route": "先说明字段或阶段，再给出验证方法和失败边界。",
+          "detail": "常见原因是增量构建没有把 YAML 纳入依赖、生成器读取了另一份文件、生成缓存未失效，或使用了不同版本的 torchgen。应打印生成命令和输入路径，删除对应生成目录重跑，再 diff 生成文件确认。"
+        },
+        {
+          "question": "YAML 是否包含 CPU 和 CUDA 的全部 kernel 实现？",
+          "answer": "通常只描述 schema 和 dispatch 归属，真正的 CPU/CUDA 函数体仍在 native 源码或扩展中。生成器负责生成 wrapper 和注册壳，最终必须在链接阶段找到实现符号，否则运行时 dispatcher 仍没有可用 kernel。",
+          "interviewer_checks": "检查能否把 YAML 描述、torchgen、生成物、构建和运行时 dispatcher 串成一条可验证链路。",
+          "answer_route": "先说明字段或阶段，再给出验证方法和失败边界。",
+          "detail": "通常只描述 schema 和 dispatch 归属，真正的 CPU/CUDA 函数体仍在 native 源码或扩展中。生成器负责生成 wrapper 和注册壳，最终必须在链接阶段找到实现符号，否则运行时 dispatcher 仍没有可用 kernel。"
+        },
+        {
+          "question": "structured 和 structured_delegate 解决什么问题？",
+          "answer": "structured 算子把输出形状、dtype 和实际计算拆开，便于生成一致的 out/inplace/functional 变体。structured_delegate 允许一个变体复用另一个 structured 实现，但被指向的目标必须存在且确实是 structured，否则 torchgen 会在校验阶段报错。",
+          "interviewer_checks": "检查能否把 YAML 描述、torchgen、生成物、构建和运行时 dispatcher 串成一条可验证链路。",
+          "answer_route": "先说明字段或阶段，再给出验证方法和失败边界。",
+          "detail": "structured 算子把输出形状、dtype 和实际计算拆开，便于生成一致的 out/inplace/functional 变体。structured_delegate 允许一个变体复用另一个 structured 实现，但被指向的目标必须存在且确实是 structured，否则 torchgen 会在校验阶段报错。"
+        },
+        {
+          "question": "生成的 Python binding 具体做了哪些工作？",
+          "answer": "它把 Python 参数解析成 C++ 类型，处理默认值、关键字参数、TensorList 和返回值包装，并把调用转交 dispatcher。它不等于 kernel 本身，因此 Python 能看到函数不代表某个设备一定有实现。",
+          "interviewer_checks": "检查能否把 YAML 描述、torchgen、生成物、构建和运行时 dispatcher 串成一条可验证链路。",
+          "answer_route": "先说明字段或阶段，再给出验证方法和失败边界。",
+          "detail": "它把 Python 参数解析成 C++ 类型，处理默认值、关键字参数、TensorList 和返回值包装，并把调用转交 dispatcher。它不等于 kernel 本身，因此 Python 能看到函数不代表某个设备一定有实现。"
+        },
+        {
+          "question": "如何从生成代码定位 dispatch 错误？",
+          "answer": "先由 schema 找到生成的 wrapper，再看 wrapper 调用的 dispatcher 入口和 dispatch key。随后查询运行时表确认 key 对应的函数指针，最后在 profiler 中确认实际 kernel。这样能区分生成错误、注册错误和 kernel 内部错误。",
+          "interviewer_checks": "检查能否把 YAML 描述、torchgen、生成物、构建和运行时 dispatcher 串成一条可验证链路。",
+          "answer_route": "先说明字段或阶段，再给出验证方法和失败边界。",
+          "detail": "先由 schema 找到生成的 wrapper，再看 wrapper 调用的 dispatcher 入口和 dispatch key。随后查询运行时表确认 key 对应的函数指针，最后在 profiler 中确认实际 kernel。这样能区分生成错误、注册错误和 kernel 内部错误。"
+        },
+        {
+          "question": "为什么 alias/mutation 标记错了会影响编译和训练？",
+          "answer": "这些标记会进入 schema 和 autograd/functionalization 语义。若一个 view 或原地写操作被声明成纯函数，编译器可能错误复用 buffer，反向也可能漏掉版本计数检查。应为 view、inplace、out 变体写专门的别名和梯度测试。",
+          "interviewer_checks": "检查能否把 YAML 描述、torchgen、生成物、构建和运行时 dispatcher 串成一条可验证链路。",
+          "answer_route": "先说明字段或阶段，再给出验证方法和失败边界。",
+          "detail": "这些标记会进入 schema 和 autograd/functionalization 语义。若一个 view 或原地写操作被声明成纯函数，编译器可能错误复用 buffer，反向也可能漏掉版本计数检查。应为 view、inplace、out 变体写专门的别名和梯度测试。"
+        },
+        {
+          "question": "改 YAML 后需要哪些测试层次？",
+          "answer": "先跑 parser/codegen 校验，再做编译和导入测试，然后在 CPU/CUDA/Meta 上做最小前向，接着覆盖 Autograd、torch.compile/export、序列化和动态 shape。每层失败都能缩小到描述、生成、注册或执行。",
+          "interviewer_checks": "检查能否把 YAML 描述、torchgen、生成物、构建和运行时 dispatcher 串成一条可验证链路。",
+          "answer_route": "先说明字段或阶段，再给出验证方法和失败边界。",
+          "detail": "先跑 parser/codegen 校验，再做编译和导入测试，然后在 CPU/CUDA/Meta 上做最小前向，接着覆盖 Autograd、torch.compile/export、序列化和动态 shape。每层失败都能缩小到描述、生成、注册或执行。"
+        },
+        {
+          "question": "backend index 在生成中起什么作用？",
+          "answer": "它把 schema 与各 backend 的实现状态关联起来，帮助生成器知道哪些 key 有 kernel、哪些需要 fallback 或 stub。若 index 没更新，生成物可能缺少某个 backend 的入口，或者错误地认为实现已经存在。",
+          "interviewer_checks": "检查能否把 YAML 描述、torchgen、生成物、构建和运行时 dispatcher 串成一条可验证链路。",
+          "answer_route": "先说明字段或阶段，再给出验证方法和失败边界。",
+          "detail": "它把 schema 与各 backend 的实现状态关联起来，帮助生成器知道哪些 key 有 kernel、哪些需要 fallback 或 stub。若 index 没更新，生成物可能缺少某个 backend 的入口，或者错误地认为实现已经存在。"
+        },
+        {
+          "question": "为什么生成代码要和源码一起做版本锁定？",
+          "answer": "YAML 字段、torchgen 内部模型、模板和 C++ API 是一套协议。只替换其中一个版本，可能出现生成代码能编译但运行时 schema 不一致，或生成器读取不了新字段。构建应固定源码、生成器和依赖版本，并把生成物 diff 纳入评审。",
+          "interviewer_checks": "检查能否把 YAML 描述、torchgen、生成物、构建和运行时 dispatcher 串成一条可验证链路。",
+          "answer_route": "先说明字段或阶段，再给出验证方法和失败边界。",
+          "detail": "YAML 字段、torchgen 内部模型、模板和 C++ API 是一套协议。只替换其中一个版本，可能出现生成代码能编译但运行时 schema 不一致，或生成器读取不了新字段。构建应固定源码、生成器和依赖版本，并把生成物 diff 纳入评审。"
+        }
+      ],
+      "origins": [
+        "infra:IG025-Q07"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "YAML 描述算子契约和生成规则，torchgen 把它变成 binding、dispatcher 和注册代码；具体 backend kernel 仍需实现并绑定。"
+          },
+          {
+            "label": "原理链路",
+            "body": "读取 YAML → 解析 NativeFunction → schema/alias 校验 → 生成 C++/Python/Autograd/dispatch 壳 → 编译链接 → dispatcher 按 key 调用。"
+          },
+          {
+            "label": "工程落地",
+            "body": "改 YAML 后检查生成文件、构建依赖和最终 dispatch table，分别验证 CPU、CUDA、Meta/Fake、反向和 Python 调用。"
+          },
+          {
+            "label": "性能证据",
+            "body": "对比生成前后 wrapper、隐式转换和 kernel 路径，按设备、dtype、layout、batch 测端到端性能。"
+          },
+          {
+            "label": "故障边界",
+            "body": "增量缓存、错误 dispatch 配置、缺失实现、schema 冲突、生成器版本不一致都可能导致编译成功但运行时错误。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "集中式 codegen 减少重复样板并保持接口一致，代价是生成链路长，调试必须同时查看描述文件、生成物和运行时注册表。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "platform",
+      "probe_subtype": "platform",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "PyTorch torchgen gen.py",
+          "url": "https://github.com/pytorch/pytorch/blob/main/torchgen/gen.py",
+          "summary": "官方生成器入口，包含 native YAML 读取、解析缓存和跨函数校验。"
+        },
+        {
+          "title": "PyTorch Python binding generator",
+          "url": "https://github.com/pytorch/pytorch/blob/main/tools/autograd/gen_python_functions.py",
+          "summary": "官方脚本说明如何由 NativeFunction 生成 Python 函数和参数转换代码。"
+        },
+        {
+          "title": "PyTorch Operator Registration",
+          "url": "https://docs.pytorch.org/cppdocs/api/library/registration.html",
+          "summary": "官方文档说明 schema 声明和按 DispatchKey 注册实现的边界。"
+        },
+        {
+          "title": "PyTorch C++ custom operators tutorial",
+          "url": "https://docs.pytorch.org/tutorials/advanced/cpp_custom_ops.html",
+          "summary": "官方教程展示自定义算子的 schema、实现、注册和 Python 使用路径。"
+        }
+      ]
+    },
+    {
+      "title": "专家深挖 · 算子注册机制 · 显存与带宽",
+      "prompt": "面试官围绕 算子注册机制 的显存与带宽会怎么拷问？",
+      "spoken": "专家真正会追问的是“这套注册机制在一个新后端或自定义算子上怎样落地、怎样证明没走错路径”。回答要从 schema、实现注册、加载时机、dispatch 选择、Meta/Autograd 语义和故障定位串起来，而不是只说“注册一个 kernel”。",
+      "detail": "如果我要接入一个新算子，先定义稳定 schema，明确 Tensor 参数、标量参数、返回值、原地/view/alias 关系以及错误条件。然后用 `TORCH_LIBRARY` 或 `torch.library` 定义算子，用 `TORCH_LIBRARY_IMPL` 或 `impl` 为 CPU、CUDA 等 key 注册实现。对于编译器和 shape 推导，再提供 Meta/Fake 实现；对于训练，提供 Autograd 规则或确保 composite 路径语义成立。\n\n运行时要验证四件事。第一，模块确实被 import，动态库初始化函数已经执行。第二，dispatcher 表里 schema 和目标 key 都存在。第三，调用时的 DispatchKeySet 与预期一致，没有被 Autograd、Functionalization、Python/Composite fallback 截走。第四，kernel 的输入输出、别名和 dtype 结果正确，没有发生未预期的设备拷贝。可用 dispatcher dump、最小复现、profiler 和梯度/compile 测试逐层确认。\n\n工程风险集中在注册时机和版本边界。重复定义 schema、重复实现同一 key、静态初始化顺序、动态库 ABI、import 阶段 CUDA 初始化和多进程 fork 都可能让问题只在特定部署环境出现。正确做法是把注册和执行解耦，重型依赖延迟导入，固定构建版本，并给每个支持的 key 建立 CI 矩阵。",
+      "probes": [
+        {
+          "question": "新后端接入时，最小可行注册链路是什么？",
+          "answer": "先定义 schema，再为后端 key 注册 kernel，确保动态库加载后能在 dispatcher 表中查到，最后做前向、Meta/Fake 和必要的 Autograd 测试。只编译出一个函数文件不算接入，因为调用路径可能仍找不到它。",
+          "interviewer_checks": "检查能否把追问落到实际注册 API、运行时路径和可验证证据。",
+          "answer_route": "先回答机制，再给出工程排查和测试证据。",
+          "detail": "先定义 schema，再为后端 key 注册 kernel，确保动态库加载后能在 dispatcher 表中查到，最后做前向、Meta/Fake 和必要的 Autograd 测试。只编译出一个函数文件不算接入，因为调用路径可能仍找不到它。"
+        },
+        {
+          "question": "怎么证明没有走 fallback？",
+          "answer": "在目标设备上用 dispatcher dump 或日志确认 key 到函数指针的映射，再用 profiler 看 kernel 名称和耗时。若输出正确但性能异常，要检查是否发生了 composite、CPU fallback 或隐式拷贝。",
+          "interviewer_checks": "检查能否把追问落到实际注册 API、运行时路径和可验证证据。",
+          "answer_route": "先回答机制，再给出工程排查和测试证据。",
+          "detail": "在目标设备上用 dispatcher dump 或日志确认 key 到函数指针的映射，再用 profiler 看 kernel 名称和耗时。若输出正确但性能异常，要检查是否发生了 composite、CPU fallback 或隐式拷贝。"
+        },
+        {
+          "question": "为什么自定义算子需要 fake/meta 实现？",
+          "answer": "编译器和 export 常在不执行真实设备 kernel 的情况下推导 shape、dtype、设备和 alias。没有 fake/meta，eager 前向可能正常，但 `torch.compile`、动态 shape 或导出会在追踪阶段失败。",
+          "interviewer_checks": "检查能否把追问落到实际注册 API、运行时路径和可验证证据。",
+          "answer_route": "先回答机制，再给出工程排查和测试证据。",
+          "detail": "编译器和 export 常在不执行真实设备 kernel 的情况下推导 shape、dtype、设备和 alias。没有 fake/meta，eager 前向可能正常，但 `torch.compile`、动态 shape 或导出会在追踪阶段失败。"
+        },
+        {
+          "question": "反向传播应该在哪里注册？",
+          "answer": "若算子由已有可微算子组合而成，可以使用 composite 语义。若是自定义 CUDA kernel 或不可分解操作，需要提供 Autograd 公式或自定义 Function，并测试高阶梯度、异常输入和混合精度。",
+          "interviewer_checks": "检查能否把追问落到实际注册 API、运行时路径和可验证证据。",
+          "answer_route": "先回答机制，再给出工程排查和测试证据。",
+          "detail": "若算子由已有可微算子组合而成，可以使用 composite 语义。若是自定义 CUDA kernel 或不可分解操作，需要提供 Autograd 公式或自定义 Function，并测试高阶梯度、异常输入和混合精度。"
+        },
+        {
+          "question": "重复注册和覆盖的区别是什么？",
+          "answer": "schema 定义通常只能有一个 owner，重复定义会冲突。相同 schema 在不同 DispatchKey 上注册实现是正常的，针对同一 key 的重复实现则可能报错或覆盖，取决于 API。应在 CI 中加载全部扩展检查冲突。",
+          "interviewer_checks": "检查能否把追问落到实际注册 API、运行时路径和可验证证据。",
+          "answer_route": "先回答机制，再给出工程排查和测试证据。",
+          "detail": "schema 定义通常只能有一个 owner，重复定义会冲突。相同 schema 在不同 DispatchKey 上注册实现是正常的，针对同一 key 的重复实现则可能报错或覆盖，取决于 API。应在 CI 中加载全部扩展检查冲突。"
+        },
+        {
+          "question": "动态库加载顺序为什么会造成偶现问题？",
+          "answer": "注册通常依赖模块初始化。如果某个扩展只在特定 import 路径被加载，或者静态初始化顺序不稳定，dispatcher 表就可能缺少条目。启动时应显式 import 并做一次 schema/key 自检，避免把问题拖到第一次请求。",
+          "interviewer_checks": "检查能否把追问落到实际注册 API、运行时路径和可验证证据。",
+          "answer_route": "先回答机制，再给出工程排查和测试证据。",
+          "detail": "注册通常依赖模块初始化。如果某个扩展只在特定 import 路径被加载，或者静态初始化顺序不稳定，dispatcher 表就可能缺少条目。启动时应显式 import 并做一次 schema/key 自检，避免把问题拖到第一次请求。"
+        },
+        {
+          "question": "ABI 不兼容的症状如何区分？",
+          "answer": "若模块无法加载、符号解析失败或初始化阶段崩溃，多半是编译器、C++ ABI 或 PyTorch 版本不匹配。若模块能加载但某个 schema/key 缺失，应优先查注册代码和构建产物，而不是先怀疑 kernel 算法。",
+          "interviewer_checks": "检查能否把追问落到实际注册 API、运行时路径和可验证证据。",
+          "answer_route": "先回答机制，再给出工程排查和测试证据。",
+          "detail": "若模块无法加载、符号解析失败或初始化阶段崩溃，多半是编译器、C++ ABI 或 PyTorch 版本不匹配。若模块能加载但某个 schema/key 缺失，应优先查注册代码和构建产物，而不是先怀疑 kernel 算法。"
+        },
+        {
+          "question": "为什么注册阶段不能调用 `torch.cuda.is_available()` 这类 API？",
+          "answer": "某些 CUDA 查询会触发 `cuInit`，父进程后续 fork 可能继承不安全状态。注册阶段应只登记 schema 和函数，设备初始化、DSL import 和昂贵资源分配放到真正执行路径，并用多进程测试验证。",
+          "interviewer_checks": "检查能否把追问落到实际注册 API、运行时路径和可验证证据。",
+          "answer_route": "先回答机制，再给出工程排查和测试证据。",
+          "detail": "某些 CUDA 查询会触发 `cuInit`，父进程后续 fork 可能继承不安全状态。注册阶段应只登记 schema 和函数，设备初始化、DSL import 和昂贵资源分配放到真正执行路径，并用多进程测试验证。"
+        },
+        {
+          "question": "如何测试 layout、dtype 和设备组合？",
+          "answer": "把测试矩阵按 CPU/CUDA/Meta、contiguous/non-contiguous、float16/bfloat16/float32、requires_grad 和动态 shape 切分。每格都检查输出数值、shape、stride、alias、梯度和是否触发了意外转换。",
+          "interviewer_checks": "检查能否把追问落到实际注册 API、运行时路径和可验证证据。",
+          "answer_route": "先回答机制，再给出工程排查和测试证据。",
+          "detail": "把测试矩阵按 CPU/CUDA/Meta、contiguous/non-contiguous、float16/bfloat16/float32、requires_grad 和动态 shape 切分。每格都检查输出数值、shape、stride、alias、梯度和是否触发了意外转换。"
+        },
+        {
+          "question": "注册表中有 kernel，为什么调用仍报错？",
+          "answer": "可能是 key 优先级被 Autograd、Functionalization 或 Python wrapper 截走，也可能 schema 参数类型不匹配导致另一条 overload 被选择。应打印完整 dispatch table 和输入属性，按最小张量逐层关闭包装定位。",
+          "interviewer_checks": "检查能否把追问落到实际注册 API、运行时路径和可验证证据。",
+          "answer_route": "先回答机制，再给出工程排查和测试证据。",
+          "detail": "可能是 key 优先级被 Autograd、Functionalization 或 Python wrapper 截走，也可能 schema 参数类型不匹配导致另一条 overload 被选择。应打印完整 dispatch table 和输入属性，按最小张量逐层关闭包装定位。"
+        }
+      ],
+      "origins": [
+        "web:expert-114-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "真实追问应围绕新算子如何接入、如何命中正确 key、如何覆盖 Meta/Autograd、如何定位加载和 ABI 问题。"
+          },
+          {
+            "label": "原理链路",
+            "body": "定义 schema → 注册各 key 实现 → 加载模块 → dispatcher 选择 → wrapper/Autograd/Functionalization → kernel → profiler 与正确性验证。"
+          },
+          {
+            "label": "工程落地",
+            "body": "提供最小 C++/CUDA 或 Python 扩展、延迟导入重型依赖、固定 ABI，并为每个支持 key 建立测试矩阵。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录实际 dispatch key、隐式拷贝、workspace、kernel 时间和端到端吞吐，避免把 fallback 路径性能算到目标 kernel 上。"
+          },
+          {
+            "label": "故障边界",
+            "body": "关注 schema 冲突、注册未执行、key 错配、fallback 掩盖缺失实现、fork 污染、ABI 不兼容和反向/compile 缺失。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "显式注册换来可控性能和后端扩展，代价是维护更多 schema、元实现、版本和加载测试。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "platform",
+      "probe_subtype": "storage_network",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "PyTorch Operator Registration API",
+          "url": "https://docs.pytorch.org/cppdocs/api/library/registration.html",
+          "summary": "官方说明 def/impl、TORCH_LIBRARY_IMPL、按 DispatchKey 多实现和 schema 约束。"
+        },
+        {
+          "title": "PyTorch C++ custom operators tutorial",
+          "url": "https://docs.pytorch.org/tutorials/advanced/cpp_custom_ops.html",
+          "summary": "官方教程覆盖 C++/CUDA 自定义算子注册、编译和 Python 调用。"
+        },
+        {
+          "title": "PyTorch native ops README",
+          "url": "https://github.com/pytorch/pytorch/blob/main/torch/_native/README.md",
+          "summary": "官方说明注册阶段延迟导入、避免 CUDA 初始化和 dispatcher override 约定。"
+        },
+        {
+          "title": "PyTorch torch.library docs",
+          "url": "https://docs.pytorch.org/docs/stable/library.html",
+          "summary": "官方 Python 注册 API 文档，包含 fake、abstract 和实现注册接口。"
+        }
+      ]
+    }
+  ],
+  "references": [
+    [
+      "PyTorch Custom Operators",
+      "https://docs.pytorch.org/tutorials/advanced/cpp_extension"
+    ],
+    [
+      "Torch Library API",
+      "https://docs.pytorch.org/cppdocs/api/library/index.html"
+    ],
+    [
+      "PyTorch Operator Registration",
+      "https://docs.pytorch.org/cppdocs/api/library/registration.html"
+    ],
+    [
+      "PyTorch Extending",
+      "https://docs.pytorch.org/docs/main/notes/extending.html"
+    ]
+  ]
+}

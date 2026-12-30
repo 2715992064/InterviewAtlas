@@ -1,1 +1,873 @@
-@site/data/infra/pb21b2fd3da0e1954a023.json
+{
+  "id": "point:pb21b2fd3da0e1954a023",
+  "title": "前缀缓存与命中率",
+  "questions": [
+    {
+      "prompt": "两次请求都带着同一份长文档，第二次能复用上次的哪部分计算？Prompt Cache 会怎样影响首字延迟、生成速度和费用？",
+      "title": "Prompt Cache 复用的计算和成本",
+      "probes": [
+        {
+          "question": "两个人问的问题不同，为什么同一份文档在第 30 层算出来的 K/V 也能共用？深层表示不会受问题影响吗？",
+          "answer": "关键看文档和问题谁在前面。对采用因果掩码的解码器，位置 i 在每层只读到 `j≤i` 的位置。假设模型、位置编码及推理设置相同，文档各位置的初始嵌入一样。第一层注意力只组合文档内部已经出现的内容，逐位置的归一化和前馈运算也不会引入后面的提问。逐层推下去，第 30 层用于投影 K/V 的输入仍然相同。\n\n如果改成先问问题再放文档，文档中的每个位置都可能读到不同的问题。即使两段文档的 token 完全相同，它们在深层也可能已经编码了不同的语境，直接复用独立计算的整份 K/V 就会改变模型的结果。",
+          "research_query": "site:arxiv.org prefix caching causal attention prefix KV cache same prefix suffix independence CacheBlend",
+          "references": [
+            {
+              "title": "CacheBlend: Fast Large Language Model Serving for RAG with Cached Knowledge Fusion",
+              "url": "https://arxiv.org/abs/2405.16444"
+            }
+          ]
+        },
+        {
+          "question": "重复提交一模一样的 1,024 个 token，日志却显示只命中 1,008 个。丢掉的最后 16 个发生了什么？",
+          "answer": "只存各层 K/V 时，缓存里缺少产生下一词分布的最终隐藏状态。要生成第一个输出 token，还得取得最后一个输入位置经过注意力、前馈和最终归一化之后的表示，再经过输出头得到 logits。仅拿最后一个位置的 Key 或 Value 代替这份表示，算出的分布没有依据。\n\n以按整块复用、块长 16 的这版 vLLM 为例，它把可命中上限设为 `1024−1=1023`，再向下取整到 `63×16=1008`。所以最后 16 个位置重新参与计算。改为 1,025 项输入时，前 1,024 项反而都能成为完整的缓存块，剩余一个位置用来求分布。",
+          "research_query": "site:docs.vllm.ai cached all prefix must recompute last token logits num_tokens - 1 block hit",
+          "references": [
+            {
+              "title": "kv_cache_manager - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.30.0/api/vllm/v1/core/kv_cache_manager/"
+            }
+          ]
+        },
+        {
+          "question": "Agent 每轮都发同一套工具说明，为什么第二轮几乎一个 token 也没命中？你会拿两次请求的哪些内容比对？",
+          "answer": "我会先比较模型实际收到的前缀。比如两轮工具定义来自一个无序集合，第二轮把搜索工具排在了计算器前面，或者在系统消息第一行写了当前时间。即使后面一整本手册没有变，第一次分歧也已经出现在手册之前。自建服务可以用同一个聊天模板渲染两次输入，逐个比较 token ID，直接定位第一个不同的位置。\n\n保持工具顺序和序列化方式稳定，把每轮都变的执行结果按对话顺序追加。若时间用于描述本次任务，可放在本轮消息里，但不能为命中率降低原有指令的权限。最后再比较实际缓存 token 数和最长公共前缀，判断是否还存在路由或过期问题。",
+          "research_query": "site:developers.openai.com prompt caching tools images exact prefix static beginning user specific last",
+          "references": [
+            {
+              "title": "Prompt cache diagnostics | OpenAI API",
+              "url": "https://developers.openai.com/api/docs/guides/prompt-caching/diagnostics"
+            }
+          ]
+        },
+        {
+          "question": "两张不同的图片被模板展开成数量相同的 `<image>` 占位符，文本 token 序列一样，怎么防止第二张图读到第一张的内容？",
+          "answer": "占位符只说明视觉向量放在哪里。两张图即使分辨率相同，经过视觉编码器和投影层后送入语言模型的嵌入也会不同，包含这些向量的位置就可能产生不同的 K/V。vLLM 将多模态输入的标识纳入相关缓存块的键，后续块又包含前面块的标识，所以图片之后相同的一段提问也会分开。\n\n可以构造两张分别写着甲和乙的同尺寸图，用完全相同的文字让模型读图。在固定模型下分别记录冷启动输出和交替请求时的分布。图前共同的系统提示仍可复用，从图像实际进入模型的块开始就应区分两个请求。",
+          "research_query": "site:docs.vllm.ai prefix caching lora ids multimodal hashes token placeholder cache keys",
+          "references": [
+            {
+              "title": "Automatic Prefix Caching - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/design/prefix_caching/"
+            }
+          ]
+        },
+        {
+          "question": "明天几百人要问同一份产品手册，今晚就能把它的 KV 算好存起来吗？线上请求怎样接上这份结果？",
+          "answer": "可以。先固定模型和实际的对话模板，把系统指令、手册及固定分隔符渲染成线上会出现的开头。离线跑一次 prefill，将各层 K/V 按位置分块导出，同时记录 token 序列、模型与适配器版本、位置起点、数据类型和分片布局。最好用几个真实问题验证分隔符附近的分词是否保持一致，最后一个不完整块允许重算。\n\n上线后按请求的真实前缀查找连续匹配的块，将命中的张量装入执行引擎分配的缓存页，更新逻辑块映射和已处理长度。从下一个位置继续计算。发布前我会拿同一条问题分别走完整预填充和离线加载路径，对照首个输出位置的 logits，排除分片顺序或位置偏移错误。",
+          "research_query": "site:docs.lmcache.ai precompute save kv cache offline vllm store lookup retrieve long prompts warm up",
+          "references": [
+            {
+              "title": "KV Cache SDK | LMCache",
+              "url": "https://docs.lmcache.ai/mp/sdk.html"
+            }
+          ]
+        },
+        {
+          "question": "一个冷门文档的 KV 有 2 GiB，重新预填充只要 70 毫秒，还值得从远端取回来吗？",
+          "answer": "先算一次传输需要的最低带宽。忽略查询、解压和设备拷贝，`2 GiB / 0.07 s≈28.6 GiB/s`。链路实测只有 20 GiB/s 时，光传数据就需要 100 毫秒，串行取回比重新计算慢。若压缩后只有 0.5 GiB，传输变成 25 毫秒，再给解压、查询和拷贝留出 45 毫秒以内才有机会获益。\n\n真正决策还要看 GPU 当时能否立刻重算、取回过程能否和计算重叠，以及压缩后质量是否能接受。对于很久才出现一次的文档，即使单次加载稍快，长期保存和频繁挤掉热门条目的代价也可能更高。",
+          "research_query": "site:arxiv.org CacheGen KV cache loading bandwidth recompute context fetching vs compute latency",
+          "references": [
+            {
+              "title": "CacheGen: KV Cache Compression and Streaming for Fast Large Language Model Serving",
+              "url": "https://arxiv.org/abs/2310.07240"
+            }
+          ]
+        },
+        {
+          "question": "GPU 快满了，想把不常用的前缀卸载到内存和 SSD。复制还没结束，新请求又来了，哪个副本能读？",
+          "answer": "我会把位置和可读状态分开管理。发起 GPU 到主机的异步拷贝时，对原页保留引用，目标块先标成写入中。此时新请求如果还能引用原页，就继续用原页。只有拷贝完成事件确认数据可读，才能发布主机副本，并在原页没有其他读者后把它还给分配器。\n\n主机到 SSD 也一样，只有写入完成的块才参与查找。回迁时先占住目标显存，等读盘和上传完成再交给计算流。如果同一块正在被多个请求取回，可以让它们等同一次传输。这样能少占几份缓冲区，也避免一个请求把另一个请求正在读的数据提前回收。",
+          "research_query": "site:docs.lmcache.ai local cpu disk offloading eviction hot cold cache pinned memory layerwise prefetch",
+          "references": [
+            {
+              "title": "Local storage | LMCache",
+              "url": "https://docs.lmcache.ai/kv_cache/storage_backends/local_storage.html"
+            }
+          ]
+        },
+        {
+          "question": "缓存命中了 90% 的输入，为什么整段回答只从 5 秒缩短到 4.6 秒？这个收益算合理吗？",
+          "answer": "可以先做一个时间预算。假设原来排队与网络用 100 毫秒，预填充用 500 毫秒，后续生成用 4,400 毫秒。即使把预填充全部省掉，总耗时也只能降到 4.5 秒。如果现在预填充加查找只需 100 毫秒，总耗时恰好是 4.6 秒，用户等首字的时间却可能从 600 毫秒降到了 200 毫秒。\n\n命中的 token 比例不能直接乘以总耗时。未命中的尾部仍要读取整段历史，计算时间也不一定按输入长度线性变化。比较时我会固定输出长度，分别记录第一个 token 到达时刻和最后一个到达时刻，这样能看出具体节省在哪一步。",
+          "research_query": "site:docs.vllm.ai automatic prefix caching longer answer decoding phase high hit ratio input time TTFT throughput",
+          "references": [
+            {
+              "title": "Automatic Prefix Caching - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.30.0/features/automatic_prefix_caching/"
+            }
+          ]
+        },
+        {
+          "question": "有些接口首次写缓存比普通输入更贵。一本手册一共问几次，才能把多付的钱省回来？",
+          "answer": "把手册按普通输入处理一次的费用记为 1，首次写入倍率为 w，命中读取倍率为 r。总共请求 n 次，假设一次写入后全部命中，花费是 `w+(n−1)r`。只要 `n>(w−r)/(1−r)`，这一段就比每次都按普通输入付费更便宜。问题本身和答案如果计价不变，比较时可以约掉。\n\n例如写入是 2 倍，读取是 0.1 倍。问两次要付 2.1，问三次则付 2.2，第三次才真正省钱。如果三次之间每次都隔到过期，就会付三笔写入费用。评估时应按实际写入与读取的 token 分别统计，不能只拿总请求量去套这个公式。",
+          "research_query": "site:docs.anthropic.com prompt caching break even writes reads 5 minutes base input token price | site:platform.claude.com/en/docs/build-with-claude/prompt-caching 1.25x 2x 0.1x write reads",
+          "references": [
+            {
+              "title": "Pricing - Claude Platform Docs",
+              "url": "https://platform.claude.com/docs/en/about-claude/pricing"
+            }
+          ]
+        },
+        {
+          "question": "同一段提示要采样四个候选答案，四个分支能从预填充的同一个结果出发吗？第一个不同的词写到哪里？",
+          "answer": "可以先对提示做一次前向，把最后一个位置的分布交给四次采样，并让四条序列的逻辑块表引用相同的提示页。选出的 token ID 先保存在各自的生成序列里。下一次前向时，这些 token 才会产生各层自己的 K/V，需要互不干扰的写入位置。\n\n假设一页 16 个位置，提示长 35。前两页已经写满，四个分支都只读。尾页有 3 项，若引擎共享了这个半满页，可以在写入前采用写时复制，把这 3 项复制到私有页再追加。最后一个独占原页的分支可以直接续写。这样四条路径能共享大部分历史，同时保留各自不同的上下文。",
+          "research_query": "site:arxiv.org prompt caching KV cross request prefix caching branching reasoning tree parallel sampling shared prefix vllm copy-on-write",
+          "references": [
+            {
+              "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+              "url": "https://arxiv.org/html/2309.06180v1"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.vllm.ai automatic prefix caching long document saves prefill not decoding | site:platform.openai.com prompt caching input costs output exact prefixes cached tokens",
+      "references": [
+        {
+          "title": "Automatic Prefix Caching - vLLM",
+          "url": "https://docs.vllm.ai/en/stable/features/automatic_prefix_caching/"
+        },
+        {
+          "title": "Pricing | OpenAI API",
+          "url": "https://platform.openai.com/pricing/"
+        }
+      ],
+      "spoken": "典型的前缀缓存把一段输入在模型各层产生的 Key 和 Value 留下来。下一个请求如果从开头就与它一致，可以直接让新问题的 Query 读取这段历史，省去重复编码文档的时间。两个问题仍各自计算答案，读取同一份文档并不会让模型重复上一次的回答。",
+      "detail": "假设文档和固定指令合计 8,192 个 token，两个问题各有 128 个 token。首次请求处理 8,320 个位置。若第二次完整命中前 8,192 个位置，只需对末尾 128 个位置执行各层投影、注意力和前馈网络，但这 128 个位置做注意力时仍要用到文档的 K/V。生成阶段每多写一个 token，也仍要访问这段上下文。\n\n所以获益最明显的是反复问长文档、回答较短的情况。服务按缓存输入给折扣时，若每个普通输入与缓存输入的单价分别为 `p、c`，第二次输入少付 `8192(p−c)`，输出费用照算。自建服务则要权衡省下的计算与存放这些张量占用的显存。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q01581",
+        "local:Q17597",
+        "local:Q29914",
+        "local:Q33386",
+        "local:Q48213",
+        "local:GQ0173",
+        "infra:IG057-Q05",
+        "infra:IG158-Q03"
+      ]
+    },
+    {
+      "prompt": "对话按 A、B、C 三段拼接。A 没有命中缓存，后面的 B 和 C 跟上次一模一样，还能直接用它们的 K/V 吗？",
+      "title": "前段没命中时，后面的缓存能否续用",
+      "probes": [
+        {
+          "question": "假设 A 和替换后的 A 等长，B 的绝对位置没变。能指出 B 的计算最早从哪一步开始不一样吗？",
+          "answer": "在普通的 decoder 中，如果输入只由词嵌入和相同的位置决定，B 在第一层做 Q/K/V 投影时还没有读取前文。所以 B 对应的第一层 Key 和 Value 可以相同。变化最早可能发生在第一层注意力。B 的 Query 对 A 的 Key 打分，A 改了，归一化分母以及最终加权的 Value 都可能改变。\n\n这个差异随残差路径进入下一层，第二层再投影时，B 自己的 Key 和 Value 就可能已经不同。可以固定 B 的起始位置，分别取两次运行中 B 的首层 K、首层注意力输出和次层 K 做差。只核对第一层投影很容易误以为整段都能重用。",
+          "research_query": "site:arxiv.org CacheBlend first layer token representations change higher layers KV reuse non prefix",
+          "references": [
+            {
+              "title": "CacheBlend: Fast Large Language Model Serving for RAG with Cached Knowledge Fusion",
+              "url": "https://arxiv.org/abs/2405.16444"
+            }
+          ]
+        },
+        {
+          "question": "如果 A 多了 20 个 token，把 B 缓存里的 Key 统一再旋转 20 格，能把位置偏移修好吗？",
+          "answer": "对固定频率的标准 RoPE，假定未旋转的向量 k 完全相同，原来缓存的是 `R(p)k`，再左乘 `R(20)` 就得到 `R(p+20)k`。这一步能修正这个向量的旋转角度。若整段独立序列整体平移，Query 和 Key 同时平移，序列内部的相对距离也保持不变。\n\n这里却在 B 前面实际插入了 20 项。B 会多看到 20 组 K/V，旧历史与 B 的相对距离也可能变化。高层未旋转的 k 已经可能不同，连通常不参与旋转的 Value 也会受影响。因此位置变换只解决了一个局部条件，不能恢复新增上下文对每一层的作用。",
+          "research_query": "site:arxiv.org 2104.09864 RoFormer rotary embeddings rotation relative position inner product",
+          "references": [
+            {
+              "title": "RoFormer: Enhanced Transformer with Rotary Position Embedding",
+              "url": "https://arxiv.org/abs/2104.09864"
+            }
+          ]
+        },
+        {
+          "question": "一个缓存块只放了 B 的 token。引擎查它时，怎么知道前面接的是哪个版本的 A？",
+          "answer": "可以让每块的查找键包含父块标识。简化成一段一块，先算 `a=H(起点,A)`，再算 `b=H(a,B)` 和 `c=H(b,C)`。换掉 A 后，即便 B 和 C 的 token 数组原封不动，它们计算键时拿到的父标识也不同。查找时不用把从第一项到当前位置的长数组反复保存一遍。\n\n这条链可以仅凭当前请求的输入和相关版本信息计算。父块对应的数据页被回收，与能不能计算它原来的标识是两回事。也正因为如此，当内容相同而页缺失时，单独找到某个后继块在技术上可行，能不能把它拼回执行序列还取决于调度器。",
+          "research_query": "site:docs.vllm.ai design prefix caching parent hash tuple tokens first block cached full",
+          "references": [
+            {
+              "title": "Automatic Prefix Caching — vLLM",
+              "url": "https://docs.vllm.ai/en/v0.7.3/design/v1/prefix_caching.html"
+            }
+          ]
+        },
+        {
+          "question": "如果每层只看最近 128 个位置，改动离 C 有 200 个位置，C 就一定不受影响吗？",
+          "answer": "不一定。把窗口定义为包括当前位置的 128 项，单层最多向前读 127 项。设改动发生在位置 0，位置 100 可以在第一层读到这个改动。位置 200 虽然无法直接读位置 0，却能在第二层读位置 100 的表示。这样一来，位置 200 到第三层时的 K/V 就可能已经改变。\n\n在所有层都采用相同局部窗口、位置不变、没有额外全局信息通道的前提下，L 层输出最多受到前面 `127L` 个位置的影响。分析能否复用时，要检查想取的具体层和位置。模型中若夹有全局注意力层，单靠这个局部窗口推导就不够了。",
+          "research_query": "site:arxiv.org mistral 7B sliding window attention stacked layers receptive field k times W",
+          "references": [
+            {
+              "title": "Mistral 7B",
+              "url": "https://arxiv.org/abs/2310.06825"
+            }
+          ]
+        },
+        {
+          "question": "如果允许自己设计注意力掩码，有没有办法让合同 B 预先编码一次，再搭配不同客户的资料 A 使用？",
+          "answer": "一种做法是把合同当成独立模块。编码 B 时只允许它关注自己已经出现的内容和约定的固定指令，所有层都不能从变化的 A 读信息。为 B 预留固定的位置编号，保证模板、模型和可见内容一致，这样离线算出的 K/V 和线上按这套掩码现算的值才能对齐。后面的提问部分则可以同时读 A 和 B。\n\n这改变了信息交互的时间。合同在形成自身表示时无法借助客户资料消歧，只有提问阶段能关联两者。我会分别测试仅需查合同原文的问题和需要结合客户等级、条款例外的问题，确认这种隔离对业务推理的影响。",
+          "research_query": "site:arxiv.org Prompt Cache Modular Attention Reuse position ids masks modules independently precomputed schema",
+          "references": [
+            {
+              "title": "Prompt Cache: Modular Attention Reuse for Low-Latency Inference",
+              "url": "https://arxiv.org/abs/2311.04934"
+            }
+          ]
+        },
+        {
+          "question": "CacheBlend 能把单独算好的文档拼到别的前文后面。它怎样补回原来缺失的跨文档联系？",
+          "answer": "单独编码文档时，它里面的词看不到其他文档。例如第二份报告里“该公司”的含义可能要靠第一份报告才能确定。CacheBlend 将各段预先计算的 K/V 当作起点，在组合后的上下文中选择部分位置重新做前向，让这些位置有机会读到前面的文档，并用新结果更新后续层使用的缓存。\n\n它利用不同位置受前文影响程度不均匀的特点，根据已有层重算前后的 K/V 偏差筛选后续重点更新的位置。重算得越少，通常节约的计算越多，但漏掉关键指代就可能影响回答。这项方法要用跨段问答质量和首字耗时一起评价，不能承诺每个位置都与完整重算相等。",
+          "research_query": "site:arxiv.org CacheBlend selective recomputation high KV deviation tokens cross chunk attention top layer reuse recompute",
+          "references": [
+            {
+              "title": "CacheBlend: Fast Large Language Model Serving for RAG with Cached Knowledge Fusion",
+              "url": "https://arxiv.org/abs/2405.16444"
+            }
+          ]
+        },
+        {
+          "question": "前 2,000 个 token 只改了第 1,001 个，块长为 16。理论上保留多少个位置，实际整块命中多少个？",
+          "answer": "按从 1 开始的编号，前 1,000 个位置完全一样。在全因果注意力里它们都看不到第 1,001 项，因此只要其他输入条件不变，这 1,000 项的计算都可保留。整块命中的引擎最多取到 `floor(1000/16)×16=992` 个位置。第 63 块覆盖第 993 到第 1,008 项，修改正落在这一块里。\n\n从 993 开始预填充时，最前面 8 项虽然算过，仍随整块一起重算。其余 1,000 项则可能受实际编辑影响。这里默认前 62 块都还在缓存里。如果更早有块已被回收，连续命中的结果还会更短。",
+          "research_query": "site:docs.vllm.ai prefix caching full blocks hit block partial 16 token example prefix cache block size",
+          "references": [
+            {
+              "title": "Hybrid KV Cache Manager - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/design/hybrid_kv_cache_manager/"
+            }
+          ]
+        },
+        {
+          "question": "检索系统两次都找到了 B 和 C，只是相关性排序互换了。要不要干脆按文档编号排序来提高命中？",
+          "answer": "先看排序表达了什么。把 `A→B→C` 换成 `A→C→B`，在按路径存放中间状态的知识树里，公共路径只剩 A。若 B、C 是无优先级的两份稳定参考表，固定顺序有机会让重复请求一直走同一条路径，也便于引用固定的文档标识。\n\n但若检索把最贴近问题的材料放在特定位置，或条款之间有生效时间、修订优先级，统一按编号就可能改变回答。我会先在相同候选集合上回放两种顺序，重点检查冲突条款和引用来源。只有顺序不承担语义的那部分才适合固定，剩下的保留检索器的排序。",
+          "research_query": "site:arxiv.org RAGCache knowledge tree document order prefix aware reordering retrieval documents position",
+          "references": [
+            {
+              "title": "RAGCache: Efficient Knowledge Caching for Retrieval-Augmented Generation",
+              "url": "https://arxiv.org/abs/2404.12457"
+            }
+          ]
+        },
+        {
+          "question": "我只在 B 的开头追加了一个字符，日志显示 A 的末尾也变了。因果掩码怎么会让后面的输入影响前面？",
+          "answer": "要先看变化发生在分词之前还是模型里面。举个简化的 BPE 词表，假设 `a`、`b` 和 `ab` 都是有效词元，且允许合并相邻的 a 和 b。A 以 a 结束，B 新增的首字母是 b，边界上如果没有分隔符，整段分词就可能把原来最后一个 a 换成 ab。模型收到的前缀其实已经变短。\n\n因果掩码约束的是确定的 token 序列在注意力里如何互相访问，无法约束前面的字符串处理。排查时我会把两次最终渲染的文本整体编码，比较 token ID 和字符偏移。若业务允许，可使用模板原有的明确分隔标记稳定边界。",
+          "research_query": "site:huggingface.co docs transformers tokenizer BPE tokenization concatenation subword spaces merging pre-tokenization",
+          "references": [
+            {
+              "title": "Tokenization algorithms · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/en/tokenizer_summary"
+            }
+          ]
+        },
+        {
+          "question": "有人说他把旧 B、C 拼回新 A 后，模型照样答对了。怎样设计实验判断这次拼接是否真的等价？",
+          "answer": "准备两段等长、结论相反的前文，比如 A 规定甲优先，另一段规定乙优先。B、C 给出双方条件相同的案例，再加一个固定提问 D。每次都以完整运行新序列得到的 logits 为参照。先用同一前文的缓存续算 D，确认位置编号、掩码和缓存长度正确，再换成旧 B、C 重做一次。\n\n固定推理模式、计算精度和 D 的输入，比较各层 B、C 状态的差异以及 D 最后位置的完整输出分布。即使概率从 0.99 降到 0.51，最高分的词仍可能一样。还可以让两条路径继续读相同的参考答案，观察后续预测是否分离，避免采样噪声掩盖问题。",
+          "research_query": "site:huggingface.co docs transformers cache_position attention mask past kv cache reuse prefill forward incremental logits",
+          "references": [
+            {
+              "title": "How caching works · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/cache_explanation"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.vllm.ai v1 single_type_kv_cache_manager FullAttentionManager find_longest_cache_hit break first miss prefix blocks | site:docs.vllm.ai parent hash prefix identical blocks ordering evicted referenced",
+      "references": [
+        {
+          "title": "single_type_kv_cache_manager - vLLM",
+          "url": "https://docs.vllm.ai/en/latest/api/vllm/v1/core/single_type_kv_cache_manager/"
+        },
+        {
+          "title": "block_pool - vLLM",
+          "url": "https://docs.vllm.ai/en/latest/api/vllm/v1/core/block_pool/"
+        }
+      ],
+      "spoken": "要先问清楚 A 为什么没命中。如果 A 换成了另一段话，B 和 C 读到的历史已经变了，全因果注意力下不能保证原来的 K/V 还正确。如果 A 的 token 没变，只是保存它的显存页被回收，B 和 C 的旧值在数学上仍可能完全适用。",
+      "detail": "举例说，旧 A 是“所有金额按美元计”，新 A 变成了“所有金额按欧元计”。B 里同一句“价格为 100”，在读过不同的 A 之后会带上不同的语境。把 B 这段文字当作唯一的查找条件会把两种状态混在一起。\n\n即使 A 只是从显存中消失，常规全注意力前缀查找也只返回从开头连续命中的长度，遇到空洞就停。要用仍在的 B 和 C，需要额外支持定位非连续的旧页、补算或取回 A，并确认重建后模型、位置和历史与原来一致。只支持连续命中的引擎会从 A 开始重新计算。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q05904",
+        "local:Q29914"
+      ]
+    },
+    {
+      "prompt": "一个 Agent 越聊越长，工具返回和检索结果还在不断增加。怎么安排上下文的优先级，既不超过窗口，又让下一轮尽量命中已有缓存？",
+      "title": "多轮 Agent 的上下文预算和前缀复用",
+      "probes": [
+        {
+          "question": "窗口是 32,768 个 token，已有 24,000 个输入，其中 20,000 个命中缓存。还能给工具返回留多少？",
+          "answer": "这 24,000 个输入要全部计入窗口。如果预留 4,096 个 token 给下一次生成，包含接口计入输出的推理部分，再留 512 个给消息包装和估算误差，工具结果最多还能带 `32768−24000−4096−512=4160` 个 token。命中的 20,000 个只影响重复计算和计费，模型仍然可以对这些位置做注意力。\n\n我会把 4,160 当成本次所有工具返回的总预算。假如并行发了三个查询，先要求每个只返回摘要和几条关键记录，合并后还够用再补细节。最后按实际模型的编码方式重新计数，尤其别遗漏工具参数、角色标签和结构化输出约束。",
+          "research_query": "site:developers.openai.com context window input output reasoning tokens context limit max output tokens responses",
+          "references": [
+            {
+              "title": "Conversation state | OpenAI API",
+              "url": "https://developers.openai.com/api/docs/guides/conversation-state?site_locale=en"
+            }
+          ]
+        },
+        {
+          "question": "每轮都把最早的一条工具结果删掉，明明输入更短了，为什么普通输入 token 的账单还会涨？",
+          "answer": "假设第一条旧结果位于第 2,000 个位置，后面有 15,000 个 token 的历史。保持原样继续追加时，整段历史都有机会命中。现在为了少带 300 个 token，从第 2,000 项附近删掉这条结果，后面的 15,000 项就接在了不同的前文后面。对只复用连续前缀的服务，这一大段可能重新按普通输入计费。\n\n我会让已完成的工具交互积累到一定规模再一起整理，省得每轮都改动前部。真正删除前，还会区分可从本地文件快速恢复的结果和调用成本高、数据随时间变化的结果。后者先保存快照和版本号，避免下次花更多钱重新取得不同的数据。",
+          "research_query": "site:platform.claude.com docs context editing clear tool uses cache invalidation minimum clear tokens threshold",
+          "references": [
+            {
+              "title": "Context engineering: memory, compaction, and tool clearing | Claude Cookbook",
+              "url": "https://platform.claude.com/cookbook/tool-use-context-engineering-context-engineering-tools"
+            }
+          ]
+        },
+        {
+          "question": "模型同时查了订单和库存，订单结果先回来，恰好触发历史压缩。哪些消息必须一起保留？",
+          "answer": "这一轮还在进行中，我会完整保留模型发出的两个工具调用、各自的参数和调用 ID，以及已经返回的订单结果。等库存查询结束，再按它自己的 ID 关联输出。对于要求回传推理项的接口，也要按协议保存这些项。只留一句“已经查了订单”会丢掉结果归属，下一次请求可能因缺少对应输出而失败。\n\n压缩边界放在这组调用之前。等两个结果都返回、模型也消费完毕后，才把这轮整理成“哪笔订单、哪个仓库、什么时间的可用量”。若库存超时，就保留明确的失败结果，避免把未取得的数据误写为库存为零。",
+          "research_query": "site:developers.openai.com function calling multiple tool calls call_id function_call_output all results reasoning retained",
+          "references": [
+            {
+              "title": "Function calling | OpenAI API",
+              "url": "https://developers.openai.com/api/docs/guides/function-calling"
+            }
+          ]
+        },
+        {
+          "question": "用户最初说改两个目录，后来又说第二个目录不要动。摘要滚动更新五次后，怎样避免旧指令重新生效？",
+          "answer": "把当前有效的约束单独保存，并指向用户最近一次修改要求的消息。这里我会明确记录允许改动的目录、排除的目录和生效轮次，旧的双目录方案只在历史里出现。生成下一版摘要时直接从有效约束重建这一段，别让模型从上一次摘要的几句叙述反推用户意思。\n\n恢复任务时，先把计划涉及的文件与当前范围比对。若存在没有完成的旧步骤，逐个判断是否仍获允许。测试摘要质量也可以用同一段历史连续压缩多次，再让模型列出准备修改的路径。只要重新出现被排除的目录，就能定位是哪一次压缩漏掉了纠正。",
+          "research_query": "site:anthropic.com engineering context compaction preserve architectural decisions unresolved bugs details reinitiate",
+          "references": [
+            {
+              "title": "Effective context engineering for AI agents \\ Anthropic",
+              "url": "https://www.anthropic.com/research/effective-context-engineering-for-ai-agents"
+            }
+          ]
+        },
+        {
+          "question": "日志工具一次返回五万行，我只想知道测试为什么失败。截取开头两千个 token 够不够？",
+          "answer": "通常不够。开头可能只有依赖安装信息，真正的错误在最后，或者藏在第一次失败附近。我会让工具先按失败任务、测试名和异常类型聚合，给出首个异常的位置、堆栈片段、重复次数和日志编号。这样模型可以先判断是一处错误引起大量连锁失败，还是有多个独立问题。\n\n工具再提供按行号读上下文、按关键字搜索和分页取结果的能力。若片段里只有“子进程退出”，就沿着对应进程编号回读更早的标准错误。每次返回标出覆盖范围和是否截断，避免把当前片段里没有发现某种报错误当作全量日志里没有。",
+          "research_query": "site:anthropic.com engineering writing tools for agents response format concise detailed limit tokens pagination grep",
+          "references": [
+            {
+              "title": "Writing effective tools for AI agents \\ Anthropic",
+              "url": "https://www.anthropic.com/research/writing-tools-for-agents?_bhlid=034a77614e0eb86338163a52740c89c5ddf8f102"
+            }
+          ]
+        },
+        {
+          "question": "有 300 个工具。把所有工具定义都固定在前缀里，和每次只选几个工具给模型，哪种更划算？",
+          "answer": "先估算完整定义有多长。假设每个工具平均占 200 个 token，全部装入就有 6 万个位置。即使命中缓存，它们仍会占窗口、占 KV 空间，并在生成时参与注意力。大量名称相近的工具还会增加选错的机会。若每个任务只需要两三个，优先考虑按需加载。\n\n我会常驻高频且稳定的少数工具和一个检索入口，把其余接口按功能建立目录。模型先检索，再读取匹配工具的参数和示例。代价是多一次选择，检索遗漏也会卡住任务。可以回放真实请求，对照正确工具是否入选、实际完成率和额外往返耗时，再决定常驻范围。",
+          "research_query": "site:anthropic.com engineering advanced tool use tool search deferred loading context token savings many tools selection",
+          "references": [
+            {
+              "title": "Introducing advanced tool use for Claude \\ Anthropic",
+              "url": "https://www.anthropic.com/research/advanced-tool-use?939688b5_page=1&e45d281a_page=3"
+            }
+          ]
+        },
+        {
+          "question": "窗口还空着一半，Agent 却经常漏看中间的一条例外条款。怎么确定是检索漏了，还是模型没用上？",
+          "answer": "先在最终发给模型的输入里找这条例外和它适用的条件。检索列表里有文档，经过切块、截断、摘要后可能只剩一般条款。若关键句已经消失，就沿着处理步骤找第一次丢失的位置，优先保留互相限定的段落。\n\n如果证据完整存在，我会固定问题、证据集合和总长度，只改变关键段落处于开头、中间还是靠近问题的位置，分别记录结论和引用是否正确。若中间位置明显更差，可以在提问附近追加与本次判断直接相关的原文片段及来源，同时去掉重复材料。这个实验要在实际使用的模型和任务上跑。",
+          "research_query": "site:arxiv.org Lost in the Middle language models long contexts relevant information placement 2307",
+          "references": [
+            {
+              "title": "Lost in the Middle: How Language Models Use Long Contexts",
+              "url": "https://arxiv.org/abs/2307.03172"
+            }
+          ]
+        },
+        {
+          "question": "超过上下文上限时，接口会自动保留重要内容吗？为什么有时收到 400，有时能回答却忘了早期要求？",
+          "answer": "要看请求使用的截断策略。例如 Responses API 的 `truncation=disabled` 遇到超出窗口的输入会返回 400。设为 `auto` 时，服务可以从对话开头丢弃部分条目让请求装得下。这个顺序无法保证较早出现的验收条件比后面的冗余日志更值得保留。\n\n对有明确约束的长任务，我会在发出前自己组装上下文并检查长度。收到窗口超限错误时，先压缩已有结论的过程记录，减少重复检索结果，再带上当前约束重试。如果只是输出达到生成上限而中断，应该检查返回的结束原因并从已有结果续写，这和输入装不下是两种故障。",
+          "research_query": "site:developers.openai.com responses api truncation auto disabled context window 400 beginning conversation",
+          "references": [
+            {
+              "title": "Create a model response | OpenAI API Reference",
+              "url": "https://developers.openai.com/api/reference/python/resources/responses/methods/create"
+            }
+          ]
+        },
+        {
+          "question": "接口允许手工标记缓存断点。系统规则、手册和每轮对话都要各放一个吗？",
+          "answer": "我会先看哪些边界能跨请求保持稳定。系统规则长期不变，手册按版本更新，两者之间设一个断点，可以让换手册时仍有机会复用规则。若所有任务都用同一版本的手册，把断点放在手册末尾也能覆盖前面整段内容。断点标记的是从开头累计到这里的前缀，不能让中间一段独立于前文命中。\n\n对只追加消息的会话，可以用支持自动缓存的接口把断点随最后一个可缓存内容块向后移动。若一轮工具交互会新增大量内容块，还要看服务查找历史断点的范围和最低缓存长度，再决定是否额外保留固定边界。",
+          "research_query": "site:platform.claude.com docs prompt caching automatic breakpoints 20 blocks lookback cache_control dynamic multi-turn",
+          "references": [
+            {
+              "title": "Prompt caching - Claude Platform Docs",
+              "url": "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+            }
+          ]
+        },
+        {
+          "question": "把两万 token 的旧对话压成两千，后面还要再聊几轮，才能抵掉生成摘要本身的费用？",
+          "answer": "假设旧对话和新摘要在以后每轮都能按缓存价读取，每千个 token 收 0.1 个计费单位。每轮少读 18,000 个 token，节省 `18×0.1=1.8` 个单位。如果摘要生成、重新写入缓存和前缀变化造成的额外开销合计为 6，就需要 `n>6/1.8`，从第四轮才开始净节省。\n\n这个估算默认其他输入和输出不变。若摘要漏掉关键记录，下一轮又要查原文，得把额外的检索和输入费用算回去。相反，如果下一次调用已经装不下完整历史，就算只剩一轮，也要先压缩或取舍，确保任务能继续。",
+          "research_query": "site:platform.claude.com context compaction cost token usage summary input output tokens billing cache invalidation compact",
+          "references": [
+            {
+              "title": "Compaction at a token threshold - Claude Platform Docs",
+              "url": "https://platform.claude.com/docs/en/build-with-claude/compaction-threshold"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:anthropic.com engineering effective context engineering agents compaction notes tool results retrieval | site:developers.openai.com prompt caching keep static content beginning prompts dynamic usage tools",
+      "references": [
+        {
+          "title": "Effective context engineering for AI agents \\ Anthropic",
+          "url": "https://www.anthropic.com/research/effective-context-engineering-for-ai-agents"
+        },
+        {
+          "title": "Prompt caching | OpenAI API",
+          "url": "https://developers.openai.com/api/docs/guides/prompt-caching?site_locale=en"
+        }
+      ],
+      "spoken": "我会先给下一步输出和工具交互留出空间，再决定哪些历史要继续带着。系统规则、当前任务、用户纠正过的条件以及尚未完成的工具调用要保留。大段日志和旧检索结果放在外部，需要时按引用取回。前缀命中能省计算，命中的内容仍然占上下文窗口。",
+      "detail": "例如做一次仓库排错，稳定的系统指令与工具说明放在开头。接着保留上一次阶段总结，说明目标、已改文件、失败原因和仍需验证的假设。新一轮只追加问题、最近的操作以及有用的报错片段。几千行完整日志保存在工具侧，用运行编号和行号定位。\n\n等新增历史接近预算，再将已经结束的调查合并进下一版总结。这样同一阶段的多轮请求能复用较长的公共前缀，跨阶段只需为变化的部分重新预填充。若预算仍不够，先缩小本轮检索和工具返回范围，再拆分任务，保留能决定下一步操作的原始证据。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q01581",
+        "local:Q14732",
+        "local:Q21579",
+        "local:Q26286",
+        "local:Q34306",
+        "local:Q35292",
+        "local:GQ0173"
+      ]
+    },
+    {
+      "prompt": "评测集里反复使用同一个长提示，怎样确认 Prompt Cache 确实命中？怎么计算命中率、评测费用和首字延迟的实际收益？",
+      "title": "用请求记录验证缓存命中和评测收益",
+      "probes": [
+        {
+          "question": "十条请求有九条命中，面板上却只显示约 8% 的输入被复用。两个数字可能同时正确吗？",
+          "answer": "假设前九条每条输入 2,000 个 token，命中其中 1,024 个。最后一条是 100,000 个 token 的全新报告，完全没有命中。按请求算是 `9/10=90%`，按 token 算却是 `9216/118000≈7.81%`。最后一条虽然只有一次，在输入规模上却占了绝大部分。\n\n即使先算每条请求的命中比例再求均值，也会得到第三个数 `9×51.2%/10=46.08%`。这个数让每条请求有同样的权重。要估算单价相同的缓存输入折扣，应该对总 token 数加权。要看哪些用户经常遇到冷启动，才更适合逐请求或逐会话统计。",
+          "research_query": "site:developers.openai.com caching cached input token rate percentage total input tokens prompt caching dashboard metrics hits",
+          "references": [
+            {
+              "title": "Prompt caching | OpenAI API",
+              "url": "https://developers.openai.com/api/docs/guides/prompt-caching"
+            }
+          ]
+        },
+        {
+          "question": "有四个 vLLM 实例，其中一个刚重启。怎么在 Prometheus 上算最近五分钟的整体命中率？",
+          "answer": "对每个实例的命中和查询计数器先分别取增长速率，再把所有实例的分子相加、分母相加，最后相除。若实际暴露的是下面这两个计数器，表达式可以写成\n\n```promql\nsum(rate(vllm:prefix_cache_hits_total[5m]))\n/\nsum(rate(vllm:prefix_cache_queries_total[5m]))\n```\n\n先求速率能让 Prometheus 识别单条时间序列的计数器重置。先跨实例求和可能让其他实例的增长掩盖重启。还要对两边使用一致的模型和服务过滤条件，避免把不同流量混在一起。分母为零表示这段时间没有可统计的查询，展示为空比显示成全未命中更准确。",
+          "research_query": "site:prometheus.io rate aggregate first counters resets sum by rate increase ratio counters metrics | site:docs.vllm.ai prefix_cache_hits_total prefix_cache_queries_total PromQL sum rate metrics",
+          "references": [
+            {
+              "title": "Understanding metric types | Prometheus",
+              "url": "https://prometheus.io/docs/tutorials/understanding_metric_types/"
+            },
+            {
+              "title": "Metrics - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/design/metrics/"
+            }
+          ]
+        },
+        {
+          "question": "返回里写着普通输入 500、缓存写入 2,000、缓存读取 8,000、输出 300。你怎么拿这些数算单条成本，避免重复计费？",
+          "answer": "先确认字段有没有包含关系。以 Claude 消息接口这三个分开的输入字段为例，普通输入是断点之后的部分，整条输入共有 `500+2000+8000=10500` 项。假设四类单价依次为每百万 token 4、5、0.4、12 元，费用是 `(500×4+2000×5+8000×0.4+300×12)/10⁶=0.0188` 元。\n\n如果另一个接口返回的是总输入和其中的缓存明细，就应该先从总数里扣出已命中的部分，再对剩余部分应用普通单价。做跨供应商的评测表时，我会同时保存原始用量字段和拆分结果，用一两条固定样本核算总额。",
+          "research_query": "site:platform.claude.com docs prompt caching cache_creation_input_tokens input_tokens cache_read_input_tokens total price tokens",
+          "references": [
+            {
+              "title": "Prompt caching - Claude Platform Docs",
+              "url": "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+            }
+          ]
+        },
+        {
+          "question": "服务端的命中计数在增加，流式请求日志却完全没有 `cached_tokens`。能把缺字段的请求记成零命中吗？",
+          "answer": "不能直接填零。以 vLLM 的 Chat Completions 流式调用为例，可以检查服务是否开启 `--enable-prompt-tokens-details`，请求是否设置 `stream_options: {\"include_usage\":true}`。流里正文先结束，用量信息可能放在最后一个独立的数据块里。客户端一见 `finish_reason` 就停止读取，会把这个数据块漏掉。\n\n我会在同一个实例上连续跑两条足够长的相同前缀，保存原始响应，再核对中间代理和 SDK 解析后的结果。记录里区分“明确返回 0”“返回正数”和“缺少统计”。如果中断请求普遍缺用量，还要单独报告这部分比例，避免只看正常结束的样本。",
+          "research_query": "site:docs.vllm.ai API chat completion stream include_usage cached_tokens prompt_tokens_details enable-prompt-tokens-details",
+          "references": [
+            {
+              "title": "serving - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.31.0/api/vllm/entrypoints/openai/chat_completion/serving/"
+            }
+          ]
+        },
+        {
+          "question": "流式接口先回了一个空的角色消息，50 毫秒后才有文字。首字时间应该打在哪个事件上？",
+          "answer": "如果要衡量用户何时看到答案，我会从客户端发出请求开始，计到解析出第一段可显示内容。响应头、保活包和只带角色的事件都不能让用户读到文字。假设角色消息在第 80 毫秒到达，文字晚了 50 毫秒，用户感受到的首字等待就是 130 毫秒。首包到达时间可以另记，用来定位网络和网关问题。\n\n模型有工具调用或推理步骤时，还可以区分第一次有效模型输出与第一次可见正文。对比开关缓存前后的数据，要用同一套事件判定。若服务端首 token 已经提前，客户端正文没有提前，还要检查代理缓冲和流式合包。",
+          "research_query": "site:docs.nvidia.com genai perf time to first token empty response TTFT client latency streaming definitions",
+          "references": [
+            {
+              "title": "AIPerf Metrics Reference | NVIDIA AIPerf Documentation",
+              "url": "https://docs.nvidia.com/aiperf/dev/reference/ai-perf-metrics-reference"
+            }
+          ]
+        },
+        {
+          "question": "我们把同一本手册的所有题排在一起测，命中率特别高。怎样判断这个结果能不能代表线上？",
+          "answer": "按手册分组会把同一前缀的两次访问拉得很近。它还在显存里，下一个问题就来了。线上不同手册交错请求，期间可能有其他长输入占满缓存，之前的块已经被回收。所以分组结果可以用来估算有利条件下的复用空间，却不能直接推算全天收益。\n\n我会保留同一批问题，再安排两组顺序。一组按真实到达时间回放，保留会话内部的先后关系和停顿。另一组专门扩大同一手册两次访问之间的其他文档数量。控制总输入和输出预算，比较每本手册再次出现时的命中长度，能看出收益对访问间隔有多敏感。",
+          "research_query": "site:docs.vllm.ai benchmark prefix caching repeat prompts random shuffle benchmark prefix cache reset prefill",
+          "references": [
+            {
+              "title": "Automatic Prefix Caching - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/features/automatic_prefix_caching/"
+            }
+          ]
+        },
+        {
+          "question": "产品既有固定模板问答，也有长对话和文档检索。你会怎样构造一套能看出差别的测试集？",
+          "answer": "我会取三类真实轨迹。模板问答固定规则和示例，只换最后的用户输入。长对话按原顺序增加历史，保留摘要重写和工具返回。检索问答既保留文档顺序完全相同的请求，也保留文档集合相同但排名变化的请求。每类再补一组长度相近、开头就不同的对照，测纯查找开销。\n\n对每条记录保存渲染后的输入长度、与历史请求最长共有的 token 数、距离上次访问的时间和输出长度。这样可以区分样本本来就没有复用空间，还是明明共享长前缀却未命中。汇总时按真实业务占比加权，避免某一类人工重复样本主导结论。",
+          "research_query": "site:arxiv.org prefix caching benchmark workload shared prefix synthetic multi-turn benchmark prefix length long context reuse LLM serving",
+          "references": [
+            {
+              "title": "PrefixBench-H100: Characterizing Prefix Reuse and Time-to-First-Token in H100 LLM Serving",
+              "url": "https://arxiv.org/abs/2609.19657"
+            }
+          ]
+        },
+        {
+          "question": "缓存打开后，没命中的那批请求首字时间也缩短了。实验是不是有问题？",
+          "answer": "可能是真实的间接收益。假设某条全新输入前面排着四条长文档请求，原先这四条都要占用预填充算力。开启缓存后，前面三条只需处理短尾部，第四条和后面的新请求就可能更早获得计算资源。新请求自己的预填充工作量没变，缩短的是排队时间。\n\n可以给同一批新请求打上标记，分别在低负载和接近饱和的到达率下回放，比较这些请求的入队到首次调度时间、实际预填充时间以及客户端首字时间。如果主要是高负载下排队减少，解释就成立。若单条独占设备也显著变快，需要回头排查模型预热和输入差异。",
+          "research_query": "site:docs.vllm.ai queue time prefill histogram prefix caching latency vllm request_queue_time_seconds TTFT",
+          "references": [
+            {
+              "title": "Production Metrics - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/usage/metrics/"
+            }
+          ]
+        },
+        {
+          "question": "命中组的首字 P99 是 100 毫秒，未命中组是 2 秒。已知 90% 的请求命中，能算出全站 P99 吗？",
+          "answer": "只有两个分位数还不够。举个两组延迟完全分开的例子，假设所有命中请求都比未命中请求快。排在全站第 99 百分位的请求，已经越过全部 90% 的命中组，在未命中组内对应 `(0.99−0.9)/0.1=0.9`，需要知道的是未命中组的第 90 百分位。两组时间交叠时还要知道更多分布信息。\n\n所以不能把两个 P99 按人数加权。可以把同一时段每个请求的首字耗时放在一起排序，或者先把边界相同的直方图按桶合并，再估算统一分位数。若尾部桶很宽，还要留意插值估计对结果的影响。",
+          "research_query": "site:prometheus.io histogram quantiles average percentiles aggregate histogram_quantile P99 request duration",
+          "references": [
+            {
+              "title": "Understanding metric types | Prometheus",
+              "url": "https://prometheus.io/docs/tutorials/understanding_metric_types/"
+            }
+          ]
+        },
+        {
+          "question": "业务问“命中率最高能做到多少”，没有部署新机器前，能不能先用现有请求日志估算一个上限？",
+          "answer": "可以先估算只考虑前缀匹配的理想复用率。按时间顺序取每条请求实际送进模型的 token，在同一模型、版本与共享范围内，找它和此前已经可用的序列之间最长的公共前缀。若只存整块就向下取整，若生成必须重算最后一个输入位置也要扣掉。这样每次得到一个理想可复用长度。\n\n把这些长度相加再除以总输入长度，就得到该日志和这些假设下的上限。若还允许复用先前生成的内容，也要把已产生的输出纳入历史。然后依次加入缓存容量、过期和实际路由限制，观察哪一步损失最多。若最初的上限就很低，单纯扩容很难解决。",
+          "research_query": "site:docs.vllm.ai prefix cache kv cache hit metrics prompt_tokens cached recomputed preemptions cache tokens computed",
+          "references": [
+            {
+              "title": "Metrics - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/design/metrics/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.vllm.ai metrics prefix_cache_hits prefix_cache_queries tokens histogram TTFT | site:docs.vllm.ai enable-prompt-tokens-details cached_tokens automatic prefix caching metrics usage",
+      "references": [
+        {
+          "title": "Metrics - vLLM",
+          "url": "https://docs.vllm.ai/en/latest/design/metrics/"
+        },
+        {
+          "title": "Automatic Prefix Caching - vLLM",
+          "url": "https://docs.vllm.ai/en/stable/features/automatic_prefix_caching/"
+        }
+      ],
+      "spoken": "先做一组可验证的对照。首次请求写入一份长材料，第二次保留开头只换最后的问题，第三次从第一段就换成另一份等长材料。逐条读取服务返回的缓存 token 数，再把它与实际共有的前缀长度对照。单凭第二次返回更快，无法排除模型预热或排队缩短。",
+      "detail": "设第 i 次实际输入为 `Nᵢ`，命中 `Hᵢ`。要回答有多少输入得到复用，用 `ΣHᵢ/ΣNᵢ`。要回答多少用户请求体验过命中，就统计 `Hᵢ>0` 的请求比例。引擎按被查询 token 数统计时，还要单列未参与查询的请求，解释两个分母的差异。\n\n费用按供应商对普通输入、缓存读写、输出的实际计价逐项累加。时延则对同一批样本分别测冷启动、稳定复用和关闭缓存的表现，记录从提交到收到第一段有效文本的时间。把长短材料、重复程度和并发分开，才看得出省钱的请求与等待缩短的请求是不是同一批。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q17597",
+        "local:Q21579",
+        "local:Q25540",
+        "local:Q26286",
+        "local:Q46555",
+        "local:GQ0849"
+      ]
+    },
+    {
+      "prompt": "一台副本缓存了整本手册，另一台没有缓存却很空闲。请求该交给哪台？副本增减和显存紧张时，怎样避免把热门前缀都挤掉？",
+      "title": "缓存感知路由中的排队和淘汰",
+      "probes": [
+        {
+          "question": "两台机器队列里都只有两个请求，缓存长度也相同。为什么路由器给它们算出来的代价能差好几倍？",
+          "answer": "队列长度没有体现每个请求还有多少工作。机器甲的两个请求刚进来，每条还有两万个位置要做预填充。机器乙的两个请求只剩一小段输入，哪怕队列数相同，下一条长文档能分到的计算时间也完全不同。还要看正在生成的序列，长上下文会持续占用 KV 空间和读带宽。\n\n以 Dynamo 的思路，可以先把待处理输入和新请求缺失的输入合成预填充块数，再估算接入后活跃的块负载。两个指标反映不同的资源压力。权重可以用相同部署下测得的首字时间与每步生成耗时来校准，避免在长对话繁忙时继续向同一实例堆请求。",
+          "research_query": "site:docs.nvidia.com dynamo router design prefill blocks decode blocks overlap score example cost active kv load",
+          "references": [
+            {
+              "title": "Router Design | NVIDIA Dynamo Documentation",
+              "url": "https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/router/router-design"
+            }
+          ]
+        },
+        {
+          "question": "有几十台推理实例，总不能每来一个请求都问一圈“你的缓存里有什么”。路由器怎么知道一段前缀在哪？",
+          "answer": "让执行实例在缓存发生变化时发布小事件。以 vLLM 的 KV 事件为例，写入可复用块时发 `BlockStored`，回收时发 `BlockRemoved`，清空则通知索引移除对应实例的记录。路由器保存块标识、父子关系和持有实例集合，无需把每层 K/V 张量复制到路由进程。\n\n请求到来时按相同的分词和分块方式沿前缀查找，逐层记录哪些实例仍然持有从起点到当前位置的全部块。若甲只有前两块，乙有完整五块，分别拿两个长度参与打分。还要区分 GPU、主机等存储层，同样长的命中在取回时间上可能差很多。",
+          "research_query": "site:docs.vllm.ai kv cache events BlockStored BlockRemoved allblockscleared routing prefix location event publisher ids",
+          "references": [
+            {
+              "title": "kv_events - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.31.0/api/vllm/distributed/kv_events/"
+            }
+          ]
+        },
+        {
+          "question": "路由器刚收到第 42 条缓存事件，下一条已经是 45。此时还能按原来的位置表分流吗？",
+          "answer": "要把对应实例的索引当作可能过时。漏掉的两条如果是写入，路由器会错过复用机会。如果是移除，路由器会以为有缓存而把请求送到需要重算的实例。我会先降低这个实例的预期命中收益，同时按发布者及其当前运行代次申请重放缺失区间，按序补到 45。\n\n若缺口已经超出可重放范围，就清除该实例的旧索引，从快照或后续确认的写入事件重建。实例本身仍要在执行时查找并持有实际可用的块。这样路由判断失误最多导致多算一段或排队变长，不能凭过期的远端位置表去读已经分给别人的页。",
+          "research_query": "site:docs.nvidia.com dynamo kv event replay sequence gaps router recovery snapshot stale worker events",
+          "references": [
+            {
+              "title": "KV Event Replay — Dynamo vs vLLM | NVIDIA Dynamo Documentation",
+              "url": "https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/router/kv-event-replay-comparison"
+            }
+          ]
+        },
+        {
+          "question": "一百个相同长前缀的请求同时涌入，第一条还没做完预填充。把它们全发到同一台，就只需要算一次吗？",
+          "answer": "不保证。路由到同一台机器只是满足了共享位置的条件。若第一条的对应块还没算完，后面请求同时被调度时，可能各自分配页面并执行相同的计算。把已经派发的工作直接当成可读缓存，还会严重低估这台机器的负载。\n\n可以在调度层让部分后续请求等第一条发布完整块，或显式合并相同前缀的预填充工作，再让不同尾部分开执行。等待也有代价。如果这台机器接不下后面的生成负载，我会允许少量其他实例各算一份，用新增的计算换取后续并行度。测量时要记录真正重复执行了多少输入位置。",
+          "research_query": "site:docs.nvidia.com dynamo router simultaneous requests same prefix speculative approximate index inflight optimistic routing reuse first token",
+          "references": [
+            {
+              "title": "KV-Aware Routing | NVIDIA Dynamo Documentation",
+              "url": "https://docs.nvidia.com/dynamo/knowledge-base/concepts/system-architecture/kv-aware-routing"
+            }
+          ]
+        },
+        {
+          "question": "一次请求用了 A、B、C 三块，结束时先把 C 放进空闲队列，为什么这个顺序会影响下次命中？",
+          "answer": "假设三块的引用都已归零，分配器从队首取页，把这次释放的块按 C、B、A 放到队尾。等队列中更早释放的空间用完，下一个被覆盖的是 C。此时另一个只共享 A、B 的请求仍能命中两块。如果先覆盖 A，后面的 B、C 即使数据仍在，也难以通过连续前缀查找复用。\n\n进入空闲队列表示空间可以被重新分配，缓存映射可以暂时保留。若覆盖前又来了匹配请求，引擎可以将所需页从队列移走，重新增加引用计数。对仍被其他请求引用的 A，则连空闲队列都不应进入。",
+          "research_query": "site:docs.vllm.ai prefix caching free queue reverse order reference count LRU eviction blocks tail first",
+          "references": [
+            {
+              "title": "Automatic Prefix Caching — vLLM",
+              "url": "https://docs.vllm.ai/en/v0.8.5/design/v1/prefix_caching.html"
+            }
+          ]
+        },
+        {
+          "question": "系统提示经常被复用，能把它占的页永久留下，其他聊天内容都按最近使用时间淘汰吗？",
+          "answer": "可以提高固定开头的保留优先级，但永久占住这块空间可能吃掉活跃请求需要的容量。比如多个版本的长系统提示陆续发布，如果旧版也一直保留，流量已经切走的提示仍会占用显存。更合适的做法是把优先级和生命周期一起设定。\n\n在支持按 token 范围指定保留策略的引擎里，我会给当前高频系统提示较高优先级，给有短期回访可能的会话设置较短保护期，临时生成的大段日志则先回收。版本切换后降低旧前缀的优先级。观察高峰时活跃请求有没有被迫换出，比单看系统提示命中次数更有用。",
+          "research_query": "site:docs.nvidia.com tensorrt llm kv cache priority retention duration TokenRangeRetentionConfig eviction system prompt",
+          "references": [
+            {
+              "title": "Full-Stack Optimizations for Agentic Inference with Dynamo | NVIDIA Dynamo Documentation",
+              "url": "https://docs.nvidia.com/dynamo/v1.0.2/blog/agentic-inference"
+            }
+          ]
+        },
+        {
+          "question": "扩容后，新实例跑了十分钟还是空着，老实例却一直排队。缓存感知路由会把新机器“饿死”吗？",
+          "answer": "如果分数里只有匹配长度，新实例确实很难拿到第一批能形成缓存的流量。老实例一直拿到重复请求，越用越热，新实例无法积累记录。先检查路由器是否已经发现新实例、版本是否兼容，再看每次落选究竟是缓存差距还是负载信息没有及时更新。\n\n我会把无匹配的新会话优先分给空闲实例，再挑一两个访问最密集的前缀在新实例上建立副本。对于旧实例的排队时间已经超过重算成本的请求，直接允许转移。等新机器上积累了可用的块，再按正常代价竞争，避免一上线就把所有长请求都压过去。",
+          "research_query": "site:docs.nvidia.com dynamo kv cache routing scale up worker warm up prefill new workers cache balancing active requests",
+          "references": [
+            {
+              "title": "KV-Aware Routing | NVIDIA Dynamo Documentation",
+              "url": "https://docs.nvidia.com/dynamo/knowledge-base/concepts/system-architecture/kv-aware-routing"
+            }
+          ]
+        },
+        {
+          "question": "预填充和生成拆到两组 GPU 后，前缀在预填充机器上全命中，交给生成机器时还要传整段吗？",
+          "answer": "取决于生成端已经持有什么。预填充机器有完整手册，只说明它能跳过这部分计算。若生成机器完全没有手册的 K/V，为了让后续 Query 访问历史，仍需传入手册和新问题对应的全部状态。若它已经保留了同一版本、相同前文的手册，并支持按块确认缺失范围，就有机会只传新增部分。\n\n因此可以分开估算两笔代价。第一笔是预填充端要新算多少位置，第二笔是目标生成端还缺多少字节、经哪条链路送达。两端的分片方式不一致时还要计入重排。极端情况下，换一台前缀稍短但迁移路径更快的机器反而更早完成交接。",
+          "research_query": "site:docs.nvidia.com dynamo kv aware routing disaggregated serving prefill decode KV transfer cost load worker",
+          "references": [
+            {
+              "title": "KV-Aware Routing | NVIDIA Dynamo Documentation",
+              "url": "https://docs.nvidia.com/dynamo/knowledge-base/concepts/system-architecture/kv-aware-routing"
+            }
+          ]
+        },
+        {
+          "question": "两个客户上传的合同碰巧有很长一段相同，集群能把它们放在同一条缓存路径上吗？",
+          "answer": "如果客户之间要求隔离，我会先按可信身份划定共享范围，再在范围内考虑命中。共享前缀可能让一次请求因为另一个租户之前的操作而明显变快，仅这种时延差异就可能泄露某段内容曾经被处理过。合同文本相同并不能代替共享授权。\n\n可以在网关依据已认证的租户和项目生成受控的缓存命名空间，让路由索引、执行引擎的 `cache_salt` 和外部存储查找都遵循同一边界。客户端传来的标识也要限制在自己的范围内。若连共享资源产生的时间干扰都不能接受，就需要进一步使用独立实例或专属资源。",
+          "research_query": "site:docs.vllm.ai cache_salt multi tenant prefix cache isolation salt first block trusted users",
+          "references": [
+            {
+              "title": "Security - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/usage/security/"
+            }
+          ]
+        },
+        {
+          "question": "三个路由进程都看到同一台机器最空，下一秒却一起把它打满了。负载信息该在什么时候更新？",
+          "answer": "我会在派发请求的那一刻就给目标机器记一笔预计负载，并把这次派发同步给其他路由进程。等第一个 token 出现，说明这条请求已经结束预填充，可以减掉相应输入工作量，同时保留生成阶段的资源占用。请求结束、取消或失败时再释放余量，避免把早已退出的请求一直计入队列。\n\n跨进程同步有延迟，同一瞬间仍可能出现几个相同的最优选择。候选代价接近时，可以在少数较优实例间随机打散，并限制短时间内发给单台的新增工作量。再用执行实例报告的实际活跃数定期校正，防止丢事件造成长期偏差。",
+          "research_query": "site:docs.nvidia.com Dynamo router multiple routers load synchronization events concurrent routing worker herd temperature stochastic selection",
+          "references": [
+            {
+              "title": "Router Design | NVIDIA Dynamo Documentation",
+              "url": "https://docs.nvidia.com/dynamo/v1.2.1/design-docs/component-design/router-design"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com dynamo kv router overlap score potential active blocks prefill cost cache aware load balancing",
+      "references": [
+        {
+          "title": "Router Design | NVIDIA Dynamo Documentation",
+          "url": "https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/router/router-design"
+        }
+      ],
+      "spoken": "我会把缓存命中折算成能省下的预填充时间，再和额外排队时间比较。假设有缓存的机器要等 90 毫秒，处理新问题还要 15 毫秒。空闲机器完整处理只花 80 毫秒，这一单先交给空闲机器。它算完后，集群还多了一份能分摊后续流量的副本。",
+      "detail": "路由器要同时了解每台机器持有的前缀、正在处理的输入规模和活跃生成负载。可以用 `预计首字时间≈等待时间+未命中部分的预填充时间+必要的传输时间` 做初步比较。预填充估算要区分命中长度和新增长度，因为新增位置仍要读前面的历史。\n\n扩容时让新实例逐步接手高频前缀和冷请求。显存紧张时先保护正在使用的页，再在可回收页中保留近期经常命中的公共开头，优先收回很少再访问的分支尾部。这样既能利用局部性，也不会把同一前缀的全部请求锁在一台已经繁忙的机器上。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q14732",
+        "local:Q21579",
+        "local:Q25540",
+        "local:Q29914",
+        "local:GQ0849"
+      ]
+    },
+    {
+      "prompt": "同一套长提示上线后几乎没有缓存命中。你会怎样从一对请求开始排查，把原因缩小到输入、部署配置或缓存容量？",
+      "title": "从一次未命中定位前缀缓存失效原因",
+      "probes": [
+        {
+          "question": "从聊天接口迁移到自己拼提示后，页面上的文字一个字没变，公共前缀却只剩一个 token。你最先看哪里？",
+          "answer": "我会先把两条输入开头十几个 token 的 ID 和对应特殊标记打印出来。常见情况是模板已经写入一次 BOS，调用分词器时又默认加了一次。旧输入以 `[BOS,角色,正文]` 开始，新输入变成 `[BOS,BOS,角色,正文]`。正好只有第一项相同，解码时若跳过特殊标记，显示出来的文字却完全一样。\n\n用 Transformers 可以先以 `apply_chat_template(..., tokenize=True)` 的结果作对照。如果先用模板生成字符串，再单独分词，要检查模板是否已经包含所需标记，再决定是否关闭 `add_special_tokens`。修复后还需核对角色边界和末尾生成提示。",
+          "research_query": "site:huggingface.co transformers chat templates add_special_tokens false duplicate BOS EOS apply_chat_template tokenize",
+          "references": [
+            {
+              "title": "Getting Started with Chat Templates for Text LLMs · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/v4.49.0/chat_template_basics"
+            }
+          ]
+        },
+        {
+          "question": "每次都能命中用户问题，却总是从上轮助手回答的第一个字附近断掉。为什么恰好卡在角色切换处？",
+          "answer": "上一轮推理时，模板可能先写入助手角色和换行符，模型从这里开始生成。下一轮客户端把这段回答作为历史消息重新序列化，如果删掉了开头空格、额外包了一层角色标签，或模板渲染历史回答时使用了不同的换行规则，实际输入就从交界处开始分叉。\n\n我会把上轮实际输入和已经算出 K/V 的生成部分接起来，与本轮历史在交界处逐项比较。还要确认引擎是否把生成阶段的完整块也发布给后续请求复用。若输入完全一致，存储策略只保留了提示部分，那么继续修改聊天模板并不会延长命中范围。",
+          "research_query": "site:huggingface.co transformers chat templating add_generation_prompt continue_final_message end of message assistant response",
+          "references": [
+            {
+              "title": "Writing a chat template · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/chat_templating_writing"
+            }
+          ]
+        },
+        {
+          "question": "请求总长超过一万 token，也标了缓存断点，写入量和读取量为什么还能一直是零？",
+          "answer": "先量从开头到断点之间的长度。假设系统规则只有 600 个 token，断点就在规则末尾，后面一万项是每次不同的检索结果。服务判断能否写入这一段时，可能只看前 600 项。若低于当前模型规定的最小可缓存长度，请求依然会正常返回，读写用量都可能为零。\n\n我会确认实际模型和接口的长度要求，再拿一份确实重复使用的说明文档放到断点之前，连续发送两条请求，观察首次写入和后续读取。为了达到门槛而填无关文字，会增加上下文占用，未必能节约一分钱。",
+          "research_query": "site:platform.claude.com docs minimum cacheable prompt length below silently cache 0 prompt caching",
+          "references": [
+            {
+              "title": "Prompt caching - Claude Platform Docs",
+              "url": "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+            }
+          ]
+        },
+        {
+          "question": "同一个底座模型，换个 LoRA 后命中就消失了。明明输入 ID 都相同，为什么还要分开存？",
+          "answer": "如果适配器改了 Key 投影，原来计算的是 `K=XWₖ`，加载后变成 `K′=X(Wₖ+ΔWₖ)`。输入不变，结果也可以不同。即便只改了前面某层的其他投影，后面各层收到的隐藏状态仍可能改变。把底座模型的缓存直接交给另一个适配器，会让模型读到不属于当前参数的历史。\n\n排查时分别发送两条相同适配器的请求，再切换适配器后重复。若组内能命中、组间不命中，说明隔离起了作用。还要记录适配器实际加载路径及版本，特别是一个展示名称在不同时间指向不同权重时。",
+          "research_query": "site:docs.vllm.ai api prefix caching lora_id extra keys request LoRA name weight changed cache blocks",
+          "references": [
+            {
+              "title": "kv_cache_utils - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.33.0/api/vllm/v1/core/kv_cache_utils/"
+            }
+          ]
+        },
+        {
+          "question": "服务进程和容器一直没重启，为什么每次训练任务结束后第一批推理都像冷启动？",
+          "answer": "如果训练和推理轮流占用同一组 GPU，就去查引擎有没有进入睡眠模式。以 vLLM 为例，进入睡眠可以释放 KV 缓存占用的显存，部分模式还会把模型权重移到主机内存。进程仍然存活，唤醒时也能很快恢复提供服务，但先前那些前缀页可能已经不存在。\n\n可以把睡眠、唤醒、权重同步和第一次请求的时间对齐。唤醒后对相同长输入连续发两次，若第二次恢复命中，再看是否每次都在资源交接时消失。训练更新过参数时，即使有主机侧旧副本也要按模型版本失效，以免把旧表示接到新模型上。",
+          "research_query": "site:docs.vllm.ai reset_prefix_cache weight update sleep mode discard KV cache engine reset prefix cache wake",
+          "references": [
+            {
+              "title": "Sleep Mode - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/features/sleep_mode/"
+            }
+          ]
+        },
+        {
+          "question": "用户看完上一次回答，两分钟后就继续追问了。缓存标称五分钟有效，为什么还可能过期？",
+          "answer": "先弄清五分钟从哪个时刻开始计。以文档中这种响应开始时写入前缀、后续命中时刷新期限的服务为例，第一段回复如果流式生成了 4 分钟，用户看到完整结果再等 2 分钟，前缀已经存在约 6 分钟。客户端只算两轮之间的阅读时间，会漏掉这 4 分钟。\n\n我会记录上一次成功创建或读取缓存的时刻和下一次请求开始的时刻，用两者的差去分析。可以固定前缀和阅读间隔，分别限制生成几十个词和生成一份长报告。如果只有长报告之后容易失效，再比较延长有效期节省的重复输入费用与新增写入费用。",
+          "research_query": "site:platform.claude.com prompt caching time to live refresh cache hit 5 minutes 1 hour ephemeral retention",
+          "references": [
+            {
+              "title": "Prompt caching - Claude Platform Docs",
+              "url": "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+            }
+          ]
+        },
+        {
+          "question": "接了外部 KV 存储以后，GPU 本地前缀命中率反而下降了，能据此判断接入失败吗？",
+          "answer": "先把命中位置分层看。假设一条 8,000 项的请求，本机找到了前 2,000 项，外部存储又补了后面连续的 5,000 项，最终只需要新算 1,000 项。单看本地是 25%，实际免去重算的输入却有 87.5%。外部查询的分母还可能只有本地没找到的那一段，两边的百分比不能直接相加。\n\n可以用同一条请求关联本地查询、连接器返回、传输完成和真正开始计算的位置，剔除查到了却取回失败的部分。再比较加载耗时与省下的预填充时间。外部找回更多内容和首字更快是两个需要分别验证的结果。",
+          "research_query": "site:docs.vllm.ai external_prefix_cache_hits prefix_cache_queries LMCache connector external kv metrics local hit",
+          "references": [
+            {
+              "title": "loggers - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.20.0/api/vllm/v1/metrics/loggers/"
+            }
+          ]
+        },
+        {
+          "question": "离峰时隔半小时还能命中，高峰时隔十秒就找不到了。怎样验证是容量不足，而不是配置了十秒过期？",
+          "answer": "我会让同一个实例先处理文档 A，再固定十秒后重新提问。第一次实验期间保持空闲，第二次在十秒内穿插许多不共享前缀的新文档。逐渐增加中间写入的不同块数，观察 A 的可命中长度是否随着空间被占用而下降。若空闲时持续可用、有大量写入才消失，容量压力就比固定超时更能解释现象。\n\n再查看缓存页从分配到淘汰的生存时间、空闲时长和相邻复用间隔。有些块刚释放就被覆盖，另一些则一直被活跃对话引用。区分这两类后，才知道应该增加可用页，还是限制同时进入系统的超长请求。",
+          "research_query": "site:docs.vllm.ai kv cache prefix cache eviction reuse gap idle time lifetime sampled metrics eviction",
+          "references": [
+            {
+              "title": "Engine Arguments - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/configuration/engine_args/"
+            }
+          ]
+        },
+        {
+          "question": "同一段输入，正常生成可以复用，改成给每个提示 token 打分就没有命中。评分为什么特殊？",
+          "answer": "普通生成只要求最后的状态能预测下一个词。给已有文本逐词打分则需要 `log p(xᵢ|x₍<ᵢ₎)`，也就是前一个位置经过最后一层和输出头得到的分布。只缓存每层的 Key 和 Value，无法直接取出所有历史位置的这些分布。若把需要打分的行全部跳过，返回的分数就不完整。\n\nvLLM 的这类评分请求默认跳过前缀读取。如果任务只评估长说明之后的一小段候选答案，可以根据接口定义设置评分起点，并显式允许读取前部缓存。拿完整打分做对照时尤其要检查候选第一个词，它的概率来自紧挨着它的前一个位置。",
+          "research_query": "site:docs.vllm.ai skip_reading_prefix_cache prompt_logprobs skip prefix cache read prompt logprobs vllm",
+          "references": [
+            {
+              "title": "Prompt Token ID Logprobs (Teacher Scoring) - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/training/prompt_token_id_logprobs/"
+            }
+          ]
+        },
+        {
+          "question": "我把采样温度从 0.2 改成 0.9，回答明显不同。这能说明旧的前缀缓存没有生效吗？",
+          "answer": "采样温度作用在输出分布上。给定模型对相同历史算出的 logits `z`，按温度 T 采样时使用 `softmax(z/T)`。T 从 0.2 增大到 0.9 后，低分候选相对更有机会被选中。即使输入部分的 K/V 全部来自同一份缓存，第一个输出 token 也可能不同，后面的生成路径自然会分叉。\n\n我会固定输入、模型和执行实例，只改温度并查看服务返回的命中计数。如果还能取得经过采样处理之前的 logits，可以一并比较。下一轮把两种不同的回答作为历史发回去时，前缀在回答处截断才是内容发生变化带来的实际影响。",
+          "research_query": "site:developers.openai.com prompt caching diagnostics difference sampling temperature model tools change cache reuse output parameters | site:huggingface.co temperature logits warper distribution next token generation sampling",
+          "references": [
+            {
+              "title": "Prompt caching | OpenAI API",
+              "url": "https://developers.openai.com/api/docs/guides/prompt-caching"
+            },
+            {
+              "title": "generation/logits_process · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers.js/api/generation/logits_process"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:developers.openai.com prompt cache diagnostics mismatch cache miss reasons request comparison cache retention | site:docs.vllm.ai enable-prefix-caching no-enable-prefix-caching server log automatic cache command line flags",
+      "references": [
+        {
+          "title": "Prompt cache diagnostics | OpenAI API",
+          "url": "https://developers.openai.com/api/docs/guides/prompt-caching/diagnostics"
+        },
+        {
+          "title": "render - vLLM",
+          "url": "https://docs.vllm.ai/en/latest/cli/launch/render/"
+        }
+      ],
+      "spoken": "先拿一段足够长的输入，固定模型和推理实例，等第一条执行完再原样发第二条。若第二条也没有复用，先核对服务实际启用的功能、缓存范围和用量字段。若这组能命中，换成线上那两条请求，比较渲染后从第一个位置开始究竟有多少 token 相同。",
+      "detail": "我会记三个长度。第一是实际公共前缀，第二是按块大小和服务限制算出的可复用长度，第三是服务报告的命中长度。第一个很短，优先沿请求构造过程找变化。第一个长、第二个短，查最低长度要求和分块规则。前两个都长但第三个短，再查实例选择、缓存过期、版本切换及回收。\n\n最后把单实例的成功例子依次放回网关、正常路由和真实负载。若只有混入许多其他文档后才失效，就记录两次访问之间新写入的块数和被回收的块，验证是不是活跃数据已经超过容量。",
+      "format": "independent-v2",
+      "origins": [
+        "web:aiinfra-020"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "vLLM · 前缀缓存机制与局限",
+      "https://docs.vllm.ai/en/stable/features/automatic_prefix_caching/"
+    ],
+    [
+      "vLLM · 完整块、引用与驱逐",
+      "https://docs.vllm.ai/en/stable/design/prefix_caching/"
+    ],
+    [
+      "vLLM · 观测指标定义",
+      "https://docs.vllm.ai/en/stable/design/metrics/"
+    ],
+    [
+      "SGLang · RadixAttention",
+      "https://arxiv.org/abs/2312.07104"
+    ],
+    [
+      "Mooncake · 缓存感知调度",
+      "https://arxiv.org/abs/2407.00079"
+    ],
+    [
+      "AI-Infra-101 · 100 Questions",
+      "https://github.com/ShengxuanQiu/AI-Infra-101/blob/main/interview/100-questions.md"
+    ],
+    [
+      "Jacen · AI Infra 高频考点题库",
+      "https://jacenhu.github.io/program/interview/aiinfra_interview_questions.html"
+    ],
+    [
+      "AI Platform Engineering Handbook · LLM inference",
+      "https://github.com/jaykuma007/AI-Platform-Engineering-Handbook/blob/main/chapters/volume-4-ai-infrastructure/chapter-03-llm-inference-optimization.md"
+    ],
+    [
+      "Ray Serve LLM",
+      "https://docs.ray.io/en/latest/serve/llm/"
+    ],
+    [
+      "Kubernetes · Schedule GPUs",
+      "https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/"
+    ]
+  ]
+}

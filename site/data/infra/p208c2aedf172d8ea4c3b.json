@@ -1,1 +1,903 @@
-@site/data/infra/p208c2aedf172d8ea4c3b.json
+{
+  "id": "point:p208c2aedf172d8ea4c3b",
+  "title": "DMA RDMA 与 GPU 互连",
+  "questions": [
+    {
+      "prompt": "DMA 和 RDMA 各自是怎么搬数据的？以 A 机把一块内存写到 B 机为例，两端的 CPU 和网卡各做了什么？",
+      "title": "从本机 DMA 到远端内存写入",
+      "probes": [
+        {
+          "question": "驱动已经拿到了缓冲区的指针，为什么还要做 DMA 映射？把物理地址写给网卡不就行了？",
+          "answer": "程序里的指针是 CPU 虚拟地址，CPU 经页表把它翻译到某块物理内存。设备发起 DMA 时使用自己的地址空间，启用 IOMMU 后，设备看到的地址还要再经过一层转换。比如 CPU 用 X 访问物理页 Y，网卡可能要用 Z 才能到达同一页。即便某台机器上 Z 和 Y 数值恰好相同，也不能依赖这个巧合。\n\n在 Linux 驱动里，对适合单段映射的缓冲区，可以用 `dma_map_single` 指明设备、长度和方向，检查映射是否成功，再把返回的 DMA 地址填入描述符。设备用完后才解除映射。用户态 RDMA 程序通常通过内存注册和地址键使用这层能力，不需要自己去拼物理地址。",
+          "research_query": "site:docs.kernel.org DMA API HOWTO CPU virtual address X physical Y bus Z IOMMU dma_map_single",
+          "references": [
+            {
+              "title": "Dynamic DMA mapping Guide — The Linux Kernel documentation",
+              "url": "https://docs.kernel.org/6.1/core-api/dma-api-howto.html"
+            }
+          ]
+        },
+        {
+          "question": "网卡已经报告 DMA 接收完成，CPU 为什么还可能从缓冲区里读出上一次的包头？",
+          "answer": "设备完成写入和 CPU 能否从自己的缓存看到这些写入，是两个问题。在不保持 DMA 缓存一致性的平台上，网卡可能已经把新数据写到内存，CPU 缓存里却还有同一地址的旧副本。轮询到完成标志只解决了访问时机，不能代替平台需要的缓存维护。\n\n例如 Linux 驱动长期保留一段 `DMA_FROM_DEVICE` 的流式映射。确认硬件已经交回缓冲区后，先调 `dma_sync_single_for_cpu` 再解析包头。若这次直接结束映射，也可以正确解除映射后再把数据交给上层。双向缓冲区若由 CPU 修改后再供设备读取，还要按映射方向在交回时做设备侧同步。普通用户态应用不应自行调用内核里的这些接口。",
+          "research_query": "site:docs.kernel.org streaming DMA mappings dma_sync_single_for_cpu dma_sync_single_for_device DMA_FROM_DEVICE receive buffer reuse cache ownership",
+          "references": [
+            {
+              "title": "Dynamic DMA mapping Guide — The Linux Kernel documentation",
+              "url": "https://docs.kernel.org/core-api/dma-api-howto.html"
+            }
+          ]
+        },
+        {
+          "question": "为什么 RDMA 常常先注册一大块内存再分给各次请求？注册过的页就一定会常驻物理内存吗？",
+          "answer": "传统注册路径需要保证设备访问期间地址翻译有效，通常会固定内存页、建立网卡可用的映射并配置访问权限。假设每次只发几 KiB，却反复注册和注销同一片空间，准备内存的耗时可能比实际搬运还长。把长寿命缓冲区注册一次，再按槽位循环复用，能把这部分开销摊到多次请求上。\n\n注册和永久固定物理页也不能画等号。支持按需分页 ODP 的设备可以在需要时请求地址翻译，显式注册仍可用来定义允许访问的范围和权限。这样降低了提前固定大量内存的压力，代价是首次触及某些页可能产生缺页和映射延迟。对尾延迟敏感的路径应当把首次访问和稳定复用分开量。",
+          "research_query": "site:docs.nvidia.com RDMA memory registration why pin pages memory region registered On Demand Paging ODP page fault dynamic pinning overhead",
+          "references": [
+            {
+              "title": "Optimized Memory Access",
+              "url": "https://docs.nvidia.com/doca/sdk/optimized-memory-access.pdf#page=6"
+            }
+          ]
+        },
+        {
+          "question": "注册内存会得到 `lkey` 和 `rkey`，A 往 B 写数据时，这两个键分别从谁那里拿？",
+          "answer": "对普通非内联的 RDMA Write，A 把自己源缓冲区的地址、长度和 `lkey` 填到本地的散布聚集条目里，让本地网卡知道从哪个已注册内存区取数据。远端目标则使用 B 提供的地址和 `rkey`。两端的地址空间和注册记录相互独立，A 不能把自己的 `lkey` 当成 B 的访问凭据。\n\nB 注册接收区域时需要允许远程写，verbs 还要求这时同时允许本地写。假设 B 授权了一段 64 KiB 的区域，目标偏移为 60 KiB，那么从这里开始最多还能写 4 KiB。键正确也不能让 8 KiB 的写入合法。应用还要管理已分配子区间，避免同一注册区内的两个请求误用相同位置。",
+          "research_query": "site:github.com linux-rdma rdma-core ibv_reg_mr lkey rkey remote_write local_write remote_read sge",
+          "references": [
+            {
+              "title": "rdma-core/libibverbs/man/ibv_reg_mr.3 at master · linux-rdma/rdma-core · GitHub",
+              "url": "https://github.com/linux-rdma/rdma-core/blob/master/libibverbs/man/ibv_reg_mr.3"
+            }
+          ]
+        },
+        {
+          "question": "`ibv_post_send` 返回成功就能复用发送缓冲区吗？QP 和 CQ 在这一步分别管什么？",
+          "answer": "QP 是队列对，包含发送队列和接收队列。把写请求交给发送队列成功，只说明这项工作已经提交，网卡可能还没读完源内存。CQ 是完成队列，网卡把需要报告的工作结果放到那里。对于要求报告完成的普通非内联写入，应等到对应的成功完成再复用源缓冲区。\n\n例如连续提交 8 个槽位，每个工作请求都要求完成通知，把槽号和代次编码到 `wr_id`。调用 `ibv_poll_cq` 返回 0 表示当前没有完成项，返回正数就逐条看 `status` 和 `wr_id`，只回收已经成功的那一代槽位。若多个 QP 共用一个 CQ，还得让标识能区分连接。看到任意一条完成就把所有槽位归还会覆盖仍在发送的数据。",
+          "research_query": "site:docs.nvidia.com RDMA Queue pair completion queue send work request WQE CQE ibv_post_send ibv_poll_cq wr_id RC | site:github.com/linux-rdma/rdma-core ibv_poll_cq wr_id status fields CQ overrun wc",
+          "references": [
+            {
+              "title": "RDMA Aware Networks Programming User Manual",
+              "url": "https://docs.nvidia.com/rdma-aware-networks-programming-user-manual-1-7.pdf#page=49"
+            },
+            {
+              "title": "rdma-core/libibverbs/man/ibv_poll_cq.3 at master · linux-rdma/rdma-core · GitHub",
+              "url": "https://github.com/linux-rdma/rdma-core/blob/master/libibverbs/man/ibv_poll_cq.3"
+            }
+          ]
+        },
+        {
+          "question": "两台机器之间既要传很小的请求头，又要传几 MiB 的结果。什么时候用 Send/Recv，什么时候让对方 Read 或自己 Write？",
+          "answer": "先看谁决定数据放在哪儿、什么时候开始搬。Send/Recv 适合小消息，接收方提前挂好接收缓冲区，发送方只管发送，接收方从完成队列知道有消息到了。发请求头时，发送方无需知道对端具体使用哪个地址。\n\n大结果可以走两种方式。如果请求方已经给好了目的地址和可用空间，服务端算完直接 RDMA Write 推过去，另行通知结果就绪。若结果可能不被使用，可以先把结果的位置和长度随小消息发回来，让请求方按需 RDMA Read 拉取。这样省去无用传输，但服务端必须保证对方读取期间结果仍然有效。真正决定选择的是缓冲区由谁管理、谁掌握就绪时机，以及需要多几轮通知。",
+          "research_query": "site:docs.nvidia.com RDMA send receive RDMA read Write choices RDMA operations transport memory address buffer receive difference",
+          "references": [
+            {
+              "title": "RDMA Aware Networks Programming User Manual",
+              "url": "https://docs.nvidia.com/rdma-aware-networks-programming-user-manual-1-7.pdf#page=20"
+            }
+          ]
+        },
+        {
+          "question": "普通 Write 能跑，换成 Write with Immediate 就报接收方没准备好。数据地址明明已经给了，为什么还要挂接收请求？",
+          "answer": "这条操作同时做两件事。大块数据仍然写到发送方指定的远端地址，额外的 32 位立即数则通过接收侧的完成项交给应用。为了产生这次接收通知，远端需要有可消费的接收请求。接收请求提供的是通知所需的队列资源，大块数据不会改写到普通 Recv 缓冲区里。\n\n比如预分配了 64 个数据槽，但只挂了 8 个接收请求，且应用一直没有补充。即使第 9 个数据槽完全空闲，可靠连接上的下一次带立即数写入仍可能遇到 RNR。应在处理完成项的同时补挂接收请求，并把“通知额度”和“可覆盖的数据槽”分开管理。收到通知并不意味着应用已经读完这个槽。",
+          "research_query": "site:docs.nvidia.com RDMA Write with Immediate remote receive queue consumes receive request buffer 32 bit RNR error plain write immediate data | site:docs.nvidia.com \"Write with immediate\" \"RNR\" RDMA receive buffers operations",
+          "references": [
+            {
+              "title": "RDMA Aware Networks Programming User Manual",
+              "url": "https://docs.nvidia.com/rdma-aware-networks-programming-user-manual-1-7.pdf#page=20"
+            },
+            {
+              "title": "RDMA Aware Networks Programming User Manual",
+              "url": "https://docs.nvidia.com/rdma-aware-networks-programming-user-manual-1-7.pdf#page=22"
+            }
+          ]
+        },
+        {
+          "question": "发一个 24 字节的控制消息，能不能让 `ibv_post_send` 一返回就改掉原来的数组？",
+          "answer": "如果 QP 支持足够的内联长度，操作类型也支持，就可以给这个请求设置 `IBV_SEND_INLINE`。提交时这 24 字节会放进发送工作请求本身，成功返回后，网卡后续处理依赖的是已经放进去的数据，调用者可以立即复用原数组。普通发送只交给网卡地址和长度，后面还要读源数组，所以生命周期不同。\n\n内联适合短消息，因为能省掉一次单独去读载荷的开销，但提交时 CPU 要复制数据，工作队列条目也会变大。要检查实际 QP 的 `max_inline_data`，超过能力就走普通发送。即使源数组可以立即改写，也不能据此判断消息已经送达，更不能把对方尚未释放的结果槽提前拿来复用。",
+          "research_query": "site:github.com linux-rdma ibv_post_send IBV_SEND_INLINE buffer reused immediately after returns lkey max_inline_data",
+          "references": [
+            {
+              "title": "rdma-core · ibv_post_send 与 IBV_SEND_INLINE",
+              "url": "https://raw.githubusercontent.com/linux-rdma/rdma-core/master/libibverbs/man/ibv_post_send.3"
+            }
+          ]
+        },
+        {
+          "question": "把目标从主机内存换成 GPU 显存，网卡已经写完，正在运行的解码内核就能立刻读这批 KV 吗？",
+          "answer": "不能只凭网卡完成推断一个已经在运行的 GPU 内核会看到整批新数据。GPUDirect RDMA 允许网卡直接访问映射好的显存，省掉先落入主机暂存区再拷到 GPU 的过程。可是网卡的 PCIe 写入与 GPU 上已有的读取并没有自动形成 CUDA 流里的先后关系，读者可能看到旧数据，甚至是部分更新的内容。\n\n一种做法是把新 KV 写入还没交给解码器的块，接收端先确认传输已完成，再按平台要求保证写入对目标设备可见，随后提交消费它的 CUDA 工作。可以查询设备的写入有序性和刷新能力，需要时调用 `cudaDeviceFlushGPUDirectRDMAWrites`。等解码器最后一次引用结束，才允许网络侧覆盖这组块。",
+          "research_query": "site:docs.nvidia.com GPUDirect RDMA memory ordering synchronization CPU CUDA API third party write concurrent GPU kernels stale partial data completion | site:docs.nvidia.com cudaDeviceFlushGPUDirectRDMAWrites scope visible attributes ordering current device",
+          "references": [
+            {
+              "title": "GPUDirect RDMA",
+              "url": "https://docs.nvidia.com/cuda/archive/13.1.1/pdf/GPUDirect_RDMA.pdf#page=31"
+            },
+            {
+              "title": "6.3. Device Management — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__DEVICE.html"
+            }
+          ]
+        },
+        {
+          "question": "100 Gb/s 网卡，每次写 4 KiB，收一次完成要 4 微秒。一次只发一条够把网卡跑满吗？",
+          "answer": "如果每次从提交到能够回收槽位要 4 微秒，而且必须等回收才发下一条，一次只挂一条的有效吞吐上限约为 `4096 B ÷ 4 μs = 1.024 GB/s`，也就是约 8.2 Gb/s。即便网络很空，也会有大量时间花在等上一条结束。\n\n按 100 Gb/s 即 12.5 GB/s 的理想目标估算，4 微秒里要持续容纳 `12.5×10⁹×4×10⁻⁶=50,000` 字节在途数据，换成 4 KiB 的请求至少要 13 条。可以用 `ib_write_bw` 固定消息大小，逐步提高发送深度，看吞吐何时趋于平稳。13 只是按给定延迟估出来的起点，协议开销、提交能力和排队引起的延迟变化都会影响实测值。",
+          "research_query": "site:docs.nvidia.com RDMA performance perftest ib_write_bw outstanding requests tx depth bandwidth latency transfer size RDMA | site:github.com/linux-rdma/perftest ib_write_bw tx-depth size ib_write_lat tx-depth outstanding tx depth",
+          "references": [
+            {
+              "title": "perftest/man/perftest.1 at master · linux-rdma/perftest · GitHub",
+              "url": "https://github.com/linux-rdma/perftest/blob/master/man/perftest.1"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com networking RDMA aware networks programming user manual remote direct memory access DMA write two RDMA adapters bypass CPU memory registration | site:docs.kernel.org DMA API howto device DMA bus address CPU physical memory mapping NIC | site:docs.nvidia.com \"RDMA Write\" \"remote\" Direct Memory Access one sided remote CPU notification transport operations semantics",
+      "references": [
+        {
+          "title": "Dynamic DMA mapping Guide — The Linux Kernel documentation",
+          "url": "https://docs.kernel.org/6.3/core-api/dma-api-howto.html"
+        },
+        {
+          "title": "RDMA Aware Networks Programming User Manual",
+          "url": "https://docs.nvidia.com/rdma-aware-networks-programming-user-manual-1-7.pdf#page=21"
+        }
+      ],
+      "spoken": "DMA 是设备直接读写本机内存，CPU 负责准备缓冲区和下达命令，数据本身由设备搬。RDMA 则让一台机器的程序通过网卡读写另一台机器授权的内存。一次普通的 RDMA Write 会在两端用到本地 DMA，网络中间由两张网卡传输，远端 CPU 不必为每次写入收包再复制数据。",
+      "detail": "以可靠连接上的大块写入为例，B 先注册一段允许远程写的内存，把目标地址、可用长度和远程访问键交给 A。A 准备好本地数据，向发送队列提交一个写请求，说明从哪里读、写到哪里、写多少。A 的网卡用 DMA 读取本机数据，分包发出。B 的网卡检查访问权限和范围，通过本机 DMA 把数据放到指定位置。\n\n这时还有两件事需要程序处理。A 要知道源缓冲区何时可以再用，B 要知道何时可以消费这批新数据。普通 RDMA Write 不会自动给 B 的应用发一条接收完成通知，所以通常还会约定通知方式和缓冲区归还规则。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q20366",
+        "infra:IG163-Q01"
+      ]
+    },
+    {
+      "prompt": "多块 GPU 协同计算时，数据能走哪些路径？NVLink 和 RDMA 分别解决什么问题，能配合使用吗？",
+      "title": "多卡互连中的 NVLink 与 RDMA",
+      "probes": [
+        {
+          "question": "`nvidia-smi topo -m` 里两张卡之间写着 NV4，卡到两张网卡分别是 PIX 和 SYS，这些标记怎么用？",
+          "answer": "NV4 表示这对设备通过一组 4 条绑定的 NVLink 相连，数字是链路数，不能直接读成带宽。PIX 表示路径最多经过一个 PCIe 桥，PXB 会跨多个 PCIe 桥但不经过主机桥，PHB 要经过 PCIe 主机桥，SYS 还要跨 NUMA 节点间的系统互连。\n\n给这个 GPU 单独配网卡时，我会先试 PIX 那一张，避免跨 CPU 插槽的路径。再用实际的设备读写测试确认能否直通，以及 GPU 读和写各能达到多少带宽。若其他 GPU 也都在用这张网卡，还要看并发时的争用。拓扑图能告诉我经过哪里，链路是否繁忙、驱动是否启用了这条路径仍要另外检查。",
+          "research_query": "site:docs.nvidia.com nvidia-smi topo -m PIX PXB PHB NODE SYS NV# CPU affinity GPU NIC topo p2p meanings",
+          "references": [
+            {
+              "title": "NVIDIA System Management Interface · Topology",
+              "url": "https://docs.nvidia.com/deploy/nvidia-smi/"
+            }
+          ]
+        },
+        {
+          "question": "GPU 0 能读 GPU 1 上的数组，我在 GPU 1 的内核里反过来解引用 GPU 0 的指针，也能直接用吗？",
+          "answer": "需要单独检查反方向。以同进程中普通 `cudaMalloc` 分配的显存为例，`cudaDeviceCanAccessPeer(&ok,0,1)` 查询的是 0 能否访问 1。若支持，把当前设备切到 0，再调用 `cudaDeviceEnablePeerAccess(1,0)`，打开的是从 0 访问 1 的权限。要让 1 访问 0，就要交换两个设备编号，重新查询并在 1 上启用。\n\n统一虚拟地址让指针能标识那块显存，是否能读还取决于设备能力和映射。即使两边都打开了访问权限，数据就绪仍需另外约定。例如 0 刚从一个内核写出结果，1 的读取内核要等这次写完成，并且在读者结束前 0 不能释放或复用数组。",
+          "research_query": "site:docs.nvidia.com cudaDeviceCanAccessPeer cudaDeviceEnablePeerAccess unidirectional peer memory cudaMemcpyPeerAsync both directions enable access",
+          "references": [
+            {
+              "title": "6.30. Peer Device Memory Access — CUDA Runtime API Reference Manual 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__PEER.html"
+            }
+          ]
+        },
+        {
+          "question": "P2P 开通后，内核能直接读另一张卡的显存，为什么很多实现还要先做一次整块拷贝？",
+          "answer": "直接读省掉了先复制整块数据的动作，却没有消除跨卡流量。比如对端存了 1 GiB 的查找表，这次只会读其中 8 MiB，提前把整表复制过来很可能得不偿失。若只是扫一次，还可以边读边算，避免再占一份本地显存。\n\n反过来，如果要连续跑 6 个内核，每个都要从头到尾扫一遍这张表，且缓存留不住，直接访问可能要跨互连读约 6 GiB。先用 `cudaMemcpyPeerAsync` 拷到本地，跨卡流量就只有约 1 GiB，其余访问走本地显存。选择时要把拷贝的启动开销、本地副本占用以及数据更新频率都算进去。对端每轮都在改表，旧副本就不能继续复用。",
+          "research_query": "site:docs.nvidia.com CUDA programming guide peer-to-peer memory access direct peer pointer cudaMemcpyPeerAsync performance copy GPU remote access NVlink",
+          "references": [
+            {
+              "title": "4.18. Virtual Memory Management — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/virtual-memory-management.html"
+            },
+            {
+              "title": "3.4. Programming Systems with Multiple GPUs — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/multi-gpu-systems.html"
+            }
+          ]
+        },
+        {
+          "question": "能不能简单说机内走 NVLink，跨机器就一定走 RDMA？机架里的 NVSwitch 又起什么作用？",
+          "answer": "这句话适用于一些常见的八卡服务器，但判断边界更可靠的办法是看两块 GPU 是否属于可互通的 NVLink 域。NVLink 是链路，NVSwitch 可以把多条链路接成交换网络。GPU 不需要跟每个对端都拉一条独占的直连线，也能经过交换芯片互相传输。\n\n例如 GB200 NVL72 机架由 18 个计算托盘组成，每个托盘 4 块 GPU，借助 9 个 NVLink 交换托盘把 72 块 GPU 接在同一个高速互连域里。跨计算托盘也可能继续走 NVLink。反过来，同一台服务器的两块 GPU 如果只有 PCIe 互连，也不会凭空获得 NVLink 带宽。部署时先核实具体卡对的可达路径，再决定怎样安排并行组。",
+          "research_query": "site:nvidia.com NVLink NVSwitch GB200 NVL72 72 GPUs rack scale 1.8 TB/s 130TB/s domain",
+          "references": [
+            {
+              "title": "NVLink Technology | NVIDIA Base Command Manager",
+              "url": "https://docs.nvidia.com/base-command-manager/product-manuals/nvidia-mission-control/nvlinkinfo"
+            }
+          ]
+        },
+        {
+          "question": "H100 标的是 900 GB/s，单向从一张卡往另一张卡拷 9 GB，理论上 10 毫秒够吗？",
+          "answer": "先统一带宽口径。NVIDIA 的 Hopper 调优指南把 18 条第四代 NVLink 的每条 50 GB/s 定义为双向合计，整块 GPU 的 900 GB/s 也是收发相加。按两个方向对称、18 条链路都能用于这次传输来估算，单向的理想上限是 450 GB/s。这里的 9 GB 用十进制计算，光传数据就要 `9÷450=0.02` 秒，即 20 毫秒。\n\n如果两个方向同时各送 9 GB，且各方向都能跑满，理论上也可以在 20 毫秒左右结束，这时累计搬了 18 GB。真实耗时还取决于这对设备能用到几条链路、交换路径是否有争用和传输本身的开销。用单向数据量除双向峰值，会平白把理想耗时缩短一半。",
+          "research_query": "site:developer.nvidia.com H100 900 GB/s bidirectional bandwidth NVLink 18 links 450 GB/s per direction fourth generation | site:docs.nvidia.com \"450 GB/s\" H100 \"900 GB/s\" NVLink bidirectional unidirectional per second GBps | site:nvidia.com \"900 GB/s\" \"bidirectional\" H100 NVLink 4 NVSwitch 18 total bandwidth",
+          "references": [
+            {
+              "title": "1. NVIDIA Hopper Tuning Guide — Hopper Tuning Guide 12.3 documentation",
+              "url": "https://docs.nvidia.com/cuda/archive/12.3.2/hopper-tuning-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "同一对 GPU 和网卡，收进显存很快，从显存往外发却慢得多。网络链路明明是全双工，差别可能出在哪儿？",
+          "answer": "从发送端看，网卡要先通过 PCIe 从 GPU 显存读到数据，才能组包发出去。接收端走的是网卡向显存写入。PCIe 读需要发请求并等返回数据，能同时保持多少个请求在途、往返路径多长都会影响吞吐。某些主机桥上的对等读带宽尤其低，即使外部网络双向能力完全一样，也会看到明显差距。\n\n可以固定两台机器和端口，先用两端主机内存测基线，再只把发送端换成 GPU 显存，随后只换接收端。若下降集中在显存作为源的情况，就查该卡和网卡之间是否绕过 CPU 主机桥，换同一 PCIe 交换机下的组合复测。这个对照比只看网口速率更容易把问题定位到读路径。",
+          "research_query": "site:docs.nvidia.com GPU Direct RDMA supported topologies PCI switches root complex CPU socket performance peer to peer read write bandwidth",
+          "references": [
+            {
+              "title": "1. Overview — GPUDirect RDMA 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/gpudirect-rdma/index.html"
+            }
+          ]
+        },
+        {
+          "question": "同一台机器有 8 张网卡，每块 GPU 都有一张离自己最近的。做 All-to-All 时，为何还要借旁边 GPU 的网卡？",
+          "answer": "离发送卡最近的网卡，未必连着离目标卡最近的交换机。假设所有节点的 0 号网卡接在一组交换机上，1 号网卡接在另一组。A 节点的 GPU 0 发到 B 节点的 GPU 1，若从 0 号网卡出发，网络中间可能要跨交换机组。先走 NVLink 到 A 的 GPU 1，再从 1 号网卡发出，就能沿着同组网络到达对端。\n\nPXN 还可以把本机多个 GPU 发往同一目的地的小消息集中起来，减少网络侧重复提交的成本。代价是多了一段节点内搬运，有时还要等待其他发送方就绪。消息原本就很大、网络没有跨组瓶颈时，这个绕行未必划算。",
+          "research_query": "site:developer.nvidia.com NCCL PXN rails non local NIC cross rails congestion aggregation all to all nic matching peer node",
+          "references": [
+            {
+              "title": "Doubling all2all Performance with NVIDIA Collective Communication Library 2.12 | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/?p=44338"
+            }
+          ]
+        },
+        {
+          "question": "八卡 All-Reduce 的 `algbw` 是 200 GB/s，`busbw` 却是 350 GB/s。对照 NVLink 峰值该看哪一个？",
+          "answer": "`algbw` 用每卡输入大小除以集合通信的耗时。比如每卡 1 GB，5 毫秒完成，就得到 200 GB/s。以环形 All-Reduce 理解，每卡在 Reduce-Scatter 发送 7 份八分之一的数据，All-Gather 又发送同样多，合计发送 `2×7/8=1.75` 倍输入。所以 nccl-tests 把算法带宽乘 1.75，得到 350 GB/s 的 `busbw`。\n\n如果确认流量均匀走节点内链路，可以拿它跟每卡相应方向的可用带宽作粗略对照。它是按通信量换算的指标，无法告诉你某一条 NVLink 上实际经过多少字节。混合了 PCIe、网络或交换机内归约时，还得结合算法选择和链路计数器判断哪里最忙。",
+          "research_query": "site:github.com NVIDIA nccl-tests PERFORMANCE.md allreduce bus bandwidth algbw correction factor n allreduce",
+          "references": [
+            {
+              "title": "nccl-tests/doc/PERFORMANCE.md at master · NVIDIA/nccl-tests · GitHub",
+              "url": "https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md"
+            },
+            {
+              "title": "What's the difference in allreduce for factor between the NCCL and NCCL-test? · Issue #274 · NVIDIA/nccl-tests · GitHub",
+              "url": "https://github.com/NVIDIA/nccl-tests/issues/274"
+            }
+          ]
+        },
+        {
+          "question": "听说 NVSwitch 能帮 GPU 做归约。以四张卡求和为例，交换网络到底能替 GPU 省掉哪一步？",
+          "answer": "设四张卡上同一位置的值分别是 1、2、3、4。普通实现得把部分结果逐步送到参与归约的 GPU 上，由计算指令把它们加起来。支持 NVLink SHARP 的系统可以用多播映射把四个位置关联起来，对这个地址发起 `multimem.ld_reduce` 加法，发起方拿到的是归约后的 10，省掉逐个取回四个操作数再做本地加法的过程。\n\n要实现 All-Reduce 还得把 10 送到所有需要它的卡，可以利用多播写把结果分发回去。输入仍要从各卡显存读，输出也得写回，互连上仍有流量。只有硬件、内存映射、操作类型和通信库所选算法都支持时，才能用到这种能力。",
+          "research_query": "site:developer.nvidia.com NVLink SHARP NVLS reduction NVSwitch multicast reduction read vs ring allreduce Hopper benefits | site:docs.nvidia.com NCCL multimem NVLink SHARP multicast load reduce store all connected GPUs NVLS nccl device API | site:docs.nvidia.com PTX multimem.ld_reduce st multicast loads all memory locations",
+          "references": [
+            {
+              "title": "Device-Initiated Communication — NCCL 2.28.9 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2289/user-guide/docs/usage/deviceapi.html"
+            },
+            {
+              "title": "PTX ISA",
+              "url": "https://docs.nvidia.com/cuda/pdf/ptx_isa_9.1.pdf#page=293"
+            }
+          ]
+        },
+        {
+          "question": "两台八卡机一起训练很慢，怎么区分是某一对卡之间的 NVLink 有问题，还是跨机 RDMA 没跑好？",
+          "answer": "我会先在两台机器各自测单机八卡，再按卡对测双向读写。先用 `nvidia-smi topo -p2p n` 看哪些对应该走 NVLink，再用点对点测试比同类路径。如果单机里只有涉及某张卡的几组传输异常，就先查这块卡及相连的链路。单机平均值可能把一条慢边掩盖掉。\n\n跨机则先选两端离各自网卡都近的一对 GPU，分别测主机内存和显存的 RDMA 带宽，再逐端口增加并发。主机内存也慢，先看网络和端口。只有显存慢，回到 GPU 与网卡的 PCIe 路径。单对都正常、八对一起掉速，就要看是否共享了上行链路或挤在同一张网卡上。最后用训练实际的消息大小复测集合通信。",
+          "research_query": "site:docs.nvidia.com NCCL troubleshooting gpudirect p2pBandwidthLatencyTest nvbandwidth NCCL_DEBUG_SUBSYS GRAPH NET GDR GPU direct",
+          "references": [
+            {
+              "title": "Diagnostics — NCCL 2.32.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/diagnostics.html"
+            },
+            {
+              "title": "Performance and tuning — NCCL 2.32.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/performance_and_tuning.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com NCCL communication GPU direct peer PCIe NVLink network RDMA GPUDirect RDMA NVLink domain network topology | site:developer.nvidia.com NCCL PXN NVLink network non local NIC intermediate GPU rail multi node GPU",
+      "references": [
+        {
+          "title": "Device-Initiated Communication — NCCL 2.32.3 documentation",
+          "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/deviceapi.html"
+        },
+        {
+          "title": "GPUDirect RDMA and GPUDirect Storage — NVIDIA GPU Operator",
+          "url": "https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-operator-rdma.html"
+        },
+        {
+          "title": "Doubling all2all Performance with NVIDIA Collective Communication Library 2.12 | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/?p=44338"
+        }
+      ],
+      "spoken": "我会先看两块 GPU 之间有没有直接访问对方显存的路径。支持 P2P 时可以走 PCIe 或 NVLink，有些系统用 NVSwitch 连接多块卡。跨出这个互连域，通常靠网卡经 InfiniBand 或支持 RoCE 的以太网做 RDMA。NVLink 提供高速互连，RDMA 描述远程访问内存的方式，两者可以用在同一次传输中。",
+      "detail": "假设源卡离目标网卡很远，但同节点另一块 GPU 正好和网卡共用 PCIe 交换机。NCCL 的 PXN 路径可以先把数据送到那块 GPU，由网卡从它的显存读取并发到远端。支持 GPUDirect RDMA 时，路径可以写成下面这样。\n\n`GPU 0 → NVLink → GPU 1 → PCIe → 本机网卡 → 网络 → 远端网卡 → 远端显存`\n\n如果源卡的本地网卡本来就能直接到达目标，通常无须绕这一步。若设备或驱动不支持显存直通，通信库也可以借助主机内存中转。判断哪条路径好，要看每一段实际可用的带宽、额外搬运和排队时间。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG173-Q05"
+      ]
+    },
+    {
+      "prompt": "多 GPU 程序里，NVSHMEM 和 NVLink 各自负责什么？通过 NVSHMEM 写另一张卡的显存时，数据一定走 NVLink 吗？",
+      "title": "NVSHMEM 的单边访问与底层传输",
+      "probes": [
+        {
+          "question": "两台机器各 4 张卡，第二台的第一个进程拿到 PE 4，直接 `cudaSetDevice(4)` 为什么会失败？",
+          "answer": "PE 是 NVSHMEM 作业内的处理单元编号，CUDA 设备号是当前进程看得见的本地设备编号。假设作业按节点连续编号，第二台的 PE 为 4 到 7，而每台机器都暴露 4 块卡，本地设备号仍然只有 0 到 3。PE 4 要选的可能是第二台的 0 号卡。跨机通信时，远端参数依旧填全局 PE 编号。\n\n如果每个进程看到本节点的所有 GPU，可以通过节点内团队 `nvshmem_team_my_pe(NVSHMEMX_TEAM_NODE)` 取得本地序号，按既定映射选设备。若调度器已经给每个进程只暴露一块卡，进程内通常都选设备 0。先核对实际可见的设备，再决定用哪种映射，别把全局编号机械取模。",
+          "research_query": "site:docs.nvidia.com nvshmem nvshmem_my_pe NVSHMEMX_TEAM_NODE team_my_pe cudaSetDevice PE local rank gpu assignment",
+          "references": [
+            {
+              "title": "NVSHMEM Initialization — NVSHMEM",
+              "url": "https://docs.nvidia.com/nvshmem/release-notes-install-guide/best-practice-guide/init.html"
+            }
+          ]
+        },
+        {
+          "question": "PE 0 只有自己进程里的 `inbox` 指针，它写 `inbox+32`，为什么能落到 PE 1 的第 33 个元素？",
+          "answer": "NVSHMEM 对称分配给每个 PE 建立了一份互相对应的对象。发起方用自己这一份的对称地址表示对象和偏移，再把目标 PE 单独传进去。假设 `inbox` 是 `float*`，`inbox+32` 对应对象起始位置后 128 字节。配上 `pe=1`，通信库就能定位到 PE 1 那一份对象的同一偏移。直接在本地写 `inbox[32]` 则只改本地副本。\n\n这要求各 PE 以一致的顺序参与对称分配，并遵守分配大小的约定。若 PE 0 比 PE 1 多一个邻居，可以统一按最大邻居数预留接收槽，再分别记录有效个数。不能让某个 PE 在条件分支里独自多分配一次，然后指望后面的对象仍能按顺序对应。",
+          "research_query": "site:docs.nvidia.com NVSHMEM symmetric addresses local address offset PE NVSHMEM remote data put dest symmetric heap same size order malloc | site:docs.nvidia.com/nvshmem/api/latest symmetric allocation same size collective nvshmem_malloc order",
+          "references": [
+            {
+              "title": "Using NVSHMEM — NVSHMEM 1.0 documentation",
+              "url": "https://docs.nvidia.com/nvshmem/archives/nvshmem-202/api/docs/using.html"
+            },
+            {
+              "title": "Memory Management — NVSHMEM APIs",
+              "url": "https://docs.nvidia.com/nvshmem/api/gen/api/memory.html"
+            }
+          ]
+        },
+        {
+          "question": "PE 0 把卷积边界写过去，PE 1 怎么只等这一行到齐，不用每层都让所有 GPU 一起过屏障？",
+          "answer": "可以把数据和到达通知绑在一次带信号的 put 上。假设每个 PE 已对称分配发送区 `row`、接收区 `inbox` 和 64 位信号 `ready`，信号初始为 0，只有一个发送方，轮次从 1 开始。一次发送和对应等待可以这样写，代码分别由两端的指定线程执行。\n\n```cpp\n// PE 0\nnvshmem_putmem_signal(inbox, row, n*sizeof(float),\n                      ready, epoch, NVSHMEM_SIGNAL_SET, 1);\n// PE 1\nnvshmem_signal_wait_until(ready, NVSHMEM_CMP_EQ, epoch);\n```\n\n信号更新排在本次数据传输之后，所以接收线程等到这一轮的值就能用这行数据。若同块其他线程也要读，要先做块内同步。下一轮写入还需等待槽位归还，否则接收端可能错过这一轮信号。",
+          "research_query": "site:docs.nvidia.com nvshmem_putmem_signal_nbi signal_wait_until NVSHMEM_SIGNAL_SET signal_op dest sig_addr uint64_t example wait | site:docs.nvidia.com/nvshmem/api/latest nvshmem_putmem_signal data transfer complete before signal size bytes",
+          "references": [
+            {
+              "title": "Point-To-Point Synchronization — NVSHMEM APIs",
+              "url": "https://docs.nvidia.com/nvshmem/api/latest/gen/api/sync.html"
+            },
+            {
+              "title": "Signaling Operations — NVSHMEM APIs",
+              "url": "https://docs.nvidia.com/nvshmem/api/latest/gen/api/signal.html"
+            }
+          ]
+        },
+        {
+          "question": "把阻塞式 put 换成 `nvshmem_putmem_nbi` 后，我立刻用同一个发送区算下一行，偶尔传出了两行混在一起的数据。原因是什么？",
+          "answer": "普通阻塞式 put 返回时，发送方可以重用源数据，但这仍不表示对方的计算已经消费了结果。`_nbi` 只要求先把操作发起，通信路径可能还在读取源区。此时把下一行写回相同位置，传输读到的就可能是一部分旧值加一部分新值。\n\n在同一个发起线程里，最直接的修复是复用前调用 `nvshmem_quiet()`，确认之前的非阻塞操作完成。希望同时算下一行，就把 A、B 两块源缓冲区轮换使用，A 正在传时写 B，在重新覆盖 A 之前保证 A 的传输结束。远端接收区能不能覆盖仍要看对方的消费进度，本地 quiet 替代不了接收方的确认。",
+          "research_query": "site:docs.nvidia.com nvshmem_putmem_nbi nvshmem_quiet blocking put source buffer reuse destination completion memory order fence | site:docs.nvidia.com/nvshmem/api/latest/gen \"nvshmem_quiet\" \"source\" nonblocking put returns source data object copied",
+          "references": [
+            {
+              "title": "Remote Memory Access — NVSHMEM APIs",
+              "url": "https://docs.nvidia.com/nvshmem/api/latest/gen/api/rma.html"
+            }
+          ]
+        },
+        {
+          "question": "PE 0 先给 PE 1 发数据，再通知 PE 2 去读。两次操作之间加 `nvshmem_fence` 够不够？",
+          "answer": "不够。fence 约束的是同一发起方对同一目标 PE 的相关更新顺序。把数据和通知都发给 PE 1 时，可以利用这种顺序让通知排在前面那次写之后。现在数据发往 PE 1，通知却发往 PE 2，路径不同，第二条通知完全可能先到。fence 返回也不表示前一笔数据已经送达。\n\n可以让执行数据写入的线程先做 `nvshmem_quiet()`，等写到 PE 1 的操作完成后再给 PE 2 发通知。PE 2 通过对应的等待操作确认收到本轮信号，再去取 PE 1 的数据。协议里还要规定由谁通知 PE 1 这段区域已经读完，否则下一轮生产者仍然可能提前覆盖它。",
+          "research_query": "site:docs.nvidia.com nvshmem_fence vs quiet same PE different PEs ordering completion memory ordering CPU GPU operations",
+          "references": [
+            {
+              "title": "Memory Ordering — NVSHMEM APIs",
+              "url": "https://docs.nvidia.com/nvshmem/api/latest/gen/api/ordering.html"
+            }
+          ]
+        },
+        {
+          "question": "256 个线程一起算完边界行，我让每个线程都对整行调用一次 put，通信库会自动把它们合成一次吗？",
+          "answer": "普通的线程级 put 是每个调用者各发起一笔操作。256 个线程都带着相同的首地址和整行长度调用，就描述了 256 次重叠写入。即便数据相同也不能把它当作一次协作传输。只让一个线程提交时，先要让块内所有生产者都完成写入，保证它看到整行数据。\n\n如果想让整个块协作搬同一行，可以在准备好源数据后，让块内每个线程用完全相同的参数调用 `nvshmemx_float_put_block`。这里的长度按 float 元素计数，由库在组内组织工作。另一个选择是自己把行划成互不相交的片段，让各线程各发自己的那一段。两种方式都要避免把单线程接口和组协作接口的参数含义混在一起。",
+          "research_query": "site:docs.nvidia.com NVSHMEM threadgroup nvshmemx_putmem_warp block collective identical arguments thread participation all threads",
+          "references": [
+            {
+              "title": "Overview of the APIs — NVSHMEM 2.8.0 documentation",
+              "url": "https://docs.nvidia.com/nvshmem/archives/nvshmem-280/api/api/overview.html"
+            }
+          ]
+        },
+        {
+          "question": "一张卡要等上下两个邻居都传完边界。让两边各写一次 `ready=1`，接收方看到 1 就能开始吗？",
+          "answer": "看到 1 只能证明至少有一方发过信号。两边都把值设成 1，第二次更新不会留下“已经来了两份”的信息。更直接的设计是给上边界和下边界分开预留数据区，再配两个信号。各发送方用带信号的 put 写自己的区域，分别把信号置成本轮编号。接收方等两者都匹配后，才开始依赖两行的计算。\n\n如果两边严格一轮各发一次，也能用 `NVSHMEM_SIGNAL_ADD` 在各自的数据到达后原子加 1。初值是 0，第 k 轮等累计计数达到 `2k`。这要求不能有快的一方跨轮抢跑，否则同一邻居的两次递增也可能满足条件。无法保证这一点时，独立的轮次信号更容易判断还缺谁。",
+          "research_query": "site:docs.nvidia.com nvshmem put signal add multiple producers counting ready payload updates order multiple PE signal add atomic",
+          "references": [
+            {
+              "title": "Signaling Operations — NVSHMEM APIs",
+              "url": "https://docs.nvidia.com/nvshmem/api/latest/gen/api/signal.html"
+            }
+          ]
+        },
+        {
+          "question": "我明明在 CUDA 内核里调用了 NVSHMEM，跨机发很多小包时，为什么还有一个 CPU 线程跑得很忙？",
+          "answer": "GPU 线程发起了库调用，并不保证从填写网卡工作请求到通知网卡的每一步都由 GPU 完成。有的传输实现让 GPU 把请求写入代理队列，CPU 代理线程轮询这条队列，转换成网卡识别的工作请求并提交。有效载荷可以直接出入显存，控制路径仍然经过 CPU。很多线程同时发小消息时，瓶颈可能是代理每秒处理的请求数。\n\n在软硬件支持的配置下，IBGDA 可以让 GPU 自己准备网卡工作队列项并通知网卡，减少逐条交给 CPU 的开销。排查时先核实实际使用的传输后端，再把同样的总字节量拆成不同大小的消息。若小包先卡在消息数、合并后吞吐明显上升，就值得继续看提交路径。",
+          "research_query": "site:developer.nvidia.com NVSHMEM IBGDA GPU initiated CPU proxy InfiniBand queue doorbell control path GDR data path | site:developer.nvidia.com \"IBGDA\" \"proxy\" CPU ringing doorbell NVSHMEM improving network performance",
+          "references": [
+            {
+              "title": "Improving Network Performance of HPC Systems Using NVIDIA Magnum IO NVSHMEM and GPUDirect Async | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/improving-network-performance-of-hpc-systems-using-nvidia-magnum-io-nvshmem-and-gpudirect-async"
+            }
+          ]
+        },
+        {
+          "question": "一张卡分到 128 行图像，做步长 1 的 3×3 卷积。边界还没传完，哪些输出可以先算？如果有张卡只分到 1 行呢？",
+          "answer": "假设只按高度切分，膨胀率为 1，本地行编号从 0 到 127。第 i 行输出只读输入的 `i−1、i、i+1` 三行，所以第 1 到 126 行只读本地数据。可以先发出上下边界交换，同时算这 126 行。等上邻居的数据到达再算第 0 行，下邻居到达再算第 127 行。图像最外面没有邻居的一侧按约定补零。\n\n本地高度为 h 时，完全不依赖外侧数据的行数是 `max(h−2,0)`。h 等于 1 时，同一行既是上边界也是下边界，两边需要的数据都到齐才能算，而且只写一次。把 9 行按 1、5、1、2 切开，用 NumPy 按这个顺序连续算了四轮，每轮都和整图结果逐元素一致。",
+          "research_query": "site:docs.nvidia.com NVSHMEM stencil halo exchange put get overlapping interior boundary computational nvshmem on stream halo exchange example Jacobi | site:github.com NVIDIA multi-gpu-programming-models nvshmem overlap communication computation jacobi halo nvshmem put",
+          "references": [
+            {
+              "title": "NVSHMEM and the CUDA Model — NVSHMEM APIs",
+              "url": "https://docs.nvidia.com/nvshmem/api/latest/cuda-interactions.html"
+            },
+            {
+              "title": "NVIDIA NVSHMEM · 单边传输与同步接口",
+              "url": "https://github.com/NVIDIA/nvshmem/"
+            }
+          ]
+        },
+        {
+          "question": "只要想在内核里发通信、又不想让对端配一次 recv，就必须放弃 NCCL 换 NVSHMEM 吗？",
+          "answer": "先核实 NCCL 版本和部署环境支持哪些操作。NCCL 从 2.28 起有设备侧通信接口，可以在用户 CUDA 内核里使用通信原语。2.29 起文档还列出了单边 `ncclPutSignal` 和 `ncclWaitSignal`。发送方可以向对方注册好的窗口写入并发信号，不需要对端为每笔数据配一个 recv。设备接口和这组按流提交的接口要分别看待。\n\n如果推理框架已经维护 NCCL 通信器，只需要把一段连续结果推到对端并通知，可以先评估现有版本的窗口和信号功能。若算法围绕对称对象组织，需要内核里细粒度的远端读取、原子更新和按位置等待，NVSHMEM 的编程模型会更贴切。最后还要对照目标拓扑支持的传输后端。",
+          "research_query": "site:docs.nvidia.com NCCL 2.29 one-sided communication PutSignal WaitSignal registered window difference NVSHMEM device initiated communication NCCL | site:docs.nvidia.com nccl device api gin from cuda kernel NVLink introduced NCCL 2.28 RDMA GIN",
+          "references": [
+            {
+              "title": "Point-to-point communication — NCCL 2.32.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/p2p.html"
+            },
+            {
+              "title": "Device-Initiated Communication — NCCL 2.32.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/deviceapi.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com nvshmem introduction PGAS symmetric memory put get transport NVLink PCIe InfiniBand GPU initiated communication",
+      "references": [
+        {
+          "title": "Introduction — NVSHMEM APIs",
+          "url": "https://docs.nvidia.com/nvshmem/api/latest/introduction.html"
+        },
+        {
+          "title": "NVSHMEM Installation Guide — NVSHMEM",
+          "url": "https://docs.nvidia.com/nvshmem/release-notes-install-guide/install-guide/abstract.html"
+        }
+      ],
+      "spoken": "NVLink 是硬件互连，决定设备之间可以沿什么链路搬数据。NVSHMEM 是通信库，提供分区全局地址空间，让程序用“哪个处理单元、哪段内存”来指定远端数据。GPU 线程可以直接发起 put、get 或原子操作。底下能用 NVLink 就可以走 NVLink，也可能走 PCIe，跨节点还可以通过支持的 RDMA 网络传输。",
+      "detail": "比如按行切分一张大图，每张卡做卷积时需要相邻卡的一行边界。各个处理单元 PE 先分配对应的接收区。PE 0 计算完自己的最后一行，就能指定 PE 1 和接收区的位置，把这行数据推过去。PE 1 不必恰好在同一时刻调用配对的接收函数，但在开始卷积前要确认新边界已经就绪。\n\n换成只知道两块卡之间有 NVLink，这些问题仍要自己回答。接收区在哪里，哪一个线程发起传输，什么时候允许读取，下一轮何时可以覆盖，都需要程序或通信库约定。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG004-Q09"
+      ]
+    },
+    {
+      "prompt": "AI 推理框架常用哪些通信协议？一次请求从客户端到推理服务，再到多张 GPU，分别怎么传？",
+      "title": "推理服务接口与内部通信",
+      "probes": [
+        {
+          "question": "面试官问一次图片分类、一次长文本生成、一次实时语音识别各用哪种 RPC，你会怎么选？",
+          "answer": "分类请求如果图片一次传完，也只返回一组类别和分数，用一元 RPC 就够了。文本生成常常是客户端一次提交完整提示词，服务端连续返回增量，适合服务端流式 RPC。这样用户不必等最后一个 token 生成，客户端也不必为了下一段文字反复发请求。\n\n语音识别若要求边说边显示字幕，客户端还在上传音频片段时，服务端就要返回中间识别结果和修订，双向流更贴切。如果客户端只是分块上传一段录音，传完才要最终转写，客户端流式就够。选择关键在于两端分别发多少条消息、对方有没有必要在本端结束之前开始返回。",
+          "research_query": "site:grpc.io docs core concepts unary server streaming bidirectional streaming RPC messages protocol buffers ordering HTTP2 gRPC",
+          "references": [
+            {
+              "title": "Core concepts, architecture and lifecycle | gRPC",
+              "url": "https://grpc.io/docs/what-is-grpc/core-concepts/"
+            }
+          ]
+        },
+        {
+          "question": "一个 Triton HTTP 请求同时带 FP32 张量和两个字符串，为什么请求 ID 改成中文就解析失败了？",
+          "answer": "先检查 `Inference-Header-Content-Length`。使用二进制张量扩展时，请求体前面是 JSON 元数据，后面依次拼接各个输入的二进制内容。这个头填 JSON 编码后的字节数。比如一份包含 `图1` 的紧凑 JSON 长 187 个字符，用 UTF-8 编码后是 189 字节。如果按 187 去切，最后两个字节会被错分到张量区。\n\n再看每个输入的 `binary_data_size`。3 个 FP32 按小端连续存放，占 12 字节。BYTES 类型的“猫”和“!”各自前面还有 4 字节的小端长度，所以占 `4+3+4+1=12` 字节。这份请求按上述 JSON 封装后，总 `Content-Length` 应为 `189+12+12=213` 字节。",
+          "research_query": "site:docs.nvidia.com Triton binary tensor data extension Inference-Header-Content-Length HTTP binary_data_size row major little endian",
+          "references": [
+            {
+              "title": "Binary Tensor Data Extension — NVIDIA Triton Inference Server",
+              "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/archives/triton-inference-server-2740/user-guide/docs/protocol/extension_binary_data.html"
+            }
+          ]
+        },
+        {
+          "question": "视频解码和推理服务在同一台机器，帧已经在显存里，还要拷回 CPU 再通过 gRPC 发出去吗？",
+          "answer": "如果服务端支持并启用了 Triton 的 CUDA 共享内存扩展，两个进程又能使用相应的 CUDA IPC 机制，就可以把一块显存区域注册给服务端。每次请求只传区域名、偏移、字节数以及张量的形状和类型。RPC 仍然负责说清楚“这次要算哪一帧”，图像本身不用塞进消息体里。\n\n可以预分配几块循环使用的帧缓冲区。解码完成后再发布该槽，请求使用期间不能把下一帧写到同一个位置。若模型要的是连续 RGB，而解码器输出带行间距的 NV12，仍要做颜色转换和布局整理。共享内存能减少进程之间传图的开销，不能自动把解码输出变成模型需要的输入。",
+          "research_query": "site:docs.nvidia.com triton shared memory extension cuda shared memory system shared memory client register offset region inference HTTP grpc",
+          "references": [
+            {
+              "title": "Shared-Memory Extension — NVIDIA Triton Inference Server",
+              "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/protocol/extension_shared_memory.html"
+            }
+          ]
+        },
+        {
+          "question": "同一条 Triton gRPC 流先发 A 再发 B，客户端却按 B、A、B 的顺序收到三段结果。gRPC 不是保证有序吗？",
+          "answer": "gRPC 保证同一方向上的消息按发送顺序交付。服务端如果先产出 B 的首段，再产出 A，最后又产出 B，客户端按这个顺序收到完全符合约定。Triton 的解耦模型允许每个请求产生多份响应，甚至没有有效载荷。不能把第几个响应直接配给第几个请求。\n\n客户端应给每次请求分配唯一 ID，按 ID 维护各自的累计结果，并检查对应请求的最终完成标记。某些后端最后只发结束标志，不带输出，这时要按客户端版本启用 `enable_empty_final_response`，接收并识别 `triton_final_response`。不要把某个请求的结束当成整条双向流结束，其他请求可能还在生成。",
+          "research_query": "site:docs.nvidia.com triton decoupled models bi-directional streaming grpc HTTP exactly final response empty flags request id out of order | site:docs.nvidia.com \"triton_final_response\" decoupled models inference grpc out of order HTTP stream",
+          "references": [
+            {
+              "title": "Decoupled Backends and Models — NVIDIA Triton Inference Server",
+              "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/archives/triton-inference-server-2620/user-guide/docs/user_guide/decoupled_models.html"
+            },
+            {
+              "title": "tritonclient.grpc — NVIDIA Triton Inference Server",
+              "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/_reference/tritonclient/tritonclient.grpc.html"
+            }
+          ]
+        },
+        {
+          "question": "模型已经输出半段话，SSE 连接断了。浏览器自动重连能从下一个 token 接着显示吗？",
+          "answer": "只有服务端也实现了续传才行。浏览器原生 `EventSource` 在重连时可以带上 `Last-Event-ID`，表示上次收到的事件标识。它不会帮推理服务保留 KV Cache、采样器状态或已经生成的文字。用 `fetch` 发 POST 再读取 SSE 格式响应的客户端，还要自己实现断线重连和位置记录。\n\n可续传的设计可以给每轮生成分配稳定的请求 ID，再给输出事件单独编号。客户端最后确认到第 37 条，重连后就向服务端请求从 38 开始回放，并按编号去重。事件和 token 未必一一对应。若服务端只会重新采样整段文本，即使用同一个提示词，也不应该把新结果从某个字符位置硬拼到旧结果后面。",
+          "research_query": "site:html.spec.whatwg.org server sent events last-event-id reconnection eventsource event id data lines stream replay",
+          "references": [
+            {
+              "title": "HTML Standard",
+              "url": "https://html.spec.whatwg.org/multipage/server-sent-events.html"
+            }
+          ]
+        },
+        {
+          "question": "客户端读得很慢，gRPC 已经有流控了，为什么推理服务的内存还在持续上涨？",
+          "answer": "gRPC 流控限制的是传输层能继续接收多少数据。写调用返回时，消息可能只是交给框架等待发送。假设推理引擎每秒产出 80 段，网络写线程每秒只能消化 20 段，而两者之间又放了一条无界队列，那么每秒仍有 60 段留在应用里。过一分钟就积了 3,600 段，连接越多占用越大。\n\n需要把压力传回生产端。可以给每个请求设置待发送字节上限，达到上限后暂停给这条请求分配下一步生成机会。客户端恢复读取后再继续，长时间没有进展就按超时策略取消。处理慢连接的等待还应与公共调度循环分开，避免一个客户端让同一批的其他请求也停下来。",
+          "research_query": "site:grpc.io docs flow control streaming write returned sent network client slow server inference buffering deadlock",
+          "references": [
+            {
+              "title": "Flow Control | gRPC",
+              "url": "https://grpc.io/docs/guides/flow-control/"
+            }
+          ]
+        },
+        {
+          "question": "调用方给了 2 秒超时，2 秒一到 RPC 已经结束了，GPU 为什么还会继续生成？",
+          "answer": "RPC 的截止时间先作用于这次调用。推理请求如果已经进入另一个进程的调度队列，通信框架并不知道哪个序列、哪些缓存块属于它。服务端需要监听取消或超时，把外部请求编号映射到引擎内部编号，向引擎发出中止。vLLM 的异步生成代码就有在生成器被取消时主动执行 abort 的路径。\n\n已经排队但还没算的请求可以直接撤掉。正在连续批处理里的请求，要让调度器停止给它安排后续 token，同时保证在途内核不再引用相关缓存后才归还资源。检查是否生效时，我会按同一请求编号追踪客户端断开、引擎收到取消、最后一次参与计算和资源归还这几个时刻。",
+          "research_query": "site:grpc.io docs guides cancellation deadlines server application stop computation propagation upstream RPC timeout | site:docs.vllm.ai AsyncLLM abort request_id CancelledError abort engine core disconnect generate",
+          "references": [
+            {
+              "title": "Cancellation | gRPC",
+              "url": "https://grpc.io/docs/guides/cancellation/"
+            },
+            {
+              "title": "async_llm - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.21.0/api/vllm/v1/engine/async_llm/"
+            }
+          ]
+        },
+        {
+          "question": "流式语音识别已经用一条长连接发音频了，为什么还要给每段音频带序列 ID？",
+          "answer": "这里有两层路由。负载均衡器决定请求落到哪一台推理服务，服务自己的调度器再决定用哪个模型实例。持续的 gRPC 流可以让一串消息在连接存续期间到同一台服务，但服务器里可能起了多个模型实例，一条流里也可能交织多个用户的音频。连接本身没有描述每段音频属于哪份隐状态。\n\n有状态模型可以用序列 ID 把同一段会话关联起来，首包带开始标记，末包带结束标记。Triton 的序列批处理器据此把同一序列交给同一个模型实例，并在结束时让出位置。断线后如果请求被转到另一台机器，仅重发相同 ID 通常找不回原有状态，还需要恢复状态或重放必要的上下文。",
+          "research_query": "site:docs.nvidia.com Triton inference grpc stream load balancer sticky same server sequence batching correlation id stateful inference sequence start end",
+          "references": [
+            {
+              "title": "Concurrent Model Execution — NVIDIA Triton Inference Server",
+              "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/user_guide/model_execution.html"
+            },
+            {
+              "title": "Inference Protocols and APIs — NVIDIA Triton Inference Server",
+              "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/customization_guide/inference_protocols.html"
+            }
+          ]
+        },
+        {
+          "question": "vLLM 内部既然用 ZeroMQ 传消息，图像张量是不是也先变成一长串 JSON 数字？",
+          "answer": "ZeroMQ 负责传递消息，载荷怎样编码由上层决定。看 vLLM v0.10.0 的 V1 序列化代码，张量会拆成类型、形状和数据描述。小张量可以直接放在 MessagePack 里，大张量则把底层字节视图放到附加缓冲区，主消息只记录索引。接收方根据描述找到对应的字节，恢复形状和数据类型。\n\n这样省去了把每个浮点数转成文本再解析的过程，但不能一概说全程没有复制。代码要先把张量整理成连续的一维字节视图。用一个 `3×4` 的 CPU FP32 张量试，连续布局展开后仍然指向原地址，先转置再展开就分配了另一块空间。两者都是 48 字节，差别出在布局整理。",
+          "research_query": "site:docs.vllm.ai vllm V1 engine core msgpack zmq tensor IPC multipart zero copy msgpack encoder serial_utils",
+          "references": [
+            {
+              "title": "vLLM v0.10.0 · V1 张量的 MessagePack 编码实现",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/v1/serial_utils.py"
+            },
+            {
+              "title": "serial_utils - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/api/vllm/v1/serial_utils/"
+            }
+          ]
+        },
+        {
+          "question": "客户端没收到推理结果就重试，后端为什么跑了两次模型？gRPC 自带重试能保证只执行一次吗？",
+          "answer": "调用失败只说明客户端没拿到可用结果。服务端可能已经做完推理，返回途中才断线。gRPC 自带的重试有自己的适用条件，收到响应头后调用就已进入提交状态，框架不会再按原来的自动重试策略重发。应用代码若另起一次调用，对后端来说仍可能是全新的工作。\n\n对成本很高的生成请求，可以让同一逻辑请求的重试沿用一个幂等标识。服务端按调用者和标识查记录，核对输入是否一致。已有任务在跑就复用它的结果通道，已完成就返回保留的结果。多副本时还要让同一个标识落到能看到同一份记录的地方。流式输出若已经交付了一部分，还得按事件位置衔接，避免重复显示。",
+          "research_query": "site:grpc.io retry gRPC response headers committed retry server already executed retry inference deadline idempotency",
+          "references": [
+            {
+              "title": "Retry | gRPC",
+              "url": "https://grpc.io/docs/guides/retry/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com Triton inference protocols HTTP REST gRPC KServe inference protocol binary tensor data shared memory streaming | site:docs.vllm.ai vLLM architecture ZeroMQ API server engine core IPC communication NCCL tensor parallel | site:docs.vllm.ai server-sent events SSE streaming chat completions data delta",
+      "references": [
+        {
+          "title": "Inference Protocols and APIs — NVIDIA Triton Inference Server",
+          "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/customization_guide/inference_protocols.html"
+        },
+        {
+          "title": "Architecture Overview - vLLM",
+          "url": "https://docs.vllm.ai/en/latest/design/arch_overview/"
+        },
+        {
+          "title": "server_utils - vLLM",
+          "url": "https://docs.vllm.ai/en/v0.28.0/api/vllm/entrypoints/serve/utils/server_utils/"
+        }
+      ],
+      "spoken": "先按通信双方来分。客户端调模型服务，常见的是 HTTP 接口和 gRPC。返回完整分类结果可以一次请求一次响应，逐段生成文本可以用 HTTP 上的 SSE 或流式 RPC。同一台机器的服务进程和引擎还可能用进程间消息或共享内存。到了多卡执行层，用的往往是 NCCL 这类通信库，底下再选 NVLink、PCIe 或网络。",
+      "detail": "以一次流式文本生成为例，客户端发 HTTP 请求，把输入文本、采样参数和请求标识交给服务。vLLM 的一种架构里，API 进程把输入转成引擎能处理的请求，通过 ZeroMQ 发给引擎核心。模型如果做了张量并行，工作进程还要在各卡之间合并分片结果。生成的增量再回到 API 进程，编码成客户端能解析的事件。\n\n这些机制可以同时出现。一套系统即使把对外接口从 HTTP 加 JSON 改成 gRPC，也不会自动减少模型每层需要交换的张量。要优化哪一段，先看耗时发生在请求解析、进程间传递，还是模型内部通信。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG026-Q01"
+      ]
+    },
+    {
+      "prompt": "分布式训练或推理里，一次通信的延迟主要花在哪里？怎么判断该减少通信次数、压缩数据，还是调整调度？",
+      "title": "通信延迟的分解和优化",
+      "probes": [
+        {
+          "question": "两台机器的时钟没对齐，怎样测一条消息的单向延迟？能不能把往返时间直接除以二？",
+          "answer": "可以先做乒乓测试。A 在同一个计时器上记发送前和收到回传后的时间，B 收到后立刻回送等长数据。准备连接和缓冲区的过程放到计时外，先预热再重复测。两边路径和处理成本近似对称时，用往返时间的一半估算平均单程开销，避免了直接相减两台机器的时间戳。\n\n一个本地对照是用两个 CPU 进程跑 Gloo 阻塞式收发，每档预热 10 次，再测 100 次。一次测试中，4 KiB 的半往返中位数约 90 微秒，4 MiB 约 634 微秒。这里包含框架调用和进程调度，走的还是同机回环。若实际两端一边在忙、一边空闲，单凭半往返也不能断言哪个方向慢。",
+          "research_query": "site:github.com pytorch distributed gloo benchmark send recv ping pong latency torch.distributed ProcessGroup send recv blocking measure latency | site:docs.pytorch.org distributed send recv synchronous blocking tensors Gloo tutorial send recv | site:mvapich.cse.ohio-state.edu osu_latency ping pong one way latency blocking benchmark methodology",
+          "references": [
+            {
+              "title": "Writing Distributed Applications with PyTorch — PyTorch Tutorials 2.15.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/dist_tuto.html"
+            },
+            {
+              "title": "MVAPICH: A High Performance MPI Implementation :: Benchmarks",
+              "url": "https://mvapich.cse.ohio-state.edu/benchmarks/"
+            }
+          ]
+        },
+        {
+          "question": "只有几组“消息大小和耗时”，怎样反推出启动开销和有效带宽？用最小包和最大包连一条线行不行？",
+          "answer": "先把路径、并发数和通信算法固定住。在同一段近似线性的区间里，取两个大小 `S₁、S₂`，斜率给出 `1/B=(T₂−T₁)/(S₂−S₁)`，再用 `α=T₁−S₁/B` 算截距。比如 100 kB 用 9 微秒，600 kB 用 29 微秒，按十进制单位估算就是 25 GB/s，启动项 5 微秒。\n\n实际会多测几个点再看残差。很小的包常受调用和调度抖动影响，大包可能切换了协议或增加并行通道。如果某个大小后曲线突然变陡，先把这两段分开拟合。用最小和最大两个点硬连，得到的截距可能连任何一段小消息的耗时都解释不了。",
+          "research_query": "site:developer.nvidia.com NCCL S curve bandwidth message size small medium latency plateau performance protocols crossover",
+          "references": [
+            {
+              "title": "Understanding NCCL Tuning to Accelerate GPU-to-GPU Communication | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/?p=103262"
+            }
+          ]
+        },
+        {
+          "question": "八张卡里有七张的 All-Reduce 跑了 6 毫秒，只有一张跑了 1 毫秒。那张最短的反而可能拖了大家吗？",
+          "answer": "很可能。设前七张卡在第 10 毫秒就进了同一次集合通信，第八张卡在第 15 毫秒才算完梯度，大家都在第 16 毫秒结束。前七张卡的区间是 6 毫秒，最后一张只有 1 毫秒。这个例子里差出来的 5 毫秒首先反映到达时间不同，不能全算成链路搬运时间。\n\n排查时要把同一步、同一个通信组、同一轮调用对齐，检查各卡上输入真正就绪的时刻，再沿着晚到那张卡向前看，找长序列、专家负载偏斜或数据准备空档。还可以用同样的消息量单独做一次同时起跑的对照，判断去掉上游差异后，通信本身是否仍然异常。",
+          "research_query": "site:docs.nvidia.com NCCL profiler straggler rank late arrival collective wait skew communication compute GPU allreduce critical path nsight systems",
+          "references": [
+            {
+              "title": "Nsight Systems analysis pitfalls — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/latest/skills/nemo-mbridge-perf-nsys-analysis/references/pitfalls.html"
+            }
+          ]
+        },
+        {
+          "question": "合并梯度桶明明少做了三次通信，为什么训练一步反而更慢？能算一个例子吗？",
+          "answer": "假设四个桶分别在第 0、4、8、12 毫秒就绪，每次通信花 3 毫秒，其中启动 2 毫秒、搬数据 1 毫秒。通信能和后续反向计算重叠，四次结束时间就是 3、7、11、15 毫秒。虽然通信加起来用了 12 毫秒，最后真正拖在计算后面的只有 3 毫秒。\n\n把四桶合成一桶，等最后一份梯度到齐才能发，第 12 毫秒开始，通信需要 `2+4×1=6` 毫秒，第 18 毫秒才结束。通信总量按时间算减半，完成时刻却晚了 3 毫秒。实际调桶大小时我会看相邻梯度的就绪间隔，优先合并本来就差不多同时完成的小桶，给较早就绪的梯度留下重叠空间。",
+          "research_query": "site:docs.pytorch.org DDP bucket_cap_mb gradient allreduce ready order overlap backward computation communication small buckets",
+          "references": [
+            {
+              "title": "DDP Communication Hooks — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed/ddp_comm_hooks.html"
+            }
+          ]
+        },
+        {
+          "question": "把通信量减半，压缩和解压合计要 40 微秒，链路能跑 25 GB/s。多大的消息才值得压缩？",
+          "answer": "假设压缩前后启动次数相同，带宽不变，编解码都挡在后续计算前面。原来搬 S 字节，压完搬 `S/2` 字节，省下的时间是 `S/(2B)`。要超过 40 微秒，原始消息就得大于 `2×25×10⁹×40×10⁻⁶=2,000,000` 字节，也就是约 2 MB。正好 2 MB 只能打平。\n\n实际的梯度压缩有时还会多出通信轮次。比如低秩方法需要分别处理因子矩阵，算分解、正交化和误差反馈也会消耗时间与显存。需要按张量形状确认压得下多少，把新增启动和计算一起算进来。若压缩有损，还应以达到相同训练质量的总时间作判断。",
+          "research_query": "site:docs.pytorch.org powersgd compression overhead allreduce gradients communication smaller bandwidth encoding decoding threshold",
+          "references": [
+            {
+              "title": "DDP Communication Hooks — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/ddp_comm_hooks.html"
+            }
+          ]
+        },
+        {
+          "question": "每张卡只需要对几个标量求和，为什么从 8 张卡扩到 64 张卡，通信时间还能涨这么多？",
+          "answer": "数据很少时，等待下一轮能开始的固定成本可能远大于搬几个数的时间。拿经典的环形 Reduce-Scatter 加 All-Gather 来估算，P 个参与者要经历 `2(P−1)` 个逻辑步骤。8 张卡是 14 步，64 张卡是 126 步。即使每一步传的数据更少，顺序依赖的长度却在增长。实际库可能对很小的消息选其他算法。\n\n如果按平衡二叉树归约再广播，64 个参与者上下各走约 6 层，短消息更容易受益。大消息又要考虑树的内部节点能同时接收和发送多少数据。NCCL 的双二叉树让数据分走两棵互补的树，尽量分摊转发工作。选型时要拿实际卡数和消息大小去比，不能只看大包时的峰值带宽。",
+          "research_query": "site:developer.nvidia.com NCCL double binary trees logarithmic latency ring algorithm small messages allreduce rounds tradeoff",
+          "references": [
+            {
+              "title": "Massively Scale Your Deep Learning Training with NCCL 2.4 | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/massively-scale-deep-learning-training-nccl-2-4/"
+            }
+          ]
+        },
+        {
+          "question": "解码每层只传一点数据，时间线上却有很多短空档。用 CUDA Graph 把 NCCL 一起捕获，具体能省多少？",
+          "answer": "要先检查空档在等谁。假设每步有 80 次提交，CPU 每次晚发 3 微秒，而且这 3 微秒完整暴露在 GPU 的执行间隙里，那么可消除的空档总共约 `80×3=240` 微秒。若这些提交本来就和前面的计算重叠，直接把 CPU 调用时长加起来会高估收益。图重放自身也有成本。\n\n捕获可以把重复出现的计算和通信依赖提前记录下来，重放时减少逐条提交造成的间隔。它不减少 All-Reduce 的字节数，也不能替晚到的卡算完输入。使用时要保证相应通信组的成员一致地参加捕获和重放。比较同样批量、同样序列长度下的稳定单步耗时，并单独记下建图成本。",
+          "research_query": "site:docs.nvidia.com NCCL CUDA Graphs launch overhead jitter small collective operations multiple ranks graph launch shared stream",
+          "references": [
+            {
+              "title": "Using NCCL with CUDA Graphs — NCCL 2.26.2 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2262/user-guide/docs/usage/cudagraph.html"
+            }
+          ]
+        },
+        {
+          "question": "通信放到独立流以后，时间线上确实重叠了，矩阵乘却从 4 毫秒变成 7 毫秒。还值得重叠吗？",
+          "answer": "比较两段都做完的时间。假设通信单跑 2 毫秒，原来串行一共 6 毫秒。现在两者同时开始，矩阵乘要 7 毫秒，即使通信按时结束，组合也至少要 7 毫秒。重叠的面积很大，并不意味着完成得早。NCCL 的部分通信路径要用 GPU 线程块推进传输和归约，也会读写显存，可能和矩阵乘争用执行资源。\n\n我会先分别测两者单独耗时，再比较并发时各自拉长多少。若争用来自通信线程块，可以在支持的 NCCL 版本里调整 `maxCTAs` 上限，看看让通信稍慢一点能否换来计算明显恢复。若显存带宽已经饱和，还可以把通信改到另一段资源需求不同的计算旁边。",
+          "research_query": "site:docs.nvidia.com NCCL communication overlap competing SM resources CTA number NCCL_MAX_CTAS interference compute kernels nccl runtime",
+          "references": [
+            {
+              "title": "Environment Variables — NCCL 2.32.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html"
+            }
+          ]
+        },
+        {
+          "question": "RoCE 链路平均利用率只有 40%，偶尔一次集合通信却慢十倍。怎样判断是不是网络拥塞？",
+          "answer": "平均值会抹掉很短的流量突发。比如多个发送方几乎同时把分片发向同一张网卡，几百微秒内的总到达速率可能远高于目标端口的排出速率。即使这一秒剩余时间都很空闲，排在突发尾部的消息也要等队列清下去，整个通信组又可能在等这条慢路径。\n\n我会把慢迭代的时间窗对齐到发送端、接收端和交换机目标端口，比较队列水位、ECN 标记、CNP、PFC 暂停和丢包计数的增量，避免拿启动以来的累计数解释单次抖动。再保持总字节数不变，把同时发往同一端口的任务错开做对照。若尾延迟和拥塞信号一起下降，才更支持突发拥塞的判断。",
+          "research_query": "site:docs.nvidia.com NCCL InfiniBand RoCE network congestion ECN PFC tail latency monitoring counters port xmit wait microburst",
+          "references": [
+            {
+              "title": "Networking Troubleshooting — NCCL 2.32.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2326/user-guide/docs/troubleshooting/networking_troubleshooting.html"
+            }
+          ]
+        },
+        {
+          "question": "单卡每轮只有 1% 的概率晚到，64 卡一起同步时，遇到慢轮次的概率还是 1% 吗？",
+          "answer": "如果一次晚到就足以拖慢整轮，而且每张卡是否晚到相互独立，那么所有卡都准时的概率是 `0.99⁶⁴≈52.6%`。至少一张卡晚到的概率就有 `1−0.99⁶⁴≈47.4%`。每个参与者单独看都很稳定，放在一起以后，接近一半的轮次可能要多等一会儿。\n\n独立性是这个估算的关键。一组 GPU 如果总因为同一个上游请求一起晚到，就不能把它们的概率直接相乘。实际分析时应按迭代编号收集各卡的就绪时刻，逐轮计算最晚到达时间和各卡等待差值，再看异常是固定落在某一张卡、同一节点一起出现，还是随机散布。不同情况对应的优化位置完全不同。",
+          "research_query": "site:research.google The Tail at Scale 99th percentile large distributed system fanout multiple servers 1% probability delay",
+          "references": [
+            {
+              "title": "Achieving Rapid Response Times in Large Online Services",
+              "url": "https://research.google/pubs/achieving-rapid-response-times-in-large-online-services/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:developer.nvidia.com NCCL latency bandwidth model alpha beta time size small message collective communications latency optimization | alpha beta message size latency bandwidth model collective communication allreduce MPI site:arxiv.org alpha beta Hockney startup",
+      "references": [
+        {
+          "title": "Understanding NCCL Tuning to Accelerate GPU-to-GPU Communication | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/?p=103262"
+        },
+        {
+          "title": "并行算法通信代价模型 · arXiv 2409.11304，第 6 页",
+          "url": "https://arxiv.org/pdf/2409.11304#page=6"
+        }
+      ],
+      "spoken": "先从数据就绪算到下游真正能用，分清等其他参与者、提交和启动、传数据、等待完成各占多久。单次传输可以近似成 `T(S)=α+S/B`，α 是固定开销，S 是字节数，B 是有效带宽。短消息多就先看能否合并，长消息占时就看能否少传。若最早到的卡都在等最后一张，先处理到达时间差。",
+      "detail": "假设一组连续传输每次启动花 5 微秒，有效带宽为 25 GB/s。4 KiB 数据本身只要约 0.16 微秒，压缩一半也只省约 0.08 微秒。16 次这样的串行传输合并起来，如果数据本来就同时就绪，光少启动 15 次就能省约 75 微秒。换成一次 16 MiB 传输，光搬运就要约 671 微秒，此时减小字节数更有潜力。\n\n集合通信还要看算法分几轮、每轮搬多少、哪些步骤能同时跑。最终只算挡住后续计算的那一段。若通信已经藏在必要的计算后面，继续把它缩短也未必改变整步耗时。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG090-Q05"
+      ]
+    },
+    {
+      "prompt": "怎么把 GPU 互连拓扑建成一个能预测通信成本的模型？能用一次多机部署里的 rank 排布举例吗？",
+      "title": "用互连拓扑选择并行组布局",
+      "probes": [
+        {
+          "question": "面前只有一台服务器，怎么把这张硬件图建起来，避免把 CUDA 设备号误当成真实的连接顺序？",
+          "answer": "先给每块设备建立稳定的身份。记录节点名、GPU UUID、PCI 总线地址、网卡端口和 NUMA 归属，再把每个进程实际可见的 CUDA 编号映射回去。容器里看见的 0 号卡可能恰好是宿主机的 5 号卡，单看进程日志里的数字很容易把边连错。\n\n接着用 `nvidia-smi topo -m` 和 PCIe 树恢复连接层次，保留多块卡共用的交换机和上行端口。初始化通信器时还可以用 `NCCL_TOPO_DUMP_FILE` 导出 NCCL 检测到的 XML，检查通信库看到的设备和连线是否一致。最后用实际点对点读写和并发传输给边标定成本。拓扑文件描述连接关系，无法直接给出多条流一起运行时的有效带宽。",
+          "research_query": "site:docs.nvidia.com NCCL_TOPO_DUMP_FILE nvidia-smi topo XML NCCL topology graph GPU NIC PCIe dump",
+          "references": [
+            {
+              "title": "Environment Variables — NCCL 2.31.2 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html"
+            }
+          ]
+        },
+        {
+          "question": "把所有 GPU 两两测速，做一张带宽矩阵就够了吗？为什么还要在图里保留交换机和网卡？",
+          "answer": "两两测速时其余设备通常是空闲的。假设 A 到 C、B 到 D 单独测都有 25 GB/s。这里可能真有两条独立的 25 GB/s 路径，也可能是 A、B 都借同一张 25 GB/s 网卡发出。两种机器的单对带宽矩阵可以相同，但两对同时传各 100 MB，前者约 4 毫秒，后者仅出口就至少要 8 毫秒。\n\n所以要把共享的出口表示成同一条容量受限的边。没有完整拓扑时，可以按不同配对组合做并发实验。固定 A 到 C，分别增加 B 到 D、B 到其他节点的流量，观察哪几组同时出现就一起降速。这样能缩小可能的共享资源范围，再和交换机端口计数或网卡流量核对。",
+          "research_query": "site:arxiv.org TACCL topology switches shared link contention bandwidth modeling GPU collective pairs paths edges communication sketch",
+          "references": [
+            {
+              "title": "TACCL: Guiding Collective Algorithm Synthesis using Communication Sketches",
+              "url": "https://arxiv.org/abs/2111.04867"
+            }
+          ]
+        },
+        {
+          "question": "你举的两种布局只给了两个结果。如果 TP 和流水线都跨机，两边又恰好对着发，应该怎么算？",
+          "answer": "设第一组的 rank 0、1 分别在 A、B，第二组的 rank 2、3 分别在 B、A。两次 TP 的每个方向各传 64 MB，全双工时每次取两个方向中较长的时间，都是 `64/25=2.56 ms`。中间 rank 0 发给 2，rank 1 发给 3，各往相反方向送 8 MB，正好也能并行，这段是 `8/25=0.32 ms`。三段合计 5.44 毫秒。\n\n这个结果依赖两个方向都能同时达到 25 GB/s。实际建模会测一次单向，再加一条反向流，看原方向带宽下降多少。若双向共享某一处总容量，就要额外加一条共享资源约束，不能总按两个方向各自满速来算。",
+          "research_query": "site:arxiv.org GPU communication network directed edges full duplex bidirectional links opposite directions congestion routing collective bandwidth topology | site:github.com NVIDIA nvbandwidth device to device bidirectional reads writes full duplex testcase",
+          "references": [
+            {
+              "title": "nvbandwidth/multinode_testcases.cpp at main · NVIDIA/nvbandwidth · GitHub",
+              "url": "https://github.com/NVIDIA/nvbandwidth/blob/main/multinode_testcases.cpp"
+            }
+          ]
+        },
+        {
+          "question": "通常都建议 TP 留在节点内。沿用这个例子，流水线每条边传多大时，你会考虑反过来放？",
+          "answer": "记每条流水线边传 x MB，其他条件保持不变。TP 留在机内时，两条跨机流同方向共享网卡，总时间是 `T₁=0.64+2x/25` 毫秒。TP 跨机、流水线留在机内时，两条流水线分别用不同机器的本地链路，总时间是 `T₂=5.12+x/200` 毫秒。令两者相等，得到 `x=4.48/0.075≈59.73 MB`。\n\n当 x 是 64 MB，前者 5.76 毫秒，后者 5.44 毫秒，后者反而略快。这是固定三段流量下的转折点。真实 Transformer 的 TP 通常每层都通信，流水线只在阶段边界交接。把所有层重复的流量和同步次数加回去，转折点很可能大幅右移。",
+          "research_query": "site:arxiv.org Megatron-LM efficient large scale language model training tensor parallelism within node pipeline inter-node communication activation size placement",
+          "references": [
+            {
+              "title": "Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM",
+              "url": "https://arxiv.org/pdf/2104.04473"
+            }
+          ]
+        },
+        {
+          "question": "还没确定每个包怎么路由，有没有办法先判断“这次交换 10 毫秒内肯定做不完”？",
+          "answer": "可以在拓扑图里选一个把发送方和接收方隔开的切面，算这一轮至少有多少不同的数据必须越过它。假设左侧有 640 MB 不可再压缩的独立数据必须送到右侧，沿这个方向只有两个 25 GB/s 的出口。即使它们能完全并行，时间下界也是 `640 MB ÷ 50 GB/s = 12.8 ms`。目标 10 毫秒在这组条件下就不成立。\n\n切面计算要注意方向和操作语义。反方向的空闲带宽不能直接加到正方向。如果做的是归约，左侧数据能先在本地求和，就只需要统计必须跨出去的部分结果。下界能排除明显不可行的布局，却不能保证一个具体算法恰好达到这个时间。",
+          "research_query": "site:arxiv.org 2305.18461 bandwidth optimal bottleneck min cut allgather GPU network directed graph switches cut ratio lower bound",
+          "references": [
+            {
+              "title": "Bandwidth Optimal Pipeline Schedule for Collective Communication",
+              "url": "https://arxiv.org/abs/2305.18461"
+            }
+          ]
+        },
+        {
+          "question": "模型已经知道每条链路的负载了，为什么还要把计算节点和依赖也放进来？",
+          "answer": "相同的流量可以出现在完全不同的时间位置。假设有一次 3 毫秒的发送和一次 5 毫秒的计算，后面还有 2 毫秒的操作需要两者的结果。如果发送和计算的输入同时就绪、资源互不干扰，总时间是 `max(3,5)+2=7` 毫秒。若发送的是这次计算刚产生的数据，总时间就变成 `5+3+2=10` 毫秒。链路上的字节数没有变化。\n\n所以我会把计算、发送、接收和必要的同步记录为带依赖的事件。每个事件最早开始的时刻要等所有前驱结束，还要等它占用的资源可用。模拟时如果两次传输重叠经过同一条边，某条流开始或结束后，还要重新分配带宽。最后一项必须完成的工作才决定这个微批什么时候交付。",
+          "research_query": "site:arxiv.org ASTRA sim network communication dependency graph collective compute overlap Chakra execution traces communication topology analytical simulation",
+          "references": [
+            {
+              "title": "Chakra: Advancing Performance Benchmarking and Co-design using Standardized Execution Traces",
+              "url": "https://arxiv.org/abs/2305.14516"
+            }
+          ]
+        },
+        {
+          "question": "MoE 的热门专家每批都可能变，拿平均流量矩阵来摆专家，会漏掉什么？",
+          "answer": "平均值会把轮流出现的热点抹平。比如一半批次有 90% 的 token 发往 A 节点，另一半有 90% 发往 B，平均矩阵看起来刚好各占一半。可每一个真实批次都有一个出口承担接近九成流量，专家侧也有一组卡在排长队。按平均负载预测的完成时间会偏低。\n\n我会保留按层、按微批的路由计数，把每条边上的 token 数乘隐藏维度和元素字节数，分别记录分发与回收。如果多个专家在同一目标卡上还能合并传输，就按实现扣除重复发送。候选布局要回放整批数据，比较最忙出口、最晚完成的专家以及批次尾延迟，再决定是否把常一起命中的专家分散放置。",
+          "research_query": "site:arxiv.org MoE topology aware expert placement token routing traffic matrix all to all dynamic load network placement GPU inference",
+          "references": [
+            {
+              "title": "Cluster Topology-Driven Placement of Experts Reduces Network Traffic in MoE Inference",
+              "url": "https://arxiv.org/abs/2508.09229"
+            }
+          ]
+        },
+        {
+          "question": "四块卡能列出 24 种布局，64 块卡就排不完了。实际怎么缩小搜索范围？",
+          "answer": "先利用机器本身的层次。把任务图里通信频繁、又常在关键路径上的 rank 优先划成组，先决定哪些组放在同一机架或节点，再在节点内匹配到具体 GPU 和网卡。每一步都检查显存、计算负载和设备数约束，避免把跨机流量最少、却根本放不下的布局当成候选。\n\n拿到初始方案后，可以从最拥挤的链路反查贡献最大的几条任务边，尝试交换两个 rank，或者整体移动一个并行组。只重算受影响的路径和相关阶段，保留几种较好的候选，再用完整时间线回放。对小规模子图仍可以穷举求最优解，量化这种搜索方法究竟漏掉了多少收益。",
+          "research_query": "site:arxiv.org topology aware placement GPUs graph partitioning hierarchical mapping communication matrix parallelism GPU expert ILP cluster placement ranks",
+          "references": [
+            {
+              "title": "GPU-Accelerated Algorithms for Process Mapping",
+              "url": "https://arxiv.org/abs/2510.12196"
+            }
+          ]
+        },
+        {
+          "question": "每台机器有两个 400 Gb/s 端口，可以直接合并成一条 800 Gb/s 的边吗？",
+          "answer": "只有两条路径都能被负载充分利用、上游也没有更窄的共享段时，这个合并才近似成立。假设每台机器的 0 号端口接入第一张网络，1 号端口接入另一张。某个通信环可能只使用其中一条路径，或者两条流都选了 0 号端口。此时 1 号端口空闲，也不能把它的额定带宽算给正在发送的流。\n\n我会在图里保留每个端口和所属交换网络，为通信环或树标注实际经过的端口。NCCL 的 `NCCL_CROSS_NIC` 会影响同一环或树跨节点时如何选择网卡。建模时先对照通信库的选择和各端口流量，再看能否在某一类消息与并发条件下把它们近似合并。",
+          "research_query": "site:docs.nvidia.com NCCL topology matching network rail selection cross NIC NCCL_CROSS_NIC rail optimized fabric PXN NCCL algorithm actual path",
+          "references": [
+            {
+              "title": "Environment Variables — NCCL 2.24.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2243/user-guide/docs/env.html"
+            }
+          ]
+        },
+        {
+          "question": "模型说换布局能快 6%，但单次预测误差也有 8%。怎么判断这个建议到底靠不靠谱？",
+          "answer": "绝对时间的误差和两种布局之间的差值误差要分开。假设模型漏算了每轮固定的 1 毫秒计算，两个方案的预测都会偏低，但排序仍可能正确。若漏掉的恰好是新布局独有的网卡争用，平均误差很小也可能把排序弄反。我会拿没参加标定的配对布局，比较预测和实测的耗时差、快慢方向以及差距有多大。\n\n上线前用相同输入顺序和相同硬件交替跑原布局与候选布局，先预热，再按轮计算差值。把大包小包、不同并发分别看，既比较通信完成时刻，也看整体迭代或生成耗时。如果 6% 的差距比成对测量的波动还小，先找出预测偏差集中的链路和阶段，再判断值不值得改。",
+          "research_query": "site:arxiv.org simai simulation framework AI training collective communication modeling validation end to end error measured microbenchmarks | site:arxiv.org \"SimAI\" \"simulation\" collective communication Alibaba GPU cluster modeling performance simulator AI training simulation errors",
+          "references": [
+            {
+              "title": "UltraSim: Simulating Large-Scale AI Clusters at Packet Level on GPUs",
+              "url": "https://arxiv.org/pdf/2612.00096"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org topology aware collective communication graph network links bandwidth routing logical topology hardware graph TACCL GPU switch",
+      "references": [
+        {
+          "title": "Bandwidth Optimal Pipeline Schedule for Collective Communication",
+          "url": "https://arxiv.org/abs/2305.18461"
+        }
+      ],
+      "spoken": "我会建两张图。硬件图把 GPU、交换机和网卡当作节点，给每个方向的链路标上启动延迟和实测带宽。任务图则记录哪些 rank 在哪个阶段互传多少数据。把 rank 放到具体 GPU 上，沿实际路由把字节累加到各条链路，再找每个阶段最忙的那条边。",
+      "detail": "举个可以复算的例子。两台机器各两卡，本机单向 200 GB/s，跨机共享一条每方向 25 GB/s 的全双工链路。一个微批依次做三件事。第一组 TP 两卡互发各 64 MB，随后两条流水线连接各传 8 MB 给下一组，最后第二组 TP 再互发各 64 MB。先忽略启动开销，按十进制单位算。\n\n两组 TP 各放一台机器时，三段时间为 `64/200 + 16/25 + 64/200 = 1.28 ms`。如果 TP 都跨机，但两条流水线连接都留在各自机器，代价变成 `64/25 + 8/200 + 64/25 = 5.16 ms`。这个例子把同方向共享出口的流量相加，把独立链路并行的时间取最大值。实际部署再把测到的启动开销、计算重叠和其他任务的争用补回去。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG175-Q02"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "NVIDIA · GPUDirect RDMA",
+      "https://docs.nvidia.com/cuda/gpudirect-rdma/"
+    ],
+    [
+      "NVSHMEM · 对称内存及单边接口",
+      "https://docs.nvidia.com/nvshmem/api/latest/introduction.html"
+    ],
+    [
+      "NVSHMEM · 操作域与完成语义",
+      "https://docs.nvidia.com/nvshmem/api/latest/api/overview.html"
+    ],
+    [
+      "NCCL · 集合通信原语",
+      "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html"
+    ],
+    [
+      "NCCL · 拓扑与性能排查",
+      "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/performance_and_tuning.html"
+    ],
+    [
+      "vLLM · Metrics",
+      "https://docs.vllm.ai/en/latest/design/metrics/"
+    ],
+    [
+      "NVIDIA NCCL Developer Guide",
+      "https://docs.nvidia.com/deeplearning/nccl/"
+    ]
+  ]
+}

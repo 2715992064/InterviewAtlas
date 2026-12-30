@@ -1,1 +1,168 @@
-@site/data/infra/pb99f67b6c18fd5b18330.json
+{
+  "id": "point:pb99f67b6c18fd5b18330",
+  "title": "TVM 编译与调度",
+  "questions": [
+    {
+      "prompt": "TVM 怎样把模型变成能在目标硬件上运行的代码？以矩阵乘、加偏置和 ReLU 为例，区分图级优化和张量程序调度。",
+      "title": "沿算例理解 TVM 的图优化、算子调度与代码生成",
+      "probes": [
+        {
+          "question": "原题说“Relay 调度原语和 TIR 调度原语有什么区别”。我在 Relay 里怎么找不到 split 和 reorder 这套接口？",
+          "answer": "这里先分清两种变换的对象。旧版 TVM 的 Relay 是模型层的中间表示，常见操作是图上的编译变换。例如 `FoldConstant` 在编译时算出仅依赖常量的部分，`FuseOps` 把一组相关算子划入融合区域。它们主要操作表达式、调用关系和数据依赖。现在的 Relax 也承担类似的高层职责。\n\n当矩阵乘已经表示成具体的张量程序，才有行、列、归约三重循环可以选。`split` 可以把列循环拆成外层块号和块内下标，`reorder` 决定循环嵌套顺序。若面试官提到更早的 TE 调度，也需要说明它操作的是计算阶段和迭代轴。把所有这些都叫 Relay 调度，会让人误以为图节点上已经有现成的循环可以直接切。",
+          "research_query": "site:tvm.apache.org relay graph pass FuseOps fold constant operator fusion Relay introduction traditional TVM schedule TensorIR | site:tvm.apache.org/docs/v0.10.0 relay architecture pass infrastructure FoldConstant relay pass",
+          "references": [
+            {
+              "title": "Operator Fusion — Apache TVM",
+              "url": "https://tvm.apache.org/docs/arch/fusion.html"
+            },
+            {
+              "title": "TVM v0.14 · Relay 图变换接口",
+              "url": "https://raw.githubusercontent.com/apache/tvm/v0.14.0/python/tvm/relay/transform/transform.py"
+            }
+          ]
+        },
+        {
+          "question": "主函数里调用融合算子只传了 X、W、b，为什么打开底层 PrimFunc 却有四个缓冲区？多出的参数是谁给的？",
+          "answer": "图上习惯把一次运算写成“输入几个张量，返回一个新张量”。底层张量函数则常用目标传递的形式，调用者准备好结果的存储位置，再把这个位置也作为参数传进去。`R.call_tir` 保留输入列表和输出的形状、类型信息，后续变换可以根据这些信息安排分配、复用和调用。\n\n在这个例子里，`[16,32]` 乘 `[32,24]` 得 `[16,24]`，偏置和激活不改变输出形状。第四个参数就是这块 `16×24` 的 FP32 结果区，共 1536 字节。它和函数内部的矩阵乘中间值、加法中间值不同。调用结束以后，主函数还要把这块结果交给下游或返回给用户。",
+          "research_query": "site:tvm.apache.org docs relax LegalizeOps R.call_tir PrimFunc output buffer out_sinfo shape inference",
+          "references": [
+            {
+              "title": "tvm.relax — Apache TVM",
+              "url": "https://tvm.apache.org/docs/reference/api/python/relax/relax.html"
+            }
+          ]
+        },
+        {
+          "question": "既然函数已经叫 fused_matmul_add_relu，为什么还能看到加偏置的中间数组？能现场把它消掉吗？",
+          "answer": "把三段程序放进同一个底层函数，解决的是调用边界问题。要消掉加法的临时结果，我会找到生产它的 `T_add` 块，把逐元素表达式直接代入 ReLU 的读取位置。在本例 TVM 0.27 生成的模块 mod 上，操作如下。\n\n```python\ns = tvm.s_tir.Schedule(mod)\ns.work_on(\"fused_matmul_add_relu\")\ns.compute_inline(s.get_sblock(\"T_add\"))\nprint(s.mod.script())\n```\n\n这次打印的程序只剩矩阵乘的中间缓冲区。后面一段循环已经变成 `max(matmul[i,j]+b[j],0)`，没有单独的加法写回。矩阵乘还有沿 k 的归约，不能照搬同一条指令把部分和当成最终值。",
+          "research_query": "site:tvm.apache.org s_tir schedule compute_inline reverse_compute_inline PrimFunc block consumer cache intermediate | site:tvm.apache.org \"compute_inline\" TIR schedule s_tir compute producer API",
+          "references": [
+            {
+              "title": "Apache TVM · compute_inline 与 reverse_compute_inline 源码示例",
+              "url": "https://raw.githubusercontent.com/apache/tvm/main/python/tvm/s_tir/schedule/schedule.py"
+            }
+          ]
+        },
+        {
+          "question": "张量程序里写了 T.axis.remap(\"SSR\", …) 和 T.init()。为什么不能每次乘加以后顺手做 ReLU？",
+          "answer": "前两个 S 表示空间轴 i、j，它们选定要写的输出元素。R 表示归约轴 k，同一输出位置需要累加多个乘积。`T.init()` 描述每个归约结果在开始累加前如何初始化，例如把 `C[i,j]` 置零。把初始化写进每次普通更新，就只会留下最后一个乘积。\n\nReLU 也有自己的正确位置。假设只有两项乘积，分别为 −3 和 5，偏置为零。全部加完再取非负部分得到 2。第一步就把 −3 截成零，第二步就会得到 5。可以让最后的加偏置和激活紧跟已经完成的输出小块，减少中间写回，但必须保留每个元素沿 k 累加完成以后才应用非线性的依赖。",
+          "research_query": "site:tvm.apache.org tensorir reduction block T.init spatial axis reduction axis schedule matmul order ReLU | site:github.com apache tvm docs tensor_ir creation T.axis.remap SSR T.init reduction matmul",
+          "references": [
+            {
+              "title": "tvm/docs/deep_dive/tensor_ir/learning.rst at main · apache/tvm · GitHub",
+              "url": "https://github.com/apache/tvm/blob/main/docs/deep_dive/tensor_ir/learning.rst?plain=1"
+            }
+          ]
+        },
+        {
+          "question": "如果输出宽度从 24 改成 25，仍然每八列做一组向量化，最后七个多出来的下标谁负责拦住？",
+          "answer": "沿用前面的调度对象，取激活这个计算块的列循环 j，拆成外层块号和长度为八的内层。外层取整到四次，原来的列号就是 `8×jo+ji`。\n\n```python\nblock = s.get_sblock(\"compute\")\ni,j = s.get_loops(block)\njo,ji = s.split(j,factors=[None,8])\ns.vectorize(ji)\n```\n\n我把输入权重改为 `32×25`，打印出的 TensorIR 里有 `T.where(jo*8+ji<25)`。最后一组只有列 24 满足条件，其余七个下标不应访问输入输出。编译到 LLVM 后与 NumPy 对照，最大绝对差约 `1.91×10⁻⁶`。实际机器码可能用掩码访存或标量尾循环，还要看目标指令集和后端降低结果。",
+          "research_query": "site:github.com apache tvm s_tir schedule split vectorize loop non divisible predicate example",
+          "references": [
+            {
+              "title": "TVM Schedule · split 的补齐条件和 vectorize",
+              "url": "https://raw.githubusercontent.com/apache/tvm/main/python/tvm/s_tir/schedule/schedule.py"
+            }
+          ]
+        },
+        {
+          "question": "我只把 target 从 LLVM 换成 CUDA，编译器就会自动把刚才那个 CPU 调度变成高效的 GPU 内核吗？",
+          "answer": "Target 让编译器知道面向哪类硬件生成代码，还可以提供 CPU 型号、GPU 架构、线程限制和可用库等信息。比如 `tvm.target.Target({\"kind\":\"cuda\",\"arch\":\"sm_80\"})` 指定了 NVIDIA 的目标架构。调度规则可以参考这些信息决定线程组织和可用指令，但具体采用哪些规则还取决于编译流程。\n\nCPU 的连续八列可以利用向量寄存器。移到 GPU，通常要重新考虑哪两条轴对应线程块、哪些列由相邻线程处理、乘法输入是否值得放进共享内存。没有合法 GPU 线程绑定的底层程序甚至可能通不过内存访问检查。我会查看调度后的程序和生成代码，再在目标设备上测同样输入的速度，不能靠改一个目标名字判断效率。",
+          "research_query": "site:tvm.apache.org documentation target attrs cpu mcpu llvm cuda arch max_num_threads shared memory per block target kind",
+          "references": [
+            {
+              "title": "tvm_tirx.target — Apache TVM",
+              "url": "https://tvm.apache.org/docs/reference/api/python/target.html"
+            }
+          ]
+        },
+        {
+          "question": "如果我要在返回 ReLU 结果的同时，把原始矩阵乘的结果也返回给调用者，TVM 还会把三步都合成一个函数吗？",
+          "answer": "我在同一个模块里把 `return y` 改成 `return y,p`，其中 p 是加偏置之前的矩阵乘结果，也把它声明成数据流输出。沿用同样的四步变换，得到的主函数先调用 `matmul`，再调用 `fused_add_relu`，最后返回两个张量。原先三者合在一个函数里的情况发生了变化。\n\n原因是 p 多了一条直接通向外部的使用路径。现在不能把它当成只供后面加法使用、可以无条件消掉的中间量。自动融合会根据各条使用路径和算子模式决定边界。手写一个同时写出原矩阵乘和激活结果的多输出内核仍然可能合法，代价是保存额外结果，不能由这次自动分组推断它必然做不到。",
+          "research_query": "site:tvm.apache.org Relax graph fusion post dominator multiple consumers branch intermediate outside pattern FuseOps FuseTIR",
+          "references": [
+            {
+              "title": "Operator Fusion — Apache TVM",
+              "url": "https://tvm.apache.org/docs/arch/fusion.html"
+            }
+          ]
+        },
+        {
+          "question": "为什么需要 MetaSchedule？编译器已经知道循环长度和硬件型号，直接选最大的分块不行吗？",
+          "answer": "块变大可能复用更多输入，也可能把寄存器和共享内存占满，导致同时驻留的线程块减少。即使是 CPU，相同的乘加数也会因缓存布局、向量化和尾部处理出现不同耗时。只看矩阵尺寸和峰值算力，通常无法准确排出候选方案的快慢。\n\nMetaSchedule 可以把分块、重排、并行等选择表示成可重放的调度轨迹。搜索策略产生候选，用代价模型辅助筛选，构建并在目标执行环境里计时，再把实测结果反馈给搜索。记录库中保留工作负载、轨迹和运行时间。换了形状、数据类型或目标平台，原来的最佳记录未必匹配，需要检查命中情况和实际性能。",
+          "research_query": "site:tvm.apache.org MetaSchedule schedule trace cost model runner builder database tuning records search candidate TVM",
+          "references": [
+            {
+              "title": "MetaSchedule: Search-Based Auto-Tuning — Apache TVM",
+              "url": "https://tvm.apache.org/docs/deep_dive/tensor_ir/tutorials/meta_schedule.html"
+            }
+          ]
+        },
+        {
+          "question": "最后调用的是 Relax VirtualMachine。难道 TVM 把矩阵乘的每一次乘加都交给虚拟机解释执行？",
+          "answer": "在这里采用的字节码路径里，虚拟机负责执行较高层的控制和调用逻辑，例如准备参数与存储、调用函数、处理返回值。矩阵乘的各重循环已经位于张量函数内部，编译时由 LLVM 等后端生成目标机器代码。一次调用就可以完成整块计算，虚拟机无须解释内层每一次乘法。\n\n可以把可执行对象拆开看，里面有函数表、字节码、常量池以及导入的已编译模块。示例中 `vm[\"main\"](x,w,b)` 启动高层入口，真正计算的是入口调用的底层函数。如果时间线里充满微小调用，我会检查图是否碎成了许多独立函数。若时间都在一个很大的矩阵乘里，就应该看那个算子的实现。",
+          "research_query": "site:tvm.apache.org Relax VM executable compilation constant pool bytecode native kernels packed function runtime vmcodegen",
+          "references": [
+            {
+              "title": "Relax Virtual Machine — Apache TVM",
+              "url": "https://tvm.apache.org/docs/arch/relax_vm.html"
+            }
+          ]
+        },
+        {
+          "question": "没有时间在每种硬件上跑几千次调优，新模型当天就要上线。你会让 TVM 走哪条编译路径？",
+          "answer": "我会先保留必要的图变换，再根据目标平台给常见算子应用已有的调度规则。以 GPU 为例，可以让 DLight 先识别矩阵乘、逐元素和归约等模式，应用匹配的默认调度，未命中的部分检查是否有可用的后备实现。对成熟库已经擅长的形状，也可以比较外部库调用与生成内核的效果。\n\n第一版先验证模型输出、动态形状范围和实际可执行性，再用代表性输入定位占时最大的几个函数。比如某个固定形状的矩阵乘占掉一半时间，就把有限的搜索预算投在那里，保存结果供相同工作负载重用。这样能明确区分默认规则给出的可运行版本，以及经过实机测量后值得替换的部分。",
+          "research_query": "site:tvm.apache.org tvm DLight default schedule target GPU matmul thread_binding TensorCore rules fallback compiler",
+          "references": [
+            {
+              "title": "Customize Optimization — Apache TVM",
+              "url": "https://tvm.apache.org/docs/how_to/tutorials/customize_opt.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:tvm.apache.org docs TVM deep dive compilation flow Relax TensorIR IRModule Target runtime transformation fuseops | site:github.com apache tvm 0.27 tirx s_tir TensorIR schedule tvm.script tirx as T Relax LegalizeOps",
+      "references": [
+        {
+          "title": "Customize Optimization — Apache TVM",
+          "url": "https://tvm.apache.org/docs/how_to/tutorials/customize_opt.html"
+        },
+        {
+          "title": "Relax Virtual Machine — Apache TVM",
+          "url": "https://tvm.apache.org/docs/arch/relax_vm.html"
+        },
+        {
+          "title": "Apache TVM · tirx 与 s_tir 的分工",
+          "url": "https://github.com/apache/tvm/blob/main/docs/deep_dive/tensor_ir/index.rst?plain=1"
+        }
+      ],
+      "spoken": "TVM 把“要算什么”和“在这块硬件上怎样执行”分开表示。以 `Y=ReLU(XW+b)` 为例，图层能看见矩阵乘、偏置和激活之间的依赖，适合决定哪些调用能合并。到了张量程序层，可以看到每一重循环、读写的缓冲区和归约轴，才有条件决定怎样分块、向量化或绑定 GPU 线程。",
+      "detail": "我用 TVM 0.27.0.post1 跑了一个例子。X 是 `16×32`，W 是 `32×24`，偏置长度 24。Relax 的 `LegalizeOps` 把三个高层运算变成对三个底层函数的调用。标注运算模式后，`FuseOps` 在图上划出融合区域，`FuseTIR` 再把它们组成一个 `fused_matmul_add_relu`。此时函数里仍能看到三段循环和两块中间缓冲区。\n\n下一步才针对目标安排这些循环。例如在 CPU 上把输出列按八个一组向量化，或在 GPU 上把输出块映射到线程块。最终由后端生成目标代码，运行时负责按图调用。我把例子编译到 LLVM，在 CPU 上用 NumPy 对照，FP32 最大绝对差约 `1.91×10⁻⁶`。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG010-Q35",
+        "infra:IG019-Q05",
+        "infra:IG023-Q05",
+        "infra:IG118-Q21",
+        "infra:IG137-Q18",
+        "infra:IG149-Q04",
+        "infra:IG149-Q26",
+        "infra:IG165-Q02"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "Apache TVM · TensorIR",
+      "https://tvm.apache.org/docs/arch/relax.html"
+    ],
+    [
+      "Ray Serve LLM",
+      "https://docs.ray.io/en/latest/serve/llm/"
+    ],
+    [
+      "Kubernetes · Schedule GPUs",
+      "https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/"
+    ]
+  ]
+}

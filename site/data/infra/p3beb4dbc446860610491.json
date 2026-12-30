@@ -1,1 +1,447 @@
-@site/data/infra/p3beb4dbc446860610491.json
+{
+  "id": "point:p3beb4dbc446860610491",
+  "title": "GPU 并行与并发",
+  "questions": [
+    {
+      "title": "GPU 并行与并发",
+      "prompt": "GPU 并行与并发：CUDA 编程中并行性与并发性的区别？",
+      "spoken": "GPU 矩阵转置的难点是输入和输出的连续方向相反。直接让线程从一行读、按列写，会让 global memory 写入不合并，带宽利用率很差。常见高性能实现用二维 tile。线程先按行合并读取 global memory 到 shared memory，__syncthreads() 后交换读写索引，再按行从 shared memory 读取并合并写到转置后的 global memory。shared tile 通常加一列 padding 或使用 swizzle，避免转置阶段的 bank conflict。边界 tile 要用 M/N 判断，不能假设尺寸是 32 的倍数。",
+      "detail": "对 row-major M×N 矩阵 A，输出 B 的形状是 N×M，元素关系为 B[j,i]=A[i,j]。直接 kernel 中让同一 warp 的线程写 B 的一列，地址间隔为输出 leading dimension，global store 可能需要很多内存事务。CUDA Best Practices 的示例使用 32×32 tile，把 global load 和 store 都组织成连续访问，中间通过 shared memory 重排。\n\nshared memory 有 32 个 bank，连续 32-bit word 映射到连续 bank。未加 padding 的 tile[32][32] 在按列读取时，同一 warp 可能落到同一 bank，访问被串行化。把 tile 声明为 tile[32][33]，或使用适合布局的 swizzle，可以让列访问分散到不同 bank。TMA 文档也展示了 128B swizzle 如何消除转置中的 bank conflict。\n\n正确性方面，load 后的 __syncthreads() 保证所有线程写完 shared tile，store 前不能遗漏。边界线程要避免越界，必要时填零或只对合法元素写回。性能验收应看有效带宽、global transactions、shared bank conflicts、occupancy、寄存器/SMEM 和非整齐尺寸下的吞吐。",
+      "probes": [
+        {
+          "question": "为什么直接转置会让 global memory 访问很慢？【题库索引:p3beb4dbc446860610491.json-0-0】",
+          "answer": "输入按行存储，线程按行读时地址连续，但转置后若线程直接按列写输出，地址间隔是输出的 leading dimension。一个 warp 的写入会跨很多内存段，产生更多事务，带宽利用率下降。shared tile 把写入方向重新组织成连续访问。【题库索引:p3beb4dbc446860610491.json-0-0】",
+          "interviewer_checks": "是否能说明连续访问、shared tile、同步、bank conflict、边界和有效带宽。",
+          "answer_route": "先解释读写方向问题，再给 tile/padding 实现，最后用 profiler 和边界测试验收。",
+          "detail": "围绕 GPU 矩阵转置的真实工程追问。"
+        },
+        {
+          "question": "shared tile 为什么能同时改善读和写？【题库索引:p3beb4dbc446860610491.json-0-1】",
+          "answer": "线程先以连续地址从输入读入 shared memory，保证 global load 合并。同步后从 tile 的转置索引读取，再以连续地址写到输出。shared memory 承担的是片上重排，避免 global memory 直接做跨步访问。【题库索引:p3beb4dbc446860610491.json-0-1】",
+          "interviewer_checks": "是否能说明连续访问、shared tile、同步、bank conflict、边界和有效带宽。",
+          "answer_route": "先解释读写方向问题，再给 tile/padding 实现，最后用 profiler 和边界测试验收。",
+          "detail": "围绕 GPU 矩阵转置的真实工程追问。"
+        },
+        {
+          "question": "为什么 tile[32][32] 会有 bank conflict？【题库索引:p3beb4dbc446860610491.json-0-2】",
+          "answer": "32 个线程按列访问时，每个线程地址相差一整行 32 个 float，映射到同一个 shared bank。硬件把同一 bank 的请求拆成多次，带宽下降。把行宽改为 33 或用 swizzle 改变映射，能让列元素分散到不同 bank。【题库索引:p3beb4dbc446860610491.json-0-2】",
+          "interviewer_checks": "是否能说明连续访问、shared tile、同步、bank conflict、边界和有效带宽。",
+          "answer_route": "先解释读写方向问题，再给 tile/padding 实现，最后用 profiler 和边界测试验收。",
+          "detail": "围绕 GPU 矩阵转置的真实工程追问。"
+        },
+        {
+          "question": "padding 一列为什么常用 33 而不是 32？【题库索引:p3beb4dbc446860610491.json-0-3】",
+          "answer": "对 float tile，行跨度从 32 改成 33 后，线程按列访问的 bank index 每行增加 1，不再全部落在同一 bank。它只增加一列 shared memory，代价很小。其他 dtype、tile 宽度和向量化访问要重新计算 bank 映射。【题库索引:p3beb4dbc446860610491.json-0-3】",
+          "interviewer_checks": "是否能说明连续访问、shared tile、同步、bank conflict、边界和有效带宽。",
+          "answer_route": "先解释读写方向问题，再给 tile/padding 实现，最后用 profiler 和边界测试验收。",
+          "detail": "围绕 GPU 矩阵转置的真实工程追问。"
+        },
+        {
+          "question": "边界尺寸不是 tile 倍数时如何处理？【题库索引:p3beb4dbc446860610491.json-0-4】",
+          "answer": "每个线程根据 row<M、col<N 判断输入 load 和输出 store。越界线程可以不读写，或在需要完整 tile 的算法中写入中性值。同步仍需由整个 block 到达，不能让边界线程绕过 __syncthreads。【题库索引:p3beb4dbc446860610491.json-0-4】",
+          "interviewer_checks": "是否能说明连续访问、shared tile、同步、bank conflict、边界和有效带宽。",
+          "answer_route": "先解释读写方向问题，再给 tile/padding 实现，最后用 profiler 和边界测试验收。",
+          "detail": "围绕 GPU 矩阵转置的真实工程追问。"
+        },
+        {
+          "question": "非 contiguous 输入还能用同一转置 kernel 吗？【题库索引:p3beb4dbc446860610491.json-0-5】",
+          "answer": "不能假设 stride 等于列数。索引要使用实际 input stride 和 output stride，或先 contiguous。非连续 stride 可能让 global load 不合并，需要单独的通用 kernel 或在上游重排。功能和性能要分别测试。【题库索引:p3beb4dbc446860610491.json-0-5】",
+          "interviewer_checks": "是否能说明连续访问、shared tile、同步、bank conflict、边界和有效带宽。",
+          "answer_route": "先解释读写方向问题，再给 tile/padding 实现，最后用 profiler 和边界测试验收。",
+          "detail": "围绕 GPU 矩阵转置的真实工程追问。"
+        },
+        {
+          "question": "TMA swizzle 和手工 padding 怎么选？【题库索引:p3beb4dbc446860610491.json-0-6】",
+          "answer": "padding 简单、兼容范围广，适合经典 shared tile。TMA swizzle 可在支持的架构上改变 shared layout，消除特定矩阵转置的 bank conflict，并配合异步搬运。它需要 tensor map、barrier 和架构支持，部署前要有普通路径 fallback。【题库索引:p3beb4dbc446860610491.json-0-6】",
+          "interviewer_checks": "是否能说明连续访问、shared tile、同步、bank conflict、边界和有效带宽。",
+          "answer_route": "先解释读写方向问题，再给 tile/padding 实现，最后用 profiler 和边界测试验收。",
+          "detail": "围绕 GPU 矩阵转置的真实工程追问。"
+        },
+        {
+          "question": "如何确认性能瓶颈是 bank conflict 而不是 global memory？【题库索引:p3beb4dbc446860610491.json-0-7】",
+          "answer": "用 Nsight Compute 看 shared bank conflict、shared transactions、global transactions、memory throughput 和 warp stall。先比较无 padding/有 padding，若 shared conflict 显著下降而 global 指标不变，说明主要收益来自 shared。还要测端到端时间，避免只优化局部计数器。【题库索引:p3beb4dbc446860610491.json-0-7】",
+          "interviewer_checks": "是否能说明连续访问、shared tile、同步、bank conflict、边界和有效带宽。",
+          "answer_route": "先解释读写方向问题，再给 tile/padding 实现，最后用 profiler 和边界测试验收。",
+          "detail": "围绕 GPU 矩阵转置的真实工程追问。"
+        },
+        {
+          "question": "矩阵转置为什么通常是带宽受限？【题库索引:p3beb4dbc446860610491.json-0-8】",
+          "answer": "每个元素只做一次读和一次写，算术量很低，性能主要由 global memory 事务和有效带宽决定。shared tile 的计算很少，目标是让读写接近合并并减少重复事务。小矩阵则可能受 kernel launch 和同步开销影响。【题库索引:p3beb4dbc446860610491.json-0-8】",
+          "interviewer_checks": "是否能说明连续访问、shared tile、同步、bank conflict、边界和有效带宽。",
+          "answer_route": "先解释读写方向问题，再给 tile/padding 实现，最后用 profiler 和边界测试验收。",
+          "detail": "围绕 GPU 矩阵转置的真实工程追问。"
+        },
+        {
+          "question": "你会怎样验收一个转置 kernel？【题库索引:p3beb4dbc446860610491.json-0-9】",
+          "answer": "覆盖方阵、长宽矩阵、小尺寸、非 tile 倍数、不同 dtype、stride 和随机数据，与高精度 reference 比较。用 sanitizer 查越界和 race，再测有效带宽、事务、bank conflict、occupancy 和端到端 latency。至少在两代目标 GPU 上验证 padding/swizzle 路径。【题库索引:p3beb4dbc446860610491.json-0-9】",
+          "interviewer_checks": "是否能说明连续访问、shared tile、同步、bank conflict、边界和有效带宽。",
+          "answer_route": "先解释读写方向问题，再给 tile/padding 实现，最后用 profiler 和边界测试验收。",
+          "detail": "围绕 GPU 矩阵转置的真实工程追问。"
+        }
+      ],
+      "origins": [
+        "infra:IG100-Q02",
+        "infra:IG170-Q13"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "GPU 矩阵转置的难点是输入和输出的连续方向相反。直接让线程从一行读、按列写，会让 global memory 写入不合并，带宽利用率很差。常见高性能实现用二维 tile。线程先按行合并读取 global memory 到 shared memory，__syncthreads() 后交换读写索引，再按行从 shared memory 读取并合并写到转置后的 global memory。shared tile 通常加一列 padding 或使用 swizzle，避免转置阶段的 bank conflict。边界 tile 要用 M/N 判断，不能假设尺寸是 32 的倍数。"
+          },
+          {
+            "label": "原理链路",
+            "body": "对 row-major M×N 矩阵 A，输出 B 的形状是 N×M，元素关系为 B[j,i]=A[i,j]。直接 kernel 中让同一 warp 的线程写 B 的一列，地址间隔为输出 leading dimension，global store 可能需要很多内存事务。CUDA Best Practices 的示例使用 32×32 tile，把 global load 和 store 都组织成连续访问，中间通过 shared memory 重排。\n\nshared memory 有 32 个 bank，连续 32-bit word 映射到连续 bank。未加 padding 的 tile[32][32] 在按列读取时，同一 warp 可能落到同一 bank，访问被串行化。把 tile 声明为 tile[32][33]，或使用适合布局的 swizzle，可以让列访问分散到不同 bank。TMA 文档也展示了 128B swizzle 如何消除转置中的 bank conflict。\n\n正确性方面，load 后的 __syncthreads() 保证所有线程写完 shared tile，store 前不能遗漏。边界线程要避免越界，必要时填零或只对合法元素写回。性能验收应看有效带宽、global transactions、shared bank conflicts、occupancy、寄存器/SMEM 和非整齐尺寸下的吞吐。"
+          },
+          {
+            "label": "工程落地",
+            "body": "使用二维 grid，每个 block 负责 TILE×TILE，线程按 row-major 从 A 读取到 shared tile。同步后以 tile[tx][ty] 的索引读出并写入 B。对非整齐边界使用 if(row<M && col<N)，并分别检查输入和输出索引。padding/swizzle 要与 dtype、tile 宽度和架构匹配。"
+          },
+          {
+            "label": "性能证据",
+            "body": "报告有效带宽=2×元素总字节/时间、global load/store transactions、shared bank conflict、L2 命中、occupancy、寄存器/SMEM 和端到端吞吐。比较 naive、padding、swizzle、不同 tile/线程配置，并覆盖方阵、长宽矩阵和小尺寸。"
+          },
+          {
+            "label": "故障边界",
+            "body": "漏掉同步会读到未完成的 shared 数据，padding 只解决 bank conflict，不会自动修复越界。矩阵 stride、非 contiguous 输入、不同 dtype、TMA barrier 和边界 tile 需要分别验证。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "tile 更大可减少边界和提高复用，但会增加 shared memory/寄存器，降低 occupancy。padding 多一列带来少量容量开销，swizzle 需要硬件和布局支持。以真实尺寸和有效带宽做取舍。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "kernel",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "CUDA Programming Guide: Writing SIMT Kernels",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html",
+          "summary": "给出矩阵转置示例、global memory coalescing 和 shared memory 使用原则。"
+        },
+        {
+          "title": "CUDA C++ Best Practices Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html",
+          "summary": "说明 shared memory bank、冲突串行化、tile 重排和有效带宽。"
+        },
+        {
+          "title": "CUDA Async Copies and Swizzling",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html",
+          "summary": "以矩阵转置说明 shared-memory swizzle、bank conflict 与 TMA 布局。"
+        }
+      ]
+    },
+    {
+      "title": "CUDA Broadcast 4D Elementwise",
+      "prompt": "如何实现支持 PyTorch broadcast 语义的 4D tensor elementwise 乘法？",
+      "spoken": "4D broadcast elementwise kernel 的关键是把 PyTorch 的尾维对齐规则转换成 stride 计算。两个 tensor 从最后一维向前比较，维度相等、某一方为 1 或某一方缺失时可广播，输出维度取最大值。实现时先把较少维度左侧补 1，再为每个输入构造 aligned stride。输出坐标在 broadcast 维上对应的输入 stride 设为 0，这样不同输出位置会重复读取同一个值，避免真的 materialize expanded tensor。每个线程处理一个线性输出元素，边界和非 contiguous stride 都要正确。",
+      "detail": "PyTorch broadcasting 不复制数据，expand view 会把被扩展维的 stride 设为 0。对输出坐标 o[d]，输入地址可以写成 base + Σ_d (o[d] < input_size[d] ? o[d] : 0)·input_stride[d]。更稳妥的做法是把线性 index 反解为 4D 坐标，再分别应用两个输入的 aligned size/stride。\n\n4D kernel 需要处理输入维数少于 4、size=1、0-size tensor、非 contiguous stride 和 dtype promotion。输出 shape 由 trailing dimensions 决定，in-place 写入还要遵守 PyTorch 不允许通过 broadcast 改变被写 tensor shape 的规则。若输入来自 expand，多个输出线程可能读取同一地址，但只要输出独立写入就没有写冲突；不能对 expanded input 做原地写。\n\n性能上，线性输出写入应尽量连续，线程沿最后一维映射以获得 coalesced store。广播输入可能被一个 warp 重复读取同一地址，缓存和硬件 broadcast 通常能减少流量，但跨更高维 stride 的输入仍可能不合并。对小广播张量可放入常量/只读 cache 或寄存器，前提是不要增加寄存器压力。",
+      "probes": [
+        {
+          "question": "PyTorch 广播为什么要从尾维开始对齐？【题库索引:p3beb4dbc446860610491.json-1-0】",
+          "answer": "规则要求从最后一维向前比较，维度相等、某一方为 1 或不存在才兼容。少维 tensor 在左侧补 1，不是右侧补。输出每一维取两者最大值，kernel 的 aligned size/stride 也必须按这个顺序生成。【题库索引:p3beb4dbc446860610491.json-1-0】",
+          "interviewer_checks": "是否能把尾维广播规则、stride=0、4D 坐标、非连续布局和原地写约束落到 kernel。",
+          "answer_route": "先定义 shape/stride 规则，再讲地址计算与 fast path，最后用 PyTorch 语义回归。",
+          "detail": "围绕 CUDA Broadcast 4D Elementwise 的真实工程追问。"
+        },
+        {
+          "question": "stride=0 是如何表达广播的？【题库索引:p3beb4dbc446860610491.json-1-1】",
+          "answer": "一个 size=1 的维扩展到更大尺寸时，多个逻辑位置实际指向同一物理值。expand view 把该维 stride 设为 0，因此地址公式中这一维无论坐标是多少都不增加偏移。kernel 读取可以重复，不能对这种 view 做原地写。【题库索引:p3beb4dbc446860610491.json-1-1】",
+          "interviewer_checks": "是否能把尾维广播规则、stride=0、4D 坐标、非连续布局和原地写约束落到 kernel。",
+          "answer_route": "先定义 shape/stride 规则，再讲地址计算与 fast path，最后用 PyTorch 语义回归。",
+          "detail": "围绕 CUDA Broadcast 4D Elementwise 的真实工程追问。"
+        },
+        {
+          "question": "4D kernel 怎么处理输入只有 2D 或 3D？【题库索引:p3beb4dbc446860610491.json-1-2】",
+          "answer": "把输入 shape 和 stride 左侧补 1，变成四维 aligned 表示。例如 [H,W] 变成 [1,1,H,W]。补位的 stride 可以设为 0 或按 view 语义处理，因为这些维度只用于坐标统一，不改变最后两维的真实地址。【题库索引:p3beb4dbc446860610491.json-1-2】",
+          "interviewer_checks": "是否能把尾维广播规则、stride=0、4D 坐标、非连续布局和原地写约束落到 kernel。",
+          "answer_route": "先定义 shape/stride 规则，再讲地址计算与 fast path，最后用 PyTorch 语义回归。",
+          "detail": "围绕 CUDA Broadcast 4D Elementwise 的真实工程追问。"
+        },
+        {
+          "question": "为什么不能先调用 expand 再把完整 tensor 拷贝出来？【题库索引:p3beb4dbc446860610491.json-1-3】",
+          "answer": "expand 本身不复制，但 materialize 会按输出大小分配和写入完整广播结果，增加显存和带宽。直接在 elementwise kernel 中使用 stride=0 读取，可以一次完成广播和运算，避免中间张量。【题库索引:p3beb4dbc446860610491.json-1-3】",
+          "interviewer_checks": "是否能把尾维广播规则、stride=0、4D 坐标、非连续布局和原地写约束落到 kernel。",
+          "answer_route": "先定义 shape/stride 规则，再讲地址计算与 fast path，最后用 PyTorch 语义回归。",
+          "detail": "围绕 CUDA Broadcast 4D Elementwise 的真实工程追问。"
+        },
+        {
+          "question": "按通道广播时怎样保证读写都合并？【题库索引:p3beb4dbc446860610491.json-1-4】",
+          "answer": "让线程沿输出最后一维连续映射，输出 store 连续。按通道输入的 stride 可能在较高维，warp 内很多线程会读取同一或少量地址，cache/broadcast 能复用。若输入布局导致跨大 stride 访问，可先重排或使用针对 layout 的 fast path。【题库索引:p3beb4dbc446860610491.json-1-4】",
+          "interviewer_checks": "是否能把尾维广播规则、stride=0、4D 坐标、非连续布局和原地写约束落到 kernel。",
+          "answer_route": "先定义 shape/stride 规则，再讲地址计算与 fast path，最后用 PyTorch 语义回归。",
+          "detail": "围绕 CUDA Broadcast 4D Elementwise 的真实工程追问。"
+        },
+        {
+          "question": "非 contiguous 输入的地址计算要注意什么？【题库索引:p3beb4dbc446860610491.json-1-5】",
+          "answer": "不能用 contiguous 的线性公式代替真实 stride。每个维度偏移是 coordinate*stride，stride 可能不连续、为 0 或来自 transpose/slice。输出也要使用自身 stride，或明确要求 contiguous 并在框架层插入转换。【题库索引:p3beb4dbc446860610491.json-1-5】",
+          "interviewer_checks": "是否能把尾维广播规则、stride=0、4D 坐标、非连续布局和原地写约束落到 kernel。",
+          "answer_route": "先定义 shape/stride 规则，再讲地址计算与 fast path，最后用 PyTorch 语义回归。",
+          "detail": "围绕 CUDA Broadcast 4D Elementwise 的真实工程追问。"
+        },
+        {
+          "question": "0-size tensor 的广播应该返回什么？【题库索引:p3beb4dbc446860610491.json-1-6】",
+          "answer": "PyTorch 的广播规则要求维度匹配、为 1 或缺失，0 不能和非 0 任意兼容。若输出含 0 个元素，kernel 不应启动有效线程，但 shape 检查和输出元数据仍要正确。不要因为 numel=0 而跳过不合法 shape 的验证。【题库索引:p3beb4dbc446860610491.json-1-6】",
+          "interviewer_checks": "是否能把尾维广播规则、stride=0、4D 坐标、非连续布局和原地写约束落到 kernel。",
+          "answer_route": "先定义 shape/stride 规则，再讲地址计算与 fast path，最后用 PyTorch 语义回归。",
+          "detail": "围绕 CUDA Broadcast 4D Elementwise 的真实工程追问。"
+        },
+        {
+          "question": "dtype promotion 应该在 kernel 里还是框架层做？【题库索引:p3beb4dbc446860610491.json-1-7】",
+          "answer": "要遵循 PyTorch 的类型提升规则，通常在 dispatch 阶段确定计算 dtype 和输出 dtype，再选择对应 kernel。不能让每个线程临时猜类型，否则会有分支、精度和输出类型不一致。对 half/bfloat16 还要明确累加和写回策略。【题库索引:p3beb4dbc446860610491.json-1-7】",
+          "interviewer_checks": "是否能把尾维广播规则、stride=0、4D 坐标、非连续布局和原地写约束落到 kernel。",
+          "answer_route": "先定义 shape/stride 规则，再讲地址计算与 fast path，最后用 PyTorch 语义回归。",
+          "detail": "围绕 CUDA Broadcast 4D Elementwise 的真实工程追问。"
+        },
+        {
+          "question": "广播输入能不能作为输出原地更新？【题库索引:p3beb4dbc446860610491.json-1-8】",
+          "answer": "如果输出 shape 大于原 tensor，PyTorch in-place 不允许通过广播改变被写 tensor shape。即使 shape 恰好相同，expanded view 的多个逻辑元素可能映射到同一地址，写入会产生覆盖。kernel 应拒绝 alias/stride=0 的可写输入，或先 clone。【题库索引:p3beb4dbc446860610491.json-1-8】",
+          "interviewer_checks": "是否能把尾维广播规则、stride=0、4D 坐标、非连续布局和原地写约束落到 kernel。",
+          "answer_route": "先定义 shape/stride 规则，再讲地址计算与 fast path，最后用 PyTorch 语义回归。",
+          "detail": "围绕 CUDA Broadcast 4D Elementwise 的真实工程追问。"
+        },
+        {
+          "question": "你会怎样验收一个 4D broadcast CUDA kernel？【题库索引:p3beb4dbc446860610491.json-1-9】",
+          "answer": "覆盖标量、按最后一维、按通道、按 batch、缺维、size=1、非 contiguous、transpose、0-size、不同 dtype 和不合法 shape。与 PyTorch reference 比较 shape、dtype、stride、数值和异常类型，随后测 coalescing、带宽、occupancy、寄存器和 fast path 回退率。【题库索引:p3beb4dbc446860610491.json-1-9】",
+          "interviewer_checks": "是否能把尾维广播规则、stride=0、4D 坐标、非连续布局和原地写约束落到 kernel。",
+          "answer_route": "先定义 shape/stride 规则，再讲地址计算与 fast path，最后用 PyTorch 语义回归。",
+          "detail": "围绕 CUDA Broadcast 4D Elementwise 的真实工程追问。"
+        }
+      ],
+      "origins": [
+        "web:aiinfra-023"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "4D broadcast elementwise kernel 的关键是把 PyTorch 的尾维对齐规则转换成 stride 计算。两个 tensor 从最后一维向前比较，维度相等、某一方为 1 或某一方缺失时可广播，输出维度取最大值。实现时先把较少维度左侧补 1，再为每个输入构造 aligned stride。输出坐标在 broadcast 维上对应的输入 stride 设为 0，这样不同输出位置会重复读取同一个值，避免真的 materialize expanded tensor。每个线程处理一个线性输出元素，边界和非 contiguous stride 都要正确。"
+          },
+          {
+            "label": "原理链路",
+            "body": "PyTorch broadcasting 不复制数据，expand view 会把被扩展维的 stride 设为 0。对输出坐标 o[d]，输入地址可以写成 base + Σ_d (o[d] < input_size[d] ? o[d] : 0)·input_stride[d]。更稳妥的做法是把线性 index 反解为 4D 坐标，再分别应用两个输入的 aligned size/stride。\n\n4D kernel 需要处理输入维数少于 4、size=1、0-size tensor、非 contiguous stride 和 dtype promotion。输出 shape 由 trailing dimensions 决定，in-place 写入还要遵守 PyTorch 不允许通过 broadcast 改变被写 tensor shape 的规则。若输入来自 expand，多个输出线程可能读取同一地址，但只要输出独立写入就没有写冲突；不能对 expanded input 做原地写。\n\n性能上，线性输出写入应尽量连续，线程沿最后一维映射以获得 coalesced store。广播输入可能被一个 warp 重复读取同一地址，缓存和硬件 broadcast 通常能减少流量，但跨更高维 stride 的输入仍可能不合并。对小广播张量可放入常量/只读 cache 或寄存器，前提是不要增加寄存器压力。"
+          },
+          {
+            "label": "工程落地",
+            "body": "启动前根据两个 shape 从尾到头生成 output size、aligned size 和 aligned stride。4D kernel 中每个线程将线性 output index 反解为 n,c,h,w，按 stride 计算 x/y 地址。广播维 stride=0，输入不连续时直接使用真实 stride。输出 tensor 由框架分配，kernel 只写合法线性范围。"
+          },
+          {
+            "label": "性能证据",
+            "body": "测量输出写带宽、输入读取事务、L2 命中、kernel latency、occupancy、寄存器和不同 shape 的吞吐。比较 contiguous、channels-last、标量广播、按通道广播和大张量广播，观察是否需要专门 fast path。"
+          },
+          {
+            "label": "故障边界",
+            "body": "shape 不可广播、0-size、负 stride、dtype promotion、非 contiguous、expanded view 原地写和整数溢出都是边界。输出地址不能复用输入导致覆盖，广播输入只读。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "通用 stride kernel 支持范围广但索引开销高。对常见 contiguous/标量/按通道模式可以提供特化 kernel，减少坐标反解，其他情况回退通用路径。以真实 shape 分布和正确性为前提做特化。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "cuda",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "PyTorch Broadcasting Semantics",
+          "url": "https://docs.pytorch.org/docs/2.16/notes/broadcasting.html",
+          "summary": "定义从尾维对齐、维度为 1/缺失可广播、输出 shape 和 in-place 约束。"
+        },
+        {
+          "title": "torch.Tensor.expand",
+          "url": "https://docs.pytorch.org/docs/stable/generated/torch.Tensor.expand.html",
+          "summary": "说明 expand 不分配新内存，并通过 stride=0 表示广播维，提醒 expanded view 原地写可能错误。"
+        },
+        {
+          "title": "CUDA Programming Guide: Memory Performance",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html",
+          "summary": "说明 warp global memory coalescing、32-byte transaction 和连续线程访问。"
+        }
+      ]
+    },
+    {
+      "title": "专家深挖 · GPU 并行与并发 · 性能剖析",
+      "prompt": "面试官围绕 GPU 并行与并发 的性能剖析会怎么拷问？",
+      "spoken": "广播 kernel 的专家追问会集中在语义、地址和性能三件事。语义上要遵循从尾维对齐、size=1/缺维扩展和输出 shape 规则。地址上要把每个输入的 aligned stride 传给 kernel，广播维 stride=0，非 contiguous 输入使用真实 stride。性能上要让输出写合并，对常见 contiguous、scalar、channel broadcast 做特化，对通用 stride 用可靠回退，并用 TensorIterator/PyTorch reference 验证 dtype、alias、0-size 和异常行为。",
+      "detail": "PyTorch TensorIterator 会维护 shape、element strides、common dtype、输入输出数量和 contiguous/trivial 1D 状态，正是通用 elementwise kernel 需要的元数据。实现自定义 4D kernel 时，可以借鉴这一思路，把广播和类型提升在 dispatch 阶段完成，而不是在每个线程重复判断。\n\n一个高质量 kernel 需要区分三种路径。连续同 shape 路径直接线性索引，减少坐标反解。标量或 size=1 广播路径把输入当常量或 stride=0 view。一般 stride 路径按四维坐标计算地址，支持 transpose/slice/expand，但索引指令多。alias 检查决定能否安全地写回，expanded input 或重叠 view 不能直接原地写。\n\n验收既要看功能也要看性能。功能比较输出 shape/dtype/stride、数值、NaN/Inf、错误类型和 autograd 需要的语义。性能看 kernel time、有效带宽、global transactions、cache hit、寄存器、occupancy 和 fast-path 命中率。对 shape 变化大或小张量场景，launch/index 开销可能超过内存带宽收益。",
+      "probes": [
+        {
+          "question": "为什么要在 dispatch 阶段做 shape canonicalization？【题库索引:p3beb4dbc446860610491.json-2-0】",
+          "answer": "把缺失维、size=1、stride 和 dtype 在启动前统一，kernel 内就能使用固定的 4D 地址公式。这样避免每个线程判断广播规则，也便于选择 contiguous、scalar 或通用 stride 路径。canonicalization 还要保存原始输出 shape、stride 和错误语义。【题库索引:p3beb4dbc446860610491.json-2-0】",
+          "interviewer_checks": "是否能把 TensorIterator 风格的元数据、dispatch、alias/autograd、特化与回退讲清楚。",
+          "answer_route": "先统一 shape/stride/dtype，再分路径实现，最后用语义和性能回归决定特化范围。",
+          "detail": "围绕 GPU 矩阵转置与 broadcast kernel 的专家深挖。"
+        },
+        {
+          "question": "TensorIterator 的 element_strides 对自定义 kernel 有什么参考价值？【题库索引:p3beb4dbc446860610491.json-2-1】",
+          "answer": "它把每个 operand 在规范化维度上的元素步长暴露出来，广播维通常是 0，非 contiguous 维保留真实跳步。自定义 kernel 可以用同样的数据结构传入 stride，避免默认按 contiguous 线性索引造成错误。【题库索引:p3beb4dbc446860610491.json-2-1】",
+          "interviewer_checks": "是否能把 TensorIterator 风格的元数据、dispatch、alias/autograd、特化与回退讲清楚。",
+          "answer_route": "先统一 shape/stride/dtype，再分路径实现，最后用语义和性能回归决定特化范围。",
+          "detail": "围绕 GPU 矩阵转置与 broadcast kernel 的专家深挖。"
+        },
+        {
+          "question": "为什么要把 common dtype 在 kernel 外决定？【题库索引:p3beb4dbc446860610491.json-2-2】",
+          "answer": "不同输入 dtype 可能需要类型提升、计算精度和输出 cast。若在线程内分支选择 dtype，会增加代码路径和寄存器，容易让不同线程或不同 shape 语义不一致。dispatch 先确定 common dtype，再调用特定模板，能和 PyTorch 保持一致。【题库索引:p3beb4dbc446860610491.json-2-2】",
+          "interviewer_checks": "是否能把 TensorIterator 风格的元数据、dispatch、alias/autograd、特化与回退讲清楚。",
+          "answer_route": "先统一 shape/stride/dtype，再分路径实现，最后用语义和性能回归决定特化范围。",
+          "detail": "围绕 GPU 矩阵转置与 broadcast kernel 的专家深挖。"
+        },
+        {
+          "question": "两个输入都能广播，但为什么输出仍可能不能原地写？【题库索引:p3beb4dbc446860610491.json-2-3】",
+          "answer": "广播只说明读取语义，输出需要完整的目标 shape。若把结果写回 size=1 或 stride=0 的输入，多个输出位置会覆盖同一地址。PyTorch in-place 也不允许通过广播改变被写 tensor shape，kernel 应检测 alias 和 overlap。【题库索引:p3beb4dbc446860610491.json-2-3】",
+          "interviewer_checks": "是否能把 TensorIterator 风格的元数据、dispatch、alias/autograd、特化与回退讲清楚。",
+          "answer_route": "先统一 shape/stride/dtype，再分路径实现，最后用语义和性能回归决定特化范围。",
+          "detail": "围绕 GPU 矩阵转置与 broadcast kernel 的专家深挖。"
+        },
+        {
+          "question": "如何设计 scalar broadcast 的快路径？【题库索引:p3beb4dbc446860610491.json-2-4】",
+          "answer": "把标量作为 kernel 参数或只读值，让每个线程直接复用，不必按 4D 坐标计算地址。要注意标量 dtype、NaN/Inf、类型提升和常量缓存。只有确认输入确实 numel=1 且无别名写入时才走该路径。【题库索引:p3beb4dbc446860610491.json-2-4】",
+          "interviewer_checks": "是否能把 TensorIterator 风格的元数据、dispatch、alias/autograd、特化与回退讲清楚。",
+          "answer_route": "先统一 shape/stride/dtype，再分路径实现，最后用语义和性能回归决定特化范围。",
+          "detail": "围绕 GPU 矩阵转置与 broadcast kernel 的专家深挖。"
+        },
+        {
+          "question": "为什么通用 stride kernel 在小 tensor 上可能更慢？【题库索引:p3beb4dbc446860610491.json-2-5】",
+          "answer": "每个线程都要做线性 index 反解、乘加 stride 和边界判断，指令开销可能超过内存读写本身，kernel launch 也占主要时间。对常见连续 shape 可以用 trivial 1D 路径，对极小 tensor 可考虑融合或由框架处理。【题库索引:p3beb4dbc446860610491.json-2-5】",
+          "interviewer_checks": "是否能把 TensorIterator 风格的元数据、dispatch、alias/autograd、特化与回退讲清楚。",
+          "answer_route": "先统一 shape/stride/dtype，再分路径实现，最后用语义和性能回归决定特化范围。",
+          "detail": "围绕 GPU 矩阵转置与 broadcast kernel 的专家深挖。"
+        },
+        {
+          "question": "重叠 view 怎样检测？【题库索引:p3beb4dbc446860610491.json-2-6】",
+          "answer": "stride=0 只是一个信号，transpose、as_strided 和负 stride 也可能让不同逻辑位置映射到同一物理地址。需要结合 storage offset、sizes、strides 做 overlap 检查，或拒绝不明确的原地写。只检查 shape 不够。【题库索引:p3beb4dbc446860610491.json-2-6】",
+          "interviewer_checks": "是否能把 TensorIterator 风格的元数据、dispatch、alias/autograd、特化与回退讲清楚。",
+          "answer_route": "先统一 shape/stride/dtype，再分路径实现，最后用语义和性能回归决定特化范围。",
+          "detail": "围绕 GPU 矩阵转置与 broadcast kernel 的专家深挖。"
+        },
+        {
+          "question": "广播 kernel 的 autograd 需要额外处理吗？【题库索引:p3beb4dbc446860610491.json-2-7】",
+          "answer": "如果只实现 forward，框架可能需要一个 backward kernel。广播输入的梯度要沿被广播维做 sum-reduction，size=1 维不能直接把输出梯度原样返回。forward 的 stride=0 读取不代表 backward 也能无修改地复用。【题库索引:p3beb4dbc446860610491.json-2-7】",
+          "interviewer_checks": "是否能把 TensorIterator 风格的元数据、dispatch、alias/autograd、特化与回退讲清楚。",
+          "answer_route": "先统一 shape/stride/dtype，再分路径实现，最后用语义和性能回归决定特化范围。",
+          "detail": "围绕 GPU 矩阵转置与 broadcast kernel 的专家深挖。"
+        },
+        {
+          "question": "如何验证错误 shape 的行为和 PyTorch 一致？【题库索引:p3beb4dbc446860610491.json-2-8】",
+          "answer": "构造尾维不匹配、0-size 与非 0、in-place shape 变化、dtype 不支持、设备不匹配和 alias case，比较是否都在 dispatch 阶段失败、错误类型/信息是否符合约定。不要只验证合法输入的数值。【题库索引:p3beb4dbc446860610491.json-2-8】",
+          "interviewer_checks": "是否能把 TensorIterator 风格的元数据、dispatch、alias/autograd、特化与回退讲清楚。",
+          "answer_route": "先统一 shape/stride/dtype，再分路径实现，最后用语义和性能回归决定特化范围。",
+          "detail": "围绕 GPU 矩阵转置与 broadcast kernel 的专家深挖。"
+        },
+        {
+          "question": "你会如何决定保留多少种 broadcast 特化？【题库索引:p3beb4dbc446860610491.json-2-9】",
+          "answer": "从真实模型 trace 统计 shape、layout、dtype 和广播模式，优先覆盖 contiguous、scalar、按最后维/通道和常见 batch 维。每个特化都要有性能收益、测试和回退。组合数量爆炸时保留通用 stride 路径，避免为了少数 case 维护大量 kernel。【题库索引:p3beb4dbc446860610491.json-2-9】",
+          "interviewer_checks": "是否能把 TensorIterator 风格的元数据、dispatch、alias/autograd、特化与回退讲清楚。",
+          "answer_route": "先统一 shape/stride/dtype，再分路径实现，最后用语义和性能回归决定特化范围。",
+          "detail": "围绕 GPU 矩阵转置与 broadcast kernel 的专家深挖。"
+        }
+      ],
+      "origins": [
+        "web:expert-100-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "广播 kernel 的专家追问会集中在语义、地址和性能三件事。语义上要遵循从尾维对齐、size=1/缺维扩展和输出 shape 规则。地址上要把每个输入的 aligned stride 传给 kernel，广播维 stride=0，非 contiguous 输入使用真实 stride。性能上要让输出写合并，对常见 contiguous、scalar、channel broadcast 做特化，对通用 stride 用可靠回退，并用 TensorIterator/PyTorch reference 验证 dtype、alias、0-size 和异常行为。"
+          },
+          {
+            "label": "原理链路",
+            "body": "PyTorch TensorIterator 会维护 shape、element strides、common dtype、输入输出数量和 contiguous/trivial 1D 状态，正是通用 elementwise kernel 需要的元数据。实现自定义 4D kernel 时，可以借鉴这一思路，把广播和类型提升在 dispatch 阶段完成，而不是在每个线程重复判断。\n\n一个高质量 kernel 需要区分三种路径。连续同 shape 路径直接线性索引，减少坐标反解。标量或 size=1 广播路径把输入当常量或 stride=0 view。一般 stride 路径按四维坐标计算地址，支持 transpose/slice/expand，但索引指令多。alias 检查决定能否安全地写回，expanded input 或重叠 view 不能直接原地写。\n\n验收既要看功能也要看性能。功能比较输出 shape/dtype/stride、数值、NaN/Inf、错误类型和 autograd 需要的语义。性能看 kernel time、有效带宽、global transactions、cache hit、寄存器、occupancy 和 fast-path 命中率。对 shape 变化大或小张量场景，launch/index 开销可能超过内存带宽收益。"
+          },
+          {
+            "label": "工程落地",
+            "body": "dispatch 阶段先 canonicalize shape/stride、推导 common dtype、检查 alias，再选择 contiguous/广播特化或通用 stride kernel。通用路径按 output numel 生成线程，反解 4D 坐标，输入 stride=0 表示 broadcast。输出由框架分配并写入独立地址，禁止 expanded view 原地写。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录 fast-path 命中率、kernel latency、有效带宽、global transaction、L2 命中、寄存器、occupancy 和不同 shape 的 P99。把 index/dispatch 开销单独测，避免小张量因为通用 kernel 反而变慢。"
+          },
+          {
+            "label": "故障边界",
+            "body": "shape 可广播不代表 alias 可写。size=0、负/大 stride、重叠 view、dtype promotion、autograd、非 contiguous 和异常类型都可能与简单 kernel 不同。自定义实现要与 PyTorch 的错误和 metadata 语义一致。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "特化路径提高常见 workload 性能，却增加编译和维护组合。通用 stride 路径覆盖面广但索引成本高。按真实模型 shape 分布决定保留哪些特化，超出范围回退到成熟实现。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "kernel",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "PyTorch TensorIterator Notes",
+          "url": "https://docs.pytorch.org/docs/2.16/notes/tensor_iterator.html",
+          "summary": "说明 elementwise iterator 的 shape、element strides、common dtype、contiguous 和输入输出元数据。"
+        },
+        {
+          "title": "PyTorch Broadcasting Semantics",
+          "url": "https://docs.pytorch.org/docs/2.16/notes/broadcasting.html",
+          "summary": "说明广播维度对齐、输出 shape、0-size 与 in-place 约束。"
+        },
+        {
+          "title": "torch.Tensor.expand",
+          "url": "https://docs.pytorch.org/docs/stable/generated/torch.Tensor.expand.html",
+          "summary": "说明扩展 view 使用 stride=0，并警告重叠内存上的原地操作。"
+        },
+        {
+          "title": "CUDA Tile Element-wise Broadcasting",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-tile-kernels.html",
+          "summary": "说明 CUDA tile 的 NumPy 风格广播、rank promotion、scalar broadcast 和类型选择。"
+        }
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C Programming Guide",
+      "https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html"
+    ],
+    [
+      "AIInfraGuide · 综合面经题库",
+      "https://caomaolufei.github.io/AIInfraGuide/interview/ai-infra-%E7%BB%BC%E5%90%88%E9%9D%A2%E7%BB%8F%E9%A2%98%E5%BA%93-1/"
+    ],
+    [
+      "AIInfraGuide · 阿里 AI Infra 面经",
+      "https://github.com/caomaolufei/AIInfraGuide/blob/main/docs/interview/%E9%98%BF%E9%87%8C%E5%B7%B4%E5%B7%B4-AI-Infra-%E5%AE%9E%E4%B9%A0-%E4%B8%80%E4%BA%8C%E9%9D%A2.md"
+    ],
+    [
+      "vLLM · Metrics",
+      "https://docs.vllm.ai/en/latest/design/metrics/"
+    ]
+  ]
+}

@@ -1,1 +1,579 @@
-@site/data/infra/p069b510cccd1e35031f9.json
+{
+  "id": "point:p069b510cccd1e35031f9",
+  "title": "训练性能优化",
+  "questions": [
+    {
+      "prompt": "一轮大模型预训练计划跑一个月，这一个月具体花在哪些步骤上？实际进度慢于计划时，你先查什么？",
+      "title": "把预训练工期拆到 token、训练步和停机时间",
+      "probes": [
+        {
+          "question": "128 张卡，张量并行和流水线并行都开到 4，每个微批两条序列，累积 16 个微批再更新。一次参数更新究竟推进了多少 token？",
+          "answer": "假设没有其他并行维度，一份完整模型要用 `4×4=16` 张卡，128 张卡一共组成 8 个独立的数据并行副本。每个副本每微批读两条新序列，累积 16 次，所以全局批量是 `8×2×16=256` 条。若每条恰好有 4,096 个有效预测位置，一次更新推进 `256×4096=1048576` 个 token。\n\n同一模型副本里的张量并行卡在算不同的矩阵分片，流水线卡在算不同层，它们共同处理的是同一批输入。再乘这两个并行度就会重复计算。实际报进度时，我还会核对每步是否有填充、忽略标签和跳过更新，区分读进来的位置数与真正按训练目标计入的 token 数。",
+          "research_query": "site:docs.nvidia.com Megatron training global batch size DP microbatch gradient accumulation seq length tokens per iteration tensor pipeline parallel",
+          "references": [
+            {
+              "title": "Training Loop Configuration — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/latest/training/training-loop-settings.html"
+            }
+          ]
+        },
+        {
+          "question": "项目还没拿到机器，只知道模型 70 亿参数、要训练 1 万亿个 token。怎么反推一个月内完成所需的算力？",
+          "answer": "对以稠密线性层为主的解码器，可以先用 `C≈6ND` 估算。前向每个权重一次乘加计 2 次浮点运算，反向通常还要算输入梯度和权重梯度，各自再做一次同量级矩阵乘。因此 `6×7×10⁹×10¹²=4.2×10²²` 次浮点运算。若只给 200 万秒有效训练时间，集群需要持续提供约 `2.1×10¹⁶ FLOP/s`，即 21 PFLOP/s 的有效模型算力。\n\n若试跑得到同一并行规模下每卡平均有效算力 150 TFLOP/s，粗算需要 140 张卡，再按并行组和节点规格取整。长上下文的注意力、激活重算和通信会改变实际需求，不能用单卡标称峰值直接相除就定采购量。",
+          "research_query": "site:arxiv.org training compute transformer 6ND per token forward 2 parameters backward 4 PaLM model FLOPs utilization Chinchilla",
+          "references": [
+            {
+              "title": "PaLM 附录 B 的稠密模型每 token 训练计算量估算",
+              "url": "https://arxiv.org/pdf/2204.02311"
+            }
+          ]
+        },
+        {
+          "question": "训练最后切到 32K 长上下文以后，每步总 token 数没变，为什么每秒 token 数明显下降？原来的完工时间还准吗？",
+          "answer": "设每步总位置数为 T，每条序列长度是 L，那么这一批大约有 `T/L` 条序列。标准全注意力每条要处理与 `L²` 成正比的查询和键配对，所以整批规模是 `(T/L)×L²=T×L`。长度从 4K 增至 32K 时，即便总 token 不变，注意力配对量也约为原来的八倍。逐位置的前馈计算却没有同步增加八倍，不能把整个训练步也简单乘八。\n\n我会按长度阶段分别试跑，用 `Σ阶段剩余token数/对应阶段吞吐` 估算剩余时间，并重看显存是否迫使微批变小、是否新增上下文并行通信。Llama 3 的预训练也把长上下文适配放在后期分阶段进行，取全程早期的吞吐外推会过于乐观。",
+          "research_query": "site:arxiv.org llama 3 training stages pretraining long context annealing tokens progressively extended 128K effective throughput model training",
+          "references": [
+            {
+              "title": "The Llama 3 Herd of Models 第 3.4.2 节，长上下文预训练",
+              "url": "https://arxiv.org/pdf/2407.21783"
+            }
+          ]
+        },
+        {
+          "question": "每次重启都要等半小时才开始第一步，进入训练后读取数据倒是很快。为什么加 DataLoader 的 worker 可能没用？",
+          "answer": "这半小时可能花在构造数据集本身。大规模预训练需要知道文档顺序、样本跨越哪些文档边界、打乱后第 i 个样本该从哪里读。若某个 rank 第一次生成这些索引，其余进程在屏障前等待，看起来就像整个集群都卡在初始化。即使索引已有，许多进程同时映射文件也可能把共享存储的元数据服务压住。\n\n我会给读取配置、建索引、等待其他进程、加载索引和产出首批分别计时。若瓶颈在建索引，可提前生成并复用与数据版本、序列长度和采样设置一致的缓存。若是并发打开文件慢，可以分阶段加载或预置到节点本地。只有稳定训练期间预取队列经常耗尽，才进一步调工作进程数。",
+          "research_query": "site:docs.nvidia.com megatron bridge profiling slow training step rank cluster data wait diagnostic data loader bottleneck pipeline first pipeline stage data",
+          "references": [
+            {
+              "title": "Data Loading at Scale | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/data-loading"
+            }
+          ]
+        },
+        {
+          "question": "显存不够，把单卡微批减半、梯度累积次数加倍，全局批量没变，训练却慢了。哪些时间可能多出来了？",
+          "answer": "微批减半以后，同一组权重要处理的输入行数变少，矩阵乘可能变得更难跑满。处理同样的全局批量还要多启动一轮前向和反向，Python 调度、小内核发射和临时缓冲管理的固定开销也会增加。我会先比较一次参数更新内的内核数量和各矩阵乘的实际形状。\n\n再看梯度通信次数。普通 PyTorch DDP 默认每次反向都会触发梯度同步。如果累积 K 个微批才更新一次，可以把前 K−1 次的前向和反向都放进 `ddp.no_sync()`，最后一次恢复同步，随后只更新一次。各微批有效 token 数不同还要按全局有效数正确归一化。否则少了通信，却可能把优化目标一起改掉。",
+          "research_query": "site:docs.pytorch.org DDP gradient accumulation no_sync first N-1 iterations optimizer gradient synchronization unnecessary allreduce tuning guide | site:docs.pytorch.org distributedDataParallel no_sync forward pass should be included in context manager gradients synchronized",
+          "references": [
+            {
+              "title": "Performance Tuning Guide — PyTorch Tutorials 2.14.0+cu130 documentation",
+              "url": "https://docs.pytorch.org/tutorials/recipes/recipes/tuning_guide.html"
+            },
+            {
+              "title": "PyTorch 2.8 DDP 的 no_sync 实现与使用说明",
+              "url": "https://raw.githubusercontent.com/pytorch/pytorch/v2.8.0/torch/nn/parallel/distributed.py"
+            }
+          ]
+        },
+        {
+          "question": "日志每秒处理的 token 一直很多，优化器实际更新次数却对不上。混合精度训练里哪种情况会白跑完整个训练步？",
+          "answer": "FP16 训练使用动态损失缩放时，会先把损失放大再反传。若检查到梯度有 Inf 或 NaN，`GradScaler.step` 会跳过这次参数更新，随后降低缩放值。前向、反向、取数和部分通信都已经花了时间，因此按读入 token 算的吞吐可能正常，参数却没有按预期推进。\n\n我用单参数 SGD 做了一个小实验，初值 1、学习率 0.1、缩放值 16，依次给出梯度 1、正无穷、1。参数约为 0.9、0.9、0.8，第二步缩放值从 16 降到 8。排查时分别记录尝试步、成功更新步、非有限梯度和缩放变化，检查异常批次及最早出现溢出的算子，也核对学习率调度是否跟着真实更新推进。",
+          "research_query": "site:docs.pytorch.org torch amp GradScaler optimizer step skipped if gradients inf NaNs performance training steps update growth interval",
+          "references": [
+            {
+              "title": "Automatic Mixed Precision examples — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/amp_examples"
+            }
+          ]
+        },
+        {
+          "question": "几千张卡一起训练，天天有故障。只统计每次进程退出到重新启动之间的时间，为什么还会低估工期？",
+          "answer": "恢复进程只是其中一段。比如最后一个完整检查点在第 1,000 步，第 1,080 步故障。故障检测、替换节点、重新建通信组、加载状态和数据定位都要时间。随后重跑的 80 步虽然 GPU 满负荷执行，却只是在追回已经算过的进度。若每步 3 秒，还要加上 4 分钟重复计算。\n\n我会按最终保留的训练进度算有效时间，再单独列出停机、恢复和重算。Llama 3 报告在一个 54 天观察窗口记录了 466 次作业中断，同时报告有效训练时间超过 90%。这说明中断次数本身不能决定工期，恢复够快、每次回退够少，才有可能在高故障频率下仍按计划推进。",
+          "research_query": "site:arxiv.org Llama 3 effective training time 466 interruptions planned 54 days 90% training pretraining recovery checkpoint",
+          "references": [
+            {
+              "title": "Llama 3 技术报告第 3.3.4 节，可靠性与运行中断",
+              "url": "https://arxiv.org/pdf/2407.21783"
+            }
+          ]
+        },
+        {
+          "question": "存得太勤会拖慢训练，存得太少故障后又得重跑。能根据现有数据算一个检查点间隔吗？",
+          "answer": "设每次保存需要暂停 C 秒，整个训练作业平均每 M 秒发生一次需要回滚的故障，每完成 T 秒有效工作就存一次。忽略保存期间再次失败等高阶影响，并假设故障在区间内近似均匀，平均损失比例约为 `C/T+T/(2M)`。前一项是存盘开销，后一项是回滚重算。对 T 求导令其为零，得到一阶估计 `T≈√(2CM)`。\n\n比如暂停 30 秒，平均每 6 小时故障一次，代入得到约 1,138 秒，也就是 19 分钟，再按训练步长取整。异步存盘时，训练实际停顿和检查点真正可恢复的时刻可能相差很远。要分别测两者，不能只把提交异步请求的几毫秒代入公式。",
+          "research_query": "site:inria.fr Young Daly checkpoint interval square root checkpoint overhead mean time failure formula HPC",
+          "references": [
+            {
+              "title": "Robustness of the Young/Daly formula for stochastic iterative applications",
+              "url": "https://people.bordeaux.inria.fr/gaupy/ressources/pub/confs/icpp20_robustness.pdf#page=1"
+            }
+          ]
+        },
+        {
+          "question": "预训练已经跑了半个月，权重文件也能加载。你怎么证明下次故障时能真正接着上次的进度训练？",
+          "answer": "只把权重读出来，能证明模型参数文件可用。续训还要恢复优化器动量和方差、学习率调度、当前步数和已消费样本数、随机数状态，使用损失缩放时还要恢复缩放器。对流式或打乱的数据集，数据游标和采样器状态同样重要，否则模型可能重复训练前面一段或跳过一批样本。\n\n我会从同一检查点分两条路径。一条继续训练若干步，另一条彻底退出进程后重新加载，再跑相同步数。先比下一批样本 ID、学习率和随机掩码，再比损失和参数更新。若底层算子不完全确定，允许有经过解释的数值差距。换并行规模恢复时，还得单独验证数据加载器能否按新的副本数继续分片。",
+          "research_query": "site:docs.pytorch.org distributed checkpoint async_save training recovery state dict optimizer scheduler sampler RNG resume state training checkpoint | site:docs.nvidia.com megatron checkpoint dataset rng state consumed_train_samples data parallel optimizer resume save load training",
+          "references": [
+            {
+              "title": "Checkpoints — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/cppdocs/api/serialize/checkpoints.html"
+            },
+            {
+              "title": "Checkpointing — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/nightly/training/checkpointing.html"
+            }
+          ]
+        },
+        {
+          "question": "把检查点改成异步保存后，调用只花了十几毫秒，但每隔一段时间训练仍会变慢。你会查哪几个时刻？",
+          "answer": "我会分别记录发起保存、训练状态已经形成独立快照、后台写入真正结束这三个时刻。异步接口很快返回，只说明部分工作交给了后台。GPU 到 CPU 的拷贝可能和数据输入争带宽，页锁定缓冲占用主机内存，后台线程还会和数据读取争 CPU 或存储吞吐。若下次保存时前一份还没写完，等待就会出现在下一轮提交处。\n\n例如每 5 分钟生成 600 GB 快照，长期至少需要 `600/300=2 GB/s` 的有效写入能力。如果只有 1.5 GB/s，一份就要 400 秒，后台队列迟早积压。此时我会限制同时在写的快照数量，调整间隔或降低单次写入量，并以最后一份完整可恢复的检查点衡量回退风险。",
+          "research_query": "site:docs.pytorch.org torch distributed checkpoint async checkpoint performance training blocking staging memory upload latency checkpoint API async save",
+          "references": [
+            {
+              "title": "Distributed Checkpoint - torch.distributed.checkpoint — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed.checkpoint.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org Llama 3 training infrastructure interruptions 54 days pretraining data stages long context checkpoint training time 405B | site:docs.nvidia.com nemo training performance model FLOPS training step time tokens second per GPU checkpoint validation global batch size training",
+      "references": [
+        {
+          "title": "The Llama 3 Herd of Models，预训练期间的有效训练时间",
+          "url": "https://arxiv.org/pdf/2407.21783"
+        },
+        {
+          "title": "nemo_automodel.components.training.benchmark_summary | NVIDIA NeMo AutoModel",
+          "url": "https://docs.nvidia.com/nemo/automodel/latest/nemo-automodel/nemo_automodel/components/training/benchmark_summary"
+        }
+      ],
+      "spoken": "我会先把一个月换算成需要完成的有效训练量。比如目标是 1 万亿个 token，稳定运行时整个集群每秒处理 50 万个，纯训练就要 `10¹²/(5×10⁵)=200万秒`，约 23.1 天。若日历时间里只有八成在推进有效训练，总工期约 28.9 天。这个估算能把每步算得慢和机器经常停下来分开。",
+      "detail": "开跑前要准备和分词数据，确定采样比例，做小规模试跑并验证保存和恢复。正式训练反复执行取数、前向算损失、反向求梯度、必要的跨卡同步和参数更新。验证、存盘、故障恢复与回滚后重算也会占用日历时间。准备工作如果和训练重叠，只计真正挡住进度的部分。\n\n进度落后时，我会先对比每天成功推进的 token 数。如果稳定吞吐没变，就查停机和回退记录。若相同长度、相同批量的训练步本身变慢，就对齐快慢两步各卡的时间线，从最晚完成更新的那张卡往前找，多出来的时间耗在了哪里。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q29328",
+        "infra:IG009-Q05",
+        "infra:IG129-Q09"
+      ]
+    },
+    {
+      "prompt": "除了 DeepSpeed 的 ZeRO，训练大模型时还会选哪些优化方法？如果同一个模型还要加速推理，哪些经验能直接用？",
+      "title": "根据显存和耗时选训练与推理优化方法",
+      "probes": [
+        {
+          "question": "输出头只有一次线性变换，怎么会比前面的很多层更容易爆显存？能不保存完整 logits 就算出交叉熵吗？",
+          "answer": "输出头把每个位置映射到整个词表。一个微批有 8,192 个位置、词表 131,072 项，全量 logits 就有 `8192×131072=2³⁰` 个元素，仅 BF16 数组就占 2 GiB。若再产生一份 FP32 副本，还要多 4 GiB。这一刻前向保留的激活也还在，所以很容易撞上峰值。\n\n对于类别索引 y，标准交叉熵是 `log Σᵥ exp(zᵥ)−zᵧ`。只需单独得到目标项的分数，再分块扫描词表，维护行最大值和相对该最大值的指数和。最后恢复对数归一化项，减去目标分数即可。反向可以分块重算需要的分数，得到概率和梯度，避免将所有位置对所有词的分数同时写进显存。",
+          "research_query": "site:arxiv.org cut cross entropy linear memory LLM logits large vocabulary cross entropy block logsumexp training no materializing logits Apple",
+          "references": [
+            {
+              "title": "Cut Your Losses in Large-Vocabulary Language Models",
+              "url": "https://arxiv.org/abs/2411.09009"
+            }
+          ]
+        },
+        {
+          "question": "整层做激活重算，显存够了，速度却掉了很多。怎么挑出值得保存的中间结果？",
+          "answer": "我会给候选张量估两个量，一是它在显存峰值时还占多少字节，二是不保存它会让反向多执行哪些操作。比如某个大矩阵乘的输出只占几十 MiB，但重算很贵，后面几次逐元素操作反而产生了大量临时张量。可以保留矩阵乘结果，在反向重新做代价较低的逐元素运算。\n\nPyTorch 的选择性激活检查点允许通过策略指定哪些操作结果优先保存、哪些可以重算。取舍时还要看依赖链。一个小张量若是很多昂贵操作的共同输入，省掉它可能迫使多条路径回放。最终我会在相同全局批量下比较峰值和一次完整更新的时间，达到目标显存以后，尽量把额外回放的重计算去掉。",
+          "research_query": "site:docs.pytorch.org torch checkpoint selective activation checkpoint policies save expensive matmuls recompute pointwise memory operations PyTorch",
+          "references": [
+            {
+              "title": "torch.utils.checkpoint — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/checkpoint"
+            },
+            {
+              "title": "Current and New Activation Checkpointing Techniques in PyTorch - PyTorch",
+              "url": "https://pytorch.org/blog/activation-checkpointing-techniques/"
+            }
+          ]
+        },
+        {
+          "question": "把手写注意力换成 PyTorch 的 SDPA 就一定用上 FlashAttention 了吗？为什么同一个模型换个输入就慢下来？",
+          "answer": "`scaled_dot_product_attention` 是接口，内部会根据设备、数据类型、维度、布局和掩码等条件选择实现。比如正常训练时输入符合融合内核要求，某种特殊批次却带了另一种注意力掩码，可能触发不同的后端。接口名字相同，显存中是否显式产生大块中间矩阵、执行多少次内核都可能变化。\n\n我会保留快慢两批输入的形状、步长和掩码，在目标 GPU 上用 `sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION])` 做一次受控测试，检查不支持时的诊断信息，再从常规运行的轨迹确认最终路径。对比训练时要包括反向，做数值对照先关掉 dropout。推理调用还应明确传入 `dropout_p=0.0`，避免沿用训练概率。",
+          "research_query": "site:docs.pytorch.org scaled_dot_product_attention PyTorch fused kernels flash attention training sdpa_kernel backend inputs limitation dropout",
+          "references": [
+            {
+              "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html"
+            }
+          ]
+        },
+        {
+          "question": "打开 BF16 autocast，为什么显存没减半，还有一些矩阵乘在用 FP32？",
+          "answer": "自动混合精度是按操作选择执行类型。参数若以 FP32 持有，打开 autocast 不会自动把持久参数、梯度和优化器状态都改成 BF16。为了数值稳定，某些归约或损失操作也会保留较高精度。要估计显存收益，先把常驻状态和会随序列长度增长的激活分开，只有实际改成低精度的部分才会减少字节数。\n\n还要检查调用写法。比如我在 PyTorch 2.8 的 CPU BF16 自动混合精度环境下，给两个 FP32 张量做 `x@y`，输出是 BF16。换成带 FP32 输出缓冲的 `torch.mm(x,y,out=buf)`，结果仍是 FP32。显式给出 out 的操作不走普通的自动转换路径。不同设备的算子列表有差异，GPU 上还应核对实际选用的内核。",
+          "research_query": "site:docs.pytorch.org amp autocast explicit dtype input in place FP16 BF16 op eligibility layer norm matmul gradient accumulation",
+          "references": [
+            {
+              "title": "Automatic Mixed Precision package - torch.amp — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/amp.html"
+            }
+          ]
+        },
+        {
+          "question": "前向和反向都很快，AdamW 更新却有几百个短内核。直接把 foreach 或 fused 打开有什么区别？",
+          "answer": "逐张量更新会为大量参数反复执行相似操作，每一步还要读写梯度、一阶矩、二阶矩和权重。`foreach` 可以把多份张量上的同类运算一起提交，减少按参数逐个发射的成本。`fused` 在支持的设备和类型上还能把一次更新里的多步运算合在一起，减少中间结果反复写回和读入。\n\n两者的显存行为要分开测。PyTorch 文档指出，foreach 路径的中间张量列表可能比逐个更新额外占用约一份参数大小的峰值空间。若第一次 step 才爆显存，还要区分这个临时峰值和首次创建的优化器状态。我会从同一模型和优化器状态出发，输入相同梯度，比较更新耗时、峰值及更新后的权重差异。",
+          "research_query": "site:docs.pytorch.org torch.optim.AdamW foreach fused peak memory tensorlist approximately params memory performance",
+          "references": [
+            {
+              "title": "AdamW — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.optim.AdamW"
+            }
+          ]
+        },
+        {
+          "question": "DDP 已经会把梯度同步和反向传播重叠，为什么反向结束时还拖着一大段 AllReduce？应该把桶调大还是调小？",
+          "answer": "DDP 要等一个桶里所有梯度都就绪，才有机会异步归约这个桶。比如一个桶里大部分梯度在第 10 毫秒产生，最后一个却到第 40 毫秒才到，整桶的启动就被推迟了。各个进程还要保持一致的归约顺序，前面一个迟到的桶也可能挡住后面已经齐备的桶。\n\n我会先在热身后的时间线上看第一桶何时启动、最后一桶相对反向结束晚多少。如果长时间没有可发出的桶，可以减小 `bucket_cap_mb`，让早产生的梯度先走。若已经有很多碎小归约，启动开销占大头，就试着合并。每次比较的是从反向开始到最后一次必要归约结束的时间，通信时长求和无法反映重叠。",
+          "research_query": "site:docs.pytorch.org torch DDP design gradient buckets reducer order gradient readiness bucket allreduce bucket_cap_mb overlap backward",
+          "references": [
+            {
+              "title": "Distributed Data Parallel — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/ddp.html"
+            }
+          ]
+        },
+        {
+          "question": "两台机器各 8 张卡，模型要切到 16 张卡才放得下。直接上 TP16 和每机 TP8、跨机 PP2，你倾向哪种？",
+          "answer": "如果节点内互联明显快于节点间网络，我会先试每机 TP8、跨机 PP2。张量并行把一层里的矩阵拆给多卡，很多层都要做激活相关的集合通信。TP16 会把这些高频同步带到跨机链路。按层切成两个流水段后，张量并行留在节点内，跨机主要在段边界传前向激活和反向梯度。\n\n代价是流水线要填充和排空。对两个耗时相等的阶段，在理想非交错调度模型下，m 个微批的空泡占比约为 `1/(m+1)`。只有一个微批时约一半时间没用上，两段层数相同也未必耗时相同。因此我会看能容纳多少微批、分段后最慢阶段的时间和跨机同步实际暴露的时长。",
+          "research_query": "site:docs.nvidia.com megatron core tensor parallel within node high bandwidth pipeline parallel across nodes optimizer strategies overlap communication training | site:arxiv.org Megatron Efficient large scale language model training inter node communication tensor parallel within node pipeline parallelism across nodes",
+          "references": [
+            {
+              "title": "Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM",
+              "url": "https://arxiv.org/abs/2104.04473"
+            }
+          ]
+        },
+        {
+          "question": "如果只是做领域微调，LoRA 能不能替代全参数训练的那些显存优化？为什么可训练参数少几百倍，显存不会同比下降？",
+          "answer": "LoRA 把原权重 W 冻结，只训练低秩增量 `ΔW=BA`。对于一个 4,096×4,096 的矩阵，原来有 16,777,216 个权重。秩为 8 时，A 和 B 合计只有 `8×(4096+4096)=65536` 个可训练参数，是原来的 1/256。省下来的主要是冻结部分的权重梯度和优化器状态。\n\n基础权重仍然要驻留或被加载，前向还要做原有矩阵乘。如果更早的层也有可训练分支，梯度还得穿过中间层往回传，长序列激活同样可能成为峰值。因此在激活受限时，LoRA 往往还要配合分块注意力或重算。它适用于允许低秩适配的任务，不能把它当成保持全部参数可更新的等价变换。",
+          "research_query": "site:arxiv.org LoRA low rank adaptation number trainable parameters frozen weight inference merged training memory 2106.09685",
+          "references": [
+            {
+              "title": "LoRA: Low-Rank Adaptation of Large Language Models",
+              "url": "https://arxiv.org/abs/2106.09685"
+            }
+          ]
+        },
+        {
+          "question": "同事测到 torch.compile 能让训练每步快 4 毫秒，我这次只微调一轮，为什么开了反而更晚拿到模型？",
+          "answer": "要把编译也算进这次任务。假设同一份数据、相同步数，首次编译比原来多花 60 秒，之后每步稳定节省 4 毫秒，收支持平至少要 `60 / 0.004 = 15000` 步。如果只跑 3000 步，省下 12 秒，算下来仍多花 48 秒。这个估算还假设后面能一直复用编译结果。\n\n我会在真实的变长样本上开 `TORCH_LOGS=recompiles`，看是序列长度变了，还是调度器每步更新的 Python 浮点学习率触发了重新编译。前者可以试动态形状，或者把相近长度放一起再补齐，比较多算的 padding 和省下的编译时间。后者可以先只编译模型，把更新学习率放在外面。最后从启动到产出同等质量的检查点计时，分开报告首次运行和复用缓存的结果。",
+          "research_query": "site:docs.pytorch.org torch compile training graph breaks optimizer recompilations dynamic variable input lengths bucketing guard compile amortization",
+          "references": [
+            {
+              "title": "Dealing with Recompilations — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/compile/programming_model.recompilation.html"
+            }
+          ]
+        },
+        {
+          "question": "训练时把相近长度的样本凑成一批就很有效。到了推理端，两个提示词一样长，放在一起跑还会有什么浪费？",
+          "answer": "提示词等长能让预填充阶段少补齐，但生成长度事先不知道。假设一个批次有两个位置，A 生成 10 个词元就结束，B 要生成 100 个。若批次必须一起退出，后面 90 轮里 A 的位置都不能接新请求。即使内核已经跳过 A 的计算，排队的 C 仍得等 B 完成。\n\n连续批处理把调度边界挪到每一轮生成结束。A 完成后释放它的缓存，在预算允许时为 C 做预填充，随后把 C 和 B 的新词元放进同一轮前向。它们能共用线性层的矩阵乘，各自的注意力仍只能读自己的历史。若 C 是长提示，一次塞进去可能让 B 很久收不到下一个词元。我会限制每轮接纳的提示词元数，分几次把 C 的预填充做完。",
+          "research_query": "site:usenix.org Orca distributed serving transformer iteration level scheduling requests different lengths selective batching",
+          "references": [
+            {
+              "title": "Orca: A Distributed Serving System for {Transformer-Based} Generative Models",
+              "url": "https://www.usenix.org/conference/osdi22/presentation/yu"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org performance tuning guide memory checkpoint distributed communication mixed precision torch.compile training GPU | site:pytorch.org activation checkpointing techniques selective recomputation training performance memory | site:docs.nvidia.com TensorRT LLM in flight batching KV cache decode inference context generation optimization",
+      "references": [
+        {
+          "title": "Performance Tuning Guide — PyTorch Tutorials 2.16.0+cu132 documentation",
+          "url": "https://docs.pytorch.org/tutorials/recipes/recipes/tuning_guide"
+        },
+        {
+          "title": "torch.utils.checkpoint — PyTorch main documentation",
+          "url": "https://docs.pytorch.org/docs/main/utils/checkpoint.html"
+        },
+        {
+          "title": "KV Cache — NVIDIA TensorRT",
+          "url": "https://docs.nvidia.com/deeplearning/tensorrt/latest/inference-library/transformers-kv-cache.html"
+        }
+      ],
+      "spoken": "我会先看显存在哪一步涨起来、哪段时间拖住了更新。如果一拉长序列，前向结束时显存就到顶，我会先查注意力中间矩阵和为了反向保留的激活，尝试分块注意力和选择性重算。若每次都在反向快结束时等通信，我会去看梯度分桶和通信能否提前开始。",
+      "detail": "举个判断顺序的例子。短序列能训练，长序列却在输出头报显存不足，我会先看是不是全量 logits 突然变大。若问题在这里，分块计算交叉熵可能比再切一层参数更直接。若是矩阵乘占时最高，可以验证 BF16 混合精度、矩阵形状和算子融合是否适合当前硬件。\n\n推理的预填充同样能受益于高效矩阵乘和注意力内核。逐步解码多了跨步复用历史 K/V 的机会，服务端还可以把不同请求的下一步合批。常规训练一次并行处理已知位置，还要反传，不能靠复用上一轮参数下的历史 K/V 来替代这部分计算。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q54172",
+        "infra:IG009-Q01",
+        "infra:IG015-Q07",
+        "infra:IG146-Q02",
+        "infra:IG062-Q05"
+      ]
+    },
+    {
+      "prompt": "训练集群的吞吐涨了一倍，模型达到目标效果却更慢、更贵了。怎么判断是数据、优化器，还是系统出了问题？",
+      "title": "从单位时间的有效训练进展定位问题",
+      "probes": [
+        {
+          "question": "两张卡算出来的平均损失一模一样，把两个梯度取平均还可能出错吗？",
+          "answer": "会。假设目标是让每个有效词元等权，第一张卡只有 1 个有效标签，第二张有 4 个，其他位置都被忽略。两边先各自求平均、再按卡平均，第一张卡的那个词元就独占了总梯度的一半。按词元算它本该只占五分之一。\n\n我用两类分数 `[x,0]` 做过一个小实验。取 x=0，第一张卡的标签全是 0，第二张全是 1，两边交叉熵都是 `ln 2`。各自平均后的梯度是 −0.5 和 +0.5，直接平均得到 0，正确结果却是 `(-0.5+4×0.5)/5=0.3`。标准 DDP 若最终按 W 张卡平均梯度，每卡可以用本地损失之和乘 `W/全局有效词元数` 再反传，全局分母为零时所有卡一起跳过该更新。",
+          "research_query": "site:docs.pytorch.org CrossEntropyLoss mean ignore_index class index non ignored labels denominator",
+          "references": [
+            {
+              "title": "CrossEntropyLoss — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.CrossEntropyLoss.html"
+            }
+          ]
+        },
+        {
+          "question": "把读取数据的进程从 1 个加到 8 个，训练日志里的样本数涨得很快。怎么判断它们是不是在反复读同一份数据？",
+          "answer": "我会让每条样本带上来源分片、文档编号和文档内的起止偏移，记录实际进入训练的样本，按数据并行进程和读取进程交叉统计覆盖率。先拿已知只有 800 条、计划无放回遍历一次的小数据集测试。8 个进程各自读出 800 条并且编号完全相同，就能直接定位到分片问题。\n\n在 PyTorch 里，普通 `IterableDataset` 可能被复制给每个 worker。假设有 R 个数据并行进程，每个启动 W 个 worker，可按 `rank×W+worker_id` 分配互不相交的分片，总共 R×W 份。最好按文件或索引范围分，避免每个进程读完整份再丢弃大半。最后还要区分有意过采样、尾批填补和意外的重复读取。",
+          "research_query": "site:docs.pytorch.org data IterableDataset duplicate data workers distributed sampler set_epoch shuffle",
+          "references": [
+            {
+              "title": "torch.utils.data — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/data.html"
+            }
+          ]
+        },
+        {
+          "question": "总的验证损失从 2.0 降到 1.8，代码能力却明显下降。把训练数据里的代码比例直接翻倍行不行？",
+          "answer": "先确认验证集、分词器和评分方法没变。假设文本占验证词元的 80%，代码占 20%，原先两个领域损失都是 2.0。后来文本降到 1.6，代码涨到 2.6，加权结果恰好是 1.8。总分确实变好了，代码退化也是真的。接下来还要看代码生成的单元测试通过率，区分词元预测和完成编程任务的差别。\n\n训练侧我会看经过滤、截断和采样后实际留下的代码词元量、唯一文档数以及语言分布。如果代码数据本来就少，简单翻倍可能只是反复背同一批仓库。可以从同一检查点用相同预算跑几组配比，按目标任务的收益和其他能力的损失选择。DoReMi 用小代理模型学习领域权重，适合给候选配比提供起点。",
+          "research_query": "site:arxiv.org DoReMi data mixtures validation per domain loss reweighting language modeling reference losses",
+          "references": [
+            {
+              "title": "DoReMi: Optimizing Data Mixtures Speeds Up Language Model Pretraining",
+              "url": "https://arxiv.org/abs/2305.10429"
+            }
+          ]
+        },
+        {
+          "question": "加卡之后全局批量从 100 万词元变成 400 万，梯度估计明明更准，为什么训练反而更费数据？",
+          "answer": "每次更新平均更多样本，确实可以压低随机梯度的噪声。问题在于每用掉 400 万词元，原来能沿着不断变化的参数走四小步，现在只在同一个位置估一次方向、走一步。噪声已经比较小时，多取样给方向带来的改善可能抵不上少走的那几步。\n\n我会先通过调整微批量或累积次数，做一组加卡但保持全局批量不变的实验，单看系统加速。再把批量逐档放大，按已消耗的词元对齐学习率进度，分别调峰值学习率，比较达标需要的词元和时间。梯度噪声尺度可以用来估计继续增大批量还有多少收益，它会随训练阶段变化，不能把某一次测出的临界批量当作全程常数。",
+          "research_query": "site:arxiv.org McCandlish empirical model large batch training critical batch size gradient noise scale efficiency",
+          "references": [
+            {
+              "title": "An Empirical Model of Large-Batch Training",
+              "url": "https://arxiv.org/abs/1812.06162"
+            }
+          ]
+        },
+        {
+          "question": "只把梯度累积从 1 次改成了 8 次，学习率预热还写着 1000 步。现在到底预热了多久？",
+          "answer": "要先找到代码里是谁推动了学习率调度器。假设每个微批在所有数据并行卡上合计有 10 万有效词元，原来一个微批更新一次，预热 1000 次就读了 1 亿词元。改成累积 8 次后，如果每次实际更新才推进调度器，预热仍有 1000 次更新，却要读 8 亿词元。若每个微批都推进，读完 1 亿时只更新了 125 次。\n\n我会把累计有效词元数、成功更新次数和更新前使用的实际学习率打在同一行。希望保持原来的数据进度，就按词元预算计算预热比例。想让优化器有足够的更新次数来建立动量，就按成功的更新计数。后者在普通 PyTorch 调用里应在参数更新完成后推进，遇到溢出跳步也应保持计数一致。",
+          "research_query": "site:docs.pytorch.org lr_scheduler warmup step optimizer step called order scheduler.step accumulation training | site:docs.pytorch.org/docs/stable/optim.html how to adjust learning rate scheduler optimizer step pytorch 1.1",
+          "references": [
+            {
+              "title": "torch.optim — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/optim.html"
+            }
+          ]
+        },
+        {
+          "question": "训练了几万步，损失突然蹿高。回滚后跳过那批数据就好了，能把这批样本永久删掉吗？",
+          "answer": "仅凭这次恢复还不能判断是脏数据。跳过一个批次同时改变了样本和后续参数轨迹。PaLM 的训练报告就提到过特定模型状态和特定批次组合引出的尖峰。我会保留出事前的模型、优化器、随机数状态和样本顺序，先重放原路径确认尖峰是否能复现。\n\n接着把可疑批次喂给早一些的检查点，同时在出事前的检查点换入长度和领域相似的正常批次。若可疑批次在不同状态都异常，我会逐样本查标签错位、损失掩码和异常重复文本。若当前状态对多个批次都不稳定，就追到最先异常的层，比较激活幅度、梯度范数和更新前后的权重，再试局部升精度或调整更新幅度。这样才知道下次该修数据还是修训练过程。",
+          "research_query": "site:arxiv.org understanding training instabilities language model loss spikes gradient norm data replay PaLM skip batches",
+          "references": [
+            {
+              "title": "PaLM: Scaling Language Modeling with Pathways · 训练损失尖峰分析",
+              "url": "https://arxiv.org/pdf/2204.02311"
+            }
+          ]
+        },
+        {
+          "question": "新方案每 5 分钟验证一次，旧方案每小时才验证一次。新方案早 20 分钟达标，这个结果能说明它更快吗？",
+          "answer": "如果只记录首次通过验证的时间，旧方案的达标时间就被取整到了下一个整点。比如旧方案 60 分钟未达标，120 分钟通过，新方案在 95 分钟未达标，100 分钟通过。旧方案可能 80 分钟已经够好，也可能要到 119 分钟，光看这两组记录分不出先后。\n\n我会先约定同一质量目标和通过规则，两边按相同间隔保存足够密的检查点，用同一评测程序回放。若目标是上线拿到可用模型，还得把等待验证的时间和验证抢占的训练资源算进去。接近阈值时容易偶然越线，可以事先规定连续几次通过才算成功，再换几组随机种子报告波动和未达标次数。",
+          "research_query": "site:mlcommons.org training benchmark time to target quality threshold convergence multiple runs benchmark MLPerf training",
+          "references": [
+            {
+              "title": "MLCommons MLPerf Training Benchmark",
+              "url": "https://mlcommons.org/benchmarks/training/"
+            }
+          ]
+        },
+        {
+          "question": "八张卡里有七张都显示 NCCL 耗时翻倍，只有一张卡通信很快。先查哪张？",
+          "answer": "我会先查那张看起来通信很快的卡。假设对齐各台机器的时间后，七张卡在第 40 毫秒进入同一次归约，第八张到第 70 毫秒才准备好，大家都在第 75 毫秒完成。前七张显示 35 毫秒，最后一张只显示 5 毫秒。多出来的 30 毫秒可能都花在等最后一份梯度。\n\n先用进程组和集合通信序号确认比较的是同一轮，再看 GPU 上输入就绪到完成之间的轨迹，异步 API 在 CPU 上返回得快说明不了设备完成时间。若晚到的卡恰好总拿到最长的序列，可以交换输入重放。延迟跟着输入走就调分配，跟着机器走就查频率和资源争用。若各卡同时到达却一起变慢，再查链路和通信算法。",
+          "research_query": "site:docs.pytorch.org distributed flight recorder identify straggler compute time NCCL collective last rank slow | site:docs.nvidia.com nsys NCCL straggler analysis early arrivals late ranks imbalance GPU wait time",
+          "references": [
+            {
+              "title": "Nsight Systems analysis pitfalls — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/nightly/skills/nemo-mbridge-perf-nsys-analysis/references/pitfalls.html"
+            },
+            {
+              "title": "Flight Recorder for Debugging Stuck Jobs — PyTorch Tutorials 2.15.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/prototype/flight_recorder_tutorial.html"
+            }
+          ]
+        },
+        {
+          "question": "预算只够跑一次大训练，怎么判断该把参数量翻倍，还是让原模型多看一些词元？",
+          "answer": "对普通稠密 Transformer，若主要计算来自参数矩阵乘，可以先按 `C≈6ND` 粗估训练浮点运算量，N 是参与计算的参数量，D 是训练词元数。固定 C，参数翻倍就得把词元数大约减半。比如 7B 看 200B 词元和 14B 看 100B 词元，都约需 `8.4×10²¹` 次浮点运算。\n\n我会用几个更小的计算预算，每档试不同的模型大小和数据量组合，找验证效果最好的位置，再估计目标预算下的选择。Chinchilla 的实验支持预算上升时同时扩大模型和数据量。具体比例还要看可用数据质量，以及两种模型在这批卡上的实际吞吐。长上下文增加的注意力计算、分片通信和未来的推理成本，都可能让纸面上相同的预算对应完全不同的方案。",
+          "research_query": "site:arxiv.org scaling laws compute optimal large language models Chinchilla fixed compute training tokens parameter count optimum",
+          "references": [
+            {
+              "title": "Training Compute-Optimal Large Language Models",
+              "url": "https://arxiv.org/abs/2203.15556"
+            }
+          ]
+        },
+        {
+          "question": "可抢占的卡便宜四成，但会经常中断。报价降了这么多，怎么判断整轮训练到底省不省钱？",
+          "answer": "先按最终保留下来的进度算单价。假设两种卡稳定训练时吞吐相同，常规卡每小时收费 1 个单位，每个计费小时能留下 0.9 小时有效训练进展。可抢占卡单价是 0.6，有效进展比例记作 g。要更省钱就得满足 `0.6/g < 1/0.9`，也就是 g 要超过 54%。如果只有 50%，看着便宜，做完同样的训练反而贵。\n\n我会从实际的恢复点和最终提交的步号统计进展，回滚后重跑的部分只算一次。保存状态、重启加载、等待其余卡恢复期间仍在计费的资源都要记上。若重新排队不计费，它不直接增加卡费，却会推迟交付。最后还要用中断频率较高的那几天估算能否赶上截止日期。",
+          "research_query": "site:cloud.google.com goodput measurement training productive time wasted progress checkpoint interruptions accelerator hours productive time workload",
+          "references": [
+            {
+              "title": "Goodput metric as measure of ML productivity | Google Cloud Blog",
+              "url": "https://cloud.google.com/blog/products/ai-machine-learning/goodput-metric-as-measure-of-ml-productivity"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:usenix.org Pollux goodput training throughput statistical efficiency time to accuracy | site:arxiv.org DoReMi optimizing data mixtures language models few steps pretraining",
+      "references": [
+        {
+          "title": "Pollux: Co-adaptive Cluster Scheduling for Goodput-Optimized Deep Learning | USENIX",
+          "url": "https://www.usenix.org/conference/osdi21/presentation/qiao"
+        },
+        {
+          "title": "DoReMi: Optimizing Data Mixtures Speeds Up Language Model Pretraining",
+          "url": "https://arxiv.org/abs/2305.10429"
+        }
+      ],
+      "spoken": "最难的是分清模型学得慢，还是机器跑得慢。我会固定同一套验证集和达标条件，画两条曲线，一条横轴用实际参与损失的词元数，另一条用从启动算起的时间。如果相同词元数下的效果没变，先查训练管线浪费了多少时间。如果学到同样效果需要更多词元，就从数据配比和参数更新两条线做对照。",
+      "detail": "比如旧方案用 8 张卡，10 小时处理 100 亿有效词元达标。新方案用 16 张卡，每小时从 10 亿提到 20 亿，却要 240 亿才达标。于是总时间变成 12 小时，消耗从 80 增到 192 卡时。同一单价下成本是原来的 2.4 倍。\n\n我会从分叉前的检查点重放一小段，先给新旧训练程序喂完全相同的样本，保持全局批量、损失归一化和学习率进度一致，看各层更新是否对得上。再单独换数据采样，看各领域的验证损失从哪里开始分岔。如果这些都正常，就把账面吞吐里的填充、重复回放和停机时间拆出来算。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0580",
+        "infra:IG009-Q04"
+      ]
+    },
+    {
+      "prompt": "同一个大模型做完预训练，再拿来做强化学习，为什么训练集群反而更容易闲下来？这两个阶段各该怎么提速？",
+      "title": "预训练与强化学习为何要用不同的调度方式",
+      "probes": [
+        {
+          "question": "预训练时把几篇短文拼进同一个长序列。如果想保持每篇独立训练的效果，只在中间加一个 EOS 够吗？",
+          "answer": "EOS 是一个词元，模型可以学到它代表边界，但因果掩码仍允许后一篇读前一篇。假设两篇长度为 3 和 5，普通因果注意力有 `8×9/2=36` 对可见位置。两篇独立时只有 `3×4/2+5×6/2=21` 对，多出来的 15 对正是第二篇跨文档读第一篇。\n\n要复现独立处理，可以把累计边界 `[0,3,8]` 交给支持变长序列的注意力内核，按各自原有规则生成位置编号。还要检查标签的平移，别让第一篇结尾负责预测第二篇的开头。我会关闭随机层，把第一篇换成完全不同的内容，确认第二篇的输出没变，再把总损失和梯度与分开运行、按有效词元加权的结果对齐。",
+          "research_query": "site:docs.nvidia.com NeMo packed sequences cu_seqlens cross attention packing training boundary tokens",
+          "references": [
+            {
+              "title": "Packed Sequences — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/latest/training/packed-sequences.html"
+            }
+          ]
+        },
+        {
+          "question": "一次采样 128 条回答，前 127 条在 30 秒内都结束了，最后一条要 90 秒。干脆每次都扔掉最慢的 1% 行不行？",
+          "answer": "这样会把采样分布变成完成得快的回答更容易参加训练。长回答可能对应更难的题、更长的推理，也可能是模型卡进了重复循环。直接按速度删掉，两种情况都会受影响。若奖励要等最终答案才能评，半段推理也不能自然当成一道做错的题。\n\n我会先让完成的回答去打分，让空出的生成槽接别的题。若必须同一版策略收齐再更新，最后一条仍然决定这一轮的下限。确实要提前结束时，可以按组确认已有足够的完整回答，标记并屏蔽未完成片段的损失，同时记录各难度、长度组被截掉的比例。用同一套完整生成的评测检验长题正确率，才能知道这 60 秒换走了什么。",
+          "research_query": "site:arxiv.org RLHF rollout long tail length imbalance partial rollout long response stragglers generation synchronous pipeline",
+          "references": [
+            {
+              "title": "TAILROLL: Tail-Aware Rollout Acceleration for RL-Based LLM Post-Training",
+              "url": "https://arxiv.org/abs/2611.22206"
+            }
+          ]
+        },
+        {
+          "question": "改用 GRPO，省掉了价值模型，为什么同样卡数下每次更新反而更慢？",
+          "answer": "GRPO 把价值模型的估计换成了同一道题多条回答之间的比较。简化到每条回答只有一个结果奖励，常见做法是 `Aᵢ=(rᵢ−组内均值)/(组内标准差+ε)`。这样可以省掉价值模型的显存和训练，但一道题要生成并评估多条回答。若一题从采一条改为采八条，固定题目数时，解码工作量可能大幅增加。\n\n我会分别统计每秒完成的题组、实际生成的词元量和能提供差异化奖励的题组比例。比如八条全对或全错，按这个公式得到的优势都为零，单靠结果奖励给不出组内方向。可以试调每组采样数、题目难度和采样温度，再比较相同卡时后验证集上的进步。只拿一次更新的时间作比较，连两边实际处理的样本量都没对齐。",
+          "research_query": "site:arxiv.org Deepseekmath GRPO group relative reward advantage no critic reinforcement learning policy optimization",
+          "references": [
+            {
+              "title": "DeepSeekMath · GRPO 的组内优势估计",
+              "url": "https://arxiv.org/pdf/2402.03300"
+            }
+          ]
+        },
+        {
+          "question": "一条回答只有 100 个词元，另一条有 900 个。为了把训练卡填满，把两条拼好后直接对 1000 个词元求平均，和先按回答求平均一样吗？",
+          "answer": "不一样。记第 i 条回答第 t 个有效位置的策略损失为 `ℓᵢₜ`。若先在每条回答内求平均，再对两条回答平均，短回答每个位置的系数是 `1/200`，长回答是 `1/1800`，短回答的单个位置权重高了九倍。若全局按词元平均，每个位置的系数都是 `1/1000`，长回答合计占九成。\n\n这两种目标都会有人用。DAPO 讨论按词元计算策略损失，就是为了改变长回答中单个动作得到的权重。如果我只想加速原来的按回答平均实现，就要在拼接时保留回答编号和有效长度，给每个位置乘回它所属回答的系数。提示词、补齐和不由策略产生的环境反馈还要从对应损失里排除。",
+          "research_query": "site:arxiv.org DAPO dynamic sampling zero gradient prompts same reward accuracy over sampling token level loss",
+          "references": [
+            {
+              "title": "DAPO · Token-Level Policy Gradient Loss",
+              "url": "https://arxiv.org/pdf/2503.14476"
+            }
+          ]
+        },
+        {
+          "question": "同一道题要采八条不同的推理过程，开了前缀缓存能让采样接近八倍速吗？更新权重后缓存还能用吗？",
+          "answer": "最多能省掉重复预填充公共提示的工作。假设每次单独执行时，提示处理占 20 毫秒，生成一条回答占 80 毫秒。按串行耗时做个估算，八次共 800 毫秒。即便提示只用算一次，总时间仍有 `20+8×80=660` 毫秒，约快到 1.21 倍。实际还有批处理和并发的影响，不能拿这个估算直接当实测。\n\n在同一版策略下，若分词结果、位置和模型配置相同，可以复用已经计算好的提示 K/V，各分支从不同采样结果处开始维护自己的状态。八条同时到达时还得确认引擎能否让它们共享首次计算。更新了会影响 K/V 的权重以后，即使提示文本相同，内部表示也变了，应当切换缓存版本或清掉旧条目。",
+          "research_query": "site:docs.vllm.ai automatic prefix caching same prompt multiple responses prefill decode blocks prefix",
+          "references": [
+            {
+              "title": "Automatic Prefix Caching - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/examples/features/automatic_prefix_caching/"
+            }
+          ]
+        },
+        {
+          "question": "策略训练和采样用的是同一份权重，能不能让它们共用一组 GPU，省掉两套模型？",
+          "answer": "可以让两个阶段轮流使用同一批卡，但同一份参数在两边的排布可能完全不同。训练时如果按 FSDP 分片，一张卡只持有若干参数片段。采样端按张量并行切线性层，需要的是指定的行或列。切换时可能要收集参数、重新切分并转成推理内核要求的布局，不能假设只传一个地址就能开跑。\n\n我会把显存按时间画出来。生成时需要很大的 K/V 空间，训练时要放梯度和反向激活。切换前释放能够重建的缓存，分层搬运权重，留意新旧副本和通信缓冲同时存在的峰值。若采样很长、每轮只切一次，轮用通常值得试。如果频繁切换花掉大量时间，且两段能并行工作，单独给采样留一组卡可能更划算。",
+          "research_query": "site:verl.readthedocs.io colocate rollout training actor resharding sleep mode weights memory KV cache hybrid engine",
+          "references": [
+            {
+              "title": "TensorRT-LLM Backend — verl documentation",
+              "url": "https://verl.readthedocs.io/en/latest/workers/trtllm_worker.html"
+            }
+          ]
+        },
+        {
+          "question": "如果把采样和训练拆成两组，一共 32 张卡，怎么决定每边放几张？",
+          "answer": "先把两端换成同一单位。例如每张采样卡平均每分钟产出 3 条已通过打分、可用于训练的轨迹，每张训练卡按既定更新次数每分钟能消化 9 条。设采样用 g 张，理想稳态吞吐是 `min(3g,9×(32−g))`，两边相等时 g=24，另外 8 张训练，每分钟约 72 条。各分 16 张就只能供应 48 条。\n\n这个估计假设两端能同时运行，且吞吐随卡数线性变化。实际我会按能放下模型的并行组做几档实测，把传权重的停顿和判题能力算进去。如果生成队列持续变长，训练端消费不完，额外的采样会让数据越来越旧。反过来，训练端经常取不到完整题组，才值得再把资源往生成端挪。",
+          "research_query": "site:arxiv.org asynchronous RLHF generation training disaggregated allocation throughput balancing rollout learner capacity AReaL",
+          "references": [
+            {
+              "title": "AReaL: A Large-Scale Asynchronous Reinforcement Learning System for Language Reasoning",
+              "url": "https://arxiv.org/abs/2505.24298"
+            }
+          ]
+        },
+        {
+          "question": "采样服务和训练程序都加载了刚发布的权重，还没更新过一次，为什么拿同一条回答算出的概率比已经偏离 1 了？",
+          "answer": "权重版本相同只能排除一部分原因。采样服务可能对分数做了温度缩放和截断，训练端却在原分布上算概率。哪怕两边定义相同，量化、不同注意力内核和归约精度也可能让实际数值分开。我会固定原始词元编号，逐位置重放，先查标签有没有错一位、提示边界和位置编号是否相同，再用一致的采样设置和精度找第一个显著偏差。\n\n如果某个动作在实际采样分布下的概率是 0.2，训练端旧策略给出 0.25，这一项的比值就是 1.25。要把这种差异和参数更新引起的新旧策略比值区分开。需要做重要性修正时应保存产生样本时的对数概率。截断采样完全排除的动作从未出现，靠调已有样本的权重补不出它们。",
+          "research_query": "site:verl.readthedocs.io rollout correction importance sampling train inference mismatch log probability policy gradient old rollout",
+          "references": [
+            {
+              "title": "Mathematical Formulations of Rollout Correction Methods in verl — verl documentation",
+              "url": "https://verl.readthedocs.io/en/latest/algo/rollout_corr_math.html"
+            }
+          ]
+        },
+        {
+          "question": "代码题的判题服务偶尔超时，一律把奖励设为零会有什么副作用？怎么既避免卡住训练，又不把模型教偏？",
+          "answer": "要分清到底是谁超时。程序执行超过题目规定的时间上限，在相同资源限制下可复现，那是解答本身的结果。判题机排队太久、容器没启动或调用链路中断，只能说明没有拿到分数。把后者也记成零分，模型可能会因复杂题更容易遇到排队而学会回避它们，组内的其他回答也会被动得到更高的相对优势。\n\n我会分别记录排队、环境启动和程序运行时间，用题目、回答及测试版本标识同一份判题任务。基础设施失败允许有限重试，结果按任务去重。训练端可以继续消费已完成的题组。等到截止仍缺失的组，按事先约定的规则延后或补采，并检查被排除的是否集中在某类题，避免悄悄改变训练样本分布。",
+          "research_query": "site:verl.readthedocs.io reward manager asynchronous execution sandbox code reward timeout scoring llm training",
+          "references": [
+            {
+              "title": "Implement Reward Function for Dataset — verl documentation",
+              "url": "https://verl.readthedocs.io/en/latest/preparation/reward_function.html"
+            }
+          ]
+        },
+        {
+          "question": "异步改造后每小时拿到的奖励更多，训练曲线也涨得快。拿什么证明模型真的更会写代码了？",
+          "answer": "我会先把每小时完成多少次判题、每条回答的平均奖励和新题一次写对的比例分开。比如 10 道题，每题 10 个测试，模型 A 每题都过 9 个，平均通过率 90%，却没有一道完全正确。模型 B 过了 8 道完整的题，另外两道全错，平均通过率只有 80%，但完整解题率高得多。奖励怎么聚合会改变结论。\n\n我会保留一批训练和奖励调试都没用过的题目与隐藏测试，固定生成预算、采样配置和执行限制，沿卡时对齐新旧检查点，比较单次作答通过全部测试的比例。若训练奖励领先而隐藏测试不动，再按难度和轨迹版本检查有没有偏向短题、反复采简单题，或者只学会了迎合训练用例。",
+          "research_query": "site:arxiv.org reinforcement learning LLM training evaluation reward hacking pass rate unit tests hidden test cases verification code generation reward overoptimization",
+          "references": [
+            {
+              "title": "Exploring Pass-Rate Reward in Reinforcement Learning for Code Generation",
+              "url": "https://arxiv.org/abs/2605.02944"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org hybridflow flexible efficient RLHF framework generation training dependencies 3D hybrid engine | site:arxiv.org Efficient Large Scale Language Model Training GPU clusters microbatch scheduling Megatron pipeline",
+      "references": [
+        {
+          "title": "HybridFlow: A Flexible and Efficient RLHF Framework",
+          "url": "https://arxiv.org/abs/2409.19256"
+        },
+        {
+          "title": "Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM",
+          "url": "https://arxiv.org/abs/2104.04473"
+        }
+      ],
+      "spoken": "预训练的数据通常已经准备好，整段文本的下一个词都知道，可以并行算每个位置的损失。在线强化学习得让当前策略先生成回答，拿到奖励，再用这些回答更新策略。某条回答没写完，或者外部判题还没返回，同轮的训练卡就可能一直等。提速时我会先把这两种等待分开。",
+      "detail": "预训练里我会先看下一批数据是否及时到达，再看变长样本补齐了多少空位、流水段负载是否均衡、梯度同步有没有压在每步末尾。可以分别用预取、序列拼接、调整各段层数和通信重叠来处理。\n\n在线强化学习要把一次策略更新拆成生成、打分、准备训练数据、更新和发布权重。比如这五段串行各用 60、20、5、12、3 秒，即使把训练提速一倍，整轮也只从 100 秒缩到 94 秒。优先让先完成的回答进入判题队列，让生成端尽早补入新请求。是否允许上一版策略的数据进入下一轮更新，则取决于算法对采样分布的要求。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG168-Q03"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "NVIDIA NCCL · Operations",
+      "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/operations.html"
+    ],
+    [
+      "Kubernetes · Schedule GPUs",
+      "https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/"
+    ],
+    [
+      "AIInfraGuide · 综合面经题库",
+      "https://caomaolufei.github.io/AIInfraGuide/interview/ai-infra-%E7%BB%BC%E5%90%88%E9%9D%A2%E7%BB%8F%E9%A2%98%E5%BA%93-1/"
+    ]
+  ]
+}

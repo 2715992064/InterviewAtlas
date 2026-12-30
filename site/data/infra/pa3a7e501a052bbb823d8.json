@@ -1,1 +1,1492 @@
-@site/data/infra/pa3a7e501a052bbb823d8.json
+{
+  "id": "point:pa3a7e501a052bbb823d8",
+  "title": "训练并行策略",
+  "questions": [
+    {
+      "prompt": "本地训练一个 7B 模型，怎么判断显存够不够、GPU 到底忙在哪里？如果从单卡换到多卡，怎样定位训练没有加速的原因？",
+      "title": "从本地训练的一步定位 GPU 和通信瓶颈",
+      "probes": [
+        {
+          "question": "`nvidia-smi` 一直显示 GPU 利用率 99%，为什么同一张卡上的训练还可能提速很多？",
+          "answer": "这个利用率描述采样窗口内有内核在执行的时间比例。只要始终有内核运行，哪怕并行工作很少，或者多数线程都在等显存返回，读数也可能接近 100%。同样，显存使用了多少容量也无法说明每秒实际读写了多少字节。\n\n我会从一整步里找累计耗时较长的内核，看它的实际运算吞吐、显存吞吐和启动规模。比如大量逐元素算子几乎不做矩阵乘法，却不停把同一个大张量读写多次。若能把它们融合成一次读写，GPU 利用率可能仍然是 99%，每秒完成的样本却会增多。",
+          "research_query": "site:docs.nvidia.com nvidia smi GPU utilization percentage sample period kernels memory utilization definition",
+          "references": [
+            {
+              "title": "nvmlUtilization_t — NVML API Reference Guide",
+              "url": "https://docs.nvidia.com/deploy/nvml-api/620/api/structnvmlUtilization__t.html"
+            }
+          ]
+        },
+        {
+          "question": "假设这张卡在目标精度下有 100 TFLOP/s 算力和 1 TB/s 带宽，一个算子每读写 1 字节只做 20 次浮点运算，先优化哪里？",
+          "answer": "用 Roofline 估算，两条上限的交点是 `100 TFLOP/s ÷ 1 TB/s=100 FLOP/B`。这个算子的算术强度只有 20 FLOP/B，即使把带宽跑满，理论吞吐也只有 `20×1 TB/s=20 TFLOP/s`。在当前搬运量下，单纯增加矩阵运算能力无法把它推到 100 TFLOP/s。\n\n我会先检查实际显存流量能否通过复用、算子融合或消除布局转换来减少。如果实测吞吐只有 2 TFLOP/s，离带宽上界还很远，再检查线程访问是否连续、并行度是否足够及依赖链是否限制发射。",
+          "research_query": "site:docs.nvidia.com Nsight Compute roofline chart arithmetic intensity memory bandwidth compute throughput peak",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "训练里有个自定义 CUDA 算子，每个线程算得更多了，运行却变慢。怎么用 SM 的执行方式解释？",
+          "answer": "一个线程块被分到 SM 后，线程按 32 个一组组成 warp。某个 warp 等内存数据时，调度器可以改发其他已就绪 warp 的指令。若每个线程为了同时计算更多输出而持有大量临时变量，一个块要用的寄存器也会增加，同一 SM 能同时容纳的块就可能减少。\n\n我会对比修改前后的每线程寄存器数、共享内存、实际能发射的 warp 和局部内存读写。若寄存器不足导致临时值溢出，还会多出搬运。可以缩小每线程处理的输出块做对照，确认多出的计算复用是否值得付出这些代价。",
+          "research_query": "site:docs.nvidia.com CUDA Programming model SM blocks warps shared memory registers occupancy kernel execution CUDA",
+          "references": [
+            {
+              "title": "3.2. Advanced Kernel Programming — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html?hl=en-US"
+            }
+          ]
+        },
+        {
+          "question": "时间线上每步开始前都有一段空白，怎样用最小的改动判断是分词太慢，还是主机到 GPU 的拷贝太慢？",
+          "answer": "先准备一批形状和长度分布相同、已经在 GPU 上的数据，重复训练几步。如果空白消失，说明真实输入路径值得查。再换成提前分好词、保存在主机内存里的数据，保留实际拷贝。若此时仍然很快，就回头量读盘、解析、分词和组批的时间。\n\n如果保留拷贝后空白又出现，就查看主机缓冲区是否锁页，能否把下一批用独立流提前上传。`non_blocking=True` 可以减少主机等待，但复制要和计算真正重叠，还需要硬件支持以及正确的流依赖。训练流必须等目标批次传完才能读。",
+          "research_query": "site:docs.pytorch.org DataLoader training input tuning guide num_workers pinned memory non_blocking asynchronous copy GPU data starvation",
+          "references": [
+            {
+              "title": "CUDA semantics — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/cuda.html"
+            }
+          ]
+        },
+        {
+          "question": "两张卡训练同一个模型，既然每张卡的样本不同，为什么优化器更新之后两份参数还能保持一致？",
+          "answer": "假设各卡初始参数和优化器状态相同，并且每卡的有效样本数相等。每个进程先对自己的样本计算梯度，DDP 在反向过程中通过钩子把就绪梯度分桶，发起 AllReduce 并按组大小求平均。反向结束后各进程拿到相同的同步梯度，再执行相同的更新，参数就能保持一致。\n\n分桶的意义在于较早就绪的梯度不必等整个反向结束才开始传。后面层的梯度在传输，前面层还能继续计算。若某个进程单独跳过了一次更新或修改了参数，后续只同步梯度并不能自动修复已经分叉的权重。",
+          "research_query": "site:docs.pytorch.org DistributedDataParallel design note gradients bucket ready order allreduce overlapping backward computation",
+          "references": [
+            {
+              "title": "Distributed Data Parallel — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/ddp.html"
+            }
+          ]
+        },
+        {
+          "question": "两个进程每步都处理 8,192 个有效 token，为什么一个进程还能比另一个慢很多？",
+          "answer": "假设卡 0 处理一条长度为 8,192 的序列，卡 1 处理八条长度为 1,024 的独立序列。若注意力内核按各序列实际长度计算，前者的分数规模按 `8192²` 增长，后者是 `8×1024²`，相差约八倍。线性投影和前馈部分的工作则更接近，所以整步耗时并不会简单相差八倍。\n\n我会在每个进程上记录长度分布、实际填充量和进入梯度同步的时间。组批时可以同时约束 `ΣLᵢ` 和 `ΣLᵢ²`，把长样本分散到不同进程。若改完后较早到达的卡等待时间明显缩短，就能确认原来的同步慢有多少来自负载不均。",
+          "research_query": "site:docs.pytorch.org performance tuning balance workload sequence lengths distributed long sequences batch straggler DDP",
+          "references": [
+            {
+              "title": "Getting Started with Distributed Data Parallel — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/ddp_tutorial.html?highlight=ddp"
+            }
+          ]
+        },
+        {
+          "question": "单卡一步 400 毫秒，四卡一步 160 毫秒。这个扩展效果算好还是差，还缺什么信息？",
+          "answer": "首先要知道一步处理了多少有效样本。若全局批量、输入长度和更新方式都一致，加速比为 `400/160=2.5`，四卡并行效率是 `2.5/4=62.5%`。总 GPU 时间则从每步 400 卡毫秒增加到 640 卡毫秒，训练更快，消耗的设备时间也更多。\n\n若四卡实验保持每卡批量不变，每步全局样本已增至四倍，单靠步时就无法说明同一训练目标的耗时。还要核对梯度累积次数、有效 token 吞吐和达到同一验证损失所需的更新次数。只有同一口径下，才能权衡赶训练进度与节省算力。",
+          "research_query": "site:docs.pytorch.org distributed NCCL backend GPU topology inference train speedup scaling efficiency data parallel batch size",
+          "references": [
+            {
+              "title": "Distributed Training Integration — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/accelerator/distributed.html"
+            }
+          ]
+        },
+        {
+          "question": "监督微调里只对助手回答算损失，用户那段几千字的提示还会拖慢训练吗？",
+          "answer": "会。把用户位置的标签设成忽略值，只是这些位置不直接贡献交叉熵。回答第一个词时仍要读取前面提示产生的表示，整段提示通常都要参与前向。训练底座参数时，回答产生的梯度还可能沿注意力回到前文的计算，所以不能把前面位置的成本全部扣掉。\n\n比如两个批次各有 1,024 个回答 token，一个配 512 个提示 token，另一个配 8,192 个。两批直接监督的目标数量相同，前者需要处理的总序列却短得多。我会把输入处理吞吐和有效监督 token 吞吐分别记录，解释为什么两组数据训练速度不同。",
+          "research_query": "site:huggingface.co docs trl SFTTrainer loss completion_only_loss assistant_only_loss label -100 packed sequence training",
+          "references": [
+            {
+              "title": "SFT Trainer · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/v1.1.0/en/sft_trainer"
+            }
+          ]
+        },
+        {
+          "question": "同一模型做监督微调挺快，换成 GRPO 以后 GPU 时忙时闲。除了反向传播，还要量哪些时间？",
+          "answer": "监督微调通常直接读取已有答案，GRPO 则需要先为同一提示生成多条候选，给它们评分，再用组内相对表现构造学习信号。如果八条回答中七条很短，最后一条生成了几千个词，整组的评分与后续更新都可能要等这条长回答。\n\n我会拆开统计候选生成、奖励计算、策略计算和权重同步时间。若奖励函数要运行外部评测，GPU 空闲可能是 CPU 或工具没返回。若用同卡 vLLM 做生成，还要检查 KV 缓存与训练激活是否在争显存。把最慢阶段找出来再选并行生成、并发评分或分离设备。",
+          "research_query": "site:huggingface.co docs trl GRPOTrainer generation time reward functions num_generations vllm colocate server memory",
+          "references": [
+            {
+              "title": "GRPO Trainer · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/grpo_trainer"
+            }
+          ]
+        },
+        {
+          "question": "训练结束要在本地部署推理，单卡已经能放下 7B 权重。第二张卡用来做张量并行，还是再开一个副本？",
+          "answer": "我会先把目标并发和上下文需要的 KV 空间算进去。若每张卡都能独立承载完整服务，用户请求多且相互独立，开两个副本可以分流，两张卡各自生成，避免每一层都要跨卡交换中间结果。单条请求本身并不会因为副本多一份就算得更快。\n\n如果单卡加载完权重后几乎没有缓存空间，或者单请求延迟主要耗在大矩阵计算和读权重上，可以试张量并行。它能分摊权重和部分计算，但跨卡同步也要花时间。用同一组长短请求分别测首字和连续输出速度，再看能稳定承载多少并发。",
+          "research_query": "site:docs.vllm.ai optimization throughput latency single GPU multiple GPU tensor parallelism model fit single gpu batching",
+          "references": [
+            {
+              "title": "Parallelism and Scaling - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/serving/parallelism_scaling/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org tutorial profiler model training data loading GPU bottleneck torch profiler CPU CUDA tensorboard | site:docs.pytorch.org bottleneck profiler tutorial training CPU GPU data loading record_function performance tuning distributed data parallel optimizer",
+      "references": [
+        {
+          "title": "Performance Tuning Guide — PyTorch Tutorials 2.15.0+cu132 documentation",
+          "url": "https://docs.pytorch.org/tutorials/recipes/recipes/tuning_guide.html?highlight=cuda"
+        }
+      ],
+      "spoken": "我会先定训练方式和目标批量。7B 模型单是 BF16 权重就约 14 GB，全参数训练若按混合精度 Adam 每参数 16 字节估算，模型状态约 112 GB，另外还有激活和工作空间。显存不足要先选分片、卸载或参数高效微调，能稳定完成更新后才比较速度。",
+      "detail": "用相同长度的输入跑过预热，再抓一次从读取样本、前向、反向到更新的完整时间线。先看 GPU 有没有等数据，接着找占时最长的内核，结合运算量和搬运量判断算力或带宽限制。吞吐以真正参与训练的有效 token 数除以墙钟时间。\n\n扩到多卡后，我会保持全局有效批量可比，分别记录每张卡的反向结束时刻和同步完成时刻。若几张卡早早进入集合通信，只有一张卡迟迟没到，就从慢卡向前追输入长度、加载和计算分布。多卡训练总要等最后一个参与者完成。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q05740"
+      ]
+    },
+    {
+      "prompt": "不同显卡各自跑了一部分训练数据，最后怎样把结果汇到一起？同步训练、独立训练后的模型合并和验证集统计有什么区别？",
+      "title": "区分多卡梯度同步、模型合并和结果汇总",
+      "probes": [
+        {
+          "question": "快卡一次跑 12 条，慢卡一次跑 4 条。两边都直接对本地平均损失做反向，会把哪边的数据看得更重？",
+          "answer": "标准 DDP 对两边的梯度做等权平均。快卡每条样本的系数是 `1/(2×12)=1/24`，慢卡每条是 `1/(2×4)=1/8`。结果是慢卡一条样本的影响相当于快卡三条，而期望的全局平均应当每条都是 `1/16`。\n\n可以在反向前分别把两边的平均损失乘以 `2×12/16=1.5` 和 `2×4/16=0.5`，经过 DDP 的二等分后，每个样本就有相同权重。如果损失目标是对有效答案 token 求平均，分子分母都应换成有效 token 数量。",
+          "research_query": "site:docs.pytorch.org DDP different batch size normalize loss gradient average weighted sum token count across devices",
+          "references": [
+            {
+              "title": "What is Distributed Data Parallel (DDP) — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/beginner/ddp_series_theory"
+            }
+          ]
+        },
+        {
+          "question": "给快卡多分一些样本后，它反而提早跑完了整个数据集。让它先退出，剩下的卡继续训练可以吗？",
+          "answer": "直接退出可能让其他进程永远等不到下一次梯度归约的参与者。同步训练要求通信组的成员按匹配顺序进入集合操作，没数据的进程也不能悄悄消失。优先安排各卡每步处理量和数据分片大小，让它们执行相同次数的更新。\n\n确实有不等长输入时，可以使用 DDP 的 `join()` 上下文，让先耗尽数据的进程参与配套通信。还要决定尾部梯度除以初始进程数还是仍在训练的进程数。如果模型额外调用了同步归一化等集合操作，就要检查这些操作是否也能匹配，必要时统一提前结束。",
+          "research_query": "site:docs.pytorch.org DDP join context uneven input training exhausted ranks shadow communications divide_by_initial_world_size",
+          "references": [
+            {
+              "title": "DistributedDataParallel — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html"
+            }
+          ]
+        },
+        {
+          "question": "训练结束时只让 rank 0 保存模型，会不会漏掉其他卡上学到的东西？",
+          "answer": "在普通 DDP 且训练过程同步正确的前提下，每一次更新都已经吸收各卡的梯度贡献，rank 0 持有完整参数。只导出用于推理的模型时，可以保存 `ddp_model.module.state_dict()`，避免多个进程同时写同一个文件。其他进程如果马上要读，需等文件写完，再按本地设备映射加载。\n\n若目标是精确续训，还要保存优化器、学习率进度、数据位置及各进程自己的随机状态。带运行统计量的模块也要确认采用哪份缓冲值。换成参数分片的训练方式时，本地状态可能只有一部分，这时需要分布式保存或先按接口收集完整状态。",
+          "research_query": "site:docs.pytorch.org DDP save checkpoint one process rank0 torch save optimizer map_location barrier model states",
+          "references": [
+            {
+              "title": "Getting Started with Distributed Data Parallel — PyTorch Tutorials 2.14.0+cu130 documentation",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/ddp_tutorial.html?highlight=distributeddataparallel"
+            }
+          ]
+        },
+        {
+          "question": "两个 DDP 副本的卷积权重完全相同，切到评估模式后输出却有差异。BatchNorm 的均值和方差是怎么同步的？",
+          "answer": "BatchNorm 的可训练缩放和偏置参与梯度同步，运行均值与方差则是缓冲区。普通 BatchNorm 在训练前向里使用本卡的小批统计量更新这些缓冲。即使 DDP 在前向开始前从某个副本广播过缓冲，最后一次前向处理不同样本之后，各卡的运行统计仍可能产生差异。\n\n若训练要求按多卡合成的批次计算统计量，可以用 SyncBatchNorm 在指定进程组内同步。已有模型排查时，先对比 `running_mean` 和 `running_var`，再让两个副本加载同一份包含缓冲的状态，用同一输入做评估，确认差异是否消失。",
+          "research_query": "site:docs.pytorch.org DistributedDataParallel buffers broadcast BatchNorm running mean SyncBatchNorm process group statistics",
+          "references": [
+            {
+              "title": "SyncBatchNorm — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.modules.batchnorm.SyncBatchNorm.html"
+            }
+          ]
+        },
+        {
+          "question": "验证时一张卡准确率 90%，另一张 50%。把最终准确率记成 70% 有什么问题？",
+          "answer": "先问两个百分比各自覆盖多少有效样本。如果第一张卡有 900 条、答对 810 条，第二张卡有 100 条、答对 50 条，样本级准确率是 `(810+50)/(900+100)=86%`。直接取 70% 给了每张卡相同权重，只有两边样本数相同时才必然等于按样本计算的结果。\n\n实现时每个进程只维护正确数和有效总数，对这两个计数一起做求和归约，再执行一次除法即可。若还要报告每个类别的召回率，就保存每类的命中数与真实样本数，按目标指标需要的粒度汇总。",
+          "research_query": "site:lightning.ai torchmetrics accuracy distributed reduce correct total sum states distributed classification micro metrics",
+          "references": [
+            {
+              "title": "Accuracy - TorchMetrics",
+              "url": "https://lightning.ai/docs/torchmetrics/stable/classification/accuracy"
+            }
+          ]
+        },
+        {
+          "question": "验证集只有 101 条，四张卡汇总计数却得到 104。三条多出来的样本是从哪里来的？",
+          "answer": "先看 `DistributedSampler` 的设置。101 条不能被四个进程整除，`drop_last=False` 时采样器会补一些索引，让每个进程都有 26 条可读，总数就是 104。补出来的三条通常引用已有样本，直接累加正确数和总数会重复计算它们。\n\n把 `drop_last` 改成真又会丢掉一条真实样本，验证集覆盖仍不完整。可以让每条样本携带稳定 ID，汇总时只统计每个 ID 一次，或使用无重复的验证分片，在各进程都完成后统一归约。小数据集上最好再跟单卡完整遍历的计数对一次。",
+          "research_query": "site:docs.pytorch.org DistributedSampler drop_last false add extra indices evenly divisible replicas evaluation duplicates",
+          "references": [
+            {
+              "title": "torch.utils.data — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/utils/data.html"
+            }
+          ]
+        },
+        {
+          "question": "两个分片各自的 AUC 都是 1，合到一起以后还能低于 1 吗？",
+          "answer": "能。卡 0 上正负样本得分是 0.9 和 0.8，卡 1 上是 0.2 和 0.1。每张卡里正样本都排在负样本前，所以本地 AUC 都为 1。合起来有四个正负样本对，得分 0.2 的正样本排在 0.8 的负样本后面，四对只排对三对，全局 AUC 就是 0.75。\n\n问题在于各卡独立计算时漏掉了跨分片的排序关系。精确计算可以汇集预测分数和标签后统一排序。若全量数据太大，可以统一阈值分桶，分别汇总各桶的正负计数，再构造近似 ROC 曲线。",
+          "research_query": "site:lightning.ai torchmetrics AUROC exact non binned thresholds predictions targets distributed memory",
+          "references": [
+            {
+              "title": "ROC - TorchMetrics",
+              "url": "https://lightning.ai/docs/torchmetrics/1.8.2/classification/roc"
+            }
+          ]
+        },
+        {
+          "question": "两个模型从同一个预训练检查点出发，在不同数据上各训了几轮。现在只想部署一份模型，怎样判断能否平均权重？",
+          "answer": "先核对架构、词表索引、参数对应关系和任务输出定义。共同起点让同一位置的参数更有可能仍表达相近功能，但两条训练路径也可能走得很远。可以构造 `θ(λ)=(1−λ)θ₁+λθ₂`，从两个端点到中间取几个比例，在覆盖两类数据的独立验证集上分别算损失和任务指标。\n\n如果中间位置出现明显的损失峰值，说明简单插值破坏了原来的能力。若两类任务都能保持，才考虑按部署需要选择权重。这个实验要保留单模型和预测集成作比较，因为参数平均与输出概率平均一般得到不同结果。",
+          "research_query": "site:arxiv.org model soups averaging weights fine-tuned independent same pretrained model linear interpolation accuracy",
+          "references": [
+            {
+              "title": "Model soups: averaging weights of multiple fine-tuned models improves accuracy without increasing inference time",
+              "url": "https://arxiv.org/abs/2203.05482"
+            }
+          ]
+        },
+        {
+          "question": "什么情况下，先让每张卡各自更新一次再平均参数，恰好等于先平均梯度再更新？",
+          "answer": "如果都从同一个参数 θ 出发，使用相同学习率 η 的一次普通 SGD 更新，进程 i 得到 `θᵢ=θ−ηgᵢ`。取权重和为 1 的系数 `aᵢ`，则 `Σaᵢθᵢ=θ−ηΣaᵢgᵢ`。这正好是先对各卡梯度加权再走一步的结果。样本数不等时，系数可以取各自的有效样本占比。\n\n多走一步就不能照搬这个等式，因为第二次求梯度的位置已经变成各自的 θᵢ。若用 Adam，平方、开方和自适应缩放也会使平均更新量与对平均梯度做更新不同。想减少同步次数，就需要把这种训练差异也纳入评估。",
+          "research_query": "site:proceedings.mlr.press communication efficient federated averaging local SGD local steps weighted sample one step global gradient",
+          "references": [
+            {
+              "title": "# Communication-Efficient Learning of Deep Networks from Decentralized Data",
+              "url": "https://proceedings.mlr.press/v54/mcmahan17a/mcmahan17a.pdf#page=4"
+            }
+          ]
+        },
+        {
+          "question": "最后要交付每条样本的生成答案，各卡生成的长度都不一样。怎样把它们按原数据顺序拼回去？",
+          "answer": "生成之前给样本保留全局 ID，生成后记录每条答案的有效长度。可以先收集各卡的条数和总 token 数，再把本地答案展平成一段，用支持变长输入的收集方式接收，或填充到统一长度后通信。收到后按长度切回各条答案，移除填充，最后按全局 ID 排序。\n\n数据量很大时，如果只有一个下游任务需要完整结果，没必要让每张卡都保留全部输出。可以让各进程写独立的结果分片，再按 ID 合并。交付前检查每个输入恰好有一个结果，尤其留意采样器为了凑齐批量补出的重复行。",
+          "research_query": "site:docs.pytorch.org distributed all_gather uneven sized tensors all_gather_into_tensor equal shape gather rank outputs variable length prediction",
+          "references": [
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org distributed data parallel gradients allreduce parameters never broadcast buffers broadcast checkpoints different GPUs | site:proceedings.mlr.press federated averaging McMahan weighted combination independently trained local models",
+      "references": [
+        {
+          "title": "DistributedDataParallel — PyTorch main documentation",
+          "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.parallel.DistributedDataParallel.html"
+        },
+        {
+          "title": "McMahan 等 · Federated Averaging 算法",
+          "url": "https://proceedings.mlr.press/v54/mcmahan17a/mcmahan17a.pdf#page=5"
+        }
+      ],
+      "spoken": "如果几张卡在做同一个同步数据并行任务，训练过程中每次更新前就已经合并了梯度。每张卡用相同的梯度更新相同的参数，结束时通常只需保存一份完整副本。若要合并的是验证结果，就按指标汇总计数或预测。若各卡完全独立训练了不同模型，则要另外设计合并方法。",
+      "detail": "比如两张卡各处理一半样本，标准 DDP 在反向时对对应参数的梯度做 AllReduce，各进程都得到平均值，只有样本和中间激活留在本地。显卡型号不同会影响每轮谁先到达同步点，但不会自动改变每条样本在目标函数里的权重。\n\n若两边从同一初始模型出发，各自在本地更新很多次，参数早已走到不同位置。像 FedAvg 这样的算法会定期按约定权重合并，再把新模型发回各参与方。把两份最终权重随意取平均，并不能还原逐步同步训练得到的模型。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q41739"
+      ]
+    },
+    {
+      "prompt": "模型从 7B 扩到 70B 后，什么时候必须从普通数据并行转向分片或模型并行？能不能根据参数量给出一个切换门槛？",
+      "title": "从单卡能否装下到选择并行方式",
+      "probes": [
+        {
+          "question": "FSDP 和张量并行都把一份权重拆给多张卡，为什么一个算数据并行，另一个算模型并行？",
+          "answer": "看计算这一层时，每张卡拿的输入和执行的运算。普通全分片数据并行会在某一层开始前把它的完整权重收齐，卡 0 用它处理自己的样本，卡 1 处理另一批样本。平时切片保存的张量在真正参与矩阵乘法时可以是完整的。\n\n张量并行则让几张卡合作完成同一批输入的一层。例如把输出列均分，每张卡只算自己那几列，需要时再合并。它不仅分摊参数存储，也切分了一次大矩阵运算。因此单层完整权重都装不下时，单独使用按层聚合的 FSDP 仍可能失败，张量并行却可能解决。",
+          "research_query": "site:docs.pytorch.org FSDP vs tensor parallelism sharding parameters layer computation all gather distinction tp tutorial",
+          "references": [
+            {
+              "title": "Getting Started with Fully Sharded Data Parallel (FSDP2) — PyTorch Tutorials 2.15.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html"
+            }
+          ]
+        },
+        {
+          "question": "单个线性层能放下，但中间扩展维度非常宽。两张卡能不能把这一层的中间激活也分担掉？",
+          "answer": "可以把前馈网络的第一层按输出特征切开。卡 0 算 `H₀=σ(XW₀)`，卡 1 算 `H₁=σ(XW₁)`。激活函数逐元素执行，两张卡都能独立完成。第二层沿输入特征切成与它们对应的两部分，各自计算 `H₀V₀` 和 `H₁V₁`，最后把两个局部输出相加。\n\n这样最宽的中间表示没有在每张卡上完整出现。若是门控前馈网络，门控和上投影的对应通道要分给同一张卡，逐元素乘法才能就地完成。布局匹配能少做一次中间收集，也减小宽层的激活占用。",
+          "research_query": "site:docs.pytorch.org tensor parallel tutorial all reduce each transformer block TP fast communication within node performance tensor parallelism",
+          "references": [
+            {
+              "title": "Tensor Parallelism - torch.distributed.tensor.parallel — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed/tensor.parallel.html"
+            }
+          ]
+        },
+        {
+          "question": "同一个 7B 模型，4K 长度训练正常，换成 64K 就爆显存。为什么多分几份优化器状态可能收效很小？",
+          "answer": "序列变长没有改变参数数量，优化器状态大小也没随之增长。增加的是每层要处理和保存的位置，一个形状为 `[B,L,H]` 的张量就会变成原来的 16 倍。若还显式保存完整注意力分数，相关部分甚至会变成 256 倍。先看峰值出现在注意力内部还是跨层保存的激活上。\n\n可以用分块注意力减少完整分数矩阵，用重算减少保留的中间张量。若单条长样本仍装不下，可以用上下文并行把序列位置分给多卡。各卡保留本地 Query，并在注意力阶段交换需要的 K/V，让跨片段的历史依然可见。",
+          "research_query": "site:docs.nvidia.com megatron context parallelism long sequence activation memory sequence dimension attention all gather KV",
+          "references": [
+            {
+              "title": "Context Parallel Overview | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/nightly/parallelism-guide/context-parallel"
+            }
+          ]
+        },
+        {
+          "question": "两台八卡服务器，机内高速互联、机间普通网络。为什么常把张量并行放在机内，跨机传流水线激活？",
+          "answer": "张量并行把一层分给多张卡，层内的局部结果要反复合并，下一部分计算又依赖合并结果。若通信组横跨慢链路，模型每过一层都可能再等一次跨机同步。把这些高频交换放在同一台机器内，通常更容易利用高速互联。\n\n流水线可以让第一台负责前半层，第二台负责后半层。每个微批在两台之间主要传边界激活，反向再传对应的激活梯度。长序列会让边界张量变大，切得太细也会增加消息次数。实际决定前，我会估算边界张量字节数，确认传输能否与另一微批的计算重叠。",
+          "research_query": "site:docs.nvidia.com megatron pipeline parallel stages send activations backward gradients across nodes vs TP collective communication high bandwidth",
+          "references": [
+            {
+              "title": "Pipeline-Parallel Trace Correlation | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/pipeline-parallel"
+            }
+          ]
+        },
+        {
+          "question": "八个流水线阶段只分四个微批，为什么显存分摊得很好，整机利用率却不高？",
+          "answer": "按各阶段耗时均衡、没有交错调度和额外通信的简化模型，P 个阶段处理 M 个微批，填充和排空带来的空闲占比约为 `(P−1)/(M+P−1)`。代入 `P=8、M=4`，空闲占比约 `7/11=63.6%`，有效工作只占约 36.4%。末段刚等来输入，前段可能已经做完了最后一批前向。\n\n把微批数提高到 32，理想空闲占比可降到 `7/39≈17.9%`。但固定全局批量时，每个微批会变小，矩阵乘法可能不再高效。若不能增加微批数，也可以考虑减少流水线阶段数。",
+          "research_query": "site:arxiv.org Efficient large scale language model training GPU clusters Megatron LM bubble fraction m p microbatches pipeline parallelism",
+          "references": [
+            {
+              "title": "Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM",
+              "url": "https://arxiv.org/abs/2104.04473"
+            }
+          ]
+        },
+        {
+          "question": "64 张卡，张量并行 4、流水线并行 4、上下文并行 2。每个副本每次处理两条样本，全局批量 256，需要累积几次？",
+          "answer": "先算多少张卡共同处理一份数据。张量并行分层内计算，流水线分网络深度，上下文并行分同一条序列，所以一个模型副本需要 `4×4×2=32` 张卡。64 张卡只有 `64/32=2` 个独立的数据并行副本，两个副本在同一微步共处理 4 条不同样本。\n\n全局批量等于本地微批量乘数据并行副本数再乘累积次数，得到 `256/(2×2)=64` 次。不能把 64 张卡都当作独立的数据来源。若误以为累积两次就可以更新，实际只处理 8 条样本就更新，训练动态也会随之改变。",
+          "research_query": "site:docs.nvidia.com megatron parallelism global batch size micro batch size tensor pipeline data parallel size product GPUs",
+          "references": [
+            {
+              "title": "Parallelisms Guide — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/nightly/parallelisms.html"
+            }
+          ]
+        },
+        {
+          "question": "模型已经能靠 FSDP 放下了，再叠一层张量并行，除了继续省显存还能解决什么？",
+          "answer": "全分片组非常大时，一组参数的收集要协调很多进程。哪怕每个进程拥有的切片很小，集合通信的启动和跨机等待仍然存在。可以让同一节点的八张卡先做张量并行，每张卡只负责一部分权重，再让不同节点上负责同一部分的进程组成 FSDP 组。\n\n例如原先 64 卡一个全分片组，改成八路张量并行后，每个分片组可以缩小为八卡，每次聚合的也是局部矩阵。代价是层内增加了机内集合通信。若原来耗时来自大组的跨机收集，且机内互联足够快，这种布局有机会提高速度。",
+          "research_query": "site:docs.pytorch.org 2d parallelism tensor parallel FSDP communication latency diminishing returns DP degree sequence batch",
+          "references": [
+            {
+              "title": "Large Scale Transformer model training with Tensor Parallel (TP) — PyTorch Tutorials 2.14.0+cu130 documentation",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/TP_tutorial.html?highlight=nn+crossentropyloss"
+            }
+          ]
+        },
+        {
+          "question": "一个 MoE 模型总参数 70B，每个 token 只激活约 10B。按 10B 模型规划卡数可以吗？",
+          "answer": "活跃参数量适合帮助估算单个 token 实际经过多少计算。要估算训练状态，还得看全部可训练权重。一个批次里不同 token 会选到不同专家，即使某个专家这轮没有被选中，它已有的权重和优化器状态通常仍需保存。按 10B 预算很可能连所有专家都装不下。\n\n可以用专家并行把不同专家放到不同设备，按路由结果把 token 发到对应设备，计算完再送回原位置组合。此时还要看最热门专家收到多少 token、路由跨机传多少数据。相同的总参数量和平均活跃量，也可能因为路由分布不同而需要不同的部署。",
+          "research_query": "site:docs.nvidia.com megatron expert parallelism MoE tokens all to all load balancing capacity experts memory",
+          "references": [
+            {
+              "title": "Mixture of Experts | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/nightly/moe"
+            }
+          ]
+        },
+        {
+          "question": "把张量并行从 4 路扩大到 8 路，每张卡只剩一半矩阵，为什么本地矩阵乘法没有快一倍？",
+          "answer": "假设原来每卡输出矩阵是 `256×2048`，内核按 `128×128` 的输出块分工，共有 `2×16=32` 个块。再把输出列减半，只剩 16 个块。如果原先这 32 个块就能在同一轮并发执行，减到 16 个只是让更多 SM 空着，单块沿 K 维要完成的乘加并没有减半。\n\n真实内核还可能因为形状变化改用不同分块，访存复用和对齐也会变化。我会先对比两种布局下本地 GEMM 的形状和耗时，再加上新增的同步成本。若本地计算已经缩不下去，继续扩大张量并行度很难带来速度收益。",
+          "research_query": "site:docs.nvidia.com deep learning performance matrix multiplication matrix dimensions small GPU parallelism efficiency output tile",
+          "references": [
+            {
+              "title": "Matrix Multiplication Background User's Guide",
+              "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html"
+            }
+          ]
+        },
+        {
+          "question": "现在的方案只差 2 GiB 才能跑起来，重算一部分激活就够了。你会立即切到更复杂的模型并行吗？",
+          "answer": "我会先确认这 2 GiB 出现在哪一段。如果峰值来自前向保留的大量中间激活，可以只对占空间大、重算代价低的一组模块开启检查点，记录之后是否能覆盖最长样本。若峰值在优化器更新且激活早已释放，这个办法就很难奏效，要去改更新缓冲或状态布局。\n\n当两种办法都能稳定训练时，比较同样全局批量下的有效吞吐。局部重算增加的是一部分前向工作，模型并行则会持续增加跨卡依赖。若后续还要显著增长模型或上下文，就再检查哪种布局能留出足够的扩展空间。",
+          "research_query": "site:docs.pytorch.org activation checkpointing cpu offloading fsdp memory tradeoff recompute activation save GPU large model training",
+          "references": [
+            {
+              "title": "torch.utils.checkpoint — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/utils/checkpoint.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com megatron core parallelism strategies guide choose model size data parallel TP PP FSDP memory machine",
+      "references": [
+        {
+          "title": "Parallelism Strategies Guide | Megatron Core",
+          "url": "https://docs.nvidia.com/megatron/parallelism-guide"
+        }
+      ],
+      "spoken": "没有脱离硬件和训练方式的固定门槛。普通数据并行在每张卡上保存完整模型和优化器，只把不同样本分给各卡。即使增加到一百张卡，单卡仍须装下这一份状态和最小微批的激活。超过这个容量，继续增加普通数据并行副本就无法解决。",
+      "detail": "可以先用 `N≤(单卡可用空间−激活和临时空间)/每参数状态字节数` 做初筛。比如一张 80 GB 卡留出 16 GB，混合精度全参数训练按每参数 16 字节估算，只能放约 40 亿个参数。若只训练小型适配器，这个界限会明显改变。\n\n再看是哪部分装不下。优化器太大就先分状态。完整权重太大但一层能放下，可以按层收集分片。单个矩阵就过大，可以沿矩阵维度做张量并行。若有许多层且跨机器链路较慢，可以让不同机器负责连续的层，做流水线并行。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q53886"
+      ]
+    },
+    {
+      "prompt": "把一批样本送进分布式 Transformer，数据并行、张量并行、流水线并行和专家并行分别怎样分工？前向和反向各要交换什么？",
+      "title": "沿着一批样本理解各并行维度的通信",
+      "probes": [
+        {
+          "question": "面试里常把 DP 和 DDP 并列。两者都把样本分给多张卡，为什么 PyTorch 还要提供两套实现？",
+          "answer": "DP 本来是数据并行这个思路。具体说到 PyTorch 的 `DataParallel`，通常由一个进程拆分批次，在前向时把模块复制到各个设备，最后把输出收集到指定设备。若输出是很大的词表分数，负责汇总的那张卡可能额外承担很多显存和传输压力。\n\n常见的 `DistributedDataParallel` 则让每个进程长期持有本地模型，由采样器安排本进程的数据，在本地计算损失，再同步参数梯度。它不要求每步把所有预测集中到一张卡上。跨机器训练时也可以沿用进程组进行协作。",
+          "research_query": "site:docs.pytorch.org DataParallel scatter gather outputs module replicas each forward DistributedDataParallel single process single gpu",
+          "references": [
+            {
+              "title": "DataParallel — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.DataParallel.html?highlight=dataparallel"
+            }
+          ]
+        },
+        {
+          "question": "八张卡排成两行四列，每行做四路张量并行。第 2 号卡应该跟谁交换层内结果，又跟谁同步参数梯度？",
+          "answer": "按第一行 `[0,1,2,3]`、第二行 `[4,5,6,7]` 编号。第 2 号卡和 0、1、3 号卡共同处理第一行的那份样本。若当前层需要把四路局部输出相加，集合通信就在这四张卡内部进行。\n\n第 6 号卡位于另一行的相同列，保存的是同一个逻辑参数分片，但处理另一批样本。因此 2 号和 6 号卡组成对应的数据并行组，在反向时同步这部分权重梯度。如果无差别地把八张卡的梯度一起求平均，就可能把不同列代表的不同参数混在一起，形状碰巧相同也不会让结果变对。",
+          "research_query": "site:docs.pytorch.org DeviceMesh 2d groups tensor parallel data parallel ranks rows columns example init_device_mesh",
+          "references": [
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed._dist2.html"
+            }
+          ]
+        },
+        {
+          "question": "32 个注意力头分到四张卡，每张卡算八个。算 softmax 时，为什么不用先把其他卡的分数都收过来？",
+          "answer": "标准多头注意力里，每个头对同一条序列中可见的 Key 位置做归一化。只要每张卡拿到了自己这八个头所需的完整历史，归一化的分母就在本地。不同头有独立的 Query、Key 和分数分布，它们之间不共享一个 softmax 分母。\n\n通信通常出现在输出投影。把每张卡的头输出记为 `Hᵢ`，投影矩阵按输入通道切成 `Wᵢ`，完整结果为 `ΣHᵢWᵢ`。可以先在本地相乘再归约。如果还把历史序列切到了不同卡上，本地就缺少部分 Key，注意力内部也需要额外通信。",
+          "research_query": "site:arxiv.org Megatron LM intra layer parallelism attention heads column row split forward backward all reduce f g operator",
+          "references": [
+            {
+              "title": "Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism",
+              "url": "https://arxiv.org/abs/1909.08053"
+            }
+          ]
+        },
+        {
+          "question": "按输出列切开的线性层，前向时各卡能独立计算。反向时哪一个梯度必须把各卡的贡献加起来？",
+          "answer": "设每张卡读相同输入 X，负责 `Yᵢ=XWᵢ`，收到上游梯度 `Gᵢ=∂L/∂Yᵢ`。本地权重的梯度为 `XᵀGᵢ`，对应的正是自己那组输出列，无需把其他列的权重梯度加进来。对共同输入的梯度却是 `∂L/∂X=ΣGᵢWᵢᵀ`，每张卡只算出了和式中的一项。\n\n若前一层在各卡都要完整输入梯度，就对这些局部贡献做 AllReduce。若前一层按序列分片，可以用 ReduceScatter 在求和同时分发目标区间。这里是在合成同一批输入的梯度，不能再随意除以张量并行卡数。",
+          "research_query": "site:docs.pytorch.org tensor parallel colwise parallel input gradient all reduce backward replicate column linear parallel autograd | site:docs.nvidia.com megatron tensor_parallel layers allreduce_dgrad all reduce gradients input backward",
+          "references": [
+            {
+              "title": "core.tensor_parallel.layers — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.20.1/apidocs/core/core.tensor_parallel.layers.html"
+            }
+          ]
+        },
+        {
+          "question": "流水线的第一段看不到最终标签，也没有在本地算损失，怎么给自己的参数做反向传播？",
+          "answer": "把两段模型写成 `h=f(x;θ₁)` 和 `y=g(h;θ₂)`。第一段前向后发送 h，同时保留计算反向所需的中间结果或重算入口。第二段用标签算损失，求出自己的参数梯度，还能求出 `∂L/∂h`。把这个与边界激活对应的梯度送回去，第一段就能用链式法则得到 `∂L/∂θ₁`。\n\n同一时间可能有多个微批在流水线中，收到的梯度必须与原来那次前向的 h 对上。否则两个微批即使形状相同，也会把错误的上游梯度代进本地计算图。通信缓冲的形状、精度和使用顺序都要一致。",
+          "research_query": "site:docs.pytorch.org distributed pipelining stage send receive activations gradients backward microbatch PipelineStage",
+          "references": [
+            {
+              "title": "Pipeline Parallelism — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed/pipelining.html"
+            }
+          ]
+        },
+        {
+          "question": "模型输入嵌入和输出头原来共享权重，流水线一切，第一段和最后一段各有一份。怎样让它们继续等价于同一个参数？",
+          "answer": "先让两端对应位置的权重从同一份值开始。反向时，第一段得到的是这个参数作为输入嵌入时的梯度，最后一段得到的是它作为输出投影时的梯度。单机共享参数在同一张计算图中会自动累加两处贡献，切到不同进程后就需要显式地把它们相加。\n\nMegatron 的梯度收尾逻辑会在首尾阶段间归约共享词嵌入梯度。两边拿到相同的合成梯度，再使用一致的更新规则，才能保持权重同步。若把这两份贡献像两组独立样本那样平均，更新幅度就会被缩小。",
+          "research_query": "site:docs.nvidia.com megatron core pipeline parallel tied word embeddings gradient all reduce embedding group first and last stage",
+          "references": [
+            {
+              "title": "core.distributed.finalize_model_grads — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.15.0/apidocs/core/core.distributed.finalize_model_grads.html"
+            }
+          ]
+        },
+        {
+          "question": "MoE 里同一个 token 被送往两台机器上的不同专家，回来后怎么恢复原来的顺序？",
+          "answer": "路由器除了给出专家编号和门控权重，还需要保留原 token 下标以及它在 Top-k 里的分支编号。分发时把属于同一目标设备的行排到一起，通过 AllToAll 等方式发过去。目标设备再按本地专家分组做矩阵运算，因此中间的行顺序通常已经与原始序列不同。\n\n回传后利用记录的逆映射找到同一个 token 的两份结果。比如路由权重是 0.7 和 0.3，最终写回原位置的是 `0.7E₁(x)+0.3E₂(x)`。如果只还原行顺序却没有对应分支和权重，形状仍然正确，模型输出却已经改变。",
+          "research_query": "site:docs.nvidia.com megatron core MoE token dispatcher alltoall permute unpermute topk combine router probabilities",
+          "references": [
+            {
+              "title": "core.transformer.moe.batch_invariant — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.20.0/apidocs/core/core.transformer.moe.batch_invariant.html"
+            }
+          ]
+        },
+        {
+          "question": "专家 A 和专家 B 的矩阵尺寸一样，反向时能把它们放进同一个数据并行组求平均吗？",
+          "answer": "两组矩阵承担的函数不同，梯度属于不同的参数。卡 0 如果保存专家 A，卡 1 保存专家 B，它们之间可能需要交换路由后的 token，却不应把这两个专家的梯度逐项平均。若卡 2 又保存一份专家 A，卡 0 和卡 2 的相应分片才需要同步。\n\n同一张卡上的共享注意力层和专家层可能因此使用不同的通信组。检查并行布局时，可以给每份权重标上层号、专家编号和分片区间，核对数据并行组内各成员是否指向同一份逻辑参数。只检查张量大小无法发现错误的分组。",
+          "research_query": "site:docs.nvidia.com megatron expert data parallel EDP gradient averaging different experts DP dense groups distributed",
+          "references": [
+            {
+              "title": "Mixture of Experts | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/moe"
+            }
+          ]
+        },
+        {
+          "question": "Megatron 的序列并行为什么可以让每张卡只做一部分 LayerNorm？归一化不是要知道全局均值吗？",
+          "answer": "Transformer 中常见的 LayerNorm 对单个 token 的隐藏维求均值和方差。只要本地拥有这个 token 的完整隐藏向量，就不需要知道其他 token 的取值。把 `[序列长,隐藏宽度]` 沿序列切开，每张卡分到不同的行，仍可独立归一化每一行。\n\n配合张量并行时，可以在前一层输出端用 ReduceScatter 拿到归约后的局部序列，执行归一化和逐位置操作，再在需要完整序列的算子前用 AllGather 收集。若实际切开的是同一个 token 的隐藏维，那就要跨卡汇总统计量，不能沿用这个推理。",
+          "research_query": "site:docs.nvidia.com Megatron sequence parallel layernorm dropout all gather reduce scatter replaces allreduce sequence parallelism",
+          "references": [
+            {
+              "title": "Context Parallel Overview | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/nightly/parallelism-guide/context-parallel"
+            }
+          ]
+        },
+        {
+          "question": "单独开 TP 和 DP 都没问题，组合起来偶尔卡住。除了看显存，怎么检查通信顺序？",
+          "answer": "给每次集合通信记录进程组、操作类型、组内序号、张量形状和类型，再按同组进程对齐。先找第一处顺序不同的操作。比如一张卡因为某个条件分支跳过了层内归约，另一张卡还在等它，这时最后显示超时的梯度同步可能只是后果。\n\n多个 NCCL 通信组共用一批进程时，还要看不同组之间的发起顺序和异步操作的依赖。某些进程先等张量并行组，另一些进程先等数据并行组，就可能形成循环等待。可以先固定各组发起次序并在必要处等待前序工作完成，再逐段恢复并行提交。",
+          "research_query": "site:docs.pytorch.org distributed process group collectives same order multiple NCCL process groups deadlock training parallelism",
+          "references": [
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com megatron core parallelism strategies DP TP PP EP all to all collectives activation gradients",
+      "references": [
+        {
+          "title": "Parallelism Strategies Guide | Megatron Core",
+          "url": "https://docs.nvidia.com/megatron/parallelism-guide"
+        }
+      ],
+      "spoken": "同一批样本先分给不同数据并行副本，每个副本可以再由多张卡组成。流水线并行让不同卡负责连续的网络层，张量并行让几张卡共同完成一层内部的大矩阵运算。到了 MoE 层，专家并行把不同专家放在不同设备上，按路由结果把 token 分过去。",
+      "detail": "例如第一个流水线阶段算完前几层，向下一阶段发送隐藏表示。阶段内部把不同注意力头分到多张卡，输出投影后合并各自的局部贡献。进入专家层时，按目标专家重排并发送 token，算完再送回原位置，按门控权重合成结果。\n\n反向沿相反方向传递梯度。阶段之间传的是对边界激活的梯度，数据并行副本之间要同步相同参数在不同样本上得到的梯度。若还采用全分片，计算前要收集当前模块的权重。对很长的样本，还可以沿序列维拆开，并在注意力阶段交换所需的上下文。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q54321",
+        "local:GQ0527",
+        "infra:IG015-Q03",
+        "infra:IG024-Q02",
+        "infra:IG033-Q03",
+        "infra:IG054-Q12",
+        "infra:IG071-Q10",
+        "infra:IG090-Q03",
+        "infra:IG107-Q05"
+      ]
+    },
+    {
+      "prompt": "给指令微调任务分配 8 张 GPU，目标是每次更新处理 128 条训练样本。微批、梯度累积和并行度怎么配？怎么排查训练损失和吞吐异常？",
+      "title": "SFT 的批量配置和训练异常定位",
+      "probes": [
+        {
+          "question": "两个微批都只有一条对话，回答分别有 10 个和 90 个有效 token。把两个平均损失相加除以 2，能复现合成大批量的结果吗？",
+          "answer": "若目标是对所有有效回答 token 取平均，就不能这么算。设短回答的平均损失为 2，长回答为 1，直接平均得到 1.5。把两条一起算时，损失应为 `(10×2+90×1)/100=1.1`。前一种算法让短回答里的每个词获得了更高的权重。\n\n实现上可以在一个累积窗口内先统计移动标签后未被忽略的目标数量，每个微批使用交叉熵总和，再按整个窗口的总目标数归一化。如果任务明确要求每条对话权重相同，1.5 也有含义，但对应的是另一个训练目标。",
+          "research_query": "site:huggingface.co blog fixing gradient accumulation token losses num_items_in_batch causal language modeling sum variable tokens",
+          "references": [
+            {
+              "title": "Fixing Gradient Accumulation",
+              "url": "https://huggingface.co/blog/gradient_accumulation"
+            }
+          ]
+        },
+        {
+          "question": "设置了 `assistant_only_loss=True`，怎么确认模板真的只让模型学习助手的回答？",
+          "answer": "选一条有系统指令、两轮用户消息和两轮助手回复的样本，查看进入损失函数前的 `input_ids` 和 `labels`。把未被设成 `-100` 的位置单独解码，看它们是否正好覆盖希望监督的回答及终止标记。再检查用户问题和工具返回有没有误入训练目标。\n\nTRL 需要能标识助手生成区间的模板，常见做法是在助手内容周围使用 `generation` 和 `endgeneration` 标记。若自定义模板只拼接了角色字符串，显示效果可能完全正常，返回的助手掩码却不正确。检查应当放在截断、填充和打包之后。",
+          "research_query": "site:huggingface.co docs trl assistant_only_loss generation endgeneration chat template mask assistant labels detection",
+          "references": [
+            {
+              "title": "Chat Templates · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/chat_templates"
+            }
+          ]
+        },
+        {
+          "question": "助手回答的第一个词应该由哪个位置的 logits 来预测？数据整理器里还需要提前把标签左移吗？",
+          "answer": "假设输入依次是 `[问题,助手标记,甲,乙,结束]`。读到助手标记后，模型应预测甲，读到甲后再预测乙。如果模型内部的因果语言建模损失会对齐 `logits[:-1]` 与 `labels[1:]`，整理器可以保持标签与输入同位置，把前两项标签设为 `-100`，从甲开始保留监督。\n\n如果在送入模型前又把标签移了一次，助手标记处的输出可能被用来预测乙，跳过了真正的首词。排查时我会手工列出一条短样本上每个有损失的位置和对应目标，确认模型、训练器或自定义损失里只做了一次移位。",
+          "research_query": "site:huggingface.co docs transformers CausalLM labels shifted inside model GPT2 labels input_ids loss shift labels ignore index",
+          "references": [
+            {
+              "title": "transformers.modeling_gpt2 — transformers 3.4.0 documentation",
+              "url": "https://huggingface.co/transformers/v3.4.0/_modules/transformers/modeling_gpt2.html"
+            }
+          ]
+        },
+        {
+          "question": "已经设置每八步更新一次，为什么 DDP 仍然做了八轮梯度通信？前七步能省掉吗？",
+          "answer": "优化器多久调用一次，与 DDP 在反向时是否触发梯度同步是两个开关。只把 `optimizer.step()` 放在第八步，并不会阻止前七次 `backward()` 自动启动归约。若本地有空间保留完整累积梯度，可以让前七次前向和反向都进入 `ddp_model.no_sync()`，第八次正常执行。\n\n最后一次反向会把已经积累的贡献一起同步。整个窗口开始前清一次梯度，结束后才裁剪和更新。若使用 Trainer 或 Accelerate 等已经负责累积的框架，先核对它的同步边界，避免手写一层额外的控制把最后一次也跳过去。",
+          "research_query": "site:docs.pytorch.org DistributedDataParallel no_sync forward context gradient accumulation first N-1 steps warning",
+          "references": [
+            {
+              "title": "Performance Tuning Guide — PyTorch Tutorials 2.14.0+cu130 documentation",
+              "url": "https://docs.pytorch.org/tutorials/recipes/recipes/tuning_guide.html?highlight=no_grad"
+            }
+          ]
+        },
+        {
+          "question": "FP16 训练开了损失缩放和梯度裁剪。每个微批都先反缩放、裁一次，再累加可以吗？",
+          "answer": "不适合用来模拟一次大批量更新。假设本轮缩放因子为 S，前两个微批分别产生 `Sg₁` 和 `Sg₂`。若第一步就把缓冲除以 S，第二步再往里加，得到的将是 `g₁+Sg₂`，最后没有一个统一的除数能把两者还原。\n\n应该让同一累积窗口使用固定缩放因子，等最后一个微批完成反向和必要的同步后，再调用 `scaler.unscale_(optimizer)`，对整个更新的梯度做裁剪，接着执行 `scaler.step` 和 `scaler.update`。逐个微批裁剪也会改变方向，因为裁剪是非线性操作。",
+          "research_query": "site:docs.pytorch.org AMP examples gradient accumulation effective batch unscale gradient clipping scaler.step update scale constant",
+          "references": [
+            {
+              "title": "Automatic Mixed Precision examples — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/amp_examples.html"
+            }
+          ]
+        },
+        {
+          "question": "把好几条短对话打包进一行后，`8×2×8=128` 还表示这次更新用了 128 条原始对话吗？",
+          "answer": "此时 128 通常描述参与更新的打包序列数。假设每行平均放了三条完整对话，那么同一轮更新可能已经覆盖约 384 条原始记录。若还存在拆分、截断或跨轮残余，原始条数就不能通过一个固定倍数精确还原。可以在打包时保留样本 ID 和边界，记录实际用到的监督位置。\n\n若目标仍是各对话独立训练，还要保证下一条不能读取上一条的答案。检查注意力后端是否正确接收各段长度或分段掩码，并屏蔽跨段预测的标签。只在文本之间加一个 EOS，并不会强制标准因果注意力切断历史。",
+          "research_query": "site:huggingface.co TRL SFTTrainer packing padding_free max_length best fit decreasing position IDs sequence attention boundaries",
+          "references": [
+            {
+              "title": "Reducing Memory Usage · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/en/reducing_memory_usage"
+            }
+          ]
+        },
+        {
+          "question": "一轮数据还剩三个微批就结束了，原来设的是累积八次。这三批要不要更新，损失还除以八吗？",
+          "answer": "可以选择完成一次较小的更新，也可以明确跨轮累积或丢弃这段尾批。若决定现在更新，且三个微批的有效目标数相同，每批的平均损失应按实际的三批归一化。继续固定除以八，得到的梯度只有该尾批平均梯度的 `3/8`。目标数不同时应按实际有效 token 数计算。\n\n分布式训练还要确保所有进程对本轮是否结束达成一致。若前面启用了延迟同步，最后这次反向必须真正完成梯度归约。检查训练框架在迭代器结束时的默认行为，并让更新次数、学习率进度和检查点记录采用同一套边界。",
+          "research_query": "site:huggingface.co accelerate gradient accumulation end dataloader sync_with_dataloader incomplete batch normalization remaining gradients",
+          "references": [
+            {
+              "title": "Utility functions and classes · Hugging Face",
+              "url": "https://huggingface.co/docs/accelerate/package_reference/utilities"
+            }
+          ]
+        },
+        {
+          "question": "把累积步数从 8 改成 16，学习率预热仍设 100 步。为什么模型看了更多数据，学习率才升到原来的峰值？",
+          "answer": "若调度器按优化器更新计步，每卡两条、八个副本时，累积八次对应一次看 128 条样本，预热 100 步需要 12,800 条。改成累积十六次，其余不动，每次更新会看到 256 条，预热完成时就已经经过 25,600 条。相同的更新次数对应不同的数据进度。\n\n如果实验想保持预热覆盖的样本量相同，可以把预热更新数改成 50。若每批的有效回答长度相差很大，还可以按累计监督 token 来对齐。日志、验证和保存间隔也要核对单位，避免拿数据进度完全不同的两个检查点比较。",
+          "research_query": "site:huggingface.co transformers training arguments logging_steps warmup steps gradient accumulation optimizer update max_steps schedule",
+          "references": [
+            {
+              "title": "Trainer — transformers 3.5.0 documentation",
+              "url": "https://huggingface.co/transformers/v3.5.1/main_classes/trainer.html?highlight=trainingargument"
+            }
+          ]
+        },
+        {
+          "question": "每一轮数据都开了 shuffle，日志中同样的长样本却总在同一步出现。多卡采样器可能少了什么操作？",
+          "answer": "使用 PyTorch 的 `DistributedSampler` 时，通常要在每轮创建数据迭代器之前调用 `sampler.set_epoch(epoch)`。采样器根据共同的随机种子和轮次产生全局排列，再按进程分配。若轮次从未更新，即使打开 shuffle，每次也可能得到同样的排列。\n\n我会在每个数据并行副本记录前几个微批的样本 ID 和长度，跨轮比较是否有变化，跨副本比较是否意外重复。张量并行组内共同处理同一批样本的卡则应该看到匹配的数据，不能给每个全局 rank 都分一份互不相同的输入。",
+          "research_query": "site:docs.pytorch.org distributed sampler set_epoch shuffling every epoch repeats sampler seed data loader",
+          "references": [
+            {
+              "title": "torch.utils.data — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/data.html?highlight=sampler"
+            }
+          ]
+        },
+        {
+          "question": "缩小 `max_length` 后不再爆显存，训练损失却偶尔变成 NaN，长问题几乎没学会。你会先检查什么？",
+          "answer": "我会统计每条样本截断后仍有多少有效回答标签。比如上限改成 2,048，系统指令和用户材料就有 2,100 项，右侧截断会把整个回答删光。若又只监督助手内容，这条样本所有标签都可能是忽略值。整批都没有有效目标时，按有效数量求平均就有除以零的风险。\n\n可以在预处理时给回答保留最小空间，按任务需要压缩或分段处理长输入，并在组批前识别零监督样本。若必须跳过某次更新，要在数据并行组里协调，避免一张卡跳过反向而其他卡仍在等它通信。",
+          "research_query": "site:huggingface.co TRL supervised fine tuning truncation max_length right prompt all labels ignored completion_only_loss eos",
+          "references": [
+            {
+              "title": "Supervised Fine-tuning Trainer · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/v0.17.0/sft_trainer"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:huggingface.co transformers training arguments gradient_accumulation_steps per_device_train_batch_size global batch optimization steps",
+      "references": [
+        {
+          "title": "Trainer · Hugging Face",
+          "url": "https://huggingface.co/docs/transformers/main_classes/trainer?highlight=launch"
+        }
+      ],
+      "spoken": "先拿长度接近上限的样本跑一次完整更新，确认每张卡能放下多大的微批。假设用八路数据并行、每卡每次两条，累积八个微步就是 `8×2×8=128` 条。若两张卡合作执行一份模型，就只有四路独立样本，微批不变时要累积十六次。",
+      "detail": "这组数字假设每行对应一条样本，末批完整，也没有打包多条对话。SFT 还应单独统计有标签的回答 token 数。128 条短回答和 128 条长回答提供的监督量可能差很多，不能只盯着条数。\n\n如果换并行配置后损失变化，先固定同一批样本，检查渲染模板、标签掩码和归一化，再比较一次更新的梯度。若主要是速度慢，就对比每卡的有效长度、填充量和最后一次梯度同步的等待，决定该改组批方式、微批大小还是同步频率。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q55505"
+      ]
+    },
+    {
+      "prompt": "单条训练样本长达 128K，微批已经降到 1 还是放不下。怎么组合分块注意力、激活重算、序列并行和上下文并行？",
+      "title": "把一条 128K 训练样本分到多张卡",
+      "probes": [
+        {
+          "question": "128K 长度、32 个头，假设分数用 BF16。只存一层注意力分数就要占多少？用 FlashAttention 后还剩什么开销？",
+          "answer": "单个头的完整分数矩阵有 `131072²=2³⁴` 项，每项 2 字节，合计 32 GiB。32 个头就是 1,024 GiB，也就是 1 TiB。即使只考虑因果三角形里的有效元素，数量也仍在半个 TiB 左右。把未来位置填成负无穷，不会自动缩小已经分配的稠密张量。\n\nFlashAttention 分块读取 Q、K、V，保留每行归一化统计和输出，反向按需恢复分数，避免把整张矩阵常驻显存。但精确全注意力仍需计算大量位置对，序列长度翻倍时计算量仍接近四倍，模型其他层的激活也没有消失。",
+          "research_query": "site:arxiv.org FlashAttention IO tile sequence length quadratic HBM memory exact backward",
+          "references": [
+            {
+              "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+              "url": "https://arxiv.org/abs/2205.14135"
+            }
+          ]
+        },
+        {
+          "question": "Megatron 里已经开了 SP，为什么超长样本还会建议开 CP？这两次沿序列切分会不会做了同一件事？",
+          "answer": "Megatron 的 SP 通常和张量并行配合，把原先在张量并行组内复制的部分激活沿序列切开。典型受益者是归一化和 Dropout。到了需要完整序列的张量并行计算，仍可能把这些片段重新收齐，所以只打开 SP 未必能降低注意力里每张卡负责的 Query 长度。\n\nCP 则把完整样本分成各卡长期负责的一段位置，从投影、注意力到前馈都围绕本地位置计算。遇到跨位置依赖时再交换 K/V。两者叠加时，先看每个 CP 分组持有多少位置，再看其中哪些操作能在 TP 组里进一步减少复制。",
+          "research_query": "site:docs.nvidia.com megatron sequence parallelism vs context parallelism layernorm dropout split sequence dimension all modules",
+          "references": [
+            {
+              "title": "Context Parallel Overview | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/nightly/parallelism-guide/context-parallel"
+            }
+          ]
+        },
+        {
+          "question": "四张卡各自只有四分之一的 K/V，能走一遍环形注意力吗？每张卡需要先接收整条历史吗？",
+          "answer": "设卡 2 持有本地 Query 块 Q₂。第一轮用自己的 K₂、V₂ 计算，同时向下一张卡发送这份数据，从上一张接收 K₁、V₁。第二轮用收到的块更新 Q₂ 的输出并继续转发。沿环再走两轮，就能让本地 Query 遇到其他所有块。因果模型还可跳过完全位于未来的算术工作。\n\n每轮只要保留本地 Query、当前和下一份 K/V 缓冲，以及已累计的行统计与输出。要真正实现重叠，就得保证当前计算没结束时不会覆盖仍在读取的缓冲，也要在下一轮使用之前确认接收已完成。",
+          "research_query": "site:arxiv.org Ring Attention blockwise transformers near infinite context overlapping KV communication computation",
+          "references": [
+            {
+              "title": "Ring Attention with Blockwise Transformers for Near-Infinite Context",
+              "url": "https://arxiv.org/abs/2310.01889"
+            }
+          ]
+        },
+        {
+          "question": "环上每轮各算一次 softmax，最后把四个输出取均值，为什么不等价于看完全部历史再归一化？",
+          "answer": "每个局部 softmax 都把自己块里的概率归一到 1，却丢掉了这个块应占总概率的比例。假设两个块各有一个有效位置，分数分别为 0 和 `ln 3`，对应的 Value 是 2 和 10。局部输出平均得到 6，正确的全局结果却是 `(2+3×10)/4=8`。\n\n可以让每块同时返回输出 Oᵢ 和 `Lᵢ=logsumexp(该块分数)`。先用稳定的 logsumexp 求各块合并后的 L，再计算 `O=Σexp(Lᵢ−L)Oᵢ`。完全被掩码遮掉的块没有概率质量，合并时直接跳过，避免在空块上产生无效值。",
+          "research_query": "site:arxiv.org blockwise attention online softmax merging logsumexp local attention output ring attention striped",
+          "references": [
+            {
+              "title": "Ring Attention with Blockwise Transformers for Near-Infinite Context",
+              "url": "https://arxiv.org/abs/2310.01889"
+            }
+          ]
+        },
+        {
+          "question": "做因果注意力时，四张卡各分到相同数量的 Query，为什么负责最后一段的卡总是最慢？",
+          "answer": "第一个位置只看自己，最后一个位置能看整段历史。假设序列长 16，每张卡连续分四个位置，第一张卡处理的有效分数只有 `1+2+3+4=10` 个，最后一张卡却有 `13+14+15+16=58` 个。内核如果能跳过无效的未来块，这种差异就会反映到计算时间上。\n\n可以把序列细分成八段，让第一段和最后一段配对，第二段和倒数第二段配对。上例每张卡就都有 34 个有效位置对。实际分块还要兼顾访存和通信顺序，尤其要保留原位置编号，避免按重排后的本地下标错误地构造掩码。",
+          "research_query": "site:arxiv.org striped attention balanced causal load zigzag context parallelism early late tokens ring attention",
+          "references": [
+            {
+              "title": "Striped Attention: Faster Ring Attention for Causal Transformers",
+              "url": "https://arxiv.org/abs/2311.09431"
+            }
+          ]
+        },
+        {
+          "question": "如果不想让 K/V 一圈圈传，能否让每张卡一次拿齐历史，只负责一部分注意力头？",
+          "answer": "可以。以 32 个头、四张卡的普通多头注意力为例，注意力前每张卡持有四分之一序列和全部 32 个头。通过一次 AllToAll 按头拆分、按序列拼接，每张卡就拥有整条序列上的 8 个头。这样本地可以直接计算这 8 个头的完整注意力，再做一次反向布局交换，恢复原来的位置分工。\n\n这就是 Ulysses 的基本思路。与环形传递相比，它把问题转化为两次布局变换，对网络的全互换性能和头数划分有要求。若 KV 头特别少，还要考虑复制、分组或者与其他并行维度配合。",
+          "research_query": "site:arxiv.org DeepSpeed Ulysses sequence parallelism all-to-all attention head dimension long context training",
+          "references": [
+            {
+              "title": "DeepSpeed Ulysses: System Optimizations for Enabling Training of Extreme Long Sequence Transformer Models",
+              "url": "https://arxiv.org/abs/2309.14509"
+            }
+          ]
+        },
+        {
+          "question": "前向把本地 K/V 送给了许多远端 Query，反向时这些卡各自算出的梯度最后留在哪儿？",
+          "answer": "同一个 Key 可能被许多 Query 打过分，同一个 Value 也会参与多个输出。假设 K₀ 和 V₀ 属于卡 0，卡 1 和卡 2 都用过它们，那么后两张卡在反向时都会产生对这份 K/V 的梯度贡献。卡 0 需要收到这些贡献的和，才能继续通过本地投影层反传。\n\n逻辑上可以用 ReduceScatter 把各卡算出的局部贡献加起来，并交回对应位置的拥有者。Query 梯度则在负责该 Query 的卡上随各个历史块累积。如果前向只保存了本地 K/V，反向重算分数时还需再次取得远端块。",
+          "research_query": "site:docs.nvidia.com Megatron context parallel backward reduce scatter KV gradients allgather activations recompute",
+          "references": [
+            {
+              "title": "Context Parallel Overview | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/nightly/parallelism-guide/context-parallel"
+            }
+          ]
+        },
+        {
+          "question": "已经用了 FlashAttention，再给整个注意力模块套一次激活检查点，还能省很多吗？",
+          "answer": "要先确认现在真正保存的激活。FlashAttention 已经避免存下完整的分数或概率矩阵，反向会根据输入和行统计恢复注意力内部的部分结果。若再对相同计算范围加重算，原以为能省掉的巨大矩阵本来就不存在，新增成本却可能包括重新做投影和跨卡取数。\n\n我会按模块统计保留到反向的张量，特别关注前馈层升维后的激活、门控乘法输入和归一化输出。先对占用高、恢复代价较低的部分做选择性重算，比较每节省一 GiB 增加多少步时，再决定是否扩大检查点范围。",
+          "research_query": "site:docs.nvidia.com megatron activation recomputation selective recompute core attention FlashAttention memory recompute MLP",
+          "references": [
+            {
+              "title": "Activation Recomputation — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/latest/training/activation-recomputation.html"
+            }
+          ]
+        },
+        {
+          "question": "把上下文并行从八卡开到十六卡，单卡需要算的内容更少，为什么用来等通信的时间比例反而升高？",
+          "answer": "假设全局长度为 L，切成 D 个等长块，每块 `s=L/D` 项。环上每轮计算一块 Query 对一块 Key 的注意力，主要乘加规模随 `s²` 变化。传递下一块 K/V 的字节数却只随 s 变化，而且每轮还有与长度无关的通信启动开销。\n\nD 翻倍时，单轮计算可能只剩四分之一，传输量却还有一半。以前能在算完当前块之前收到下一块，现在就可能来不及。还要考虑轮数增加和因果掩码跳过部分计算。选择并行度时，可以直接比较每轮计算结束与下一块到达的时间差。",
+          "research_query": "site:arxiv.org ring attention overlap communication computation analysis bandwidth block size tokens FLOPS blockwise formula",
+          "references": [
+            {
+              "title": "Ring Attention with Blockwise Transformers for Near-Infinite Context",
+              "url": "https://arxiv.org/abs/2310.01889"
+            }
+          ]
+        },
+        {
+          "question": "切完序列以后，损失还能正常下降。怎样专门检查跨卡因果边界有没有写错？",
+          "answer": "先取一条短到能在单卡跑完的序列，关闭 Dropout，固定 Q、K、V 和上游梯度。若第二张卡负责全局位置 4 到 7，它的第一行 Query 应能看到 0 到 4。显式用 `key_pos≤query_pos` 构造参考掩码，不能直接把这个局部第一行当成整条序列的第零行。\n\n再把位置 5 的 Value 改成一个很大的数，位置 4 的输出应该保持不变。把位置 3 的 Value 改掉，并让分数均匀，位置 4 则应该随之变化。最后比较单卡与分片前向结果和各自的 Q/K/V 梯度，特别检查分段首尾和最后一个不足整块的部分。",
+          "research_query": "site:docs.pytorch.org scaled dot product attention is_causal non square mask dropout numerical accuracy attention test",
+          "references": [
+            {
+              "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com megatron core context parallelism sequence activations long sequences ring KV training recompute",
+      "references": [
+        {
+          "title": "Context Parallel Overview | Megatron Core",
+          "url": "https://docs.nvidia.com/megatron/nightly/parallelism-guide/context-parallel"
+        }
+      ],
+      "spoken": "先确认是哪一类激活装不下。如果直接生成完整分数矩阵，先改用分块注意力。若许多层的中间结果一直保留到反向，再开启选择性重算。单条序列的必要激活仍然太大，就用上下文并行把这条样本的不同位置分给多张卡，让各卡处理本地那一段。",
+      "detail": "按 `128K=131072` 个位置算，八路上下文并行让每张卡持有 16,384 个位置。线性层、归一化和前馈通常可以独立计算。注意力中的本地 Query 仍要读远端历史，可以分轮传递 K/V，边接收边更新归一化结果。位置编号和因果边界都按原序列保留。\n\n如果模型宽度也很大，再结合张量并行及 Megatron 的序列并行，减少归一化等操作重复保存的激活。选并行度时要检查每轮通信能否被块内计算覆盖。切得过细，虽然单卡显存更低，却会频繁停下来等远端数据。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG005-Q13"
+      ]
+    },
+    {
+      "prompt": "两台服务器各有 8 张 GPU，从启动多机训练到节点故障恢复，进程怎样协作？并行框架和训练状态怎么安排？",
+      "title": "两机十六卡的训练启动、协作和恢复",
+      "probes": [
+        {
+          "question": "如果没有调度平台帮你启动，两台机器上分别要执行什么命令？哪些参数必须一致？",
+          "answer": "用 `torchrun` 的 c10d 会合方式时，可以在两台已分配的训练节点上分别执行同一条命令。假设 `train-a` 是两台机器都能解析并访问的第一台主机名，训练脚本与环境一致。\n\n```bash\ntorchrun --nnodes=2 --nproc-per-node=8 \\\n  --rdzv-backend=c10d --rdzv-endpoint=train-a:29400 \\\n  --rdzv-id=sft-run-42 --max-restarts=2 train.py\n```\n\n同一作业共用会合地址和 ID，另一个作业应使用不同标识。若两边都写 `localhost`，各自看到的就是自己的机器。固定两节点时，允许重启两次也不代表永久少一台机器后还能按单节点继续。",
+          "research_query": "site:docs.pytorch.org torchrun fault tolerant multinode --nnodes --nproc-per-node --rdzv-id --rdzv-endpoint --max-restarts example",
+          "references": [
+            {
+              "title": "torchrun (Elastic Launch) — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/elastic/run.html"
+            }
+          ]
+        },
+        {
+          "question": "全局编号为 12 的进程运行在第二台八卡机器上。为什么直接用 `cuda:12` 会报错？",
+          "answer": "`RANK` 是整个作业内的进程编号，`LOCAL_RANK` 才是当前节点上的进程编号。按节点连续编号的例子，全局 12 对应第二台机器的本地 4。CUDA 还会根据 `CUDA_VISIBLE_DEVICES` 重新排列可见设备，程序应使用进程看到的本地编号。\n\n```python\nimport os, torch\nimport torch.distributed as dist\nlocal = int(os.environ[\"LOCAL_RANK\"])\ntorch.cuda.set_device(local)\ndist.init_process_group(backend=\"nccl\")\n```\n\n这样每个进程在自己的卡上创建张量。只执行一次的全局操作，例如写一份完整模型，应检查全局 rank。若只检查本地编号 0，两台机器都会开始写。",
+          "research_query": "site:docs.pytorch.org init_process_group local_rank rank torch.cuda.set_device DistributedDataParallel torchrun env nccl gpu process",
+          "references": [
+            {
+              "title": "torchrun (Elastic Launch) — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/elastic/run"
+            }
+          ]
+        },
+        {
+          "question": "不加载模型，怎么用几行代码检查这十六个进程确实加入了同一个通信组？",
+          "answer": "各进程用自己的全局编号构造一个 GPU 整数张量，对默认组做一次求和。若恰有十六个进程，编号从 0 到 15，所有进程都应读到 `15×16/2=120`。\n\n```python\nassert dist.get_world_size() == 16\nx = torch.tensor([dist.get_rank()], device=\"cuda\")\ndist.all_reduce(x, op=dist.ReduceOp.SUM)\nassert x.item() == 120\n```\n\n再记录主机名、本地编号与当前设备，检查每台机器是否都正确覆盖八卡。这个小测试能发现部分初始化和通信错误，但只能说明小消息能完成。训练还要用接近实际梯度桶的尺寸检查跨机传输效率。",
+          "research_query": "site:docs.pytorch.org distributed all_reduce sum tensors torch distributed initialization test tensor NCCL group rank",
+          "references": [
+            {
+              "title": "TensorDictBase.all_reduce — tensordict 0.15 documentation",
+              "url": "https://docs.pytorch.org/tensordict/stable/reference/generated/tensordict.TensorDictBase.all_reduce"
+            },
+            {
+              "title": "PyTorch Distributed · all_reduce",
+              "url": "https://docs.pytorch.org/docs/stable/distributed.html"
+            }
+          ]
+        },
+        {
+          "question": "两台机器都拿到了 rank，第一次跨机 AllReduce 却一直没返回。会合成功为什么还不够？",
+          "answer": "会合解决的是让各进程发现彼此并交换建立通信所需的信息。真正传输 GPU 张量时，NCCL 还要按设备和网卡拓扑建立数据通路。这两个过程可能使用不同网络接口。一台机器上的某个接口即使显示已经启用，也未必能与另一台对应接口正常通信。\n\n先确认所有进程确实都执行到同一次归约，再比较单机八卡和两机各一卡的最小测试。若只有跨机失败，查看 NCCL 初始化日志里实际选择的传输方式和接口，核对集群分配的网络。只有确认接口选错，才按部署环境明确指定对应网卡。",
+          "research_query": "site:docs.nvidia.com nccl troubleshooting network issues interfaces NCCL_SOCKET_IFNAME debug NCCL_DEBUG INFO INIT NET",
+          "references": [
+            {
+              "title": "Networking Troubleshooting — NCCL 2.32.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/networking_troubleshooting.html"
+            }
+          ]
+        },
+        {
+          "question": "两机十六卡用四路张量并行，训练脚本却按 16 个 rank 分别读不同样本，会出现什么现象？",
+          "answer": "四路张量并行的进程在合作计算同一份输入。如果第一个进程拿到问题甲、第二个拿到问题乙，后面归约的就可能是不同样本在不同通道上的局部结果。形状一样时通信仍可能正常返回，损失却没有正确的含义。此时最容易误以为模型或学习率出了问题。\n\n如果没有其他并行维度，十六卡对应四个数据并行副本。应按副本编号划分数据，在同一个张量并行组内共享相同样本和一致的随机预处理。启动时打印各组第一批的样本 ID 与 token 长度，必要时逐项比较输入，先确认这种关系。",
+          "research_query": "site:docs.pytorch.org distributed tensor parallel 2d parallelism TP DP sampler device_mesh data shard identical sequences ranks",
+          "references": [
+            {
+              "title": "Tensor Parallelism - torch.distributed.tensor.parallel — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed/tensor.parallel.html"
+            }
+          ]
+        },
+        {
+          "question": "每一千步异步保存一次，程序在第 3,020 步挂了。目录里已经有 `step-3000`，能直接从它恢复吗？",
+          "answer": "先确认这一版检查点已经完成写入。异步保存可能已经把模型状态复制到主机缓冲，所以训练可以继续跑，但某些进程还没把文件写到共享存储。只看到目录名或本机那一片存在，不能证明全部分片和元数据都完整。\n\n可以给每次保存使用独立目录，等分布式保存任务确认所有必要数据落盘后，再由协调进程发布完成标记和最新可恢复版本。恢复时核对这份记录及分片清单。若 3,000 步那一版没完成，就回退到上一个完整版本，模型、优化器和数据游标必须一起回退。",
+          "research_query": "site:docs.pytorch.org Distributed Checkpoint async_save upload completion future wait staging checkpoint save distributed optimizer state",
+          "references": [
+            {
+              "title": "Distributed Checkpoint - torch.distributed.checkpoint — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed/checkpoint.html"
+            }
+          ]
+        },
+        {
+          "question": "弹性训练恢复后，同一台机器拿到了不同的全局 rank。能继续读原来保存在这台机器上的数据游标吗？",
+          "answer": "需要先弄清游标代表哪一段数据。重启后进程编号可能重新分配，原来本地记录的“已经读了 500 条”只在原先的全局排列、分片规则和副本编号下有意义。直接套到新进程上，有的样本会再次被读，有的则会被跳过。\n\n一种设计是保存数据版本、全局随机种子、轮次以及已经提交更新的样本边界。重启时先恢复全局顺序，再把剩余数据按当前副本数划分。流式数据需要保留来源分区和偏移。预取到内存但尚未用于已保存更新的样本，不该提前计入完成进度。",
+          "research_query": "site:docs.pytorch.org torchrun elastic RANK is NOT stable world size changes training checkpoint global progress data sampler ranks",
+          "references": [
+            {
+              "title": "Train script — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/elastic/train_script.html"
+            }
+          ]
+        },
+        {
+          "question": "日志里十五个进程都报 NCCL 超时，只有一个进程在更早的位置消失了。你会从哪条错误查起？",
+          "answer": "我会先看消失的那个进程最后完成的步骤。其他十五个进程可能都在等它进入同一次归约，最终报出的超时只是共同后果。对齐全局更新号、微批号、主机和进程编号，找出最早出现分歧的位置，再查看这个进程的异常栈和退出原因。\n\n用 `torchrun` 时，可以在训练入口加弹性错误记录的 `@record` 装饰器，让未捕获异常带着调用栈传回启动器。如果进程是被系统直接终止，Python 可能来不及留下异常文件，就需要结合节点内存记录、设备错误和作业调度器报告判断。",
+          "research_query": "site:docs.pytorch.org elastic multiprocessing errors record decorator root cause failure worker exit code torchrun",
+          "references": [
+            {
+              "title": "Error Propagation — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/elastic/errors.html"
+            }
+          ]
+        },
+        {
+          "question": "原来 16 张卡训练，中途只剩 8 张。即使检查点能加载，恢复后还有哪些训练参数需要重新计算？",
+          "answer": "先确认作业允许以一台机器重组，并且剩余设备能容纳模型。以纯数据并行为例，原来每卡两条、累积四次，一次更新处理 `16×2×4=128` 条。缩到八卡后沿用旧设置，每次更新只处理 64 条。若想保持全局批量不变，就把累积改为八次。\n\n还要检查分片组大小变化造成的本地显存增加，确认每个进程拿到新布局对应的权重和优化器切片。学习率调度若按更新数推进，要对齐已消费样本和剩余训练量。最后核对新分片第一批样本，不能只看训练日志的步数连续。",
+          "research_query": "site:docs.pytorch.org elastic training fault tolerance checkpoint save model optimizer scheduler random state global batch world size changed",
+          "references": [
+            {
+              "title": "Train script — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/elastic/train_script.html"
+            }
+          ]
+        },
+        {
+          "question": "怎样在正式跑几天的训练前，用一次很短的实验确认断点恢复没有漏状态？",
+          "answer": "从相同初始值跑两条短轨迹。一条连续更新 12 步，另一条到第 10 步保存并结束进程，再重新启动跑第 11、12 步。固定并行布局、数据顺序和随机性，逐项比较恢复后第一批样本、学习率、前向损失、梯度范数和更新后的参数差异。\n\n如果第 11 步前向已经不同，先查权重、数据游标和随机状态。如果前向和梯度一致，参数更新后才开始分叉，就检查 Adam 的矩估计、更新计数和学习率调度器。这样能发现只恢复模型权重却丢掉优化器历史的问题。",
+          "research_query": "site:docs.pytorch.org distributed checkpoint verify save load model optimizer train after resume reproducibility RNG state checkpoint",
+          "references": [
+            {
+              "title": "Checkpoints — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/cppdocs/api/serialize/checkpoints.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org torchrun multi node elastic training rendezvous world_size local_rank failure restart checkpoints",
+      "references": [
+        {
+          "title": "Train script — PyTorch 2.16 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/elastic/train_script.html"
+        }
+      ],
+      "spoken": "两台机器各启动八个训练进程，通常每个进程绑定一张本地 GPU。各进程通过同一个会合地址和作业标识找到彼此，建立进程组。模型能单卡放下时可以用 DDP 让各卡吃不同样本，反向同步梯度。容量不够时，再按权重、激活和互联条件选择分片或模型并行。",
+      "detail": "落地时我会先做跨节点小张量求和和一次短训练，确认通信组、设备绑定以及样本分配。PyTorch FSDP 和 DeepSpeed ZeRO 可以管理分片状态，Megatron 可以组合张量、流水线等并行方式。选定布局后只在对应的副本之间同步相同参数的梯度。\n\n训练中在完整更新边界保存模型、优化器、调度器、随机状态与数据进度。节点失效时，启动器可以重新拉起进程组，脚本从最近一次完整检查点加载状态。恢复后先检查学习率、已消费样本数和下一批数据，避免模型接上了，数据却从头开始。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG009-Q02",
+        "infra:IG071-Q09"
+      ]
+    },
+    {
+      "prompt": "四台八卡服务器训练一个 64 层模型，怎样组合张量、流水线和数据并行？请给出一套具体的 3D 进程组布局和判断依据。",
+      "title": "四机三十二卡上的 3D 并行布局",
+      "probes": [
+        {
+          "question": "按这套编号，第 26 号进程什么时候跟 18 号通信，什么时候又该找 10 号？",
+          "answer": "把 26 写成 `16×1+8×1+2`，得到 `(d,p,t)=(1,1,2)`，它属于第二个副本的后半段，负责编号 2 的张量切片。固定副本和切片，只改变阶段，前一段就是 18 号。若边界布局一致，它从 18 号接收前向激活，反向时把相应梯度发回去。\n\n固定阶段和切片，只换数据副本，得到的就是 10 号。这两个进程维护同一部分模型参数，需要同步梯度。至于本阶段内部的矩阵运算，26 号参与的是 24 到 31 号组成的八卡张量并行组。",
+          "research_query": "site:docs.pytorch.org DeviceMesh multi dimensional named mesh process groups slicing submesh n dimensions",
+          "references": [
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed"
+            }
+          ]
+        },
+        {
+          "question": "怎么用 PyTorch 把这张三维分组表写出来，避免手写几十个进程列表？",
+          "answer": "假设全局进程号按节点连续分配，且已正确绑定本地 CUDA 设备。可以让所有进程使用同一形状和维度顺序初始化设备网格。\n\n```python\nfrom torch.distributed.device_mesh import init_device_mesh\nmesh = init_device_mesh(\"cuda\", (2, 2, 8),\n                        mesh_dim_names=(\"dp\", \"pp\", \"tp\"))\nprint(mesh.get_coordinate())\n```\n\n最后一维变化最快，正好对应 `16d+8p+t`。可按维度取出各进程所属通信组。建立网格只表达进程之间的关系，模型还要按相应维度切权重和层，数据加载器也要使用正确的副本坐标。",
+          "research_query": "site:docs.pytorch.org torch.distributed.device_mesh init_device_mesh mesh_dim_names same mesh layout hang SPMD",
+          "references": [
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed._dist2.html"
+            }
+          ]
+        },
+        {
+          "question": "进程号 0 到 7 连在一起，就能说明这八张卡之间有高速互联吗？",
+          "answer": "进程号只是启动器分配的逻辑编号。先让各进程报告主机名、本地 rank 和设备标识，确认这八个进程确实在同一节点、分别使用八张不同的卡。再看 `nvidia-smi topo -m` 的拓扑矩阵，区分经 NVLink、PCIe 桥或跨 CPU 插槽的路径，同时关注 GPU 与网卡的亲和关系。\n\n即使同在一台服务器，也可能只有两个各自连得很快的四卡组。可以按实际消息尺寸测四卡和八卡的集合通信。如果跨组开销突出，就试试四路张量并行，让跨组边界改做频率较低的流水线通信。",
+          "research_query": "site:docs.nvidia.com nvidia-smi topo -m NVLink PHB SYS topology GPU NUMA nvidia smi documentation",
+          "references": [
+            {
+              "title": "NVIDIA System Management Interface · Topology",
+              "url": "https://docs.nvidia.com/deploy/nvidia-smi/"
+            }
+          ]
+        },
+        {
+          "question": "前后阶段各 32 层，第二阶段却每个微批都比第一阶段慢 8 毫秒，怎么重新划层？",
+          "answer": "先比较两段在稳定流水中的实际前反向时间，分出输出头、交叉熵和跨机等待各占多少。若第二阶段确实多了固定计算，每个 Transformer 块的前反向合计约 2 毫秒，从后段移一层到前段，后段少 2 毫秒，前段多 2 毫秒，差距一次缩小约 4 毫秒。\n\n在这个简化例子里先试 34 层和 30 层。还要看第一阶段因保留更多在途微批的激活，是否有空间接下两层。如果 8 毫秒主要来自等待输入或通信排队，直接挪层反而可能让第一段更晚发出下一批。",
+          "research_query": "site:docs.nvidia.com megatron bridge num_layers_in_first_pipeline_stage last embeddings account loss pipeline imbalance",
+          "references": [
+            {
+              "title": "Theoretical Memory Estimator — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/0.5.0/training/memory-estimator.html"
+            }
+          ]
+        },
+        {
+          "question": "某一层输出在机内八张卡上都有完整副本，流水线跨机传递时，真的要把它发送八遍吗？",
+          "answer": "若八份完全相同，可以让每张卡只发其中八分之一，另一台机器收到后在机内做一次 AllGather，还原每个张量并行成员需要的完整输入。假设边界激活是 `[1,4096,8192]` 的 BF16 张量，完整大小为 64 MiB。重复发八份要跨机传 512 MiB，分片发送的总量只有 64 MiB。\n\n这种方法把一部分通信从机间挪到机内，适合机内带宽明显更高的布局。若边界本来就已按序列或隐藏维切分，各卡手里是不同数据，就要根据下一阶段需要的布局安排转发，不能再机械地截掉八分之七。",
+          "research_query": "site:docs.nvidia.com megatron pipeline parallel scatter gather optimization activations across tensor parallel ranks p2p redundant communication",
+          "references": [
+            {
+              "title": "Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM",
+              "url": "https://arxiv.org/pdf/2104.04473"
+            }
+          ]
+        },
+        {
+          "question": "同样一批输入，流水线前段为什么有时比后段占更多激活显存？",
+          "answer": "前段完成第一个微批后，要等它经过后段前向、损失和反向，才能拿到返回的边界梯度。在此期间，前段往往已经开始处理下一个微批。于是最早的激活还不能释放，新的激活又存进来了。最后一段离损失最近，通常可以更快开始反向。\n\n以两阶段的常规一前一后调度为例，第一阶段可能要同时保留两批尚未完成反向的中间结果，第二阶段只需一批。实际数量取决于预热安排和调度策略。按每层激活大小乘在途微批数估算，比只看每段的层数更接近真实峰值。",
+          "research_query": "site:docs.nvidia.com megatron 1f1b scheduling activation memory in-flight microbatches pipeline warmup first last stage",
+          "references": [
+            {
+              "title": "Combined 1F1B: Expert-Parallel All-to-All Overlap | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/0.21.0/moe/moe-a2a-overlap"
+            }
+          ]
+        },
+        {
+          "question": "流水线有很多微批，副本之间应该每次反向都同步一次，还是等最后一个微批再同步？",
+          "answer": "如果一次参数更新包含全部微批，且各副本能在本地保留梯度，通常可以先在对应阶段累加。等某个参数桶最后一份微批梯度齐了，再把这个桶送到数据并行组归约。这样可减少重复的跨机流量，还能让先就绪的桶与后续层的反向重叠。\n\n要注意流水线的反向顺序。某一阶段的最后一次反向取决于调度表，不能只看主循环当前发出了第几个前向。阶段之间的激活梯度也不能一并延迟，它们是上一段继续计算所必需的输入。若采用随反向释放完整梯度的分片方案，同步时机还要服从分片策略。",
+          "research_query": "site:docs.nvidia.com megatron distributed optimizer data parallel overlap grad reduce last microbatch pipeline parallelism",
+          "references": [
+            {
+              "title": "Parallelism Strategies Guide | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/parallelism-guide"
+            }
+          ]
+        },
+        {
+          "question": "有人建议第一台放第 1 到 16 层和第 33 到 48 层，第二台放其余层。这样来回传激活有什么好处？",
+          "answer": "这是把一个物理阶段拆成两个虚拟阶段。原来第一台连续做完 32 层才发送，现在做完 16 层就可以让第二台开始工作。第一台还能在等待中间结果时穿插处理另一个微批，调度合适时，流水线填充和排空的空隙就能缩短。\n\n代价是同一个微批的前向需要从第一台到第二台，再回到第一台，最后又到第二台。原来跨一次机器的边界变成三次，反向也要沿对应路径传回来。如果机间网络已经很繁忙，新增传输可能比省掉的空闲还贵。可以先用实际激活尺寸测单次传递耗时。",
+          "research_query": "site:arxiv.org megatron lm interleaved virtual pipeline chunks communication increase reduce bubble 2104.04473",
+          "references": [
+            {
+              "title": "Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM",
+              "url": "https://arxiv.org/abs/2104.04473"
+            }
+          ]
+        },
+        {
+          "question": "仍然是 32 张卡，把布局改成 `TP=4、PP=4、DP=2` 后，原来的分片检查点能按相同 rank 直接加载吗？",
+          "answer": "同一个全局编号现在可能负责完全不同的一组层和权重区间。原来每个阶段覆盖 32 层、每个线性层切八份，现在每个阶段约 16 层，线性层切四份。对于按列平均切分的矩阵，新的一片可能由原来两片拼起来，原来的一个阶段也会拆给两个新阶段。\n\n需要用带全局张量名称、形状和切片偏移的检查点来重新分片。先按目标布局建立模型，再按新进程负责的区间加载。优化器状态要确认使用的格式也支持改变布局。恢复后可用相同样本比较模型输出及更新结果，验证没有装错层。",
+          "research_query": "site:docs.nvidia.com megatron reshard checkpoint changes tensor parallel pipeline parallel distributed checkpoint loading different parallelism",
+          "references": [
+            {
+              "title": "dist_checkpointing package — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.17.0/api-guide/core/dist_checkpointing.html"
+            }
+          ]
+        },
+        {
+          "question": "流水线最后一段的词表也分在八张卡上，算交叉熵必须把整张 logits 收集到某一张卡吗？",
+          "answer": "可以让各个词表分片在本地完成大部分计算。对每个预测位置，各卡先求本地最大值，再在张量并行组内取全局最大值 m。接着各自累加本地的 `exp(zᵢ−m)`，把局部和归约得到 S。包含目标词的卡提供它的分数，其他卡贡献零，求和得到 `z_y`。\n\n该位置的损失就是 `m+log(S)−z_y`。跨卡主要传每个位置的几项统计量，无需搬运整个词表。反向时每张卡用同一归一化因子算自己那部分概率，只有目标词所在的位置需要减一，再继续对本地输出权重求梯度。",
+          "research_query": "site:docs.pytorch.org distributed tensor parallel LossParallel vocab parallel cross entropy sharded logits loss_parallel reduction",
+          "references": [
+            {
+              "title": "Tensor Parallelism - torch.distributed.tensor.parallel — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed.tensor.parallel"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com megatron parallel_state tensor pipeline data parallel group rank generation order world_size | site:arxiv.org Megatron LM tensor pipeline data parallel cross node interleaved training 3d scaling 2104.04473",
+      "references": [
+        {
+          "title": "Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM",
+          "url": "https://arxiv.org/abs/2104.04473"
+        },
+        {
+          "title": "Deprecating parallel_state | Megatron Core",
+          "url": "https://docs.nvidia.com/megatron/parallel-state-deprecation"
+        }
+      ],
+      "spoken": "如果八卡在同一台机器上有高速互联，可以先试 `TP=8、PP=2、DP=2`。每个节点的八张卡一起计算一个流水线阶段，两台机器串起一个完整模型，另外两台再运行一个副本。两份副本处理不同样本，在对应参数分片之间同步梯度。",
+      "detail": "给每张卡三个坐标，d 表示数据副本，p 表示阶段，t 表示层内分片。约定 `rank=16d+8p+t`。0 到 7 号卡负责第一个副本的前 32 层，8 到 15 号负责后 32 层。16 到 31 号卡对应第二个副本。\n\n这个布局把每层频繁发生的张量通信放在机内，跨机传流水线边界和副本梯度。它适用于一份模型需要多个节点、单层也值得拆分的情况。均分层数只是起点，还要比较首尾阶段的计算和显存，尤其是嵌入与输出头的额外工作。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG033-Q06"
+      ]
+    },
+    {
+      "prompt": "TP、PP、DP 同时启用时，一个微批从读入样本到参与参数更新会经过哪些进程？多个微批交错执行时怎样保证梯度正确？",
+      "title": "跟踪一个微批走完三维并行训练",
+      "probes": [
+        {
+          "question": "只有前后两段和 A、B 两个微批，能把一次同步流水的先后顺序写下来吗？",
+          "answer": "设一次前向和反向各占一个时隙，通信先忽略。F 表示前向，Bwd 表示反向。一种可行的安排是\n\n```text\n时隙   前段       后段\n 1     F(A)       空闲\n 2     F(B)       F(A)\n 3     等待       Bwd(A)\n 4     Bwd(A)     F(B)\n 5     等待       Bwd(B)\n 6     Bwd(B)     空闲\n```\n\n第二个时隙里，两段处理的是不同微批。到第四个时隙，前段已经收到 A 的边界梯度，后段可以处理先前传来的 B。整轮首尾都有一段空闲，只有两个微批时中间也填不满。增加微批可以创造更多可穿插的工作。",
+          "research_query": "site:docs.pytorch.org Schedule1F1B two stage pipeline warmup cooldown _step_microbatches schedules forward backward",
+          "references": [
+            {
+              "title": "Pipeline Parallelism — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/2.16/distributed/pipelining.html"
+            }
+          ]
+        },
+        {
+          "question": "后段在第三个时隙已经拿到 A 的权重梯度了，能不能先更新，让 B 立刻用新权重？",
+          "answer": "如果目标是让 A、B 合起来等价于一次同步大批量更新，就不行。两批梯度都应该在同一组参数 θ 上求得。此时 B 在前段使用的还是旧参数，后段如果先变成 `θ′`，B 的损失和传回前段的梯度就来自一个混合版本的模型。\n\n标准同步流水会保留本轮权重，先把各个微批的梯度累加起来，等需要的跨副本归约完成后再更新。异步流水也有自己的算法，可能保留多个参数版本，并处理延迟梯度。它改变了训练时序和优化语义，不能当作提前调用一次 `step()` 的无代价加速。",
+          "research_query": "site:arxiv.org PipeDream flush synchronous pipeline weight versions backward stale weights microbatches inter batch training",
+          "references": [
+            {
+              "title": "PipeTempo: Stagewise Accumulation for Asynchronous Pipeline-Parallel Training",
+              "url": "https://arxiv.org/abs/2612.17260"
+            }
+          ]
+        },
+        {
+          "question": "标签只在最后一段计算损失时使用，第一段又直接读数据。怎么确保送到后段的 A 没有和 B 的标签配对？",
+          "answer": "可以让输入和标签从同一个全局样本排列产生，按完全相同的微批边界切开。第一段消费输入，最后一段接收相应的标签和有效位置掩码。若两段独立加载，就要保证数据副本编号、随机种子、过滤条件和打包顺序一致，不能各自随机抽一批再按数组下标配对。\n\n调试时我会让边界激活携带可核对的微批编号，额外记录两端的样本 ID。对于长度不同的回答，要核对移位后的目标长度和填充位置。两个标签张量形状碰巧相同，传错时通常也能算出一个有限损失，只是监督关系已经错了。",
+          "research_query": "site:docs.pytorch.org pipeline schedule step inputs first stage targets last stage loss_fn microbatches target splitting pipeline tutorial",
+          "references": [
+            {
+              "title": "Pipeline Parallelism — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/2.16/distributed/pipelining.html"
+            }
+          ]
+        },
+        {
+          "question": "A 的序列长 2,048，B 只有 1,536。B 经过流水线边界时突然报形状错误，为什么单卡运行却正常？",
+          "answer": "有些流水线实现会提前按给定形状和数据类型为收发分配缓冲。例如接收端预期 `[2,2048,4096]`，实际却发来 `[2,1536,4096]`。普通单卡算子可以按这次输入重新决定输出形状，固定形状的流水线边界却必须让两端对同一条消息有一致理解。\n\n可以先按长度分桶，并在同一调度内填充到约定的边界尺寸，损失里屏蔽填充。若后端支持变长收发，就在实际数据之前传递长度或使用相应的形状协商机制。还要核对张量并行切片后传的是局部宽度还是完整宽度。",
+          "research_query": "site:docs.pytorch.org pipelining stage shape mismatch PipeliningShapeError microbatch static shapes variable sequence length | site:docs.pytorch.org \"PipeliningShapeError\" stage dtype communication buffers",
+          "references": [
+            {
+              "title": "Pipeline Parallelism — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed.pipelining.html"
+            }
+          ]
+        },
+        {
+          "question": "前段已经调用 `isend` 把 A 发出去了，能立刻把同一块输出缓冲拿来写 B 吗？",
+          "answer": "异步发送返回时，通信后端可能仍然在读取 A 的数据。此时 B 覆盖同一块存储，接收端就可能拿到混杂的内容。应保留发送工作句柄，在下一次写入这块内存前确认前一笔传输的读操作已经结束，也可以使用双缓冲让 B 写入另一块空间。\n\n通信结束以后还要检查反向是否依赖这份激活。若计算图保存了 A 的输出用于求导，光等 `work.wait()` 仍然不足以允许原地覆盖。可以把发送用的临时副本和反向保存的张量分开管理，或明确由重算恢复相应数据。",
+          "research_query": "site:docs.pytorch.org torch.distributed isend modifying tensor before request completes undefined behavior wait buffer reuse pipeline",
+          "references": [
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/2.16/distributed.html"
+            }
+          ]
+        },
+        {
+          "question": "同一批数据切成四个微批后，梯度恰好小了四倍。哪里最可能重复做了平均？",
+          "answer": "先看损失函数是否已经在各微批内取平均，再看训练脚本有没有手工除以四。PyTorch 一些流水线调度器还会在 `scale_grads=True` 时按微批数缩放梯度。若脚本和调度器各做一次四等分，最终结果就比正确的平均梯度再小四倍。\n\n用四个完全相同的微批最容易定位。关掉随机性后，四份相同梯度的均值应该等于单份梯度。依次查看每批损失、流水线反向结束后的梯度和数据并行归约后的数值。若每批有效目标数量不同，还需要按各批真实贡献调整缩放。",
+          "research_query": "site:docs.pytorch.org pipelining schedule scale_grads True loss_fn mean sum number microbatches gradients scale",
+          "references": [
+            {
+              "title": "Pipeline Parallelism — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed/pipelining.html"
+            }
+          ]
+        },
+        {
+          "question": "前段等 A 的反向信号时，后段能不能先把输入梯度发回去，稍后再算自己的参数梯度？",
+          "answer": "对线性层 `Y=XW`，上游梯度为 G 时，输入梯度是 `GWᵀ`，参数梯度是 `XᵀG`。前一段继续反传只依赖第一项，因此可以优先算出输入梯度并发送，让前一段提早开工。参数梯度的计算可以调度到本阶段稍后的空档。\n\n这就是把反向拆成两类工作的依据。代价是 X 和 G 必须保留到参数梯度计算完成，或者能通过其他方式恢复。若延迟太久，激活峰值可能上升，还可能把数据并行归约拖到更新前。排程时要把显存约束和最后的归约依赖一起考虑。",
+          "research_query": "site:arxiv.org zero bubble pipeline parallelism split backward input gradient weight gradient B W",
+          "references": [
+            {
+              "title": "Zero Bubble Pipeline Parallelism",
+              "url": "https://arxiv.org/abs/2401.10241"
+            }
+          ]
+        },
+        {
+          "question": "参数散在两段流水线和多个张量切片上，全局梯度裁剪怎么做？每张卡各自裁到 1 可以吗？",
+          "answer": "不能逐卡独立裁剪。若两个互不重复的参数分片梯度范数分别为 3 和 4，整个向量的二范数为 `√(3²+4²)=5`。想把它裁到 1，应所有分片乘同一个 0.2。分别裁到 1 会改变分片之间的方向比例，拼起来的总范数仍有 `√2`。\n\n实践中先完成微批累积和需要的梯度同步，反缩放后在各卡求平方和，再沿持有不同参数片段的维度归约。已经同步的副本、重复放置的归一化权重和首尾共享的嵌入只计一次。得到统一系数后，各卡同步应用再更新。",
+          "research_query": "site:docs.pytorch.org distributed fsdp clip_grad_norm_ gradient norm global all ranks sharded parameters norm collective",
+          "references": [
+            {
+              "title": "FullyShardedDataParallel — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/fsdp"
+            }
+          ]
+        },
+        {
+          "question": "假设只有后段的一张卡发现 FP16 梯度溢出，前段的梯度全部正常，能只跳过后段更新吗？",
+          "answer": "如果本轮要作为一次完整模型更新提交，就需要一致的跳步决定。只有后段不更新，前段已经改变了权重和 Adam 的历史状态，下一轮就会拿到由不同更新进度组成的模型。各进程若还自行调整损失缩放倍数，后续梯度的尺度也可能不一致。\n\n可以让每个分片在反缩放和检查后产生一个是否存在非有限值的标记，再沿需要共同作决定的通信组取最大值。只要任何一处报告异常，就统一跳过本次更新、清理无效梯度并调整缩放。按实际参数更新计步的学习率调度也应保持一致。",
+          "research_query": "site:docs.nvidia.com Megatron grad scaler found_inf allreduce model parallel group overflow optimizer skip update",
+          "references": [
+            {
+              "title": "Megatron Core · 跨分片汇总 found_inf 的实现",
+              "url": "https://raw.githubusercontent.com/NVIDIA/Megatron-LM/main/megatron/core/optimizer/optimizer.py"
+            }
+          ]
+        },
+        {
+          "question": "前段为了节约显存，在 A 反向时又跑了一遍带 Dropout 的前向。此时 B 已经用过随机数，会影响 A 的梯度吗？",
+          "answer": "如果直接用当前随机状态重新执行，A 可能拿到另一张 Dropout 掩码。后段传回的梯度对应第一次前向的输出，前段却用第二张掩码决定哪些位置能通过梯度，两次计算就对不上了。即使每次训练开始时固定了随机种子，也不能保证中间重算恰好回到原来的随机状态。\n\nPyTorch 的激活检查点默认会为所支持的设备保存和恢复随机状态。自定义流水线则要保证微批、阶段和设备的随机数使用能够正确重放。可以先关闭 Dropout 对比梯度，再开启并检查重算前后同一位置的掩码。",
+          "research_query": "site:docs.pytorch.org checkpoint preserve_rng_state dropout recompute forward backward gradients deterministic random GPU",
+          "references": [
+            {
+              "title": "torch.utils.checkpoint — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/checkpoint.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org distributed pipeline Schedule1F1B microbatch stage loss scale_grads backward schedule",
+      "references": [
+        {
+          "title": "Pipeline Parallelism — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/distributed.pipelining.html"
+        }
+      ],
+      "spoken": "假设有两份数据并行副本，每份模型分前后两个流水线阶段，每阶段用两张卡做张量并行。选第一份副本的一条微批 A 来看，它先在前两张卡上共同完成前半段网络，再把边界激活送到后两张卡。这两张卡跑完后半段，用 A 的标签计算损失。",
+      "detail": "反向从损失开始，后段先求本地权重梯度和对边界激活的梯度，把后者传回前段。前段沿自己的计算图继续反传。与此同时，微批 B 可能已经走完前段前向，各段用微批编号保存对应的中间结果。\n\n假设 A、B 一起构成一次本地更新，两次反向的贡献先累加到同一版本的参数上。另一个数据副本也处理自己的两批数据。对应参数的梯度在数据并行组内归约，按全局损失定义完成缩放和裁剪，才执行本轮优化器更新。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG120-Q01"
+      ]
+    },
+    {
+      "prompt": "训练同一个 Transformer，怎样估算 TP 和 PP 的通信开销，再决定给张量并行和流水线并行各分几张卡？",
+      "title": "用一次微批的通信量比较 TP 与 PP",
+      "probes": [
+        {
+          "question": "常说一层 Transformer 训练有四次张量并行 AllReduce，具体是哪四次？为什么不是每个线性层都来一次？",
+          "answer": "标准布局让注意力的 Q/K/V 按头切分，各卡在本地做自己的头，输出投影产生完整隐藏向量的一部分贡献，前向只在合并这些贡献时做一次归约。前馈网络的升维和激活也留在本地，降维后再做一次归约。这样前向有两次。\n\n反向时，前馈输入和注意力输入分别被多个分片使用，对共同输入的梯度要把各分片的贡献加起来，又有两次。这是针对经典切分的计数。若切换到序列并行、不同的残差布局或融合通信实现，时间线上可能变成一系列 AllGather 和 ReduceScatter。",
+          "research_query": "site:arxiv.org Megatron-LM attention MLP two all reduces forward two backward communication operators 1909.08053",
+          "references": [
+            {
+              "title": "Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism",
+              "url": "https://arxiv.org/abs/1909.08053"
+            }
+          ]
+        },
+        {
+          "question": "微批两条、序列长 2,048、隐藏宽度 4,096，激活用 BF16。四路和八路 TP 每卡要发多少数据？",
+          "answer": "一个完整隐藏张量是 `2×2048×4096×2=32 MiB`。按环形 AllReduce 算，四路时一次每卡发送 `2×32×3/4=48 MiB`，八路时为 `2×32×7/8=56 MiB`。一层前反向四次，分别是 192 MiB 和 224 MiB。这些都是每个微批的单卡发送量。\n\n扩大张量并行度后，每卡的局部矩阵变小，但需要归约的输出隐藏宽度仍是 4,096，单次通信没有随本地权重减半。若每卡负责 24 层，八路时四次归约合计就有 `224×24=5376 MiB`，还未包括数据并行。",
+          "research_query": "site:github.com NVIDIA nccl-tests AllReduce bus bandwidth ring factor allreduce 2*(n-1)/n send steps",
+          "references": [
+            {
+              "title": "NCCL Tests · AllReduce 带宽模型",
+              "url": "https://raw.githubusercontent.com/NVIDIA/nccl-tests/master/doc/PERFORMANCE.md"
+            }
+          ]
+        },
+        {
+          "question": "这 32 MiB 的激活若穿过四个流水线阶段，一次更新含十六个微批，整个流水线要跨边界搬多少数据？",
+          "answer": "四个阶段之间有三个相邻边界。假设每个边界的前向激活只发一份，反向梯度也用同样精度和形状，每个微批就有 `3×2×32=192 MiB` 的发送量。十六个微批合计 `3072 MiB=3 GiB`。单独看其中一个边界，这次更新双向合计传了 1 GiB。\n\n算网络压力还要区分边界在哪里。若第一、二阶段在同一节点，第三、四阶段也在同一节点，只有中间那条边跨机，这时外部网络主要承载 1 GiB。如果多条边共享同一张网卡，就要看它们在时间上是否碰到一起。",
+          "research_query": "site:arxiv.org Megatron scatter gather pipeline parallel communication activation volume per microbatch tensor parallel redundant transmission",
+          "references": [
+            {
+              "title": "Generalized Tensor Parallelism: Powering Trillion-Parameter LLM Training at 10+ EFLOP/s",
+              "url": "https://arxiv.org/abs/2611.32057"
+            }
+          ]
+        },
+        {
+          "question": "明明每步的总字节数相近，把微批拆得更小以后为什么网络时间会变长？",
+          "answer": "可以用 `时间≈消息次数×固定延迟+总字节数/有效带宽` 粗估。假设一批数据分四次发送，每次固定开销为 10 微秒，光启动就花 40 微秒。再拆成十六次，数据量不变，启动项却变成 160 微秒。消息变小后，实际可用带宽也可能下降。\n\n张量并行的集合通信会在多层重复，流水线则会随着微批数增加而更频繁地收发。拆微批能减少流水线空闲，但小消息开销可能抵消这项收益。我会取实际形状对应的消息大小测延迟，用每步真实调用次数去估算。",
+          "research_query": "site:docs.nvidia.com nccl allreduce algorithm ring tree message size latency bandwidth protocol NCCL tuning",
+          "references": [
+            {
+              "title": "Collective Operations — NCCL 2.32.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html"
+            }
+          ]
+        },
+        {
+          "question": "开启序列并行后，分析器里集合通信次数翻倍，能不能直接判断 TP 的通信流量也翻倍了？",
+          "answer": "一次环形 AllReduce 本来就可以分解为 ReduceScatter 和 AllGather。四路 TP 上归约一个 32 MiB 张量，每卡发送约 48 MiB。若先做一次 ReduceScatter，只发送约 24 MiB，中间保留分片状态做归一化等运算，到下一个需要完整张量的位置再 AllGather，约再传 24 MiB。\n\n从跟踪记录看，原先一个操作变成两个，主体传输量仍是 48 MiB。拆开以后可以降低中间激活的冗余存储，还能改变重叠机会。实际快慢取决于两次独立启动的成本、后端采用的算法和通信是否刚好落在计算依赖上。",
+          "research_query": "site:arxiv.org reducing activation recomputation sequence parallel all gather reduce scatter same communication cost tensor parallel allreduce",
+          "references": [
+            {
+              "title": "Reducing Activation Recomputation in Large Transformer Models",
+              "url": "https://arxiv.org/abs/2205.05198"
+            }
+          ]
+        },
+        {
+          "question": "如果流水线边界的激活是 BF16，反向传的梯度却用 FP32，前面的 3 GiB 估算要改成多少？",
+          "answer": "假设通信双方都按这个约定准备缓冲，并且只改变反向的传输精度。相同元素数下，前向仍是 32 MiB，反向从 32 变成 64 MiB。三个边界、十六个微批，一次更新合计 `3×16×(32+64)=4608 MiB`，也就是 4.5 GiB。增长了 50%，因为只把两个方向中的一个翻倍了。\n\n实际训练时别把本地优化器梯度累积精度直接当成流水线激活梯度的传输精度。要看阶段间 send 和 recv 的真实张量类型，尤其是发送前是否有显式类型转换，接收端又是否按相同格式还原。",
+          "research_query": "site:docs.nvidia.com megatron pipeline parallelism activation communication dtype fp32 residual performance mixed precision pipeline_dtype",
+          "references": [
+            {
+              "title": "pipeline_parallel package | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/nightly/api-guide/core/pipeline-parallel"
+            }
+          ]
+        },
+        {
+          "question": "节点里八张卡都能跨机发送，估算带宽时可以把一张 400 Gb/s 网卡的标称速率乘八吗？",
+          "answer": "若八张卡经过同一张 400 Gb/s 网卡的同一出口，所有流量都受这个出口约束。按十进制单位换算，单方向理论上限是 `400/8=50 GB/s`。若八路同时均分，每路约 6.25 GB/s，还没扣协议等额外开销。GPU 能同时提交八个传输，并没有增加物理出口带宽。\n\n如果节点有多张独立网卡，还要看每张 GPU 的路径、交换网络和目标节点是否能同时承载这几路流量。测量时可以从单对收发逐步增加到八对共同收发，观察总带宽何时停止增长，再用实际并发带宽推算流水线边界时间。",
+          "research_query": "site:developer.nvidia.com NCCL multiple GPUs shared NIC topology rail network bandwidth scaling collective communication networks",
+          "references": [
+            {
+              "title": "NVIDIA Collective Communications Library (NCCL) | NVIDIA Developer",
+              "url": "https://developer.nvidia.com/nccl?ncid=so-face-81608"
+            }
+          ]
+        },
+        {
+          "question": "同样 16 张卡，方案甲是 `TP8×PP2`，方案乙是 `TP4×PP4`。给你每次更新 8 个微批，你怎么先算出乙需要快多少才值得？",
+          "answer": "先假设阶段均衡、非交错调度，把一个阶段处理一个微批的前反向合计时间记为 t，其中包括影响计算推进的通信等待。用 `(微批数+阶段数−1)t` 估算，甲约需 `9t甲`，乙约需 `11t乙`。乙要更快，就得满足 `t乙/t甲<9/11≈0.818`。\n\n也就是说，乙要把每阶段的微批时间压低约 18.2% 以上，才能补回更多的填充和排空开销。若实测甲是 10 毫秒，乙是 9 毫秒，乙虽然局部更快，整轮却是 99 毫秒，比甲的 90 毫秒慢。",
+          "research_query": "site:arxiv.org tensor parallel pipeline parallel tradeoff optimum microbatch count 1f1b independent of pipeline parallel degree Megatron 2104.04473",
+          "references": [
+            {
+              "title": "Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM",
+              "url": "https://arxiv.org/abs/2104.04473"
+            }
+          ]
+        },
+        {
+          "question": "实测四个阶段的微批耗时分别为 6、6、6、12 毫秒。按平均 7.5 毫秒估计稳态吞吐会错多少？",
+          "answer": "长流水线进入稳定状态后，每个微批都必须经过最慢的那一段。若这些耗时代表每段每批实际占用的时间，而且没有额外副本分流，瓶颈段每 12 毫秒才有能力完成一批，吞吐上限约每秒 83.3 批。按平均值估算则是每秒 133.3 批，高估了约 60%。\n\n要先拆开这 12 毫秒，确认它代表真正的计算和不可隐藏通信，还是计进了等待其他段的时间。若是大词表输出头占用过重，可以单独切分输出投影或调低尾段层数。只增加在途微批，无法突破最慢阶段的处理能力。",
+          "research_query": "site:docs.nvidia.com megatron bridge parallelism tuning pipeline bubbles uneven stages throughput profiler communication wait time",
+          "references": [
+            {
+              "title": "Performance Tuning Guide — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/nightly/performance-guide.html"
+            }
+          ]
+        },
+        {
+          "question": "单测 TP 和 PP 通信都很快，一起跑反而比串行还慢。怎么判断两条通信到底有没有必要重叠？",
+          "answer": "两个操作没有直接的数据依赖，也可能争用同一条链路、显存带宽或 GPU 上执行通信内核的资源。假设分别耗时 3 和 2 毫秒，串行需要 5 毫秒。一起提交后若有一条被拖到 6 毫秒，哪怕时间线重叠面积很大，等待两个结果的下一步也要更晚开始。\n\n我会在相同输入形状下对照单独传输、串行和并发三种安排，记录下一次真正依赖数据的计算开始时刻。若流水线发送可以晚一点仍不耽误下游，就优先让挡住本层计算的 TP 归约完成，再把发送放进后面的空隙。",
+          "research_query": "site:docs.nvidia.com megatron core overlap p2p communication batch p2p ongoing activations PP schedule overlap DP contention",
+          "references": [
+            {
+              "title": "Mixture of Experts | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/nightly/moe"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org tensor model parallelism communication volume 4 all reduce forward backward pipeline activation point to point megatron",
+      "references": [
+        {
+          "title": "Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM",
+          "url": "https://arxiv.org/pdf/2104.04473"
+        },
+        {
+          "title": "Reducing Activation Recomputation in Large Transformer Models",
+          "url": "https://arxiv.org/abs/2205.05198"
+        }
+      ],
+      "spoken": "张量并行把每层的矩阵拆开，通信频繁且往往挡在下一步计算前。流水线并行把连续层分段，主要在段与段之间传激活和对应梯度，但会出现等待上下游的空档。我会先确定单层至少要切几份，再按实际链路估算两种通信在一次更新里留下多少等待。",
+      "detail": "设一个微批的边界激活为 `S=批量×序列长×隐藏宽度×元素字节数`。经典 Megatron 稠密层、不开序列并行时，前反向合计常有四次大小约为 S 的 AllReduce。T 路环形通信下，每卡每层发送约 `8S(T−1)/T`。一个普通流水线边界若只传一份完整数据，前向和反向跨边界合计约 `2S`。\n\n这两个数分别按每卡每层、整个边界统计，不能直接拿比值当加速倍数。要按具体布局把消息放回机内和机间链路，再考虑每段负责的层数、微批数量、重叠程度和流水线空闲。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG120-Q02"
+      ]
+    },
+    {
+      "prompt": "在 Megatron 里训练 MoE，TP、PP、DP、SP 和 EP 怎么组合？专家层拖慢一步训练时，怎样分辨是矩阵计算慢、数据分发慢，还是各卡工作量不均？",
+      "title": "Megatron 的专家并行分组与性能定位",
+      "probes": [
+        {
+          "question": "同一个模型里，为什么张量并行开到 4 并开启了 SP，卡数公式里却只出现一个 4？",
+          "answer": "在这套实现中，序列并行利用的是已有的四个张量并行成员。它让某些算子在每张卡上只处理四分之一的 token 位置，进入需要另一种布局的线性层前再交换张量。比如 4,096 个位置的归一化输入可以每卡保存 1,024 个位置，隐藏维仍完整。\n\n因此 SP 描述的是这组设备在不同算子之间怎样摆放激活，没有另开四份独立设备。在涉及专家分发的实现中，先让各卡持有不同 token，也便于减少重复路由。若要额外开一组独立的上下文并行进程，才需要再算相应的并行维度。",
+          "research_query": "site:docs.nvidia.com megatron core moe sequence parallelism must be enabled combining EP TP sequence parallel reason",
+          "references": [
+            {
+              "title": "Mixture of Experts | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/nightly/moe"
+            },
+            {
+              "title": "Parallelisms Guide — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/latest/parallelisms.html"
+            }
+          ]
+        },
+        {
+          "question": "注意力已经用四路 TP，为什么专家内部只用一路？让所有模块都按相同方式切不是更简单吗？",
+          "answer": "同一层的注意力投影会处理这批几乎所有位置，而分给某个专家的通常只有其中一部分。如果一个专家只收到几十个 token，它的矩阵乘法已经很小。再把输出宽度切成四份，单卡矩阵更难占满计算单元，还要为每次局部结果合并付出通信代价。\n\n在完整专家能放下的前提下，可以让一张卡独立完成某个专家的前馈计算，把并行度用在分布不同专家上。相反，若单个专家非常宽，或者热点专家持续接到大量输入，就需要重新比较专家内部切分和保持完整的实际耗时。",
+          "research_query": "site:docs.nvidia.com megatron moe tp folding experts tensor parallelism etp grouped gemm efficiency small hidden size",
+          "references": [
+            {
+              "title": "Mixture of Experts | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/moe"
+            }
+          ]
+        },
+        {
+          "question": "每个 MoE 层有 64 个专家，按上面的 EP8、专家数据并行 4 来放。每张卡到底存几个专家，一个专家有几份？",
+          "answer": "在专家内部不再切分、按数量均匀分配的假设下，八张卡合起来放齐 64 个专家，每张卡负责 8 个完整专家。这个八卡组再复制四次，因此某一个具体专家在负责该层的流水线阶段有四个数据副本。合计是 `32×8=256` 份专家权重，正好等于 `64×4`。\n\n另一流水线阶段负责的是不同层，不能再把它的同编号专家当作当前层的副本。若每个专家有一亿个 BF16 权重，本层单卡仅专家权重约占 1.6 GB，还得另算共享层、梯度和优化器状态。",
+          "research_query": "site:docs.nvidia.com megatron moe expert_model_parallel_size num_experts divisible expert data parallel group expert tensor parallel constraints",
+          "references": [
+            {
+              "title": "core.model_parallel_config — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.20.0/apidocs/core/core.model_parallel_config.html"
+            }
+          ]
+        },
+        {
+          "question": "4,096 个 token，每个选两个专家。平均每个专家接多少行？把容量因子设成 1.25 后，热点会发生什么？",
+          "answer": "假设这 4,096 项属于同一个容量统计范围，有 64 个专家，就有 `4096×2=8192` 次路由分配，平均每个专家 128 行。按平均量乘 1.25 取整，容量为 160 行。若一个专家收到 210 行，在启用硬容量上限和丢弃策略时，有 50 个分支无法由它处理。\n\n这里的 50 指路由分支，不一定有 50 个原始 token 的全部专家输出都丢失了，还得看另一条分支。若启用了补齐，冷门专家可能要按 160 行执行，空位也有计算成本。若使用无丢弃模式，就要接受热点专家更大的实际计算量。",
+          "research_query": "site:docs.nvidia.com megatron moe token capacity factor num_tokens topk number experts drop pad formula capacity | site:docs.nvidia.com \"capacity_factor\" \"num_tokens\" \"topk\" Megatron MoE token dropping formula training",
+          "references": [
+            {
+              "title": "core.transformer.moe.moe_utils — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.17.0/apidocs/core/core.transformer.moe.moe_utils.html"
+            }
+          ]
+        },
+        {
+          "question": "每张卡都是 8 个专家，为什么某一张卡的专家计算总比别人慢一倍？该怎么区分是路由问题还是硬件问题？",
+          "answer": "先统计每个微批路由后各专家实际收到的行数，再按卡求和。两台设备都放了 8 个专家，若一台同时放了 3 个热门专家，它的实际工作量可能远高于别的卡。还要同时记录丢弃前、实际执行和补齐后的行数，避免只看到一个固定的缓冲形状。\n\n可以固定一份路由结果回放，比较相同矩阵形状在不同设备上的耗时。若慢点跟着热门专家移动，优先检查路由均衡和专家摆放。若工作相同仍是固定设备慢，再查频率、同机竞争和链路。调整均衡损失时还要关注主任务质量。",
+          "research_query": "site:docs.nvidia.com Megatron mixture of experts training metrics moe router load balancing aux loss tokens per expert bias balance",
+          "references": [
+            {
+              "title": "Mixture of Experts | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/moe"
+            }
+          ]
+        },
+        {
+          "question": "如果每个专家只收到十几行，能不能把所有行拼成一个大矩阵，只做一次普通 GEMM？",
+          "answer": "直接拼输入再乘同一份权重会改变模型，因为专家 A 要算 `XₐWₐ`，专家 B 要算 `XᵦWᵦ`，两块权重并不相同。把所有输入排在一起只是让数据连续，仍要保留每个专家对应的行范围和权重地址。\n\nGrouped GEMM 能把这些独立的小乘法交给一组统一调度的计算块，减少逐个专家启动内核的成本，也让不同大小的矩阵共同提供并行工作。测试时要连同按专家重排、建立偏移表和还原输出的时间一起测。若分发已经占去大部分时间，只加速乘法就很难明显缩短整步。",
+          "research_query": "site:docs.nvidia.com megatron core MoE grouped gemm multiple local experts group GEMM computation kernel launch overhead",
+          "references": [
+            {
+              "title": "Mixture of Experts | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/nightly/moe"
+            }
+          ]
+        },
+        {
+          "question": "Top-2 路由，隐藏宽度 4,096，4,096 个 token 都用 BF16。能估一下这次前向要搬多少激活吗？",
+          "answer": "每行隐藏向量有 `4096×2=8192` 字节，约 8 KiB。4,096 个 token 选择两个专家，若每个分支都单独发一行，分发总量是 `8192×8 KiB=64 MiB`。假设回传结果维度和精度相同，合并阶段再搬约 64 MiB，两趟逻辑载荷共 128 MiB。\n\n这还不是实际跨节点流量。本地专家的行不走外网，发往同一节点的两个分支也可能只跨机发送一次，再在机内复制。此外还有路由编号、缩放因子和补齐项。判断网卡是否成为瓶颈，要按目标节点重新统计实际传输的字节。",
+          "research_query": "site:github.com deepseek-ai DeepEP MoE dispatch combine BF16 FP8 all-to-all NIC dispatch tokens bandwidth",
+          "references": [
+            {
+              "title": "DeepEP · 专家并行的分发与合并",
+              "url": "https://github.com/deepseek-ai/DeepEP"
+            }
+          ]
+        },
+        {
+          "question": "专家必须等输入发完才能算，怎么还能让 AllToAll 和专家计算重叠？",
+          "answer": "要找一段不依赖这次分发结果的工作。微批 A 的专家输入尚未到齐，它自己的对应层不能提前读取缺失的数据。但另一个已经完成前向的微批 B，可能正好有一段反向计算可以执行。把 A 的分发放到 B 的这段计算期间，就有机会把通信等待藏起来。\n\nMegatron 的 Combined 1F1B 会在相邻微批的独立工作之间安排这种重叠。前提是 A、B 使用的临时缓冲不会互相覆盖，通信所需的计算资源也没有挤掉主计算。要观察稳态下完整微批间隔是否缩短，预热和排空阶段通常没有足够的配对工作。",
+          "research_query": "site:docs.nvidia.com megatron moe overlap expert parallel communication 1F1B all to all independent micro batches",
+          "references": [
+            {
+              "title": "Combined 1F1B: Expert-Parallel All-to-All Overlap | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/nightly/moe/moe-a2a-overlap"
+            }
+          ]
+        },
+        {
+          "question": "既然每个 token 只去几个专家，为什么有的分发器还会选择先 AllGather，让所有卡看到全部输入？",
+          "answer": "当专家组很小，或 Top-k 很大、绝大多数设备都会用到同一批输入时，按目的地精细分拣省下的数据可能有限。直接收齐全部输入，再在本卡选出属于本地专家的行，通信形状更规则，也可以减少部分动态切分和调度开销。\n\n相反，若组里有很多张卡，每个 token 只去两三个目的地，完整复制会让每卡接收大量用不上的向量。此时按路由结果做 AllToAll 更有机会降低数据量。比较时应该固定路由分布、Top-k 和实际硬件，计入重排、传输及结果还原的总时间。",
+          "research_query": "site:docs.nvidia.com megatron moe allgather token dispatcher alltoall small ep topk choose performance",
+          "references": [
+            {
+              "title": "Mixture of Experts package — Megatron-LM",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.15.0/api-guide/moe.html"
+            }
+          ]
+        },
+        {
+          "question": "跟踪里几乎看不到 NCCL 内核，但每次专家计算之前都有很长的空档。可以排除通信瓶颈吗？",
+          "answer": "不能。DeepEP 等分发后端可能用自己的内核执行传输、重排或合并，仅按名字过滤 NCCL 会漏掉实际的通信。先在同一微批标出路由完成、分发开始、本地专家拿到输入、专家计算结束和结果返回这几个时刻，对比同一专家组内的所有进程。\n\n若各卡都已准备好，传输期间链路持续繁忙，重点查分发流量和拓扑。如果大多数卡已到达，某一张卡很晚才完成前一段计算，就要向前查它的工作量。若数据早已到齐却迟迟没有计算，再查主机端是否在同步读取路由计数或构造动态缓冲。",
+          "research_query": "site:docs.nvidia.com Nsight Systems MoE Megatron bridge profile kernel communication alltoall gaps synchronization imbalance timeline",
+          "references": [
+            {
+              "title": "Nsight Systems analysis pitfalls — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/latest/skills/nemo-mbridge-perf-nsys-analysis/references/pitfalls.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com megatron bridge expert parallelism parallel folding TP EP DP product sequence parallelism required MoE | site:docs.nvidia.com megatron parallel folding attention parallel TP CP DP formula ETP EP EDP PP",
+      "references": [
+        {
+          "title": "Parallelisms Guide — Megatron Bridge",
+          "url": "https://docs.nvidia.com/nemo/megatron-bridge/latest/parallelisms.html"
+        },
+        {
+          "title": "Mixture of Experts | Megatron Core",
+          "url": "https://docs.nvidia.com/megatron/moe"
+        }
+      ],
+      "spoken": "要分别画出稠密注意力层和专家层的进程组。PP 决定每段负责哪些层，TP 切注意力和矩阵，DP 让不同副本读不同数据，SP 复用张量并行组来分担部分序列激活。到了 MoE 层，EP 让各卡持有不同专家，再把各个 token 送到相应的专家上。",
+      "detail": "例如在支持并行折叠的 Megatron 配置里，64 张卡、两段流水，注意力可按 `TP4×DP8×PP2` 分组，暂不加上下文并行。专家层可改用 `专家张量并行1×EP8×专家数据并行4×PP2`。两套分组复用同一批设备。SP 不额外乘一次卡数，EP 也不能直接乘在前一套布局后面。\n\n定位性能时，在同一个微批上查看路由、跨卡分发、专家计算和结果合并的耗时。对齐各进程收到的 token 数，再看算得慢的卡是工作更多、矩阵太小，还是通信真正拖住了下一步。",
+      "format": "independent-v2",
+      "origins": [
+        "web:aiinfra-more-005"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "NVIDIA Megatron Core 并行指南",
+      "https://docs.nvidia.com/megatron/nightly/parallelism-guide.md"
+    ],
+    [
+      "PyTorch Distributed 文档",
+      "https://docs.pytorch.org/docs/stable/distributed.html"
+    ],
+    [
+      "DeepSpeed Pipeline Parallelism",
+      "https://www.deepspeed.ai/tutorials/pipeline/"
+    ],
+    [
+      "DeepSpeed Automatic Tensor Parallelism",
+      "https://www.deepspeed.ai/tutorials/automatic-tensor-parallelism/"
+    ],
+    [
+      "NVIDIA Megatron-LM 官方仓库",
+      "https://github.com/NVIDIA/Megatron-LM/blob/main/README.md"
+    ],
+    [
+      "NVIDIA Megatron Core Overview",
+      "https://docs.nvidia.com/megatron/overview"
+    ],
+    [
+      "AI-Infra-101 · 100 Questions",
+      "https://github.com/ShengxuanQiu/AI-Infra-101/blob/main/interview/100-questions.md"
+    ],
+    [
+      "vLLM · Architecture Overview",
+      "https://docs.vllm.ai/en/latest/design/arch_overview/"
+    ]
+  ]
+}

@@ -1,1 +1,859 @@
-@site/data/infra/p32240ba0be5184901303.json
+{
+  "id": "point:p32240ba0be5184901303",
+  "title": "ZeRO 与 FSDP 状态分片",
+  "questions": [
+    {
+      "prompt": "用 DeepSpeed 全量微调 72B 模型时，ZeRO 的三个阶段各自切分哪些训练状态？显存和通信量怎么随之变化？",
+      "title": "ZeRO 三个阶段分片的对象与代价",
+      "probes": [
+        {
+          "question": "第一阶段说权重还有完整副本，又说 FP32 权重被分片了。到底哪一份权重留在每张卡？",
+          "answer": "在这套混合精度训练里，同一个参数有两种用途。前向和反向里的矩阵乘法使用一份低精度权重，每个数据并行进程都要能直接读到完整模型。优化器还维护一份精度更高的主权重，把很小的更新先累加到这份副本里，减少每步直接写回低精度带来的舍入损失。\n\nZeRO-1 将主权重和对应的两个 Adam 矩一起交给负责这一段的进程。它只更新自己的 FP32 切片，再将结果转成低精度，和其他进程交换已更新的切片。下一次前向开始时，每张卡又有完整且一致的计算权重。",
+          "research_query": "site:deepspeed.ai tutorials zero optimizer states partition adam momentum fp32 master parameters model parallelism memory",
+          "references": [
+            {
+              "title": "Training Overview and Features - DeepSpeed",
+              "url": "https://www.deepspeed.ai/training/"
+            }
+          ]
+        },
+        {
+          "question": "卡 0 只看到第一批样本，却负责更新模型的前半段。卡 1 那批样本对前半段参数的影响去哪了？",
+          "answer": "分的是参数更新任务，梯度贡献仍然来自整个数据并行组。假设两卡的本地样本数相同，前半段某个参数在卡 0 上的平均梯度为 2，在卡 1 上是 6。同步之后负责这个参数的卡 0 取得全局平均梯度 4，用它去更新一阶矩、二阶矩和主权重。卡 1 负责的后半段也会收到来自卡 0 的贡献。\n\n如果卡 0 和卡 1 分别有 1 个和 3 个等权样本，想得到按样本平均的目标，正确值就变成 `(1×2+3×6)/4=5`。这时需要按有效样本数调整损失或归约权重，分片本身不会自动纠正错误的平均方式。",
+          "research_query": "site:docs.pytorch.org distributed optim ZeroRedundancyOptimizer broadcast parameters each optimizer subset state gradients data parallel",
+          "references": [
+            {
+              "title": "Distributed Optimizers — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed/optim.html"
+            }
+          ]
+        },
+        {
+          "question": "ZeRO-2 的 ReduceScatter 到底给每张卡留下什么？能用两张卡、四个梯度算一遍吗？",
+          "answer": "假设卡 0 产生 `[1,2,3,4]`，卡 1 产生 `[5,6,7,8]`，参数顺序相同。按位置求和得到 `[6,8,10,12]`。执行求和形式的 ReduceScatter 后，卡 0 只收到 `[6,8]`，卡 1 只收到 `[10,12]`。若训练目标要求两卡均值，再按约定除以 2，各自用 `[3,4]` 和 `[5,6]` 更新对应参数。\n\n这里没有必要再把梯度拼成完整向量。优化器需要的那一段已经在本地。更新结束后，真正需要重新收集的是各卡刚更新好的低精度权重，下一轮才能在每个副本上独立跑完整模型。",
+          "research_query": "site:docs.nvidia.com NCCL reduce scatter illustrated rank inputs equally sized blocks sum all gather allreduce equivalent",
+          "references": [
+            {
+              "title": "Collective Operations — NCCL 2.32.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html"
+            }
+          ]
+        },
+        {
+          "question": "ZeRO-3 要在前向和反向各取一次参数，为什么常说通信变成 1.5 倍，没到两倍？",
+          "answer": "按环形集合通信估算，令完整参数和梯度大小都为 S 字节，D 张卡一次 AllGather 或 ReduceScatter 每卡发送约 `V=S(D−1)/D`。普通数据并行的梯度 AllReduce 可以拆成一次归约分散和一次收集，发送量为 `2V`。ZeRO-2 把后半程换成收集更新后的权重，合计仍是 `2V`。\n\nZeRO-3 前向收集参数一次，释放后反向再收集一次，加上一次梯度归约分散，合计 `3V`。所以两者之比为 `3/2`。这假定每步一次前反向、通信精度相同且按需释放参数。实际耗时还与发射次数、链路和计算重叠有关。",
+          "research_query": "site:arxiv.org pdf 1910.02054 communication volume 2Ψ 3Ψ P_os P_g P_p all gather",
+          "references": [
+            {
+              "title": "ZeRO 论文 · Communication Analysis of ZeRO-DP",
+              "url": "https://arxiv.org/pdf/1910.02054"
+            }
+          ]
+        },
+        {
+          "question": "按每参数 16 字节算，72B 模型做 ZeRO-3 用 16 张 80 GB 卡似乎够了。为什么 DeepSpeed 的估算器可能给出更大的数？",
+          "answer": "16 字节是把梯度按 2 字节保存的简化口径，平均每卡 `72×16/16=72 GB`。DeepSpeed 的一种无卸载估算考虑更新时把梯度转换成 FP32，梯度从 2 字节变成 4 字节，于是常驻和更新相关的分片项按 `18P/D` 估计，同样配置就变成每卡 81 GB。这里统一用十进制 GB。\n\n估算器还要给聚合出来的最大层及其梯度留空间。训练过程中另有激活、预取和通信缓冲。实际要先将设备报告的 GiB 与公式单位对齐，再核实优化器和梯度精度。只看 72 GB 这个平均数，无法保证峰值能放下。",
+          "research_query": "site:deepspeed.readthedocs.io memory estimates ZeRO-3 18 bytes 16 bytes gradients fp32 largest layer params memory requirements",
+          "references": [
+            {
+              "title": "Memory Requirements — DeepSpeed 0.20.5 documentation",
+              "url": "https://deepspeed.readthedocs.io/en/latest/memory.html"
+            }
+          ]
+        },
+        {
+          "question": "卡数翻倍后，大部分层的显存都降下来了，为什么同一个超大线性层还会在前向时爆显存？",
+          "answer": "ZeRO-3 切分的是平时保存的参数。普通线性层执行 `Y=XWᵀ` 时，引擎仍可能在每个进程上临时聚合完整的 W。比如 W 有 40 亿个低精度参数，仅这一次聚合就约需 8 GB。增加数据并行卡数能降低持久分片大小，却不会按同样比例缩小这个临时矩阵。\n\n可以沿输出维把 W 拆成若干行块，依次取出 `Wᵢ`，计算 `XWᵢᵀ` 后把结果写进对应输出列，释放这一块再处理下一块。DeepSpeed 的 `TiledLinear` 就提供了这种分块思路。代价是更多次取数和较小的矩阵乘法。",
+          "research_query": "site:deepspeed.readthedocs.io ZeRO stage 3 assumptions submodule must fit TiledLinear memory centric tiling",
+          "references": [
+            {
+              "title": "DeepSpeed · ZeRO-3 分块线性层与显存要求",
+              "url": "https://deepspeed.readthedocs.io/_/downloads/en/stable/pdf/#page=48"
+            }
+          ]
+        },
+        {
+          "question": "输入词嵌入和最后的输出头共用一份权重。ZeRO-3 在嵌入层用完后就释放，到了输出层怎么办？",
+          "answer": "共享权重需要在第二个使用点重新可用。以 `logits=hidden @ embedding.weight.T` 为例，参数归属嵌入模块，真正再次读取它的却可能是外层模型的 `forward`。若分片管理器只按归属模块安排生命周期，到了这一步本地只剩一小段权重，无法直接与隐藏向量相乘。\n\nDeepSpeed 可以自动发现一些常见的外部参数访问。自定义路径没有被识别时，可以把这份权重登记为使用模块的外部参数，或在需要的范围内用 `GatheredParameters` 收集。这样仍然只有一套可训练参数，输入和输出两处产生的梯度都会贡献到同一次更新。",
+          "research_query": "site:deepspeed.readthedocs.io zero3 external parameters tied embedding logits register_external_parameter gatheredparameters",
+          "references": [
+            {
+              "title": "ZeRO — DeepSpeed 0.19.8 documentation",
+              "url": "https://deepspeed.readthedocs.io/en/latest/zero3.html?highlight=deepspeed"
+            }
+          ]
+        },
+        {
+          "question": "明明配置了 ZeRO-3，程序还没跑第一次前向就在 CPU 上被杀掉。初始化阶段为什么也要做分片？",
+          "answer": "如果先让每个进程在主机内存里构造一份完整的 FP32 模型，再交给训练引擎切分，峰值早在分片之前就出现了。以 72B 为例，一份权重大约 288 GB，单机启动八个各自构造完整模型的进程，光这一步理论上就要 2,304 GB，还没有计算读取检查点时的临时副本。\n\n可以在 `deepspeed.zero.Init()` 上下文中构造模型，让新建参数及时进入分片管理。若从预训练权重开始，还要确认加载器能按分片或按模块读取。只把构造过程改掉，随后每个进程再单独读入完整状态字典，仍可能出现相同的主机内存峰值。",
+          "research_query": "site:deepspeed.readthedocs.io zero.init partition model creation memory large model initialization ZeRO-3 CPU RAM",
+          "references": [
+            {
+              "title": "DeepSpeed · 使用 zero.Init 构造大模型",
+              "url": "https://deepspeed.readthedocs.io/_/downloads/en/latest/pdf/#page=47"
+            }
+          ]
+        },
+        {
+          "question": "如果把 72B 全量微调换成只训练 LoRA，还能沿用 `16P/D` 这条式子吗？",
+          "answer": "要把冻结的底座和可训练参数拆开。设底座有 F 个低精度冻结参数，适配器有 T 个可训练参数，沿用前面的混合精度 Adam 假设。底座不保存参数梯度和 Adam 状态，理想化地只算 `2F` 字节权重。适配器才有 `16T` 字节的完整训练状态。若两者都参与第三阶段分片，每卡模型状态约为 `(2F+16T)/D`。\n\n前两阶段里底座仍可能完整复制，哪怕 T 很小也省不掉这部分显存。还要注意冻结权重并不等于整个网络可以在无梯度模式下执行。为了训练前面层的适配器，反向通常还要穿过后面的冻结层，激活和中间梯度依然会占空间。",
+          "research_query": "site:huggingface.co PEFT lora deepspeed zero 3 frozen parameters memory LoRA trainable optimizer states",
+          "references": [
+            {
+              "title": "Parameter-efficient fine-tuning · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/main/peft"
+            }
+          ]
+        },
+        {
+          "question": "把第三阶段调成连每个很小的归一化参数都分片，显存只少了一点，为什么单步训练反而慢了很多？",
+          "answer": "假设某个归一化向量只有 8,192 个低精度元素，完整保留只需 16 KiB。八张卡分片后，每卡理论节省 14 KiB。如果每次使用前都单独做集合通信，传的数据虽小，发起操作和各卡等待的固定时间却不会按字节数等比例缩小。许多小向量串在一起，时间线上就容易出现密集的小通信间隙。\n\nDeepSpeed 的 `stage3_param_persistence_threshold` 可以让低于阈值的小参数保持完整。阈值按元素个数理解，同时可以限制全部持久参数的总量。调整时要看小消息次数是否下降、峰值显存多了多少，以及关键路径上的等待有没有真正减少。",
+          "research_query": "site:deepspeed.readthedocs.io zero config reduce_bucket_size overlap_comm stage3 param persistence threshold latency small parameters",
+          "references": [
+            {
+              "title": "deepspeed.runtime.zero.config — DeepSpeed 0.20.5 documentation",
+              "url": "https://deepspeed.readthedocs.io/en/latest/_modules/deepspeed/runtime/zero/config.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:deepspeed.readthedocs.io zero stage 1 2 3 32 bit weights gradients optimizer states partition all gather | site:arxiv.org ZeRO memory optimizations trillion communication volume 1.5x 1910.02054",
+      "references": [
+        {
+          "title": "ZeRO — DeepSpeed 0.20.5 documentation",
+          "url": "https://deepspeed.readthedocs.io/en/latest/zero3.html"
+        },
+        {
+          "title": "ZeRO: Memory Optimizations Toward Training Trillion Parameter Models",
+          "url": "https://arxiv.org/abs/1910.02054"
+        },
+        {
+          "title": "DeepSpeed v0.16.7 · 梯度分桶与归约代码",
+          "url": "https://raw.githubusercontent.com/deepspeedai/DeepSpeed/v0.16.7/deepspeed/runtime/zero/stage_1_and_2.py"
+        }
+      ],
+      "spoken": "普通数据并行让每张卡处理不同样本，却也在每张卡上存了一整份相同的训练状态。ZeRO 让各卡分别负责一段参数的更新。第一阶段分掉优化器状态和 FP32 主权重，第二阶段再分掉归约后的梯度，第三阶段连前向用的低精度参数也按卡分开保存。",
+      "detail": "用经典混合精度 Adam 举例，每个参数有 2 字节低精度权重、2 字节梯度、4 字节主权重和 8 字节一阶二阶矩。模型有 P 个参数、数据并行组有 D 张卡，普通数据并行每卡为 `16P` 字节，三个阶段依次约为 `4P+12P/D`、`2P+14P/D` 和 `16P/D`。这里只计模型状态。\n\n72B 模型单份低精度权重就约 144 GB，前两阶段仍放不进单张 80 GB 卡。第三阶段按层聚合计算所需参数，用完再释放。论文中梯度归约分散加权重收集的第二阶段方案与普通数据并行通信量相当，第三阶段多一次参数收集，总量约为后者的 1.5 倍。第一阶段若先同步完整梯度，更新后还要额外收集权重，具体字节数取决于实际走的通信路径。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q25494",
+        "local:Q53736",
+        "local:Q53884",
+        "local:Q53974",
+        "local:Q54168",
+        "local:Q54224",
+        "local:Q55671",
+        "local:Q55687",
+        "local:GQ0850",
+        "infra:IG015-Q02",
+        "infra:IG033-Q04",
+        "infra:IG034-Q05"
+      ]
+    },
+    {
+      "prompt": "用 ZeRO-3 全参数微调 Qwen2-72B，假设 32 张卡都在同一数据并行组，怎样现场估算每张卡要用多少显存？",
+      "title": "按 Qwen2-72B 的结构估算 ZeRO-3 单卡显存",
+      "probes": [
+        {
+          "question": "如果只给你隐藏宽度 8,192、64 个查询头、8 个 KV 头，一层注意力的参数量怎么推？",
+          "answer": "先求单头宽度 `8192/64=128`。Query 投影有 64 个头，输出宽度仍是 8,192。Key 和 Value 各只有 8 个头，输出宽度是 `8×128=1024`。注意力输出会把所有查询头拼回去，所以输出投影的输入和输出宽度都是 8,192。\n\n四个矩阵一共有 `2×8192²+2×8192×1024=150994944` 个权重。Qwen2 的 Q、K、V 各有偏置，再加 `8192+1024+1024=10240`，得到 151,005,184 个参数。若把四个投影都当成方阵，会高估 K/V 投影八倍，误差还要在 80 层上累积。",
+          "research_query": "site:github.com huggingface transformers modeling_qwen2.py q_proj k_proj v_proj bias o_proj num_key_value_heads Qwen2Attention",
+          "references": [
+            {
+              "title": "Transformers · Qwen2Attention 的四个线性投影",
+              "url": "https://raw.githubusercontent.com/huggingface/transformers/v4.45.2/src/transformers/models/qwen2/modeling_qwen2.py"
+            }
+          ]
+        },
+        {
+          "question": "80 层注意力加起来才一百多亿参数。剩下的大头在哪里，能把模型总数对上吗？",
+          "answer": "大头在门控前馈网络。它有两条从 8,192 升到 29,568 的投影，激活后逐项相乘，再经一条投影降回 8,192。三个矩阵都没有偏置，所以每层是 `3×8192×29568=726663168` 个参数，约为本层注意力的 4.8 倍。\n\n加上注意力和两个 RMSNorm 向量，每层共有 `726663168+151005184+2×8192=877684736` 个。80 层之外，输入嵌入和输出头不共享权重，两者各有 1,245,708,288 个参数。再加末尾归一化的 8,192 项，总数为 72,706,203,648。",
+          "research_query": "site:huggingface.co Qwen2 72B Qwen2MLP gate_proj up_proj down_proj 29568 RMSNorm untied parameters Qwen2 72.7",
+          "references": [
+            {
+              "title": "config.json · Qwen/Qwen2-72B at main",
+              "url": "https://huggingface.co/Qwen/Qwen2-72B/blob/main/config.json"
+            },
+            {
+              "title": "Qwen2MLP 与模型结构源码",
+              "url": "https://raw.githubusercontent.com/huggingface/transformers/v4.45.2/src/transformers/models/qwen2/modeling_qwen2.py"
+            }
+          ]
+        },
+        {
+          "question": "每卡一条 4,096 token 的样本，已经开了逐层激活重算。为什么还要给层输入预留好几个 GiB？",
+          "answer": "逐层重算需要有起点。若每个 Transformer 层单独做检查点，反向进入某一层时，要用它在前向保存的输入重新得到内部激活。单条样本的一个 BF16 隐藏状态大小是 `4096×8192×2=67108864` 字节，也就是 64 MiB。80 个独立层输入约占 `80×64 MiB=5 GiB`。\n\n这只是边界张量的量级，假设没有激活分片和卸载。重算某层时，还要给该层内部的投影、中间激活和反向梯度留空间。若改成每几层合为一个检查点，保存的边界会减少，但重算期间同时在用的中间结果也可能增多。",
+          "research_query": "site:docs.pytorch.org checkpoint activation checkpointing save inputs rerun forward training memory reentrant",
+          "references": [
+            {
+              "title": "torch.utils.checkpoint — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/checkpoint.html"
+            }
+          ]
+        },
+        {
+          "question": "Qwen2 只有 8 个 KV 头。估普通注意力的分数矩阵时，为什么还要乘 64？",
+          "answer": "分数矩阵的行来自 Query。分组查询注意力让 8 个查询头共享一组 K/V，但不同查询头的 Query 仍然不同，对同一组 Key 算出的分数也不同。每个查询头都要形成自己的一组注意力权重。若直接存完整的 BF16 分数，单条样本一层需要 `64×4096²×2=2 GiB`。\n\n序列加到 8,192 时，这个数就变成 8 GiB。开启因果掩码能排除未来位置，但直接分配的方阵仍然占满空间。使用 FlashAttention 一类分块实现，可以边计算边归一化并累计输出，反向按需重算，无需把整个分数矩阵长期写到显存。",
+          "research_query": "site:arxiv.org FlashAttention attention matrix HBM materialization quadratic sequence length exact attention backward",
+          "references": [
+            {
+              "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+              "url": "https://arxiv.org/abs/2205.14135"
+            }
+          ]
+        },
+        {
+          "question": "显存峰值出现在计算语言模型损失时，最后一个注意力层已经结束了。这一段还能分配什么大张量？",
+          "answer": "输出头要把每个参与预测的位置映射到整个词表。若一次性展开 4,096 个位置和 152,064 个词，logits 就有 622,854,144 项，BF16 约占 1.16 GiB。若交叉熵前又把它转成 FP32，新副本就约 2.32 GiB，转换时两者还可能短暂共存。\n\n每个位置的交叉熵可以写成 `logsumexp(z)−z_y`。只要得到正确类别分数和全词表的归一化项，就能算损失。分块或融合输出投影与交叉熵，可以减少一次驻留的 logits，反向再按需恢复相应块。训练时直接只取最后一个位置，会丢掉其他位置的监督。",
+          "research_query": "site:huggingface.co transformers chunked cross entropy logits memory vocab size model training fused linear cross entropy logits_to_keep | site:arxiv.org cut cross entropy linear classifier vocabulary logits memory",
+          "references": [
+            {
+              "title": "Cut Your Losses in Large-Vocabulary Language Models",
+              "url": "https://arxiv.org/abs/2411.09009"
+            }
+          ]
+        },
+        {
+          "question": "配置里 `reduce_bucket_size` 填了五千万。显存预算直接加 50 MB 对吗？",
+          "answer": "这个设置描述一次梯度归约最多处理的元素数。按五千万个元素估算，如果通信缓冲用 BF16，一个装满的桶约 `50000000×2/2²⁰≈95.4 MiB`，FP32 则约 190.7 MiB。先查实际归约使用的类型，再把元素数换成字节，不能只看模型权重的精度。\n\n一个桶的容量也不一定等于进程新增的峰值。有的实现复用连续梯度缓冲，有的为了重叠通信，会在一个桶仍在传输时填另一个桶，还有参数预取同时占空间。可以在相同训练步骤下改变桶大小，比较峰值变化和小通信次数，判断当前是否值得继续缩桶。",
+          "research_query": "site:deepspeed.ai docs config-json reduce_bucket_size stage3_prefetch_bucket_size elements allgather bucket size overlap_comm",
+          "references": [
+            {
+              "title": "DeepSpeed Configuration JSON - DeepSpeed",
+              "url": "https://www.deepspeed.ai/docs/config-json/"
+            }
+          ]
+        },
+        {
+          "question": "全局批量固定为 256，32 张卡上每卡从 4 条改成 1 条，再多累积几步，显存会降到四分之一吗？",
+          "answer": "原来 `32×4×2=256`，每两次反向更新一次。改为 `32×1×8=256`，每八次反向更新一次。如果每条序列长度相同，每个微批反向后及时释放计算图，按本地样本数增长的激活部分才可能接近原来的四分之一。\n\n参数、优化器状态和最终梯度分片的尺寸由模型及分片组决定，调整微批不会把它们也缩小。举例说，固定部分 40 GiB、激活部分 20 GiB，后者降到 5 GiB，总量只是从 60 降到 45。实际还要检查梯度累积期间的缓冲精度，以及更多次前反向带来的参数收集开销。",
+          "research_query": "site:deepspeed.ai train_micro_batch_size_per_gpu gradient_accumulation_steps train_batch_size global batch size memory",
+          "references": [
+            {
+              "title": "DeepSpeed Configuration JSON - DeepSpeed",
+              "url": "https://www.deepspeed.ai/docs/config-json/"
+            }
+          ]
+        },
+        {
+          "question": "只把优化器卸载到 CPU，参数继续留在 GPU。上面算的 42.73 GiB 会降到多少？",
+          "answer": "沿用 DeepSpeed 的 ZeRO-3 模型状态估算口径，优化器卸载后，设备端分片项按 `2P/D` 估算。代入这组参数得到约 4.23 GiB，再加最大层的 4.64 GiB，合计约 8.87 GiB。这个数只对应指定估算器覆盖的项目，激活、计算损失、临时通信等仍然在设备上发生。\n\n省下的状态有相当一部分转移到了主机。若每台机器有八个进程，就要把它们的主权重、矩估计、梯度和传输缓冲按节点汇总。优化器在 CPU 上更新还会产生设备与主机间传输，因此是否值得卸载要结合节点内存容量和每步更新时间判断。",
+          "research_query": "site:deepspeed.readthedocs.io GPU memory requirements offload_optimizer cpu 2 params largest layer 18 params memory zero3",
+          "references": [
+            {
+              "title": "Memory Requirements — DeepSpeed 0.20.5 documentation",
+              "url": "https://deepspeed.readthedocs.io/en/latest/memory.html"
+            }
+          ]
+        },
+        {
+          "question": "同一时刻 PyTorch 显示已分配 48 GiB，保留了 56 GiB，系统工具却看到进程占了 59 GiB。应该用哪个数对账？",
+          "answer": "先用 48 GiB 核对仍然由张量占用的空间。56 GiB 是 PyTorch 缓存分配器当前管理的总量，包含前面 48 GiB，差出的 8 GiB 可能是可复用缓存、分配粒度和碎片。系统看到的进程占用还可能包含 CUDA 上下文及通信库等直接分配的空间，因此还可能多出约 3 GiB。\n\n三项要在同一设备、同一进程、同一阶段比较。判断还能不能放下下一次大分配时，还要看保留区里有没有足够大的可复用块。`empty_cache()` 只能退还未占用的缓存，不能释放仍被计算图引用的激活。",
+          "research_query": "site:docs.pytorch.org cuda memory snapshot memory_allocated NCCL invisible memory reserved caching allocator torch cuda",
+          "references": [
+            {
+              "title": "CUDA semantics — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/cuda.html"
+            }
+          ]
+        },
+        {
+          "question": "只能在训练代码里加几行统计，你会怎么测单卡峰值，避免漏掉第一次更新时才出现的显存？",
+          "answer": "把首次更新和稳定运行分开测。下面假定当前进程已经绑定正确的 GPU，`train_one_update()` 包含全部累积微步和一次真正的优化器更新。\n\n```python\ntorch.cuda.synchronize()\ntorch.cuda.reset_peak_memory_stats()\ntrain_one_update()\ntorch.cuda.synchronize()\nprint(torch.cuda.max_memory_allocated() / 2**30,\n      torch.cuda.max_memory_reserved() / 2**30)\n```\n\n第一次单独保留结果，避免预热跳过了优化器状态的延迟创建。之后再用相同长度测几步，补一次最长允许样本的测试。每个进程都要记录，最终看最吃显存的那张卡。若要定位峰值发生在哪个操作，再对这一轮抓内存时间线。",
+          "research_query": "site:docs.pytorch.org torch cuda reset_peak_memory_stats synchronize max_memory_allocated peak measure iteration GPU",
+          "references": [
+            {
+              "title": "torch.cuda.memory.max_memory_allocated — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.cuda.memory.max_memory_allocated.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:huggingface.co Qwen Qwen2-72B config 8192 num_key_value_heads intermediate_size vocab_size tie_word_embeddings",
+      "references": [
+        {
+          "title": "config.json · Qwen/Qwen2-72B at main",
+          "url": "https://huggingface.co/Qwen/Qwen2-72B/blob/main/config.json"
+        },
+        {
+          "title": "Memory Requirements — DeepSpeed 0.20.5 documentation",
+          "url": "https://deepspeed.readthedocs.io/en/latest/memory.html"
+        }
+      ],
+      "spoken": "我先按 BF16 权重、FP32 主权重和 Adam 两份 FP32 矩、无 CPU 卸载来算。Qwen2-72B 约有 727 亿个参数，单卡平均分到约 22.72 亿。梯度若按 BF16 存，分片状态约 33.86 GiB。按 DeepSpeed 估算器考虑更新时的 FP32 梯度，分片项约 38.09 GiB。",
+      "detail": "以第二种口径拆开看，低精度权重约 4.23 GiB，梯度和主权重各约 8.46 GiB，两个矩合计约 16.93 GiB。这里用 `1 GiB=2³⁰ 字节`，没有把十进制 GB 和 GiB 混在一起。\n\nQwen2 的输入嵌入和输出头各有 `152064×8192` 个参数。若以其中一个矩阵为最大聚合单元，按估算器每参数 4 字节的临时项还要约 4.64 GiB，合计约 42.73 GiB。再根据本地微批量、序列长度、激活重算和通信配置估计额外空间，最后用至少一次完整的参数更新测峰值。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q53976",
+        "local:Q54170"
+      ]
+    },
+    {
+      "prompt": "ZeRO-1 和 ZeRO-2 每步的通信量真的一样吗？如果论文里写 ReduceScatter，为什么 DeepSpeed 的跟踪记录里还能看到 AllReduce？",
+      "title": "核对 ZeRO-1 与 ZeRO-2 的实际通信",
+      "probes": [
+        {
+          "question": "看 `stage_1_and_2.py` 时，两个阶段用的是同一个优化器类。怎么确定当前进程走的是哪一条路径？",
+          "answer": "先看初始化时传入的 `partition_grads`。在这个版本中它被保存到 `self.partition_gradients`，取假时对应第一阶段，取真时对应第二阶段。两者都有分片优化器，所以看到参数组被拉平、按数据并行进程切成几段，并不能证明梯度也在反向期间分片。\n\n之后再追这个条件在哪里控制梯度就绪回调、归约时机和释放逻辑。另一个容易混淆的配置是 `reduce_scatter`，它参与选择梯度怎样归约。阶段选择和底层集合通信策略是两个判断，要分别从运行时配置与实际调用核对。",
+          "research_query": "DeepSpeed v0.16.7 stage_1_and_2.py partition_gradients =",
+          "references": [
+            {
+              "title": "DeepSpeed v0.16.7 · stage_1_and_2.py 源码",
+              "url": "https://raw.githubusercontent.com/deepspeedai/DeepSpeed/v0.16.7/deepspeed/runtime/zero/stage_1_and_2.py"
+            }
+          ]
+        },
+        {
+          "question": "累积四个微批才更新一次，为什么换成 ZeRO-2 后，每个微批的反向里都出现梯度通信？",
+          "answer": "第一阶段可以在本地积累完整梯度，等第四次反向到达更新边界，再把总梯度同步出去。第二阶段希望尽早释放不属于自己的梯度片段，通常每个微批都要把贡献归约给对应的进程，然后在本地小分片上继续累加。这样多次通信换来的是较低的梯度驻留量。\n\n在这版源码的 `reduce_ready_partitions_and_remove_grads` 里，允许进入分桶归约的条件是开启梯度分片，或已经到达梯度累积边界。因此比较训练通信时要截取四个微批加一次优化器更新，否则一个微批的记录会漏掉另一种策略集中发生的通信。",
+          "research_query": "DeepSpeed v0.16.7 stage_1_and_2.py is_gradient_accumulation_boundary or self.partition_gradients",
+          "references": [
+            {
+              "title": "DeepSpeed v0.16.7 · stage_1_and_2.py 源码",
+              "url": "https://raw.githubusercontent.com/deepspeedai/DeepSpeed/v0.16.7/deepspeed/runtime/zero/stage_1_and_2.py"
+            }
+          ]
+        },
+        {
+          "question": "函数名叫 `allreduce_and_scatter`，这是不是直接调用了 NCCL 的 ReduceScatter？",
+          "answer": "不能从函数名判断。这里先把多个梯度切片放到小桶里，同时记录每片应该交给哪个 rank。归约后再按原来的尺寸拆开，逐段比较当前 rank 和目标 rank，只有负责这段参数的进程才把对应结果复制回目标缓冲区。\n\n拿一个包含两段梯度的桶举例，卡 0 负责前半，卡 1 负责后半。用完整 AllReduce 时两卡在临时缓冲里都能看到全部结果，随后各自只留下需要的一半。原生 ReduceScatter 则在集合通信完成时就只交付本地那一片。两者最终保留的梯度可以一致，传输量和临时空间却不一定相同。",
+          "research_query": "DeepSpeed v0.16.7 stage_1_and_2.py def allreduce_and_scatter",
+          "references": [
+            {
+              "title": "DeepSpeed v0.16.7 · stage_1_and_2.py 源码",
+              "url": "https://raw.githubusercontent.com/deepspeedai/DeepSpeed/v0.16.7/deepspeed/runtime/zero/stage_1_and_2.py"
+            }
+          ]
+        },
+        {
+          "question": "关闭 `use_multi_rank_bucket_allreduce` 后，时间线上变成一串不同目标卡的 Reduce，为什么没有合成一次等分的操作？",
+          "answer": "分桶是按梯度就绪顺序进行的，一批刚准备好的张量不一定刚好平均分给每个进程。比如当前桶里卡 0 负责 600 项，卡 1 只负责 100 项。分别按目的进程组织 Reduce，可以直接把这两组贡献送给各自的负责人，不需要为了等长切片补齐或重新排列整个桶。\n\n源码里的目标 rank 有值时，会从进程组内编号映射到全局编号，再调用 `dist.reduce`。没有指定目标时才走 `dist.all_reduce`。前一种做法可能产生许多小操作，后一种可以合并发起。哪个更快取决于每组消息的大小和固定启动开销。",
+          "research_query": "DeepSpeed v0.16.7 stage_1_and_2.py if rank is None:",
+          "references": [
+            {
+              "title": "DeepSpeed v0.16.7 · stage_1_and_2.py 源码",
+              "url": "https://raw.githubusercontent.com/deepspeedai/DeepSpeed/v0.16.7/deepspeed/runtime/zero/stage_1_and_2.py"
+            }
+          ]
+        },
+        {
+          "question": "假设一个权重矩阵的梯度刚好横跨两个优化器分片，它算哪张卡的通信量？",
+          "answer": "要看展平后的区间。假设一组参数共 1,000 项，卡 0 负责 `[0,500)`，卡 1 负责 `[500,1000)`。某个矩阵占 `[420,620)`，那它的梯度前 80 项归卡 0，余下 120 项归卡 1。两张卡都要为这 200 项提供本地样本产生的贡献，最终由各自的负责人更新对应区间。\n\n程序可以记录每个分片切入这块梯度的位置，按偏移排序后截取连续区间，再把目的相同的相邻片段合并。若想从跟踪记录计算网络传输了多少，要看这些片段最终组成了什么通信桶，不能把整个矩阵只记到起点所在的卡上。",
+          "research_query": "DeepSpeed v0.16.7 stage_1_and_2.py partition_id, offset",
+          "references": [
+            {
+              "title": "DeepSpeed v0.16.7 · stage_1_and_2.py 源码",
+              "url": "https://raw.githubusercontent.com/deepspeedai/DeepSpeed/v0.16.7/deepspeed/runtime/zero/stage_1_and_2.py"
+            }
+          ]
+        },
+        {
+          "question": "反向已经把梯度同步好了，为什么优化器更新结束还有一次 AllGather？两次通信能不能互相抵消？",
+          "answer": "第一次同步解决的是各卡用不同样本算出了不同的局部梯度。归约后，负责某个参数区间的进程拿到全局贡献，才能用本地的矩估计和主权重执行更新。其余进程没有这部分优化器状态，即使看到了梯度，也没有独立算出相同更新所需的全部信息。\n\n源码中更新后先把本卡的 FP32 结果复制到对应的低精度权重分片，再调用 `all_gather_dp_groups` 收齐其他进程的低精度结果。这样每个副本下一轮才能用同一版本的权重。第二批通信传的是刚计算出来的参数，存在先后依赖，无法由前面的梯度同步替代。",
+          "research_query": "DeepSpeed v0.16.7 stage_1_and_2.py all_gather_dp_groups(",
+          "references": [
+            {
+              "title": "DeepSpeed v0.16.7 · stage_1_and_2.py 源码",
+              "url": "https://raw.githubusercontent.com/deepspeedai/DeepSpeed/v0.16.7/deepspeed/runtime/zero/stage_1_and_2.py"
+            }
+          ]
+        },
+        {
+          "question": "八张卡、完整梯度和权重各 8 GiB。按环形实现，每张卡每步究竟发送多少字节？",
+          "answer": "一次 ReduceScatter 将 8 GiB 分成八段，经过七轮，每轮每卡发送 1 GiB，合计 7 GiB。一次同样大小的 AllGather 也发送 7 GiB。若归约梯度到对应进程，再收集更新后的权重，单卡本步共发送 14 GiB。先做完整梯度 AllReduce 则要发 14 GiB，之后权重收集再发 7 GiB，合计 21 GiB。\n\n这里统计的是单卡发送量。环形通信下本卡还会收到同样多的数据。如果跟踪工具把发送和接收相加，就会看到 28 或 42 GiB。比较论文与计数器前，要先统一是否双向统计、是否跨卡求和，以及采用哪种集合通信算法。",
+          "research_query": "site:github.com NVIDIA nccl tests PERFORMANCE.md allreduce reduce scatter bandwidth factor 2 n-1 n allgather",
+          "references": [
+            {
+              "title": "NCCL Tests · 集合通信的带宽换算",
+              "url": "https://raw.githubusercontent.com/NVIDIA/nccl-tests/master/doc/PERFORMANCE.md"
+            }
+          ]
+        },
+        {
+          "question": "如果为了数值稳定把梯度归约改成 FP32，参数仍用 BF16 传，前面的 14 GiB 和 21 GiB 还成立吗？",
+          "answer": "不成立。梯度元素数量没变，但每个元素从 2 字节变成 4 字节，完整梯度从 8 GiB 变成 16 GiB。八卡环形 ReduceScatter 每卡发 `16×7/8=14 GiB`，权重收集仍发 7 GiB，两项合起来 21 GiB。若梯度做完整 AllReduce，归约部分要发 28 GiB，加权重就是 35 GiB。\n\n训练时还得确认转换发生在什么地方。源码会按实际通信类型决定是否在归约前做类型转换。如果只把本地梯度累积缓冲升成 FP32，发出去之前仍转换成低精度，网络传输量就不会按上面的方法翻倍。",
+          "research_query": "site:deepspeed.readthedocs.io communication_data_type gradient reduction fp32 allgather fp16 training mixed precision",
+          "references": [
+            {
+              "title": "DeepSpeed v0.16.7 · stage_1_and_2.py 源码",
+              "url": "https://raw.githubusercontent.com/deepspeedai/DeepSpeed/v0.16.7/deepspeed/runtime/zero/stage_1_and_2.py"
+            }
+          ]
+        },
+        {
+          "question": "打开 DeepSpeed 通信日志以后，ZeRO-2 的单步耗时突然增大。这个时间还能拿来比较两个阶段吗？",
+          "answer": "我会先用这次记录核对操作种类、消息大小和出现次数。DeepSpeed 的通信日志为了测准被记录的操作，会引入同步。如果原来能在后面几层反向计算期间发送前面已经就绪的梯度，现在每次都等通信结束再继续，原有重叠就可能被破坏。\n\n所以需要再做一次关闭这类同步日志的计时，保留相同模型、微批、累积次数和互联拓扑，预热之后测完整更新的持续时间。若要看哪些通信真正挡住了计算，可以用时间线对照通信流和计算流。把所有通信调用耗时相加，通常不能直接解释端到端慢了多少。",
+          "research_query": "site:deepspeed.ai communication logging comms_logger prof_all straggler synchronized timing overhead",
+          "references": [
+            {
+              "title": "Communication Logging - DeepSpeed",
+              "url": "https://www.deepspeed.ai/tutorials/comms-logging/"
+            }
+          ]
+        },
+        {
+          "question": "时间线上最后一个梯度桶总拖到反向结束以后。你会把桶调小，还是把它合到前一个桶里？",
+          "answer": "先找这个桶里最后一块梯度的就绪时间。若大部分数据很早就绪，只等一小块到反向末尾才开始传，拆桶可以让较早准备好的数据提前发送。比如有 90 MiB 已经就绪，剩余 2 MiB 还要等最后一层反向，提前传走 90 MiB 就可能缩短尾部等待。\n\n反过来，若末尾连续出现大量很小的桶，计算间隙比通信启动时间还短，继续拆分可能只会增加发射次数。把就绪时间接近的片段合并，更容易提高有效带宽。我会对照最后一次反向计算结束到优化器能开始更新之间的空档，判断调整是否有效。",
+          "research_query": "site:pytorch.org profiler distributed GPU nccl communication computation overlap timeline CUDA streams profiler trace",
+          "references": [
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:deepspeed.readthedocs.io stage_1_and_2 use_multi_rank_bucket_allreduce reduce_scatter average_tensor partition_gradients DeepSpeed",
+      "references": [
+        {
+          "title": "DeepSpeed v0.16.7 · 梯度分桶与归约代码",
+          "url": "https://raw.githubusercontent.com/deepspeedai/DeepSpeed/v0.16.7/deepspeed/runtime/zero/stage_1_and_2.py"
+        },
+        {
+          "title": "ZeRO 原论文第 7 节 · 数据并行通信量",
+          "url": "https://arxiv.org/pdf/1910.02054"
+        }
+      ],
+      "spoken": "阶段定义规定每张卡最后保存哪些状态，具体怎样传输要看实现。ZeRO-2 只需把梯度归约到负责更新这段参数的卡，然后收集更新后的权重。ZeRO-1 如果先做完整梯度 AllReduce，再收集权重，就比这条路径多传一次完整梯度收集所需的数据。",
+      "detail": "论文第 7.2.1 节推导的是优化器和梯度都分片的情形。设参数和梯度同样大，一次环形 ReduceScatter 的单卡发送量为 V。理想的梯度归约分散加权重 AllGather 共 `2V`，完整梯度 AllReduce 再加权重 AllGather 则是 `3V`。若只在更新前将梯度归约给各自的负责人，也可能做到 `2V`。\n\nDeepSpeed v0.16.7 还有一条把多个目标卡的小片段放在同一个桶里做 AllReduce、再按归属复制结果的路径。判断通信量时，要跟着实际执行的集合操作、元素数量和精度算一整次更新。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG004-Q08"
+      ]
+    },
+    {
+      "prompt": "给定 N 个参数和 D 张数据并行卡，如何从每份张量的字节数推导 ZeRO 各阶段的显存？纯 FP32 Adam 和混合精度训练的节省比例一样吗？",
+      "title": "从张量精度推导状态分片能省多少显存",
+      "probes": [
+        {
+          "question": "论文里说第一阶段最多节省四倍，第二阶段最多八倍。为什么八卡算出来却只有约 2.91 倍和 4.27 倍？",
+          "answer": "把普通数据并行的状态量当成分子。经典混合精度下，第一阶段缩减倍数为 `16/(4+12/D)`。八卡时分母为 5.5，结果约 2.91。第二阶段为 `16/(2+14/D)`，八卡时分母为 3.75，结果约 4.27。即使每张卡都在分担任务，本地仍保留了八分之一的分片部分。\n\n只有 D 很大，分母里的 `12/D` 和 `14/D` 才接近零，两个比值逐渐逼近 4 和 8。若使用纯 FP32 且没有额外主权重，相同推导的两个极限会变成 2 和 4。倍数取决于不可分片那部分占原始总量的比例。",
+          "research_query": "site:arxiv.org ZeRO 4x 8x 64 gpus memory savings optimizer partition table 1910.02054",
+          "references": [
+            {
+              "title": "ZeRO · 第 5 节模型状态显存分析",
+              "url": "https://arxiv.org/pdf/1910.02054"
+            }
+          ]
+        },
+        {
+          "question": "模型有 130 亿个参数，每卡只有 30 GB 能留给模型状态。ZeRO-2 至少需要多少张卡，换第三阶段又是多少？",
+          "answer": "按低精度梯度的 16 字节口径和十进制 GB，第二阶段的整份计算权重先占去 `13×2=26 GB`，剩下 4 GB 要容纳分片后的梯度、主权重和矩估计。于是 `26+182/D≤30`，得到 `D≥45.5`，向上取整至少 46 张。若可用预算只有 26 GB，有限卡数下靠第二阶段就无法满足。\n\n第三阶段把权重也均分，变为 `208/D≤30`，理论上 7 张即可。这只是每卡状态满足约束的最小整数解，尚未考虑拓扑和分片对齐。若 30 GB 里还得容纳聚合完整层时的临时张量，就要先扣掉这部分再解。",
+          "research_query": "site:deepspeed.readthedocs.io zero2 model largest fits memory 2 params 40GB 11B gpus memory",
+          "references": [
+            {
+              "title": "Memory Requirements — DeepSpeed 0.20.5 documentation",
+              "url": "https://deepspeed.readthedocs.io/en/latest/memory.html"
+            }
+          ]
+        },
+        {
+          "question": "都是 Adam，打开 `amsgrad` 或把更新改成 `foreach` 以后，多用的内存该记在哪一项？",
+          "answer": "AMSGrad 会额外保存逐元素的历史最大二阶矩。若这份状态用 FP32，每个参数再加 4 字节，分片后每卡增加 `4N/D`。例如 80 亿个参数分到八卡，每卡持久状态就多出约 4 GB。即使当前更新已经结束，下一步仍然需要这些历史最大值。\n\n`foreach` 的额外开销则主要出现在更新期间，成组张量运算会同时产生一批中间结果。PyTorch 文档提示峰值可能多出约一份参与更新的参数大小。它应按实际交给优化器的本地参数组估计，不能把临时结果也当成每个参数永久多出的一个矩。",
+          "research_query": "site:docs.pytorch.org Adam foreach implementation additional peak memory sizeof params vs for loop AMSGrad",
+          "references": [
+            {
+              "title": "Adam — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.optim.adam.Adam_class.html"
+            }
+          ]
+        },
+        {
+          "question": "代码只包了一层 `torch.autocast`，可以直接按两字节权重、两字节梯度来算吗？",
+          "answer": "不能只凭这个上下文判断。`autocast` 按算子选择计算类型，例如让部分矩阵乘法使用 BF16，另一些运算保留 FP32。如果原始参数仍是 FP32，梯度也可能累积在 FP32 张量上。此时低精度转换可能只在执行某一段计算时存在，并没有一份独立的永久低精度模型。\n\n我会在优化器真正更新过一次后，分别检查模型参数、梯度以及优化器状态的 `dtype` 和元素数。分片框架还要找到它交给优化器的实际扁平参数。若主权重和模型参数指向同一块存储，就只计一次，再把前向期间的转换缓存放到峰值部分。",
+          "research_query": "site:docs.pytorch.org amp autocast mixed precision weights gradients torch float32 parameters gradients autocast inference training",
+          "references": [
+            {
+              "title": "Automatic Mixed Precision package - torch.amp — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/amp.html?highlight=mixed+precision"
+            }
+          ]
+        },
+        {
+          "question": "如果把 Adam 换成不带动量的 SGD，第一阶段还能省掉多少？加上动量又会怎样？",
+          "answer": "先假设模型和梯度都是 FP32，没有额外的主权重。最简单的 SGD 直接执行 `w←w−ηg`，没有必须跨步骤保存的逐参数优化器向量。此时 `o=0`，普通数据并行和第一阶段按公式都约为 `8N` 字节，只切优化器状态几乎没有收益。\n\n带动量后需要保存一份与参数同形状的速度向量。若它是 FP32，普通数据并行变成 `12N`，第一阶段是 `8N+4N/D`。如果改用带单独 FP32 主权重的混合精度实现，即使 SGD 没有动量，主权重仍可能属于可切分状态，所以要先核实优化器实际保存了什么。",
+          "research_query": "site:docs.pytorch.org SGD momentum buffer initial state memory SGD optimizer state torch momentum",
+          "references": [
+            {
+              "title": "torch.optim.sgd.sgd — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.optim.sgd.sgd_function.html"
+            }
+          ]
+        },
+        {
+          "question": "模型里很多参数其实是同一个扁平缓冲区的视图。逐个算 `numel()*element_size()` 会不会算重？",
+          "answer": "取决于统计目的。若把一块缓冲区正好拆成互不重叠的视图，单独加这些视图可以得到有效数据量。若还把原始扁平张量也加上，或者两个视图覆盖同一片地址，重复区域就算了两次。反过来，只看一个小视图又可能漏掉它保持存活的整份底层存储。\n\n对同一时刻仍存活的普通稠密张量，可以按设备和 `t.untyped_storage().data_ptr()` 去重，累计每份 `storage.nbytes()`。不能只拿 `t.data_ptr()` 去重，带偏移的视图首地址可能不同。算出的存储总量再与分配器保留量分别比较。",
+          "research_query": "site:docs.pytorch.org tensor storage untyped_storage nbytes data_ptr shared storage views tensors memory torch",
+          "references": [
+            {
+              "title": "torch.Storage — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/storage"
+            }
+          ]
+        },
+        {
+          "question": "参数个数除不尽卡数，应该按 `N/D` 平均算，还是按最满的那张卡算？",
+          "answer": "要判断会不会爆显存，就得看实际分配最多的进程。假设一个参数组有 1,003 项，八卡均分，允许填充到八的倍数时可以补到 1,008 项，每卡得到 126 个槽位。每张卡分配的容量按 126 算，即便最后几项没有对应的有效权重。\n\n若不同学习率的参数各自成组并分别展平，填充发生在每个组的末尾。此时更接近实际的估算是 `Σ ceil(Nᵢ/D)`，还可能受通信地址对齐要求影响。大矩阵里差异通常很小，大量细碎参数组或分片组很大时，这些尾部空位才更值得查。",
+          "research_query": "site:github.com DeepSpeed zero stage_1_and_2 partition group padding alignment remainder number of elements padded bit16_groups_flat",
+          "references": [
+            {
+              "title": "DeepSpeed/deepspeed/runtime/zero/stage_1_and_2.py at master · deepspeedai/DeepSpeed · GitHub",
+              "url": "https://github.com/deepspeedai/DeepSpeed/blob/master/deepspeed/runtime/zero/stage_1_and_2.py"
+            }
+          ]
+        },
+        {
+          "question": "集群有四台八卡机器，每台内部切分参数，机器之间保留副本。代公式时 D 应该写 8 还是 32？",
+          "answer": "在这个布局下 D 写 8。每台机器内部把一份完整状态分到八张卡，另外三台机器各自保存同样的八份切片。比如模型状态总共 160 GiB，每张卡分到约 20 GiB，整个集群合计保存四份，共 640 GiB。若跨全部 32 张卡全分片，每卡才是约 5 GiB。\n\n混合分片愿意多付这笔显存，是为了让频繁聚合参数的流量主要留在节点内部。节点之间仍需同步对应分片的梯度贡献。估算时要先找到哪些进程共同保存同一份状态，再分辨哪些维度只是把这份状态复制到了别处。",
+          "research_query": "site:docs.pytorch.org fully_shard hybrid sharded mesh replicate dimension shard dimension DP FSDP 2D",
+          "references": [
+            {
+              "title": "torch.distributed.fsdp.fully_shard — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed.fsdp.fully_shard.html"
+            }
+          ]
+        },
+        {
+          "question": "把前向激活峰值、完整梯度大小、优化器临时量全加在一起，比实测多了不少。哪一步算错了？",
+          "answer": "这些峰值可能出现在不同时间。反向刚开始时，大量激活尚未释放，参数梯度才生成一部分。反向接近结束时，完整梯度逐渐就绪，很多保存的激活已经用完。执行优化器更新时又可能临时产生中间结果。这三种负载不一定同时达到最大。\n\n应当看 `maxₜ[状态(t)+激活(t)+临时量(t)]`。例如前向末尾固定状态 30 GiB、激活 12 GiB，更新时固定状态仍为 30 GiB、梯度 6 GiB、临时量 4 GiB，两处分别为 42 和 40 GiB。还要查反向中间是否有更高峰值，直接相加成 52 GiB 会失去时间关系。",
+          "research_query": "site:docs.pytorch.org optimizer step in backward peak memory activations gradients freed lifetime memory snapshot",
+          "references": [
+            {
+              "title": "How to save memory by fusing the optimizer step into the backward pass — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/optimizer_step_in_backward_tutorial.html"
+            }
+          ]
+        },
+        {
+          "question": "同一模型八卡峰值 60 GiB，十六卡峰值 40 GiB。只靠这两次测量，能大致预测三十二卡的结果吗？",
+          "answer": "若每卡微批、序列长度、聚合单元和峰值发生的阶段都没变，可以先拟合 `M(D)=A/D+B`。A 是可均分的总量，B 是每卡相对固定的开销。代入 `A/8+B=60` 和 `A/16+B=40`，解得 `A=320 GiB`，`B=20 GiB`，所以三十二卡的初步预测是 30 GiB。\n\nB 可能包括临时收集的整层权重和每卡激活。若继续加卡导致预取深度改变、通信缓冲变大，甚至从更新阶段峰值转为前向峰值，同一组系数就未必适用。可以把拟合出的 A 与按张量推导的可分片状态量对照，先判断假设是否合理。",
+          "research_query": "site:deepspeed.readthedocs.io memory estimates zero3 buffer factor largest_layer parameters scale data parallel doubling memory",
+          "references": [
+            {
+              "title": "DeepSpeed · 按总参数和最大层估算 ZeRO-3 内存",
+              "url": "https://deepspeed.readthedocs.io/_/downloads/en/latest/pdf/#page=97"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:deepspeed.ai ZeRO 16 bytes optimizer state 12 bytes gradient parameters memory reduction 4x 8x | site:docs.pytorch.org Adam optimizer second moment first momentum amsgrad PyTorch parameters",
+      "references": [
+        {
+          "title": "Training Overview and Features - DeepSpeed",
+          "url": "https://www.deepspeed.ai/training/"
+        },
+        {
+          "title": "Adam — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/generated/torch.optim.Adam"
+        }
+      ],
+      "spoken": "先把每个参数对应的存储拆成三笔。计算权重占 w 字节，梯度占 g 字节，优化器独占的状态占 o 字节，额外的主权重也算进 o。哪一笔已经在 D 张卡之间均分，就只给这一笔除以 D。三类都分片，才有整个模型状态随卡数反比下降的效果。",
+      "detail": "每卡字节数可以逐项写成\n\n`M₁=N(w+g+o/D)`\n\n`M₂=N[w+(g+o)/D]`\n\n`M₃=N(w+g+o)/D`\n\n对常规纯 FP32 Adam，不另存主权重，三项为 `(4,4,8)`。经典混合精度若保留低精度梯度、独立 FP32 主权重和两份 FP32 矩，三项是 `(2,2,12)`。两者初始合计都为 16 字节，前两阶段的节省却不同。八卡下前者每参数依次为 9、5.5、2 字节，后者为 5.5、3.75、2 字节。是否需要第三阶段，关键看剩下的整份计算权重和运行时开销能否容纳。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG056-Q02",
+        "infra:IG082-Q03"
+      ]
+    },
+    {
+      "prompt": "PyTorch FSDP 和 DeepSpeed ZeRO 的三个阶段分别怎么对应？用两套框架训练同一模型时，哪些差异会改变显存和通信表现？",
+      "title": "FSDP 和 ZeRO 的分片策略如何对应",
+      "probes": [
+        {
+          "question": "DDP 的前向和反向都能跑，第一次 `Adam.step()` 才显存不足。一定要把整个模型改成 FSDP 吗？",
+          "answer": "先看第一次更新是否新建了 Adam 的一阶矩和二阶矩。若模型和完整梯度已经能放下，新增的优化器状态才是主要问题，可以先保留 DDP，用 `ZeroRedundancyOptimizer` 把参数分给各进程管理。每个进程只为自己负责的参数建立优化器状态，更新后把参数结果同步给其他副本。\n\n这条路径对原训练循环的改动较小，也保留了完整权重便于执行前向。若内存峰值实际来自反向结束时同时存活的完整梯度，或本身连一份权重都放不下，只分优化器就解决不了，需要进一步分片。",
+          "research_query": "site:docs.pytorch.org ZeroRedundancyOptimizer DDP parameters broadcast join initialization optimizer before wrap step optimizer state",
+          "references": [
+            {
+              "title": "Distributed Optimizers — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed/optim.html"
+            }
+          ]
+        },
+        {
+          "question": "我只对最外层模型调用一次 `fully_shard(model)`，哪里还需要再包每个 Transformer 块？",
+          "answer": "一次调用会把该模块中尚未被子模块管理的参数组成一组。只处理根模块，就可能在第一次进入前向时一次性收齐整个模型，显存峰值很高，而且第一层计算也要等整组权重准备好。分层调用则让当前块计算时有机会为后一个块准备参数。\n\n```python\nfrom torch.distributed.fsdp import fully_shard\nfor block in model.layers:\n    fully_shard(block)\nfully_shard(model)\noptimizer = torch.optim.AdamW(model.parameters())\n```\n\n这里假定模型的层保存在 `model.layers`。由内向外调用，最后根模块接管剩下的嵌入、输出头等参数。优化器在参数完成分片后再构造。",
+          "research_query": "site:docs.pytorch.org tutorial FSDP2 fully_shard transformer blocks bottom up root optimizer after sharding communication groups",
+          "references": [
+            {
+              "title": "torch.distributed.fsdp.fully_shard — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed/fsdp.fully_shard.html"
+            }
+          ]
+        },
+        {
+          "question": "换成 FSDP2 以后，调用 `model(x)` 正常，原来写的 `model.forward(x)` 却提示张量类型不匹配。这两个入口差在哪？",
+          "answer": "`model(x)` 会经过模块的调用逻辑，先触发前向前的钩子。FSDP2 利用这些钩子把当前组的分片参数收齐，计算期间模块拿到普通张量，计算结束后再按配置处理完整副本。直接调用 `model.forward(x)` 可能绕开这一套逻辑，让普通输入碰到仍处于分片状态的 DTensor。\n\n常规前向可以直接改成调用模块。若自定义模型使用 `encode()` 等其他入口，还要看这个方法是否会直接读取本模块的参数。需要时用 `register_fsdp_forward_method` 注册该入口，保证收集和释放都在对应的边界发生。",
+          "research_query": "site:docs.pytorch.org fully_shard model.forward hooks __call__ register_fsdp_forward_method unshard",
+          "references": [
+            {
+              "title": "torch.distributed.fsdp.fully_shard — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed.fsdp.fully_shard.html"
+            }
+          ]
+        },
+        {
+          "question": "两台机器共 16 张卡，跨机链路慢，又没空间在前向后保留完整参数。`reshard_after_forward` 除了开和关还有其他选择吗？",
+          "answer": "支持整数配置的 FSDP2 可以在前向结束后先把参数分成较少的份数。比如原来按 16 卡全分片，设为 8，若进程排列让每八张卡恰好位于同一节点，反向前就有机会只在节点内部收齐这层权重。这个值需要满足当前分片维度对组大小的整除要求。\n\n假设一组参数完整时占 8 GiB，前向后按 16 卡切分每卡保存 0.5 GiB，改成八卡则保留约 1 GiB，完全保留就要 8 GiB。多出的半个 GiB 能换来反向收集范围变小，但多个层一起保留时要累加这部分开销。",
+          "research_query": "site:docs.pytorch.org fsdp2 reshard_after_forward int mesh size smaller world_size 8 16 root node possible | site:docs.pytorch.org fully_shard \"non-trivial\" reshard_after_forward smaller divisor shard world size int",
+          "references": [
+            {
+              "title": "torch.distributed.fsdp.fully_shard — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed/fsdp.fully_shard.html"
+            }
+          ]
+        },
+        {
+          "question": "我想给词嵌入和线性层用不同学习率。FSDP 把参数打平以后，还能按原来的名字分组吗？",
+          "answer": "FSDP1 默认的扁平化表示可能把原先不同的参数放在同一个由优化器看到的大参数里。若要对原始参数分别设置超参数，可以启用 `use_orig_params=True`，再根据包装后的模型所暴露的原始参数来分组。底层数据仍可能是同一扁平存储的不同视图。\n\nFSDP2 按参数暴露分片 DTensor，保留原有模块层级，比较适合沿用逐层学习率策略。分组后我会检查每个可训练参数只进一个组。若输入嵌入和输出层实际共享同一参数，还得给这份权重明确一个学习率，不能按两个名字更新两次。",
+          "research_query": "site:docs.pytorch.org FSDP1 use_orig_params FlatParameter vs FSDP2 per parameter DTensor migration optimizer hyperparameters",
+          "references": [
+            {
+              "title": "FullyShardedDataParallel — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/fsdp.html"
+            }
+          ]
+        },
+        {
+          "question": "FSDP1 的 `BACKWARD_PRE` 和 `BACKWARD_POST` 只差一个发起时机，为什么能决定模型会不会爆显存？",
+          "answer": "反向从第 12 层回到第 11 层时，`BACKWARD_PRE` 会在第 12 层梯度计算前就发起第 11 层的参数收集。这样通信可以藏在当前层的计算里，但峰值时显存中可能同时有第 12 层和第 11 层的完整参数，还有正在生成的梯度。\n\n`BACKWARD_POST` 等当前层算完梯度后再发起下一组收集，当前完整参数有机会先释放，下一组的收集还可以和当前梯度归约部分重叠。如果恰好差一层权重的空间才装得下，这个调整可能比直接减小微批量更值得先试。",
+          "research_query": "site:docs.pytorch.org FSDP backward prefetch BACKWARD_PRE BACKWARD_POST peak memory current next parameters",
+          "references": [
+            {
+              "title": "FullyShardedDataParallel — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/fsdp.html"
+            }
+          ]
+        },
+        {
+          "question": "DDP 累积梯度时我习惯前几步用 `no_sync()`。换成 FSDP 后照搬，怎么反而多占了十几 GiB？",
+          "answer": "在 DDP 中每个副本本来就有完整梯度，暂时不做同步主要改变通信时机。全分片训练正常会在反向后对梯度做 ReduceScatter，只留下本地负责的部分。关闭同步时，尚未归约的梯度可能按完整参数形状累积，原先靠分片省下的那部分空间就又回来了。\n\n例如一份完整梯度是 16 GiB，八卡切分后本来每卡约 2 GiB。此时若完整保留，就可能多出 14 GiB。FSDP2 可以通过 `set_requires_gradient_sync` 控制同步。显存紧时可以让每个微批都归约，拿通信次数换较小的梯度驻留量。",
+          "research_query": "site:docs.pytorch.org fsdp no_sync full gradients accumulation memory synchronize all ranks shard gradient accumulation",
+          "references": [
+            {
+              "title": "torch.distributed.fsdp.fully_shard — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed/fsdp.fully_shard.html"
+            }
+          ]
+        },
+        {
+          "question": "参数收集想用 BF16，梯度归约想用 FP32，参数更新还想保留原精度。FSDP 能同时满足吗？",
+          "answer": "可以把三个阶段的精度分开设定。以 FSDP1 的 `MixedPrecision` 为例，从 FP32 参数开始，`param_dtype=torch.bfloat16` 让前反向使用低精度完整参数，`reduce_dtype=torch.float32` 指定梯度归约用更高精度。计算结束后，优化器仍可对本地原精度分片执行更新。\n\n这样参数收集和部分矩阵乘法能利用低精度，跨卡梯度相加时则减少低精度累积误差。代价是梯度通信的字节数增加，还可能多出类型转换缓冲。和 ZeRO 对照时，要逐项核实收集、归约和更新的精度，两个配置都写着 BF16 并不保证传输量相同。",
+          "research_query": "site:docs.pytorch.org FSDP2 MixedPrecisionPolicy param_dtype reduce_dtype output_dtype cast_forward_inputs mixed precision gradients",
+          "references": [
+            {
+              "title": "FullyShardedDataParallel — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/fsdp.html"
+            }
+          ]
+        },
+        {
+          "question": "FSDP 用 16 张卡保存的分片检查点，下次只能申请到 8 张卡。一定要先用一台大内存机器把权重合并吗？",
+          "answer": "如果保存时使用了支持重新分片的 PyTorch Distributed Checkpoint，就可以先在八卡环境中按目标布局创建模型和优化器，取得对应的分布式状态字典，再让加载器根据元数据把各卡所需的张量区间读入预分配的存储。原先两份文件里的内容可能共同组成现在某张卡的一片。\n\n这种能力依赖检查点格式。若之前只是每个进程单独保存无布局信息的本地切片，加载器未必知道该怎样拼接。恢复训练时还要核对优化器矩状态、学习率进度、数据位置和全局批量，再用固定样本比较恢复前后的损失。",
+          "research_query": "site:docs.pytorch.org distributed checkpoint DCP FSDP2 reshard load different world size save model optimizer states",
+          "references": [
+            {
+              "title": "Getting Started with Distributed Checkpoint (DCP) — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/recipes/distributed_checkpoint_recipe.html"
+            }
+          ]
+        },
+        {
+          "question": "一个 MoE 模型在普通数据并行时能跑，改成 ZeRO-3 后偶发卡在某个专家层。参数分片为什么会引入这个问题？",
+          "answer": "全分片需要各卡配合收集当前模块的参数。假设同一数据并行组内，卡 0 的样本被路由到专家甲，卡 1 的样本被路由到专家乙。若参数收集跟着每张卡实际进入的专家分别触发，同一个通信组就可能以不同顺序请求不同张量，导致集合通信无法匹配。\n\nDeepSpeed 可以把动态选择专家之前的父模块指定为 ZeRO-3 的叶模块。各卡进入这个共同边界时就收齐它管理的子模块参数，内部选择不再单独触发这些收集。代价是同时聚合更多权重，所以应当找能覆盖动态分支的最小共同模块。",
+          "research_query": "site:deepspeed.readthedocs.io zero3 MoE dynamic modules leaf deadlock different experts all gather order z3 leaf",
+          "references": [
+            {
+              "title": "Training API — DeepSpeed 0.20.3 documentation",
+              "url": "https://deepspeed.readthedocs.io/en/stable/training.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org FSDP SHARD_GRAD_OP FULL_SHARD reshard after forward unsharded after forward ZeRO2 ZeRO3 | site:docs.pytorch.org fully_shard FSDP2 reshard_after_forward False root True parameter grouping",
+      "references": [
+        {
+          "title": "FullyShardedDataParallel — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/fsdp.html"
+        },
+        {
+          "title": "torch.distributed.fsdp.fully_shard — PyTorch main documentation",
+          "url": "https://docs.pytorch.org/docs/main/distributed/fsdp.fully_shard.html"
+        }
+      ],
+      "spoken": "ZeRO-1 只切优化器状态，在 PyTorch 里更接近 DDP 配合 ZeroRedundancyOptimizer。FSDP1 的 `SHARD_GRAD_OP` 和 ZeRO-2 都能分摊梯度及优化器状态。`FULL_SHARD` 更接近 ZeRO-3，平时连计算权重也切开，需要某组参数时再收齐。",
+      "detail": "这种对应有个容易忽略的区别。典型 ZeRO-2 保留完整的低精度参数。`SHARD_GRAD_OP` 可以在前向之前收集参数，前向结束后继续保留，直到反向使用完才重新分片。两者保留完整参数的时段不同，因此优化器更新附近的内存曲线也会不同。\n\n在 FSDP2 里，我会直接说明 `fully_shard` 包含哪些模块，以及 `reshard_after_forward` 怎样设置。显存紧张就让计算完的层及时释放完整参数，通信昂贵且有余量则让部分层跨过前反向边界保持完整。选型时要结合现有训练循环、分片边界和检查点加载方式。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG111-Q09"
+      ]
+    },
+    {
+      "prompt": "ZeRO 从第一阶段切到第三阶段后显存省了很多，吞吐却下降了。各阶段省下了什么，怎样判断额外的参数收集到底值不值？",
+      "title": "衡量 ZeRO 分片的显存收益与重建开销",
+      "probes": [
+        {
+          "question": "一层有一亿个 BF16 参数，八张卡收集一次权重。假设实测总线带宽是 100 GB/s，至少要给这层留多少通信时间？",
+          "answer": "完整权重是 2 亿字节，约 200 MB。八卡均分后每张卡已有 25 MB，还缺其他七张卡的 175 MB。按 NCCL Tests 对 AllGather 总线带宽的换算，纯数据传输约需 `175 MB / 100 GB/s=1.75 ms`，还没有算启动、排队和其他操作竞争带宽的时间。\n\n注意看测试报告用的是 `busbw` 还是 `algbw`。如果给的是以最终完整输出大小为分子的算法带宽，就直接用 200 MB 除以算法带宽。若先扣掉本地八分之一，再用已经按完整输出定义的带宽去除，就会把同一项修正算两次。",
+          "research_query": "site:github.com NVIDIA nccl-tests allgather bandwidth busbw nranks performance README",
+          "references": [
+            {
+              "title": "nccl-tests/doc/PERFORMANCE.md at master · NVIDIA/nccl-tests · GitHub",
+              "url": "https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md?plain=1"
+            }
+          ]
+        },
+        {
+          "question": "收集下一层参数要 1.75 毫秒，上一层计算要 2 毫秒。两者可以重叠，为什么运行时仍会停顿？",
+          "answer": "能覆盖多少取决于通信什么时候真正开始。假设上一层从第 0 毫秒算到第 2 毫秒，主机到第 1.2 毫秒才提交下一层收集。即便通信立即开始，也要到第 2.95 毫秒才结束，计算流仍要等 0.95 毫秒。通信本身短于计算，并不意味着两条时间线已经对齐。\n\n我会检查主机是否在等待上一次结果，通信流前面是否排着其他操作，以及下一层权重有没有依赖尚未完成的更新。能提前发起时可以预取，但提前持有完整权重会提高峰值。还要确认并行执行时两边有没有争用带宽而一起变慢。",
+          "research_query": "site:docs.pytorch.org FSDP2 all gather prefetch overlap previous layer computation explicit prefetch timing",
+          "references": [
+            {
+              "title": "Getting Started with Fully Sharded Data Parallel (FSDP2) — PyTorch Tutorials 2.15.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html"
+            }
+          ]
+        },
+        {
+          "question": "前向刚用完最后几层，反向马上又要用。能不能只把这几层的完整权重多留一会儿？",
+          "answer": "可以按下一次使用的距离决定。靠近输出的层前向结束后，很快就轮到它们反向。靠近输入的层则要等中间许多层都算完。若把后面几层的完整参数暂时保留，反向一开始就有可用权重，还能减少一次难以隐藏的收集。\n\nDeepSpeed 的 `stage3_max_reuse_distance` 按两次访问之间经过的参数元素规模判断距离，不能把它直接理解成毫秒或层数。增大它会让更多即将重用的参数有机会保留。还要配合 `stage3_max_live_parameters` 控制同时驻留的规模，避免为少量复用占满显存。",
+          "research_query": "site:deepspeed.readthedocs.io stage3_max_reuse_distance max live parameters release next use parameters count reuse forward backward",
+          "references": [
+            {
+              "title": "ZeRO — DeepSpeed 0.19.6 documentation",
+              "url": "https://deepspeed.readthedocs.io/en/stable/zero3.html"
+            }
+          ]
+        },
+        {
+          "question": "把大的前馈层拆成许多小模块后，网络带宽还没跑满，GPU 却一直等主机。为什么拆细了会更慢？",
+          "answer": "每次进入一个被单独管理的模块，主机都要执行钩子、检查参数状态、组织收集任务。若几十个小模块连续出现，实际传输的数据量不大，但每次准备和发起通信的固定开销叠加，可能比 GPU 执行小矩阵乘法还长。时间线会表现为密集的小通信之间夹着空隙。\n\n可以把总是一起执行的小模块作为一个取参单元。DeepSpeed 的 `stage3_module_granularity_threshold` 就能让某些细粒度模块整体取参。调整后应观察主机发起次数是否减少、计算是否更连贯。若合并得太大，又会延长第一次等待并放大完整参数峰值。",
+          "research_query": "site:deepspeed.readthedocs.io zero3 stage3_module_granularity_threshold fine grained module host overhead allgather hooks",
+          "references": [
+            {
+              "title": "ZeRO — DeepSpeed 0.20.5 documentation",
+              "url": "https://deepspeed.readthedocs.io/en/latest/zero3.html"
+            }
+          ]
+        },
+        {
+          "question": "收齐权重通常用 AllGather，为什么 DeepSpeed 还提供用 AllReduce 取参数的选项？求和不会改变权重吗？",
+          "answer": "可以让每个进程只在自己拥有的区间填入真实数据，其余位置补零。例如卡 0 提供 `[a,b,0,0]`，卡 1 提供 `[0,0,c,d]`。对这两个同形状缓冲区做求和，两边都得到 `[a,b,c,d]`。每个位置只有一个有效来源，也不做梯度平均，因此不会把不同分片混在一起。\n\n这种表示让结果直接落在需要的布局上，有机会减少主机发起的拼接和切片操作。代价是可能传输更多字节，还要处理补零和工作缓冲。主机组织开销明显时值得比较，跨机带宽已经饱和时，额外通信可能让它更慢。",
+          "research_query": "site:deepspeed.readthedocs.io use_all_reduce_for_fetch_params host concatenation slicing stage3 reduce overhead",
+          "references": [
+            {
+              "title": "DeepSpeed · use_all_reduce_for_fetch_params 参数说明",
+              "url": "https://deepspeed.readthedocs.io/_/downloads/en/rtd-staging/pdf/#page=34"
+            }
+          ]
+        },
+        {
+          "question": "单机八卡速度不错，跨到两台机器后反向收集权重特别慢。ZeRO++ 为什么愿意在节点里再存一份分片？",
+          "answer": "全局分片时，一层参数可能分散在两台机器上。前向收齐以后如果立刻只保留本地的全局小片，反向使用这一层时就得再次跨机取数。ZeRO++ 的分层参数分片思路是利用前向已经收齐的内容，额外在节点内部保留一套分摊的权重，让反向可以走更快的节点内互联。\n\n例如每台八张卡，节点内部这套副本平均每卡需要完整低精度权重的八分之一。它省的是反向阶段重新跨机聚合权重的流量，前向的全局收集、梯度同步等工作仍然存在。只有节点内外带宽差距明显且显存有余量时，这笔交换才特别有吸引力。",
+          "research_query": "site:arxiv.org ZeRO++ hierarchical partitioning intra node parameter communication quantization qgZ hpZ",
+          "references": [
+            {
+              "title": "[2306.10209] ZeRO++: Extremely Efficient Collective Communication for Giant Model Training",
+              "url": "https://arxiv.org/abs/2306.10209"
+            },
+            {
+              "title": "Scaling Large Language Model Training on Frontier with Low-Bandwidth Partitioning",
+              "url": "https://arxiv.org/abs/2501.04266"
+            }
+          ]
+        },
+        {
+          "question": "把收集时传输的权重从 16 位压到 8 位，通信时间就能减半吗？训练是不是也变成了 8 位？",
+          "answer": "先看量化发生在哪里。ZeRO++ 的权重通信量化是在跨卡传送时对分块权重编码，接收后再恢复到计算所需的形式。优化器维护的主权重和实际矩阵乘法精度可以保持原来的配置。分块还需要额外传递缩放信息，实际字节数不会正好减半。\n\n假设原来裸传输要 4 毫秒，压缩后数据传输约 2 毫秒，但编码、还原和额外启动共占 1 毫秒，串行下来就是 3 毫秒。若原来已有三毫秒被计算覆盖，整步最多只少等一毫秒。还要在相同训练样本下比较损失走势，确认反复近似传输的影响。",
+          "research_query": "site:deepspeed.ai ZeRO++ quantized weights communication overhead block based quantization hierarchical all to all weights training",
+          "references": [
+            {
+              "title": "ZeRO++ - DeepSpeed",
+              "url": "https://www.deepspeed.ai/tutorials/zeropp/"
+            }
+          ]
+        },
+        {
+          "question": "参数卸载以后，网卡看起来很闲，AllGather 却等很久。为什么要去查 CPU 和 PCIe？",
+          "answer": "集合通信需要每张卡先准备好自己负责的分片。若某张卡的数据还在主机内存，甚至正在从 NVMe 读取，其他进程即使提前进入 AllGather，也只能等它。此时通信调用占据了很长的时间区间，网络上却没有持续的大流量。\n\n我会对齐各卡的读盘完成、主机到设备复制结束和进入通信的时间。若最慢的进程反复卡在上传，就看它是否与其他设备争用 PCIe，能否使用适量的锁页缓冲并提前搬运下一层。若数据上传速度本身低于持续消费速度，预取只能填补短暂空隙，不能弥补长期带宽缺口。",
+          "research_query": "site:deepspeed.ai ZeRO-Infinity prefetch overlap offload PCIe NVMe cpu bandwidth large model parameter fetch",
+          "references": [
+            {
+              "title": "DeepSpeed Configuration JSON - DeepSpeed",
+              "url": "https://www.deepspeed.ai/docs/config-json/"
+            }
+          ]
+        },
+        {
+          "question": "每步参与训练的 token 总数相同，为什么一个大微批常常比八个小微批更容易掩盖 ZeRO-3 的通信？",
+          "answer": "看一个有 P 个权重的稠密线性层，每个微批有 T 个本地 token。前向乘加大约做 `2TP` 次浮点运算，收集 BF16 权重的字节数约为 `2P(D−1)/D`，与 T 没有直接关系。一次取权重能服务越多 token，每传一个字节可以配套的计算就越多。\n\n若八个微批之间都释放完整参数，同一层就可能被反复收集八次。一个更大的微批能把这笔固定工作分摊出去，计算时间也更容易覆盖后续通信。前提是显存能容纳增加的激活。若采用了跨微批保留参数的策略，实际收集次数就要重新核对。",
+          "research_query": "site:arxiv.org sequence length batch size arithmetic intensity ZeRO communication compute ratio parameter all gather training micro batch gpu",
+          "references": [
+            {
+              "title": "ZeRO++: Extremely Efficient Collective Communication for Giant Model Training",
+              "url": "https://arxiv.org/abs/2306.10209"
+            }
+          ]
+        },
+        {
+          "question": "分析器里所有 AllGather 加起来占了 400 毫秒，整步才 500 毫秒。能说优化通信最多能省 80% 的时间吗？",
+          "answer": "不能直接这样算。假设其中 300 毫秒和矩阵乘法同时执行，即使通信完全消失，原来的矩阵乘法仍要完成。如果再把多张卡的同一次通信相加，还会把同一段墙钟时间重复计算。真正影响单步的是哪些依赖把最后完成的那张卡拖晚了。\n\n我会在时间线上从优化器更新结束的位置向前追。看下一层是不是因为等待收齐权重才没开始、通信流是否被前一批操作占住，再对齐其他卡进入同一次集合通信的时刻。最后只改变一个取参策略，检查最慢进程的完整步时是否随推断的等待减少。",
+          "research_query": "site:docs.nvidia.com Nsight systems NCCL profiling rank skew arrival synchronization straggler collective CUDA kernels timeline",
+          "references": [
+            {
+              "title": "Nsight Systems analysis pitfalls — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/latest/skills/nemo-mbridge-perf-nsys-analysis/references/pitfalls.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:deepspeed.readthedocs.io ZeRO3 memory communication trade-off reuse distance live parameters prefetch bucket tuning",
+      "references": [
+        {
+          "title": "ZeRO — DeepSpeed 0.19.6 documentation",
+          "url": "https://deepspeed.readthedocs.io/en/stable/zero3.html"
+        }
+      ],
+      "spoken": "第一阶段让每张卡只维护一部分优化器状态，第二阶段还可以在反向中释放不归自己负责的梯度，第三阶段进一步释放暂时不用的完整权重。代价是计算一层之前可能要先从其他卡把参数收齐。显存确实降了，计算流如果频繁等权重，训练仍会变慢。",
+      "detail": "我会把比较分成两步。先固定微批、序列长度和精度，看第三阶段比第二阶段多出的参数收集有多少没被计算覆盖。再把省下的空间用于增大微批或减少激活重算，比较训练同样数量有效 token 的总时间。\n\n例如每卡每次处理 2,048 个有效 token 用 100 毫秒，改配置后能处理 4,096 个，用 170 毫秒。虽然单个微步更长，吞吐从每卡每秒 20,480 提高到约 24,094。若省下来的空间既用不上，又增加了等待，在能装下模型的前提下就可以保留较低阶段。",
+      "format": "independent-v2",
+      "origins": [
+        "web:aiinfra-more-004"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "ZeRO原论文",
+      "https://arxiv.org/abs/1910.02054"
+    ],
+    [
+      "DeepSpeed ZeRO教程",
+      "https://www.deepspeed.ai/tutorials/zero/"
+    ],
+    [
+      "DeepSpeed显存需求说明",
+      "https://deepspeed.readthedocs.io/en/latest/memory.html"
+    ],
+    [
+      "PyTorch FSDP文档",
+      "https://docs.pytorch.org/docs/stable/fsdp.html"
+    ],
+    [
+      "FSDP经验论文",
+      "https://arxiv.org/abs/2304.11277"
+    ],
+    [
+      "DeepSpeed · Zero Redundancy Optimizer",
+      "https://www.deepspeed.ai/tutorials/zero/"
+    ],
+    [
+      "Kubernetes · Schedule GPUs",
+      "https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/"
+    ],
+    [
+      "AIInfraGuide · 综合面经题库",
+      "https://caomaolufei.github.io/AIInfraGuide/interview/ai-infra-%E7%BB%BC%E5%90%88%E9%9D%A2%E7%BB%8F%E9%A2%98%E5%BA%93-1/"
+    ]
+  ]
+}

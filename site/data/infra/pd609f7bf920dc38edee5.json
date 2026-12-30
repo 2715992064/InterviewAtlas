@@ -1,1 +1,1113 @@
-@site/data/infra/pd609f7bf920dc38edee5.json
+{
+  "id": "point:pd609f7bf920dc38edee5",
+  "title": "异构硬件与生态选型",
+  "questions": [
+    {
+      "prompt": "CPU、GPU 和 NPU 分别把硬件资源用在了哪里？拿到一个训练或推理任务，怎么判断该放在哪种处理器上？",
+      "title": "用实际工作负载选择 CPU、GPU 或 NPU",
+      "probes": [
+        {
+          "question": "我只有一台同时带 CPU、集显和 NPU 的笔记本，怎么做一次能说明问题的对比？小模型一定是 CPU 最快吗？",
+          "answer": "可以从单请求延迟开始。一次实测用同一张两层卷积、ReLU 和全局平均池化的合成图，输入 `[1,3,128,128]`。在 OpenVINO 2026.5.1 中分别指定三种设备，使用延迟优先配置，各用一个同步请求，预热 30 次，再测三轮、每轮 200 次。计时包含 Python 提交和取回输出，不含编译。\n\n三轮中位时间范围是 Core Ultra 5 225H 的 CPU 约 103～118 微秒，Arc 130T 集显约 87～90 微秒，Intel AI Boost NPU 约 431～674 微秒。这次集显最快。各后端使用默认计算精度，首份输出与 FP32 参考的最大绝对差均小于 `6×10⁻⁵`。这说明小图也要实测。它没有比较任务精度、并发吞吐或整机能耗，换成持续视频流不能照搬排序。",
+          "research_query": "site:docs.openvino.ai CPU GPU NPU latency inference benchmark app performance hints sync inference first inference warmup small model latency",
+          "references": [
+            {
+              "title": "Benchmark Tool — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2024/learn-openvino/openvino-samples/benchmark-tool.html"
+            }
+          ]
+        },
+        {
+          "question": "CPU 还有空闲核心，单个请求把线程从四个加到八个，怎么反而慢了？",
+          "answer": "把一次请求切给更多线程，只有可并行的部分会缩短。切分、调度、共享缓存竞争和等待最慢分片的时间却可能上升。小卷积的输出块本来就少，拆到最后每个线程只做一点计算，协调成本就会占上风。混合核心机器上，不同核心的完成时间也可能不一致。\n\n对同一张小卷积图，固定 OpenVINO 的 CPU 流数为 1，预热 40 次后测 300 个同步请求。线程数设置为 1、2、4、8 时，一次实测中位耗时分别约 134、94、63、88 微秒。这个结果说明四线程值得作为候选，不能直接断定是哪一项成本造成反弹。下一步我会固定线程总预算，比较一个请求用八线程和两个独立请求各用四线程，分开看单请求尾延迟与总吞吐。",
+          "research_query": "site:docs.openvino.ai CPU optimization latency throughput threads streams hybrid cores scheduling P cores E cores cache OpenVINO",
+          "references": [
+            {
+              "title": "Further Low-Level Implementation Details — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2024/openvino-workflow/running-inference/optimize-inference/optimizing-low-level-implementation.html"
+            }
+          ]
+        },
+        {
+          "question": "业务里有大量 if 分支，是否就该放 CPU？GPU 上的分支究竟什么时候贵？",
+          "answer": "要看同时执行的一组线程会不会走不同的路。以 NVIDIA 的 32 线程 warp 为例，若大家都根据相同的图像格式选择一个分支，即使代码里有很多 if，这个 warp 也可以一起走同一条路径。若一半像素走耗时的增强算法，另一半走另一套算法，同一 warp 可能要执行两段指令，每段只有部分线程做有效工作。\n\n我会先看分支内有多少计算。简单条件可能被编译成谓词指令，专门拆分反而浪费时间。若两条分支都很长，可以先按样本类型或序列长度分组，让相邻线程处理相似工作，再扣掉分组、重排和恢复输出的代价。少量请求且决策链条很长时，CPU 处理控制部分、GPU 只接收可并行的批量计算往往更值得测。",
+          "research_query": "site:docs.nvidia.com CUDA SIMT branch divergence active threads warp branch predication data processing optimization",
+          "references": [
+            {
+              "title": "3.2. Advanced Kernel Programming — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html"
+            }
+          ]
+        },
+        {
+          "question": "团队里有人说端侧 NPU 只能跑静态形状。摄像头会切分辨率，是否就得排除 NPU？",
+          "answer": "要把芯片代际、驱动和编译路径一起说清。以 Intel 的 OpenVINO 为例，2024 版文档把静态形状列为限制，2026 版已经给出动态形状的预览支持，但从 NPU40XX 平台起，还要求相应版本的驱动与插件内编译器。文档明确限定了有上下界的动态形状和一部分视觉模型，不能推到任意芯片和任意模型上。\n\n如果业务只切换 720p 和 1080p，我会先试两个固定输入版本，预先编译并按分辨率选用。若最终网络无论如何都要缩放到固定大小，还可以把分辨率变化留在预处理。确实需要动态尺寸时，再在目标驱动上用最小、最大和常见中间尺寸逐个检查编译、输出形状和数值，同时统计切换时的等待和常驻内存。",
+          "research_query": "site:docs.openvino.ai NPU device supports static shapes dynamic shape supported ops compilation precision NPU limitations Intel | site:docs.openvino.ai/2026 OpenVINO NPU dynamic shape static compilation input shapes supported limitations",
+          "references": [
+            {
+              "title": "NPU Device — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-devices-and-modes/npu-device.html"
+            },
+            {
+              "title": "NPU Device — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2024/openvino-workflow/running-inference/inference-devices-and-modes/npu-device.html"
+            }
+          ]
+        },
+        {
+          "question": "模型有 99% 的算子都能跑在加速器上，只剩一个小算子回到 CPU，为什么整图可能比纯 CPU 还慢？",
+          "answer": "要看被切开的地方传了什么。假设回退算子在网络中间，输入输出都是 `[1,256,128,128]` 的 FP16 特征图，每份是 8 MiB。前半段加速器完成后，CPU 要看见这份输入，算完后加速器又要接收另一份 8 MiB 的结果。即使算子本身只需几十微秒，设备同步、内存复制和数据布局转换都可能比它贵。共享物理内存的集成设备也可能有交接或格式开销。\n\n我会把执行图按实际设备分段，记录边界张量大小并测相邻阶段的时间。若能用受支持的等价算子替换，就对齐数值后重编整图。若不能，试着把切分点移到池化或降维之后，甚至让一整段留在 CPU。减少一次往返往往比继续提高按算子个数计算的覆盖率更有效。",
+          "research_query": "site:docs.openvino.ai HETERO device execution subgraphs boundaries fallback overhead devices query model partition CPU GPU",
+          "references": [
+            {
+              "title": "Heterogeneous Execution — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2025/openvino-workflow/running-inference/inference-devices-and-modes/hetero-execution.html"
+            }
+          ]
+        },
+        {
+          "question": "比较两套训练集群时，A 每秒跑的 token 更多，B 却更早达到目标验证损失。采购应该信哪个指标？",
+          "answer": "如果交付物是训练到指定质量的模型，我首先看达到同一验证目标的总时间和对应成本。比如 A 每秒处理 12 万个有效 token，要训练 240 亿个才达标，用时约 55.6 小时。B 每秒只有 10 万个，但 180 亿个就达标，用时 50 小时。吞吐领先不一定抵得过收敛步数的差异。MLPerf Training 也采用到达质量目标所需的时间来比较。\n\n接着要查为什么两边需要的 token 数差这么多。先对齐数据顺序、全局批量、学习率计划、精度、梯度裁剪和损失统计，扣除填充 token。再看低精度数值、跳步和随机种子是否改变了曲线。若目的是比较硬件本身，用一致训练配方重测。若是购买整套可用系统，还要把编译、重启和保存检查点计入交付成本。",
+          "research_query": "site:mlcommons.org MLPerf Training time to train target quality samples time convergence benchmark training workload distributed",
+          "references": [
+            {
+              "title": "MLCommons MLPerf Training Benchmark",
+              "url": "https://mlcommons.org/benchmarks/training/"
+            }
+          ]
+        },
+        {
+          "question": "一张卡的矩阵算力是另一张的三倍，却把单用户逐字生成做得更慢。只给你算力和带宽，能先估个原因吗？",
+          "answer": "可以先用 `时间下界≈max(运算量/峰值算力，搬运量/带宽)` 做估算。假设稠密模型每步需要读取 14 GB 权重并做约 14 GFLOP 运算，忽略缓存复用和其他流量。A 卡为 300 TFLOP/s、0.6 TB/s，纯计算约 0.047 毫秒，读权重约 23.3 毫秒。B 卡为 100 TFLOP/s、1 TB/s，计算约 0.14 毫秒，读权重约 14 毫秒。两边都更容易受带宽限制。\n\n这只能解释为什么有可能反转。真实时间还受 KV 访问、量化解包和算子效率影响。若同一批能处理很多 token，权重可以被多个输入复用，运算量增长得比权重读取快。此时 A 的算力优势才有更多机会转化为吞吐，所以我会分开看交互式解码和批量处理。",
+          "research_query": "site:docs.nvidia.com GPU inference roofline memory bandwidth arithmetic intensity LLM decoding batch size prefill performance bound",
+          "references": [
+            {
+              "title": "GPU Performance Background User's Guide",
+              "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-gpu-background/"
+            }
+          ]
+        },
+        {
+          "question": "NPU 单帧延迟比集显高，如果产品是全天运行的视频会议背景虚化，为什么还有理由选它？",
+          "answer": "先看单帧是否赶得上播放时限。30 帧每秒对应约 33.3 毫秒的帧间隔，推理只能占其中一部分，还得给采集、合成和编码留时间。若两条路径都能按时交帧，接下来比的是画质、持续功耗、掉帧和对其他应用的影响。把模型放到 NPU 上也可能让集显有更多余量做视频合成。\n\n我会用同一段视频、亮度和温控设置跑到稳态，测整机能量并按实际交付的合格帧数归一化。若相对开启会议但关闭虚化的基线多用 3 W，稳定输出 30 帧每秒，相当于额外 `3/30=0.1 J` 每帧。若还有丢帧，分母要用真正交出的帧数。单独测到的内核时延或芯片标称功耗都不足以证明整机更省电。",
+          "research_query": "site:mlcommons.org mlperf inference power measurement whole system power latency energy per inference performance per watt edge",
+          "references": [
+            {
+              "title": "Benchmark MLPerf Inference: Datacenter | MLCommons V6.1",
+              "url": "https://mlcommons.org/benchmarks/inference-datacenter/"
+            }
+          ]
+        },
+        {
+          "question": "单卡训练已经比另一种加速器快 20%，为什么买八卡机器前还得测一次真实的分布式训练？",
+          "answer": "单卡不承担跨卡梯度同步。假设 A 单卡吞吐为 120，B 为 100，单位都是样本每秒。如果八卡相对各自单卡的扩展效率是 60% 和 90%，总吞吐就分别是 `120×8×0.6=576` 和 `100×8×0.9=720`。并行策略、互联和集合通信实现足以改变排序。\n\n我会先用相同的每卡负载看扩展效率，再固定全局批量比较训练目标。沿真实时间线检查梯度桶何时就绪，AllReduce 是否与后续反向计算重叠，以及最后一个桶还拖了多久。单测互联带宽能发现链路问题，却看不到小桶启动开销和慢卡等待。若模型还需要张量并行，就得再测层内频繁的通信，不能只拿一次大消息的成绩作决定。",
+          "research_query": "site:docs.pytorch.org distributed allreduce gradient communication overlap DDP bucket performance scaling multi node NCCL training hardware",
+          "references": [
+            {
+              "title": "DDP Communication Hooks — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed/ddp_comm_hooks.html"
+            }
+          ]
+        },
+        {
+          "question": "NPU 上矩阵乘已经很快，为什么一个带归一化和激活函数的完整网络还可能跑不快？这时该优化哪个单元？",
+          "answer": "以昇腾 AI Core 的编程模型为例，Cube 处理矩阵计算，Vector 处理向量运算，Scalar 负责地址和循环控制等任务，搬运单元在全局内存和片上空间之间传数据。归一化里的求和、平方、开方以及逐元素缩放，并不会因为矩阵乘峰值提高就等比例变快。若中间结果还要多次写出、再装入，下一个阶段可能一直在等数据。\n\n我会把一次计算按分块展开，看矩阵结果什么时候就绪、向量计算要等哪些归约，以及搬入下一块能否和当前计算重叠。若瓶颈是中间张量反复写回，可以试着让相邻操作消费片上结果。若向量阶段本身占主要时间，就要看分块、向量利用率和归约方式。优化方向取决于实际拖住输出的那段工作。",
+          "research_query": "site:hiascend.com Ascend AI Core architecture Cube Vector Scalar MTE buffer CANN programming model matrix vector Huawei",
+          "references": [
+            {
+              "title": "华为 CANN 8.0 · Ascend C 自定义算子开发指南，AI Core 组件",
+              "url": "https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/80RC2alpha001/devguide/opdevg/ascendcopdevg/CANN%208.0.RC2.alpha001%20Ascend%20C%E8%87%AA%E5%AE%9A%E4%B9%89%E7%AE%97%E5%AD%90%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf#page=29"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:intel.com CPU GPU NPU differences architecture optimization AI workloads heterogeneous computing efficiency inference matrix | site:github.com Ascend pytorch NPU support distributed training HCCL torch_npu | site:docs.nvidia.com CUDA GPU CPU design philosophy more transistors to data processing latency hiding figure | site:huaweicloud.com Ascend 910 NPU training model distributed ModelArts Ascend for training",
+      "references": [
+        {
+          "title": "Artificial Intelligence (AI) Hardware – Intel",
+          "url": "https://www.intel.com/content/www/us/en/learn/ai-hardware.html"
+        },
+        {
+          "title": "CUDA C++ Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/archive/12.6.2/cuda-c-programming-guide/index.html"
+        },
+        {
+          "title": "华为云 ModelArts · 基于昇腾和 MindSpeed-LLM 训练 Qwen3",
+          "url": "https://support.huaweicloud.com/intl/en-us/bestpractice-modelarts/modelarts_mindspeed_train_001.html"
+        }
+      ],
+      "spoken": "CPU 用复杂的控制逻辑、分支预测和缓存来缩短单个任务的等待，适合预处理、动态分支和小请求。GPU 把更多资源给并行算术，靠大量就绪线程掩盖访问延迟，适合大批矩阵乘和训练。NPU 更集中地优化神经网络里的矩阵、向量计算和数据搬运，能否高效执行要看具体芯片和编译器能接住多少计算。",
+      "detail": "比如训练 Transformer，我会先列出前向、反向、优化器和分布式通信，再算每卡能放多少参数、激活和训练状态。GPU 和支持训练的数据中心 NPU 都是候选，比较的是在同一收敛目标下每秒处理多少有效 token。只会执行编译后推理图的端侧 NPU 无法单独承担这条训练链路。\n\n再看笔记本常驻的视频背景分割，输入尺寸固定、连续运行，若主要卷积能留在 NPU 上，我会测它能否持续达到帧率要求，同时减少整机能耗、释放 CPU 和 GPU。若只是偶尔处理一个很小的请求，设备提交或格式转换就可能比计算还久。这时把完整输入到输出的时间、系统能耗和任务精度放在一起比较，才能决定是否值得迁移。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0837",
+        "infra:IG077-Q01"
+      ]
+    },
+    {
+      "prompt": "海光 DCU 和华为昇腾 AI 加速卡在计算架构、开发生态和集合通信库上有什么区别？迁移同一套训练代码时，哪些地方得重看？",
+      "title": "从计算单元到通信库比较海光 DCU 与昇腾",
+      "probes": [
+        {
+          "question": "一段 CUDA 归约经 HIP 转换后能编译，但移到 DCU 结果恰好少了一半。你第一眼会检查哪几行？",
+          "answer": "先找把 32 当成硬件常量的地方，比如 `lane=tid&31`、`warp=tid>>5`、`offset=16` 起步的树形归约，以及 32 位全掩码。光合社区的调试示例里能看到一个线程束的 lane 从 0 到 63。若具体目标按 64 个线程组成一组，代码却只做了从 16 开始的半组归约，又只取物理组的第一个结果，恰好会漏掉另一半贡献。\n\n我会先查询设备和运行时报告的 `warpSize`，明确算法要的是原生宽度，还是两个独立的 32 线程逻辑组。前者要同步修正起始步长、掩码类型、部分和个数。后者要显式限定交换范围并保留两个结果。测试时让前后半组分别全为 1 和 2，64 项的正确和是 96，若得到 32 或 64 就能迅速辨认丢了哪半组。",
+          "research_query": "site:sourcefind.cn 海光 DCU HIP CUDA 移植 hipify warpSize 线程束 内核函数",
+          "references": [
+            {
+              "title": "DCU开发常见问题 - 光合开发者社区-论坛",
+              "url": "https://forum.sourcefind.cn/thread/229"
+            },
+            {
+              "title": "光合开发者社区 · 异构调试工具中的 DCU 线程束实例",
+              "url": "https://developer.sourcefind.cn/dasapp-commhub-cms/wp-content/uploads/2023/04/5_12_%E5%BC%82%E6%9E%84%E8%B0%83%E8%AF%95%E5%B7%A5%E5%85%B7hipgdb%E7%AE%80%E4%BB%8B.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=minioadmin%2F20260516%2Fr%2Fs3%2Faws4_request&X-Amz-Date=20260516T093956Z&X-Amz-Expires=300&X-Amz-Signature=9697043698bc53a018deee063d01a6e4472663a52b054273182c0fd8bc9df984&X-Amz-SignedHeaders=host#page=9"
+            }
+          ]
+        },
+        {
+          "question": "只迁移一个向量加法。原来的 CUDA 代码是每个线程加两个数，到了 Ascend C 还会照着写一行一个元素吗？",
+          "answer": "常见写法会先把整个向量划给多个核，每个核再按片上容量切成若干段。比如 8192 个 FP16 元素，假设用 8 个核平均分，每核处理 1024 个元素，分四轮、每轮 256 个。每轮用 `CopyIn` 把两段输入从 GlobalTensor 搬到 LocalTensor，`Compute` 调向量 `Add`，再由 `CopyOut` 把输出搬回对应偏移。\n\n一轮两份输入和一份输出合计 `3×256×2=1536` 字节。若三条队列都配双缓冲，有效数据区就要 3072 字节，另计对齐等开销。队列的入队、出队和释放决定下一段何时能复用空间。真实长度不能整分时，核间分段和最后一轮的有效元素数都要单独算。这个例子展示的是同一运算在不同编程模型下怎样组织。",
+          "research_query": "site:hiascend.com Ascend C Add 算子 CopyIn Compute CopyOut TPipe TQue GlobalTensor 双缓冲",
+          "references": [
+            {
+              "title": "Ascend C算子开发接口参考",
+              "url": "https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/81RC1alpha001/apiref/ascendcopapi/CANN%E7%A4%BE%E5%8C%BA%E7%89%88%208.1.RC1.alpha001%20Ascend%20C%E7%AE%97%E5%AD%90%E5%BC%80%E5%8F%91%E6%8E%A5%E5%8F%A3%E5%8F%82%E8%80%83%2001.pdf#page=114"
+            }
+          ]
+        },
+        {
+          "question": "DCU 上的 PyTorch 代码里还能看到 torch.cuda，有时后端参数也写 nccl。是不是说明底层还是 NVIDIA 的库？",
+          "answer": "不能从 Python 名称判断底层实现。PyTorch 的 HIP 路径为了复用上层代码，会保留 `torch.cuda` 这套接口，官方 HIP 说明里分布式后端也能看到 `nccl` 这个名字。具体到 DCU，要看目标 DTK 镜像里的框架构建、注册的进程组和它实际链接的库。底层集成 RCCL 时，不能据此把初始化参数直接改成一个框架没有注册的 `rccl`。\n\n我会打印框架构建版本、设备名称和 `dist.get_backend()`，再对照进程已加载的通信库与初始化日志。昇腾的 PyTorch 扩展示例则使用 `npu:local_rank` 设备和 `backend=\"hccl\"`。两边都要让每个进程先绑定正确的本地设备，通信张量也要在该设备上。最终用一次实际归约验证，不能只停在设备可见。",
+          "research_query": "site:sourcefind.cn DCU PyTorch torch.cuda torch.distributed backend nccl RCCL init_process_group 多卡训练 | site:docs.pytorch.org HIP semantics torch.cuda distributed nccl backend RCCL version.hip | site:hiascend.com torch_npu init_process_group backend hccl torch.npu.set_device PyTorch",
+          "references": [
+            {
+              "title": "HIP (ROCm) semantics — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/hip.html"
+            },
+            {
+              "title": "Ascend Extension for PyTorch",
+              "url": "https://hiascend.com/doc_center/source/zh/Pytorch/60RC3/ptmoddevg/trainingmigrguide/Ascend%20Extension%20for%20PyTorch%206.0.RC3%20%E8%AE%AD%E7%BB%83%E6%A8%A1%E5%9E%8B%E8%BF%81%E7%A7%BB%E8%B0%83%E4%BC%98%E6%8C%87%E5%8D%97%2001.pdf#page=63"
+            },
+            {
+              "title": "axolotl-光合开发者社区",
+              "url": "https://developer.sourcefind.cn/servicelist/detail?post_id=85d89659-955f-11f1-a0b1-0242ac150003"
+            }
+          ]
+        },
+        {
+          "question": "两边的分布式环境都能启动，真正跑训练前你会用什么最小用例检查通信？为什么只测一个全 1 张量还不够？",
+          "answer": "让每个 rank 带自己的编号。下面假定进程组已经初始化，device 对应本进程绑定的设备，所有进程按同样顺序调用一次。先用 FP32 小整数，避免舍入误差干扰判断。\n\n```python\nimport torch\nimport torch.distributed as dist\n\ndef check_group(device):\n    r, p = dist.get_rank(), dist.get_world_size()\n    a = torch.tensor([r+1, 1], device=device, dtype=torch.float32)\n    b = a.clone()\n    dist.all_reduce(b, op=dist.ReduceOp.SUM)\n    rows = [torch.empty_like(a) for _ in range(p)]\n    dist.all_gather(rows, a)\n    assert b.tolist() == [p*(p+1)//2, p]\n    assert [x.tolist() for x in rows] == [[i+1,1] for i in range(p)]\n```\n\n四个进程求和后都应得到 `[10,4]`，收集结果依次是 `[1,1]` 到 `[4,1]`。输入若全一样，即使交换分片顺序也看不出来。求和和收集都正确后，再在每种目标设备上改成训练实际用的数据类型、消息大小和进程子组。这段代码能验证基本语义，检查链路带宽或梯度同步重叠还需要别的实验。",
+          "research_query": "site:hiascend.com HCCL AllReduce 算子 hcclTest AllReduce 示例 sum rank 数据类型 HcclAllReduce | site:docs.pytorch.org distributed all_gather all_reduce PyTorch sum all_gather list torch.distributed",
+          "references": [
+            {
+              "title": "集合通信接口参考",
+              "url": "https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/80RC1alpha003/apiref/hcclapiref/CANN%208.0.RC1.alpha003%20%E9%9B%86%E5%90%88%E9%80%9A%E4%BF%A1%E6%8E%A5%E5%8F%A3%E5%8F%82%E8%80%83%2001.pdf#page=46"
+            },
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.8 documentation",
+              "url": "https://docs.pytorch.org/docs/2.8/distributed.html"
+            }
+          ]
+        },
+        {
+          "question": "两份八卡 AllReduce 报告，一个写 100 GB/s，另一个写 175 GB/s，能直接断言第二套互联快 75% 吗？",
+          "answer": "先看报告写的是算法带宽还是折算的总线带宽。假设每个 rank 参与归约的输入是 100 MB，耗时 1 毫秒，按十进制单位算，算法带宽就是 `100 MB/1 ms=100 GB/s`。按 RCCL Tests 对 AllReduce 的常用折算，`busbw=algbw×2(P−1)/P`，八卡系数为 1.75。同一轮测试就可以同时报出 100 和 175。\n\n这个系数可以从环形归约分散、再全收集来理解，两阶段每个参与者各发送约 `(P−1)/P` 份输入。折算值方便比较，不能当成某条物理链路的实测吞吐。我会回到两份原始报告，确认是不是每卡输入、字节单位、计时字段、卡数和拓扑都一致。再把训练里的小消息延迟和大消息效率分开测。",
+          "research_query": "site:sourcefind.cn RCCL 通讯性能测试 all_reduce_perf busbw algbw DTK 海光 RCCL tests | site:github.com/ROCm/rccl-tests PERFORMANCE.md algbw busbw AllReduce bandwidth 2(n-1)/n | site:hiascend.com HCCL Test 带宽 测试 AllReduce 带宽 Bandwidth 算法带宽 计算公式",
+          "references": [
+            {
+              "title": "rccl-tests/doc/PERFORMANCE.md at develop_deprecated · ROCm/rccl-tests · GitHub",
+              "url": "https://github.com/ROCm/rccl-tests/blob/develop_deprecated/doc/PERFORMANCE.md"
+            },
+            {
+              "title": "HCCL性能测试工具使用指南",
+              "url": "https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/800alpha001/devaids/devtools/hccltool/CANN%E7%A4%BE%E5%8C%BA%E7%89%88%208.0.0.alpha001%20HCCL%E6%80%A7%E8%83%BD%E6%B5%8B%E8%AF%95%E5%B7%A5%E5%85%B7%E6%8C%87%E5%8D%97%2001.pdf#page=5"
+            }
+          ]
+        },
+        {
+          "question": "单独跑通信测试没问题，换成训练就偶尔卡住。日志里最后一条是 HCCL 超时，怎么区分程序分支不一致和链路问题？",
+          "answer": "我会先把各个 rank 的日志按通信组和调用序号对齐，记录进入和完成时间、操作类型、元素数、数据类型和根节点。假设同一组第 37 次通信，七个进程进了梯度 AllReduce，另一个遇到空样本提前 `continue`，直接走向下一次广播。此时先报超时的往往是正常等待的人，最有价值的证据在缺席进程的前几条日志。\n\n如果调用顺序一致，再查是初始化建链卡住，还是已运行许多步后某个操作不返回。前者要检查设备绑定、进程是否全部拉起以及节点间连接。后者可以用相同进程组和消息尺寸复现，逐步从单机扩到跨机，同时查最早的设备错误和数据加载等待。把等待时间加长只对确实启动慢的情况有帮助，修不好分支走岔。",
+          "research_query": "site:hiascend.com 昇腾 HCCL 集合通信 卡住 hang 原因 rank 执行顺序 数据量不一致 超时 排查",
+          "references": [
+            {
+              "title": "集合通信用户指南",
+              "url": "https://www.hiascend.com/doc_center/source/zh/canncommercial/800/developmentguide/hccl/hcclug/CANN%E5%95%86%E7%94%A8%E7%89%88%208.0.0%20%E9%9B%86%E5%90%88%E9%80%9A%E4%BF%A1%E7%94%A8%E6%88%B7%E6%8C%87%E5%8D%97%2001.pdf#page=148"
+            }
+          ]
+        },
+        {
+          "question": "厂商镜像里原来的模型能跑，装了一个训练插件以后，自定义算子在 import 时就报 undefined symbol。会先从哪儿查？",
+          "answer": "导入阶段就找不到符号，我会先看本地扩展依赖了哪套框架二进制。训练插件有时会重新解析依赖，换掉镜像里适配特定 DTK 或 CANN 版本的框架包。即使 Python 模块还叫 torch，旧扩展编译时使用的函数签名、C++ ABI 或运行时库也可能已经和当前环境不一致。此时内核还没跑，先调分块大小没有意义。\n\n我会把原镜像和装插件后的 `torch.__version__`、包路径、构建信息及扩展依赖的共享库路径逐项对照。若旧扩展链接了另一套 libtorch，就在匹配目标工具链的干净环境里按锁定的依赖重编译。若插件带的是只支持 NVIDIA 的预编译算子，还要换适配包或改走有等价实现的路径。先让最小算子独立加载并算对，再恢复整套训练。",
+          "research_query": "site:sourcefind.cn DCU PyTorch DTK 编译 自定义算子 扩展兼容 版本 hipcc torch wheel ABI 运算库 | site:docs.pytorch.org cpp_extension binary ABI compatible check compiler extension load libtorch versions | site:developer.sourcefind.cn DCU pytorch dtk 环境镜像 PyTorch 适配版本 wheel",
+          "references": [
+            {
+              "title": "axolotl-光合开发者社区",
+              "url": "https://developer.sourcefind.cn/servicelist/detail?post_id=85d89659-955f-11f1-a0b1-0242ac150003"
+            },
+            {
+              "title": "torch.utils.cpp_extension — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/utils/cpp_extension.html"
+            }
+          ]
+        },
+        {
+          "question": "从 DCU 迁到昇腾后，前向 loss 几乎一致，十几个 step 后却分开了。怎么确定是算子精度还是多卡同步造成的？",
+          "answer": "我会从同一份权重、优化器状态和固定的小批样本开始，先跑单卡一步。关掉或对齐随机掩码，保存前向输出、反向梯度以及更新后的参数。只看 loss 这个标量会掩盖局部差异。若某层前向已偏离，就把这一层的输入和参数拿出来重放，与高精度参考对比。若前向接近、反向首先偏离，就重点查融合反向、累加精度和损失缩放。\n\n单卡一步对齐后，再把同一批样本按一致顺序分到多卡。分别在梯度归约之前和之后取值，用主机高精度求和作为对照。归约前一致、之后相差固定倍数时，先查求和与平均、梯度累积次数和有效 token 数。若梯度仍对齐而参数更新不同，就要查优化器状态精度、裁剪顺序和是否跳步。",
+          "research_query": "site:hiascend.com 昇腾 PyTorch 迁移 精度 对比 msprobe dump 首个异常算子 loss 优化器 梯度",
+          "references": [
+            {
+              "title": "cpu/cuda/npu算子批量执行&算子精度对比工具-官方技术文章-昇腾社区",
+              "url": "https://www.hiascend.com/developer/techArticles/20261124-2?envFlag=1"
+            }
+          ]
+        },
+        {
+          "question": "DCU 上用矩阵乘库跑通的线性层，迁到昇腾想走 NZ 权重接口。权重的数值一样，改个 reshape 能复用吗？",
+          "answer": "要先分清逻辑矩阵和存储顺序。以 `aclnnAddmmWeightNz` 文档中的非转置 mat2 为例，逻辑维度是 `[K,N]`，NZ 的物理维度是 `[N₁,K₁,16,16]`，前两维分别是 N、K 向上除以 16。取 K=33、N=65，原来有 2145 个数，分块后的形状却是 `[5,3,16,16]`，有 3840 个槽位。单靠 reshape 连元素数都对不上。\n\n即便两个维度都对齐，原先连续的一整行和分块顺序也不一定一致。需要用匹配的格式转换重新排布，保留真实 K、N 给运算和输出。固定权重可考虑加载时转换一次，若每个请求都重新转，收益可能被抵消。校验时用每列不同的值，加上能抽取某行的单热输入，特别检查第 16、32 个边界附近。",
+          "research_query": "site:sourcefind.cn DTK DCU rocblas MIOpen 优化 GEMM 计算库 维度 hipblasLT 算子 | site:hiascend.com aclnn MatMul addmm aclnnAddmm 矩阵 shape 输入 bias 支持数据类型 | site:hiascend.com \"aclnnAddmmWeightNz\" \"mat2\" NZ格式 权重",
+          "references": [
+            {
+              "title": "〖新版上线〗DTK-25.04.2版本正式发布-光合开发者社区",
+              "url": "https://developer.sourcefind.cn/category/dynamics/detail?post_id=bcb25a5f-bbb6-11f0-b077-0242ac150003"
+            },
+            {
+              "title": "昇腾 CANN 9.1.0 beta.3 · aclnnAddmmWeightNz 接口",
+              "url": "https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/910beta3/API/aolapi/context/ops-nn/aclnnAddmmWeightNz.md"
+            }
+          ]
+        },
+        {
+          "question": "两套平台的通信算子总耗时差不多，但训练一步差了 30 毫秒。你会拿两张时间线怎么对齐？",
+          "answer": "先用同一个稳态训练步标出最后一批梯度就绪、通信开始、通信完成和优化器读取梯度的时刻。DCU 侧可以对照 DTK 性能工具与框架记录，昇腾侧可以看 msprof 的计算通信重叠分析。比较设备端实际执行区间，主机 API 返回只说明任务已经提交。不同流里同时运行的区间也不能简单相加。\n\n假设两边反向计算都是 100 毫秒，最后一次归约都用 40 毫秒。A 在反向开始后 65 毫秒就发起，105 毫秒完成，优化器只多等 5 毫秒。B 到 95 毫秒才发起，135 毫秒才结束，暴露在反向之后的是 35 毫秒，正好多 30。接下来就要查 B 是梯度分桶太大、某个 rank 晚到，还是中间一次同步推迟了发起时刻。",
+          "research_query": "site:developer.sourcefind.cn DCU hipprof 通信 RCCL 性能分析时间线 调试 工具 HIP API kernel | site:sourcefind.cn hipprof 采集 时间轴 timeline HIP 跟踪 kernel DCU | site:hiascend.com msprof 计算 通信 掩盖 时间线 集群 分析 通信未掩盖",
+          "references": [
+            {
+              "title": "〖新版上线〗DTK-25.04.2版本正式发布-光合开发者社区",
+              "url": "https://developer.sourcefind.cn/category/dynamics/detail?post_id=bcb25a5f-bbb6-11f0-b077-0242ac150003"
+            },
+            {
+              "title": "性能调优工具指南",
+              "url": "https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/800alpha001/devaids/devtools/profiling/CANN%E7%A4%BE%E5%8C%BA%E7%89%88%208.0.0.alpha001%20%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98%E5%B7%A5%E5%85%B7%E6%8C%87%E5%8D%97%2001.pdf#page=185"
+            }
+          ]
+        }
+      ],
+      "research_query": "海光 DCU DTK HIP 集合通信库 RCCL HCCL site:hygon.cn | 海光 DCU DTK 通信库 RCCL DCCL 拓扑 DCU 互联网 hip 教程 官方 光合 | \"RCCL\" \"DTK\" 海光 DCU 通信库 site:github.com OR site:edu.cn OR site:sourcefind.cn | site:hiascend.com CANN 架构 AI Core HCCL 集合通信库 Ascend C | site:hiascend.com AI Core Cube Vector Scalar 数据搬运 Ascend C 计算单元",
+      "references": [
+        {
+          "title": "海光信息技术股份有限公司2025年年度报告",
+          "url": "https://static.cninfo.com.cn/finalpage/2026-04-08/1225083088.PDF#page=14"
+        },
+        {
+          "title": "〖新版上线〗DTK-25.04.2版本正式发布-光合开发者社区",
+          "url": "https://developer.sourcefind.cn/category/dynamics/detail?post_id=bcb25a5f-bbb6-11f0-b077-0242ac150003"
+        },
+        {
+          "title": "jittor/docs/guides/hardware/rocm.md at master · Jittor/jittor · GitHub",
+          "url": "https://github.com/Jittor/jittor/blob/master/docs/guides/hardware/rocm.md"
+        },
+        {
+          "title": "昇腾 CANN · HCCL 集合通信",
+          "url": "https://www.hiascend.com/doc_center/source/zh/canncommercial/900/programug/acldevg/aclcppdevg_000537.html"
+        },
+        {
+          "title": "CANN Ascend C 自定义算子开发指南 文档版本 01 发布日期 2024-12-10 华为",
+          "url": "https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/80RC2alpha001/devguide/opdevg/ascendcopdevg/CANN%208.0.RC2.alpha001%20Ascend%20C%E8%87%AA%E5%AE%9A%E4%B9%89%E7%AE%97%E5%AD%90%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf#page=29"
+        }
+      ],
+      "spoken": "海光 DCU 走通用并行处理器路线，开发工具链是 DTK，可以按 HIP 的线程、线程块和内核模型适配不少现有代码。昇腾以 AI Core 为核心，常用 CANN 和 Ascend C，要考虑矩阵计算、向量计算和数据搬运怎么协作。集合通信也要分开看，海光 DTK 有集成 RCCL 的版本，昇腾 CANN 提供 HCCL。",
+      "detail": "比如已有一套 PyTorch 训练代码，普通张量运算我会先找对应设备的软件包和现成算子。自定义 CUDA 扩展要另看。迁到 DCU 时，先处理 HIP 接口、编译目标和线程组宽度等假设。迁到昇腾时，常需要重新决定一次交给一个核多少数据、怎样切到片上缓冲区、何时启动向量或矩阵指令。已有 NVIDIA 机器码不能直接交给这两种后端执行。\n\n多卡训练时，框架里写的进程组名称和底层库名未必相同。比如海光 DTK 25.04.2 发布说明明确列了 RCCL 2.22.3，昇腾侧可用 HCCL 做集合通信。先用相同小张量核对求和和分片顺序，再用训练中真实的消息大小、设备拓扑和并发方式测性能，才能看出迁移成本主要来自算子还是通信。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG033-Q07"
+      ]
+    },
+    {
+      "prompt": "你关注过哪些计算架构？能拿实际芯片举个例子，说说国产计算平台和国外主流平台的差异会怎样影响模型开发吗？",
+      "title": "从一层矩阵乘比较昇腾与 NVIDIA Hopper",
+      "probes": [
+        {
+          "question": "你特地把范围说成 Atlas A2 训练系列。都叫 A2，为什么不能把矩阵和向量单元的关系一概而论？",
+          "answer": "产品名字里的相同后缀不能直接确定核内结构。以 CANN 8.0.RC2 的架构说明为例，Atlas A2 训练系列和 Atlas 800I A2 列在分离架构下，Atlas 200I/500 A2 则列在耦合架构下。耦合指 Cube 与 Vector 在同一个核内部署，分离架构将两类运算放在不同类型的核上执行。\n\n这个区别会改变融合实现。比如矩阵乘后面紧跟激活函数，先要判断输出处理能否由现有矩阵接口完成。若需要额外向量计算，分离架构下还要安排哪个向量核消费哪块结果、结果放在哪里、何时通知对方。耦合架构下也有缓冲容量和流水依赖，只是不能直接复用另一种架构的核间分工。问清完整型号才有意义。",
+          "research_query": "site:hiascend.com Ascend C 开发者指南 分离架构 耦合架构 A2 训练系列 Vector Cube AIV AIC MIX",
+          "references": [
+            {
+              "title": "Ascend C自定义算子开发指南",
+              "url": "https://www.hiascend.com/doc_center/source/zh/canncommercial/80RC2/developmentguide/opdevg/Ascendcopdevg/CANN%208.0.RC2%20Ascend%20C%E8%87%AA%E5%AE%9A%E4%B9%89%E7%AE%97%E5%AD%90%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf#page=57"
+            }
+          ]
+        },
+        {
+          "question": "Hopper 的 WGMMA 和以前用一个 warp 发出 MMA 的写法，最大的编程差异是什么？",
+          "answer": "传统 `mma.sync` 通常由一个 32 线程 warp 协作，参与线程把分到的矩阵片段放进寄存器。Hopper 的 `wgmma.mma_async` 把协作范围扩大到四个连续 warp，共 128 个线程。以两个输入都在共享内存的形式为例，传入的是描述输入位置和布局的描述符，硬件按照描述符读取矩阵块，累加结果仍分散在参与线程的寄存器里。\n\n另一个差异是异步完成。发出指令后，不能马上把累加寄存器当成最终数值读走。要按规定处理寄存器访问顺序，提交操作组，消费结果前等待对应操作完成。共享内存里的输入也不能在硬件还要读取时被下一轮覆盖。把原先一个 warp 的分支直接扩大，若四个 warp 没有一致地参加，就破坏了指令要求。",
+          "research_query": "site:docs.nvidia.com CUTLASS warpgroup matrix multiply accumulate Hopper wgmma 128 threads shared memory operands A registers B descriptor | site:docs.nvidia.com PTX ISA wgmma.mma_async register operand A descriptor B warpgroup 128 fence wait_group",
+          "references": [
+            {
+              "title": "Warpgroup MMA Programming Guide — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/4.5.2/media/docs/pythonDSL/mma_docs/wgmma_programming.html"
+            },
+            {
+              "title": "PTX ISA",
+              "url": "https://docs.nvidia.com/cuda/archive/12.8.0/pdf/ptx_isa_8.7.pdf#page=537"
+            }
+          ]
+        },
+        {
+          "question": "昇腾的 L1 Buffer 是不是就等同于 GPU 自动管理的 L1 cache？能沿着一次矩阵乘说说 L0A、L0B、L0C 各存什么吗？",
+          "answer": "在 Ascend C 这里，L1 Buffer 可以作为矩阵分块的显式暂存区。典型做法是 MTE2 把全局内存中的 A、B 大块搬到 L1，再用 MTE1 把当前乘法需要的两份小块送到 L0A 和 L0B。Cube 取这两个输入做乘加，输出和中间累加值放在 L0C。沿 K 的各段计算完成后，可以用 FixPipe 把结果送出，并按受支持的方式做格式或类型转换。\n\n这里安排 L1 的意义是让一个输入块多用几次。比如 A 的同一块要依次乘 B 的多个列块，保留 A 可以减少再次从全局读取。某些路径也支持从全局直接搬到 L0A/B，不必机械地经过每一级。GPU 的普通 L1 cache 主要由硬件自动选择命中和替换。只按名称里的 L1 把它们对号入座，会错过关键的搬运决策。",
+          "research_query": "site:hiascend.com Ascend C L0A L0B L0C L1 Matmul 搬运 矩阵乘加 Fixpipe 输出 GM",
+          "references": [
+            {
+              "title": "Ascend C自定义算子开发指南",
+              "url": "https://www.hiascend.com/doc_center/source/zh/canncommercial/80RC22/developmentguide/opdevg/Ascendcopdevg/CANN%208.0.RC2.2%20Ascend%20C%E8%87%AA%E5%AE%9A%E4%B9%89%E7%AE%97%E5%AD%90%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf#page=62"
+            }
+          ]
+        },
+        {
+          "question": "GPU 上 128×128×64 的分块表现很好。能不能把这三个数原样填到昇腾 Matmul 的 baseM、baseN、baseK 里？",
+          "answer": "先问清这三个数在原内核里属于哪一层。GPU 的线程块输出范围、各个 warp 的计算范围和一条矩阵指令的形状不同。昇腾的多核切分先决定一个核总共负责多少 M、N、K，再在核内决定一次基本矩阵计算使用的块。把原来的整个线程块范围直接当成基本块，可能在含义上就已经错位了。\n\n可以用容量先筛一次。以 FP16 输入、FP32 累加为例，`128×64` 的 A 和 `64×128` 的 B 各要 16 KiB，`128×128` 的结果要 64 KiB。双缓冲还会增加各自输入空间。要分别核对目标型号上的 L0A、L0B、L0C 容量及布局约束，不能把它们加起来只比总数。再检查基本块对齐、核数分配和尾块比例，保留能跑通的几组配置测真实层。",
+          "research_query": "site:hiascend.com Ascend C Tiling 单核切分 baseM baseN baseK L0C L1 块 矩阵乘 Matmul Tiling",
+          "references": [
+            {
+              "title": "CANN Ascend C 自定义算子开发指南 文档版本 01 发布日期 2024-12-10 华为",
+              "url": "https://hiascend.com/doc_center/source/zh/CANNCommunityEdition/80RC2alpha001/devguide/opdevg/ascendcopdevg/CANN%208.0.RC2.alpha001%20Ascend%20C%E8%87%AA%E5%AE%9A%E4%B9%89%E7%AE%97%E5%AD%90%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf#page=102"
+            }
+          ]
+        },
+        {
+          "question": "GPU 上把偏置和 LeakyReLU 合到矩阵乘的收尾阶段很常见。搬到分离架构上，写成一个融合算子就能保证不再搬中间结果吗？",
+          "answer": "融合描述的是对外提供的计算，并不规定每个中间值一定待在原寄存器里。CUTLASS 的输出处理可以从累加结果出发，做偏置、激活再写回。在 Atlas A2 训练系列的 Ascend C Matmul 加 LeakyReLU 示例里，矩阵部分完成后还要让 Vector 侧取得结果，执行激活，最后再把输出送回全局内存。核间交接本身就有数据路径和同步成本。\n\n拿一块 `128×128` 的 FP16 中间结果举例，若原来要写一次全局内存又读一次，理想上避免这次往返可以省 64 KiB 的显式读写。要确认实际省了多少，就得检查临时工作区、搬运指令和等待事件。若 Vector 侧处理不过来，即使对外只发起一个算子，Cube 侧也可能因缓冲区迟迟没有释放而停住。",
+          "research_query": "site:docs.nvidia.com cutlass epilogue fusion bias activation GEMM hopper performance memory output stores | site:hiascend.com Matmul LeakyRelu 融合算子 Atlas A2 训练系列 分离架构 Vector 结果 GetTensorC",
+          "references": [
+            {
+              "title": "Custom epilogue fusions for GEMMs — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/latest/media/docs/operators/tutorials/001_gemm_with_fused_epilogue.html"
+            },
+            {
+              "title": "CANN Ascend C 自定义算子开发指南 文档版本 01 发布日期 2024-12-10 华为",
+              "url": "https://hiascend.com/doc_center/source/zh/CANNCommunityEdition/80RC2alpha001/devguide/opdevg/ascendcopdevg/CANN%208.0.RC2.alpha001%20Ascend%20C%E8%87%AA%E5%AE%9A%E4%B9%89%E7%AE%97%E5%AD%90%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf#page=99"
+            }
+          ]
+        },
+        {
+          "question": "某个平台为了提高并行度，把 K 切给两个核计算。能在每个核的结果上都加偏置、做激活，再把结果合起来吗？",
+          "answer": "K 是内积的归约方向，两个核得到的是同一个输出的两份部分和。若分别为 `p₁、p₂`，要得到的是 `f(p₁+p₂+b)`。各核都加 b 会把偏置重复一遍。即使先不考虑偏置，激活通常也不是线性的。比如两份部分和是 3 和 −5，最终做 ReLU 得 0，各做一次 ReLU 再相加却得 3。\n\n可以让不同核先写出足够精度的部分和，再由归约阶段合并，最后只加一次偏置并激活。或者按序把部分和累到同一输出上，让负责最后一段的执行者完成收尾。若切的是 M 或 N，每个核负责不同输出位置且已经完成完整内积，就可以各做各的收尾。判断标准是此时手里的值是否已经包含这个输出的全部贡献。",
+          "research_query": "site:docs.nvidia.com CUTLASS Split K parallel reduction bias nonlinear activation epilogue reduction partial sums serial",
+          "references": [
+            {
+              "title": "Efficient GEMM in CUDA — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/4.3.1/media/docs/cpp/efficient_gemm.html"
+            }
+          ]
+        },
+        {
+          "question": "我看昇腾自定义算子除了核函数，还要写 Host 侧的 Tiling。输入尺寸到运行时才知道，这段代码具体负责什么？",
+          "answer": "它把一次调用的形状、类型和设备资源转成核函数要用的执行参数。以按行做激活为例，假设 1000 行分给 24 个核。可以让前 16 个核各处理 42 行，其余 8 个核各处理 41 行。还要根据行宽、单元素字节数和片上缓冲容量决定每次处理几行，最后一段剩多少有效元素。核函数收到这些值以后才能正确计算本核的起址和循环次数。\n\nTiling 函数还可以设置实际使用的核数、设备临时工作区大小，以及区分算法路径的 `TilingKey`。比如行宽正好对齐和必须处理尾列的两种实现，可由主机选择相应路径。迁移时要检查主机写入的数据布局与设备侧读取一致，也要覆盖小于核数、刚好整除和多一行的输入，避免某个分支重复处理或漏掉最后几行。",
+          "research_query": "site:hiascend.com Ascend C Host tiling TilingKey workspace 动态 shape tiling 算子 设备核 函数 调度",
+          "references": [
+            {
+              "title": "Ascend C算子开发指南",
+              "url": "https://www.hiascend.com/doc_center/source/zh/canncommercial/70RC1/operatordev/Ascendcopdevg/CANN%207.0.RC1%20Ascend%20C%E7%AE%97%E5%AD%90%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf#page=76"
+            }
+          ]
+        },
+        {
+          "question": "那我把整套算子写成 Triton，两个平台共用一段 Python，连调优参数也能一起复用吗？",
+          "answer": "可以先争取共用表达计算的部分，例如按程序编号取输出块、构造掩码、做矩阵乘和逐元素变换。但相同的程序块在不同后端会被降低成不同的执行单元和搬运方式。GPU 上围绕 warp 数、共享内存和寄存器选出的组合，不一定能直接描述昇腾的执行过程。\n\n一个实际例子是 Triton-Ascend 的普通 autotune 示例列出块大小和多缓冲，并说明该路径不支持用 `num_warps`、`num_stages` 调优。项目中另一个 `max_autotune` 指南又为特定内核列出了 `num_stages` 等选项。因此要看具体版本、入口和算子类型。工程上我会共用形状测试、参考输出和计算定义，分开维护后端支持的候选参数，用相同的真实输入重新计时。",
+          "research_query": "site:github.com Ascend triton-ascend backend Ascend NPU triton supported ops limitations tl.program_id compiler CUDA port | site:github.com/Ascend/triton-ascend num_warps num_stages 自动调优 不生效 Ascend NPU limitations",
+          "references": [
+            {
+              "title": "triton-ascend/docs/en/quick_start.md at main · Ascend/triton-ascend · GitHub",
+              "url": "https://github.com/Ascend/triton-ascend/blob/main/docs/en/quick_start.md"
+            },
+            {
+              "title": "triton-ascend/docs/zh/examples/06_autotune_example.md at main · triton-lang/triton-ascend · GitHub",
+              "url": "https://github.com/triton-lang/triton-ascend/blob/main/docs/zh/examples/06_autotune_example.md"
+            },
+            {
+              "title": "triton-ascend/docs/en/max_autotune_guide.md at main · triton-lang/triton-ascend · GitHub",
+              "url": "https://github.com/triton-lang/triton-ascend/blob/main/docs/en/max_autotune_guide.md"
+            }
+          ]
+        },
+        {
+          "question": "两边打印出来的输入、输出都是 float32，为什么同一个矩阵乘还会出现比预期大的差异？",
+          "answer": "张量类型只说明边界上怎么存，不能保证里面每次乘法都保留完整的 FP32 尾数。比如 NVIDIA 的 TF32 路径可以在矩阵乘内部降低乘数的尾数精度，再用 FP32 累加。昇腾资料里也有 HF32 内部计算类型。实际能否启用、哪些接口支持，要看设备和软件版本。有些 CANN 图引擎文档会把相关参数明确列成预留项，不能照抄一个开关就认定生效。\n\n我会先固定完全相同的输入位模式，用高精度参考检查内积。挑一组含大数抵消的样本，比较严格精度路径与允许降精度路径的最大绝对误差和相对范数误差。再记录分块与归约顺序是否变化。若关闭降精度后差距明显缩小，说明问题主要在乘法输入精度。若只在长 K 或分段累加时放大，就继续追中间结果怎么保存。",
+          "research_query": "site:hiascend.com aclnnMatmul cubeMathType HF32 FP32 对比 TF32 计算精度 允许降精度 | site:hiascend.com aclnnMatmul cubeMathType ALLOW_HF32 使用 HF32 接口 计算模式 | site:docs.pytorch.org TensorFloat-32 TF32 PyTorch internal computation FP32 input mantissa CUDA",
+          "references": [
+            {
+              "title": "昇腾 CANN 9.1 · HF32 类型与图引擎选项的适用范围",
+              "url": "https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/910/API/ascendgraphapi/atlasgeapi_07_0854.html"
+            },
+            {
+              "title": "CUDA semantics — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/notes/cuda.html"
+            }
+          ]
+        },
+        {
+          "question": "面试官给你两台机器，让你现场比较一个线性层。第一次调用一边慢很多，重复几次后差距消失，怎么把这个结果讲明白？",
+          "answer": "先划清两套接口各自在哪一步做准备。cuBLASLt 可以根据矩阵尺寸、设备和工作区约束查询候选算法，同一配置可以按文档复用选择结果。昇腾的 `aclnnMm` 是两段式调用，先由 `aclnnMmGetWorkspaceSize` 返回所需临时空间和执行器，再在指定流上执行。若一侧把选择算法、分配工作区都计入，另一侧只计设备执行，首轮差距里就混了不同成本。\n\n我会分别记录从空进程到第一份结果的时间、相同形状预热后的提交和完成时间，以及切换到新形状的第一次开销。输入布局、偏置、精度和计时同步点要一致。能缓存的选择结果按接口约定缓存，执行器的生命周期单独核实。常驻服务看稳态和形状切换频率，短生命周期任务还要计算启动成本占比。",
+          "research_query": "site:docs.nvidia.com cublasLt matmul heuristic workspace algorithm matrix dimensions performance warmup cache heuristic selection | site:hiascend.com aclnnMmGetWorkspaceSize aclnnMm executor 两段式接口 重复 调用 workspace",
+          "references": [
+            {
+              "title": "1. Introduction — cuBLAS 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cublas/index.html"
+            },
+            {
+              "title": "aclnnMm--昇腾社区",
+              "url": "https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/800alpha002/apiref/aolapi/context/aclnnMm.md"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com Hopper SM warp group MMA TMA tensor memory accelerator asynchronous transaction barriers architecture programming | site:hiascend.com Atlas A2 Matmul L1 L0A L0B L0C Cube Ascend C 计算 数据搬运 通路 | site:docs.nvidia.com CUTLASS Hopper WGMMA Warp Specialized producer consumer pipeline TMA",
+      "references": [
+        {
+          "title": "Efficient GEMM in CUDA — NVIDIA CUTLASS Documentation",
+          "url": "https://docs.nvidia.com/cutlass/4.3.4/media/docs/cpp/efficient_gemm.html"
+        },
+        {
+          "title": "Ascend C自定义算子开发指南",
+          "url": "https://www.hiascend.com/doc_center/source/zh/canncommercial/80RC22/developmentguide/opdevg/Ascendcopdevg/CANN%208.0.RC2.2%20Ascend%20C%E8%87%AA%E5%AE%9A%E4%B9%89%E7%AE%97%E5%AD%90%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf#page=57"
+        },
+        {
+          "title": "1. NVIDIA Hopper Tuning Guide — Hopper Tuning Guide 13.4 documentation",
+          "url": "https://docs.nvidia.com/cuda/hopper-tuning-guide/index.html"
+        }
+      ],
+      "spoken": "我会拿昇腾 Atlas A2 训练系列和 NVIDIA Hopper 做具体比较。两边都希望把矩阵分成小块，让片上数据尽量复用，同时把下一块搬运藏在当前计算里。差别在于程序把工作交给哪些执行单元、数据经过哪些缓冲区，以及用什么机制告诉下一步可以开始。",
+      "detail": "比如线性层 `Y=XW+b`。Hopper 上一种 CUTLASS 实现把线程束分工，生产者通过 TMA 把输入块搬到共享内存，消费者用 Tensor Core 做矩阵乘，随后在输出阶段加偏置、转换精度并写回。Atlas A2 训练系列采用矩阵和向量单元分离的架构，开发者可以用 CANN 的 Matmul 接口，关心矩阵块在 L1、L0 等缓冲区的安排，以及后续逐元素运算怎样和矩阵结果衔接。\n\n迁移时，线性层的数学定义、参考输入和误差检查都能保留。原先按 warp 设计的分工、共享数组布局和同步指令却要按目标架构重选。我会先用两边现成的高性能库跑同一个真实形状，确认结果、时间和额外格式转换，再决定哪一段值得自己实现。这个比较只适用于选定的产品系列。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG035-Q14",
+        "infra:IG102-Q02"
+      ]
+    },
+    {
+      "prompt": "华为昇腾上的 CANN 和 MindIE 分别有哪些核心组件？用它们部署一个大语言模型时，用户发来的一条请求会经过哪些模块？",
+      "title": "一条生成请求怎样经过 MindIE 和 CANN",
+      "probes": [
+        {
+          "question": "MindIE Server 里面已经有调度器，下面为什么还需要一个 LLM Manager？它们会不会重复排队？",
+          "answer": "两层决定的事情不同。按 MindIE 1.0.0 Service 的架构，EndPoint 把外部请求协议转换成服务能处理的形式，GMIS 负责推理任务和多实例调度，BackendManager 给不同执行后端提供统一接口。比如一台机器启动两个模型实例，先决定这条请求送给哪一个实例，属于服务侧的工作。\n\n交给某个大模型后端后，它还得在每一轮判断正在生成的序列、新来的提示词和可用缓存能否放进同一批，这由 LLM 层结合生成状态处理。两边确实都可能形成等待。若首字慢，我会区分请求到达、选中实例、后端接收、第一次入批和第一次执行完成几个时点。实例选择已经很快但迟迟进不了首批，就去看后端队列和缓存预算。",
+          "research_query": "site:hiascend.com MindIE Service EndPoint GMIS BackendManager 请求处理 功能 MindIE Server 1.0.0",
+          "references": [
+            {
+              "title": "MindIE Service开发指南",
+              "url": "https://www.hiascend.com/doc_center/source/zh/mindie/100/mindieservice/servicedev/MindIE%201.0.0%20Service%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf"
+            }
+          ]
+        },
+        {
+          "question": "模型权重能加载，接口也能返回，但它第一个字就和参考模型不同。你会先去改哪一个组件？",
+          "answer": "先在相同权重和提示词下关掉随机采样，明确两边的聊天模板、特殊符号和生成参数，再比较模型收到的 token ID。若一个服务在开头多加了系统指令，模型面对的已经是不同上下文。此时查请求解析、模板和分词流程，比改注意力实现更有用。\n\n若 ID 完全相同，再比较首轮前向最后一个有效位置的 logits。这里已经明显不同，就往 Modeling 里的权重加载、位置编码、掩码和计算算子追。若 logits 接近但选中的 token 不同，就检查 Text Generator 相关后处理，包括惩罚、截断和候选选择。最后若 token 一样、显示的字不同，才查解码与服务输出拼接。每一步都可以给下一层一个确切的输入做复现。",
+          "research_query": "site:hiascend.com MindIE LLM Manager Text Generator Modeling sampler 后处理 自回归 推理流程 Tokenizer 1.0",
+          "references": [
+            {
+              "title": "MindIE LLM · LLM Manager、Text Generator 与 Modeling 的职责",
+              "url": "https://www.hiascend.com/doc_center/source/zh/mindie/10RC3/mindiellm/llmdev/mindie_llm0001.html"
+            }
+          ]
+        },
+        {
+          "question": "我把 maxBatchSize 调到了 200，为什么一轮预填充只进了四条请求？是服务端没有把并发送下来吗？",
+          "answer": "要同时看批内请求数和输入 token 数。以 MindIE LLM 1.0.0 文档中的一份配置为例，`maxBatchSize=200`，还有 `maxPrefillBatchSize=50` 和 `maxPrefillTokens=8192`。假定不分块处理提示词，每条请求都需要新算 2048 个 token，那么四条正好占满 `4×2048=8192`，第五条即使已经在队列里，也放不进这一轮。\n\n换成每条 128 个 token，按 token 上限本来能放 64 条，但先碰到预填充条数上限 50。实际还要看可用的 KV 块和本轮调度选择。我会先记录本轮候选队列长度、真正要处理的输入长度和分配出去的块数，找出最先碰到的限制。盲目把最大批量再加倍，既不会改变 8192 这个预算，也不一定减少等待。",
+          "research_query": "site:hiascend.com MindIE LLM 1.0.0 调度策略 Continuous Batching maxPrefillTokens maxBatchSize maxPrefillBatchSize kvCache",
+          "references": [
+            {
+              "title": "LLM开发指南",
+              "url": "https://www.hiascend.com/doc_center/source/zh/mindie/100/mindiellm/llmdev/MindIE%201.0.0%20LLM%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf"
+            }
+          ]
+        },
+        {
+          "question": "推理代码里先提交输入拷贝，后提交算子，偶尔仍读到旧输入。AscendCL 里的 Context、Stream 和 Event 各能解决什么？",
+          "answer": "Context 管理当前设备上执行所需的对象和资源，例如流、事件和设备内存。Stream 是提交任务的有序队列。在同一条流里排好输入拷贝和后续计算，设备会按这条依赖执行。若为了重叠搬运和计算，把两步放到不同流里，主机先后调用两个异步接口，并不保证第二条流读取时第一条流已经写完。\n\n可以在拷贝流完成当前批输入搬运的位置记录 Event，让计算流等到该事件再使用这份缓冲。反向也有依赖，下一批不能在当前计算仍读输入时覆盖同一个槽位。用两组缓冲区时我会给每组标出可读与可复用两个时点。只在调试时让每一步都同步，可以帮助定位问题，长期这样做会把原本可以重叠的工作串起来。",
+          "research_query": "site:hiascend.com CANN AscendCL Runtime aclrtCreateStream Context Device 同步 异步区别 资源管理",
+          "references": [
+            {
+              "title": "AscendCL应用软件开发指南 (Python)",
+              "url": "https://www.hiascend.com/doc_center/source/zh/canncommercial/80RC3/developmentguide/appdevg/aclpythondevg/CANN%208.0.RC3%20AscendCL%E5%BA%94%E7%94%A8%E8%BD%AF%E4%BB%B6%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%20%28Python%29%2001.pdf#page=44"
+            }
+          ]
+        },
+        {
+          "question": "有了 GE 图引擎，是不是得先把整个模型变成一张静态图，才能在昇腾上验证一个新写的算子？",
+          "answer": "不需要。GE 面向计算图，可以在看到一组节点和它们的依赖后做图准备、拆分、优化、编译与执行管理。单个自定义算子也能通过直接调用接口独立验证。比如完成算子原型、Host 侧分块逻辑、设备端实现和编译部署后，调用生成的 `aclnnXxxGetWorkspaceSize` 获得执行器和工作区需求，再准备相应设备内存、通过 `aclnnXxx` 在流上执行。\n\n我会先在单算子入口用固定输入检查数值、尾部形状和临时内存需求，这样出错时范围很小。再放回目标模型图里，观察它与上下游的数据布局、类型转换和融合是否符合预期。单算子正确但入图后有差异，就去看形状推导、图改写与接口边界。",
+          "research_query": "site:hiascend.com CANN GE 图引擎 图优化 图编译 aclnn 单算子 执行 Eager 关系 | site:hiascend.com aclnn 直接调用 单算子 API 两段式 算子 取消 图 编译 运行",
+          "references": [
+            {
+              "title": "CANN 自定义算子开发指南 文档版本 01 发布日期 2024-11-11 华为技术有限公司",
+              "url": "https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/80RC3alpha002/devguide/opdevg/tbeaicpudevg/CANN%208.0.RC3.alpha002%20TBE%26AI%20CPU%E8%87%AA%E5%AE%9A%E4%B9%89%E7%AE%97%E5%AD%90%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf#page=31"
+            },
+            {
+              "title": "Ascend C算子开发指南",
+              "url": "https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/82RC1alpha002/opdevg/Ascendcopdevg/CANN%E7%A4%BE%E5%8C%BA%E7%89%88%208.2.RC1.alpha002%20Ascend%20C%E7%AE%97%E5%AD%90%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf#page=184"
+            }
+          ]
+        },
+        {
+          "question": "拿到一个新的 Transformer 权重目录，装了 MindIE LLM 和 ATB 就能直接提供服务吗？ATB Models 还要做什么？",
+          "answer": "ATB 提供面向 Transformer 的推理加速能力，ATB Models 是用这套能力拼出的具体模型实现。一个权重目录只能告诉你有哪些参数和配置，不能保证引擎已经知道该怎么连接这些层。比如某模型把 Q、K、V 合在一个矩阵里，另一个分开保存，甚至查询头和 KV 头的数量也不同，加载器就需要按实际结构重排或切分。\n\n我会先核对目标版本支持的模型结构、量化格式和并行方式。若已有匹配实现，就先跑纯模型推理，用固定 token 比对首轮与增量结果。若没有，就在 Modeling 层适配配置解析、权重映射、位置编码和注意力等模块。等单模型能够正确生成，再把它接进调度器和服务接口，这样遇到错误时能区分模型适配与服务配置。",
+          "research_query": "site:hiascend.com MindIE ATB Models ATB Framework 关系 模型库 MindIE LLM 适配 权重 safetensors 自定义",
+          "references": [
+            {
+              "title": "MindIE LLM 1.0.0 · Modeling 与 ATB Models",
+              "url": "https://www.hiascend.com/doc_center/source/zh/mindie/100/mindiellm/llmdev/MindIE%201.0.0%20LLM%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf"
+            }
+          ]
+        },
+        {
+          "question": "把预填充和解码分到两组昇腾实例后，Controller、Coordinator 和模型进程分别要干什么？为什么不能只把首个 token 发给解码端？",
+          "answer": "在 MindIE 的预填充与解码分离方案里，Controller 侧重管理两类实例的生命周期和状态，Coordinator 按角色选择可用实例并调度请求。预填充实例处理提示词，解码实例接着做后续生成。模型进程和对应运行组件还要管理这条请求的缓存分配、传输和本地批次执行。\n\n首个 token 只能说明模型刚选了哪个字。下一步的注意力还要读取每一层对整段提示词生成的 K、V。如果只发一个 token，解码端没有历史上下文，要么重算提示词，要么得到不同结果。真正交接时要把请求标识、序列位置和 KV 数据对应起来，让解码侧确认接收完成再消费。预填充已经很快但第二个 token 迟迟不出时，缓存传输与解码侧入队就是值得分开计时的地方。",
+          "research_query": "site:hiascend.com MindIE Service MindIE MS Controller Coordinator 部署 多实例 调度 监控 PD分离 KV Cache",
+          "references": [
+            {
+              "title": "MindIE LLM开发指南",
+              "url": "https://www.hiascend.com/doc_center/source/zh/mindie/10RC3/mindiellm/llmdev/MindIE%201.0.RC3%20LLM%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf#page=177"
+            },
+            {
+              "title": "LLM开发指南",
+              "url": "https://www.hiascend.com/doc_center/source/zh/mindie/100/mindiellm/llmdev/MindIE%201.0.0%20LLM%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf"
+            }
+          ]
+        },
+        {
+          "question": "MindIE RT 和 CANN Runtime 名字里都有运行时。部署一个 PyTorch 图像分类模型，要把它们当成二选一吗？",
+          "answer": "它们处在不同层。按 MindIE 1.0.0 的组件说明，MindIE Torch 面向已有的 PyTorch 模型，提供推理加速接入，向下使用 MindIE RT。MindIE RT 基于 CANN 提供面向推理图的执行能力。CANN Runtime 处在更底层，为设备资源、任务提交和执行管理提供支持，所以使用上层推理引擎时，仍会用到底层运行能力。\n\n举个例子，图像分类通常是一次输入得到一组类别分数。我要检查模型中的算子、输入尺寸和数据类型能否走该版本的图推理路径，再比对分类结果和完整请求时延。这类任务一般不需要逐 token 采样、KV 缓存或解码批次调度。反过来，做聊天服务时，只有一个能跑前向图的运行时，还缺生成状态管理和服务层。",
+          "research_query": "site:hiascend.com MindIE Torch RT 区别 模型 转换 PyTorch 动态 shape 图编译 MindIE Torch MindIE RT 1.0",
+          "references": [
+            {
+              "title": "MindIE是什么",
+              "url": "https://www.hiascend.com/doc_center/source/zh/mindie/100/whatismindie/MindIE%201.0.0%20%E6%98%AF%E4%BB%80%E4%B9%88%2001.pdf"
+            }
+          ]
+        },
+        {
+          "question": "推理时没有反向梯度，MindIE 的模型层为什么还可能调用 HCCL？能从两张卡分一层 MLP 说起吗？",
+          "answer": "多卡推理可能把同一层权重拆开。设输入 `X` 在两卡各有一份，第一层权重按输出列切成 `W₀、W₁`，两卡分别得到 `H₀=f(XW₀)` 和 `H₁=f(XW₁)`。如果 f 是逐元素激活，各自可以独立算。下一层权重沿输入方向切成上下两段 `V₀、V₁`，本地分别得到 `H₀V₀` 和 `H₁V₁`。\n\n这两份结果形状相同，都是完整输出的一部分贡献。若后面的残差连接需要两卡都有完整结果，就可以调用 HCCL AllReduce 求和，得到 `Y=H₀V₀+H₁V₁`，然后加一次偏置。若下一层能接收分片，还可考虑归约分散。HCCL 在这里负责把分布在不同设备的前向计算拼成正确的结果，和有没有梯度无关。",
+          "research_query": "site:hiascend.com CANN HCCL 集合通信 MindIE LLM tensor parallel ColumnLinear RowLinear AllReduce 权重切分 多卡 | site:arxiv.org Megatron-LM column parallel row parallel MLP split GEMM all reduce training 2019",
+          "references": [
+            {
+              "title": "集合通信接口参考",
+              "url": "https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/81RC1alpha001/apiref/hcclapiref/CANN%E7%A4%BE%E5%8C%BA%E7%89%88%208.1.RC1.alpha001%20%E9%9B%86%E5%90%88%E9%80%9A%E4%BF%A1%E6%8E%A5%E5%8F%A3%E5%8F%82%E8%80%83%2001.pdf#page=66"
+            },
+            {
+              "title": "Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism",
+              "url": "https://arxiv.org/abs/1909.08053"
+            }
+          ]
+        },
+        {
+          "question": "MindIE 的压测报告显示服务吞吐涨了，用户却觉得出字越来越慢。要怎样区分是调度问题还是底层算子退化？",
+          "answer": "先在相同的输入长度、输出长度和到达负载下，把单位时间生成的总 token 数和每条请求的感受拆开。假设原来 8 个请求一批，每轮解码耗时 20 毫秒，理想合计 400 token/s。现在 24 个请求一批，每轮 40 毫秒，合计升到 600 token/s，但单个用户两次出字之间的等待已经翻倍。两份观察都可能成立。\n\n我会固定批量重测模型的预填充与解码，核对相同形状下的设备执行时间。如果固定批量没有变慢，而服务层的批量分布和等待时间改变了，先检查调度策略和并发。如果相同形状也慢，就用 CANN 的性能分析定位具体算子、格式转换或通信。最后还得看客户端实际收到的流式片段，排除服务输出缓冲造成的停顿。",
+          "research_query": "site:hiascend.com MindIE Benchmark 首Token时延 吞吐 接口 端到端性能 服务化 非服务化 性能测试 MindIE | site:hiascend.com MindIE Benchmark token时延 首Token Benchmark 指标 TPOT output tokens TTFT",
+          "references": [
+            {
+              "title": "服务化调优工具-MindIE2.0.RC1-昇腾社区",
+              "url": "https://www.hiascend.com/document/detail/zh/mindie/20RC1/mindieservice/servicedev/mindie_service0326.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:hiascend.com MindIE 产品架构 MindIE Service LLM Torch SDT 核心组件 2.0 业务 | site:hiascend.com MindIE 2.2.0 产品介绍 MindIE LLM MindIE Motor MindIE Service MindIE Torch 组件列表 | site:hiascend.com CANN 系统架构 主要组成 运行时 AscendCL GE 算子库 HCCL 编译器 开发工具 | site:hiascend.com \"MindIE LLM\" \"MindIE Torch\" \"MindIE SD\" MindIE 引擎 组件 | site:hiascend.com MindIE LLM 组件 ModelRunner 调度器 请求 KVCache 模型执行器 Scheduler Backend",
+      "references": [
+        {
+          "title": "CANN 8.0.RC2.2 快速入门 · 软件架构",
+          "url": "https://www.hiascend.com/doc_center/source/zh/canncommercial/80RC22/quickstart/quickstart/CANN%208.0.RC2.2%20%E5%BF%AB%E9%80%9F%E5%85%A5%E9%97%A8%2001.pdf#page=5"
+        },
+        {
+          "title": "MindIE 1.0.0 产品简介 · 组件表",
+          "url": "https://www.hiascend.com/doc_center/source/zh/mindie/100/whatismindie/MindIE%201.0.0%20%E6%98%AF%E4%BB%80%E4%B9%88%2001.pdf#page=6"
+        },
+        {
+          "title": "MindIE 1.0.0 LLM 开发指南 · 总体架构",
+          "url": "https://www.hiascend.com/doc_center/source/zh/mindie/100/mindiellm/llmdev/MindIE%201.0.0%20LLM%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf"
+        }
+      ],
+      "spoken": "CANN 提供让计算在昇腾硬件上跑起来的基础能力，包括应用接口、图引擎、算子库、通信和运行时。MindIE 建在这些能力之上，处理模型推理和服务化。以一条聊天请求为例，MindIE Service 接收请求，MindIE LLM 组织批次、管理 KV 缓存和逐步生成，具体矩阵乘、注意力及多卡通信再由底层执行。",
+      "detail": "按 CANN 8.0 的架构图，应用用 AscendCL 管理设备、内存、流和调用。走图模式时，GE 负责图优化、编译管理和执行控制。常用计算可以调用 AOL 算子加速库，缺少实现时可用 Ascend C 写自定义算子。多卡集合通信用 HCCL，Runtime 承担任务下发和设备执行所需的运行时管理。\n\n按 MindIE 1.0.0 的组件表，除 Service 和 LLM 外，SD 面向扩散模型，Torch 用来加速 PyTorch 模型推理，RT 基于 CANN 提供推理图引擎能力。它们服务于不同场景。对于大语言模型，服务端把生成任务交给 LLM Manager，后者安排哪些请求一起执行，Text Generator 组织自回归生成并处理结果，Modeling 提供具体模型层。得到新 token 后，调度器决定继续解码还是结束，由服务端把结果返回给用户。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG018-Q08"
+      ]
+    },
+    {
+      "prompt": "昇腾 NPU 和 NVIDIA GPU 的执行方式、内存层级怎么比较？如果实现的是逐行 Softmax，数据各放在哪里？",
+      "title": "沿 Softmax 的数据流比较昇腾与 GPU 内存层级",
+      "probes": [
+        {
+          "question": "CUDA 里有 local memory，Ascend C 里有 LocalTensor。它们是不是都代表核里最快的那块存储？",
+          "answer": "两个 local 描述的概念不一样。CUDA 的 local memory 强调线程私有，较大的自动数组、动态索引的数组或部分溢出值可能落到这里，通常有设备内存后备，访问还会经过缓存。把一行 Softmax 的几千个数声明成线程内的局部数组，不能据此判断它们全在寄存器里。要看编译报告、实际局部读写和寄存器数。\n\nAscend C 的 LocalTensor 表达本地存储中的张量，具体实现位置取决于用途。比如给向量 Softmax 准备输入，通常从已分配的片上队列中取得 UB 中的 LocalTensor，再从对应 GM 的 GlobalTensor 搬数据进来。这里要主动安排容量、偏移和释放。移植时应分别回答谁能访问、物理存在哪儿、谁管理生命周期，英文名相像并不足以建立等价关系。",
+          "research_query": "site:hiascend.com Ascend C GlobalTensor LocalTensor GM UB 自主管理内存 TPipe AllocTensor 物理位置 | site:docs.nvidia.com CUDA programming guide local memory thread private device memory large arrays spill local memory",
+          "references": [
+            {
+              "title": "Ascend C算子开发指南",
+              "url": "https://www.hiascend.com/doc_center/source/zh/canncommercial/63RC2/operatordev/Ascendcopdevg/CANN%206.3.RC2%20Ascend%20C%E7%AE%97%E5%AD%90%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf#page=137"
+            },
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "假设这个算子能用的 UB 是 128 KiB，一行 4096 个 FP16 数。每行只占 8 KiB，为什么不能一轮直接放 16 行？",
+          "answer": "16 行只算输入就占满了。假设输入、输出都是 FP16，各自有两个轮换缓冲槽，且输入输出不复用地址。那么一个分块里每多放一行，四个槽合起来多占 `4×4096×2=32768` 字节。若高阶 SoftMax 接口的临时区另需 32 KiB，按这组假设，最多可放 `⌊(128−32)/32⌋=3` 行，连额外的行统计量和对齐都还没算。\n\n实际临时区会随形状、类型和能否复用输入变化。可以对候选行数调用对应版本的 `GetSoftMaxMinTmpSize` 和 `GetSoftMaxMaxTmpSize` 获取字节需求，再将实际可用空间交给分块接口。若三行已经踩在上界，就试两行或改单缓冲。这里的 128 和 32 KiB 只是例题预算，设备容量与接口需求都要分别取得。",
+          "research_query": "site:hiascend.com Ascend C GetCoreMemSize UB_SIZE GetSoftMaxMinTmpSize GetSoftMaxMaxTmpSize 高阶API softmax 临时空间",
+          "references": [
+            {
+              "title": "CANN 8.0 · SoftMax 与 SimpleSoftMax 分块和临时空间接口",
+              "url": "https://www.hiascend.com/doc_center/source/en/canncommercial/800/apiref/ascendcopapi/atlasascendc_api_07_0762.html"
+            }
+          ]
+        },
+        {
+          "question": "两个阶段各要一块临时区，可以直接给它们传同一个地址，省下来的 UB 再多放几行吗？",
+          "answer": "先画出最后一次读取和下一次写入的时间。若 Softmax 所有临时值都已经消费完，后面的加法才开始用工作区，临时空间就可以按 `max(S₁,S₂)` 分配。若加法还需要 Softmax 工作区中的某个中间结果，或异步流水让下一阶段提前写入，直接共用地址就会覆盖活数据。还要满足两种类型中更严的地址对齐要求。\n\nCANN 的一个示例给这两部分合计 64 KiB 空间，Softmax 临时区占 32 KiB。分开留时，加法每次只能处理 32 KiB 的临时结果，512 KiB 需要 16 轮。确认生命周期不重叠后，加法可以使用整段 64 KiB，降到 8 轮。这个数字说明轮次减半，实际传输的数据量和总耗时不一定减半。",
+          "research_query": "site:hiascend.com CANN SoftMax 临时Buffer 复用 Add tmpSumBuf tmpSoftmaxBuf 共享条件",
+          "references": [
+            {
+              "title": "CANN 9.0 · 算子与高阶 API 共享临时 Buffer",
+              "url": "https://www.hiascend.com/doc_center/source/zh/canncommercial/900/programug/Ascendcopdevg/atlas_ascendc_best_practices_10_0017.html"
+            }
+          ]
+        },
+        {
+          "question": "GPU 上一行从 4096 变成 4097，只多一个元素，某个 Triton Softmax 却慢了很多。能从存储分配解释吗？",
+          "answer": "先看它怎样选行块大小。Triton 的融合 Softmax 教程把列数上取整到 2 的幂。一行 4096 可以用 4096 个逻辑位置，一行 4097 就会取 8192。虽然掩码会阻止剩余 4095 个位置越界加载，编译器仍然要处理这个更宽的归约范围，分配临时值并执行相关指令。不能把多一列直接理解为只多一次加法。\n\n我会对照两次实际编译得到的寄存器数、共享内存用量、局部读写和可驻留程序数。如果寄存器跨过阈值，可能出现溢出或并发下降。若资源没明显变化，再看掩码和归约指令数量。可选方案是增加合作线程束分担一行，或者分成多个较小片段合并统计量。这个台阶取决于具体实现的分块规则。",
+          "research_query": "site:triton-lang.org fused softmax tutorial num_regs NUM_REGS occupancy row size power 2 num_warps",
+          "references": [
+            {
+              "title": "Fused Softmax — Triton documentation",
+              "url": "https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html"
+            }
+          ]
+        },
+        {
+          "question": "超长行要切成几段，前一段已经减过自己的最大值，后一段又出现更大的数。可以只保留两个统计量继续算吗？",
+          "answer": "对非空、数值有限的片段，只需保留最大值 m 和按这个最大值平移后的指数和 `s=Σexp(x−m)`。设两个片段的统计量为 `(m₁,s₁)` 和 `(m₂,s₂)`，先取 `m=max(m₁,m₂)`，再算 `s=s₁exp(m₁−m)+s₂exp(m₂−m)`。乘回去的因子把两个局部指数和换到同一基准，指数的输入都不大于零。\n\n比如前段 `[0,0]` 的统计量是 `(0,2)`，后段 `[2]` 是 `(2,1)`，合并后得到 `(2,1+2e⁻²)`。直接把两个局部和加成 3 就会把前两个小数的权重夸大。这样无论在 GPU 的多个线程间还是在昇腾的多个分片间，都可以先交换这两个数来得到全行分母。要输出每个位置的概率，仍得能拿到该位置的原值或相应中间值。",
+          "research_query": "site:arxiv.org online normalizer calculation softmax 1805.02867 rescale partial sums memory access",
+          "references": [
+            {
+              "title": "Online normalizer calculation for softmax",
+              "url": "https://arxiv.org/abs/1805.02867"
+            }
+          ]
+        },
+        {
+          "question": "第一遍已经拿到全行最大值和分母，为什么还得把输入读第二遍？有没有任务能连第二遍也省掉？",
+          "answer": "分母只告诉你所有位置的总量，不能还原每个位置的分子。比如 `[0,2]` 和 `[2,0]` 的最大值、指数和完全相同，输出概率却要互换位置。如果整行放不进片上内存，也没保存中间值，就要再读一次原输入，按最终的 m 和 s 逐项输出。对于 FP16 输入输出，忽略少量统计数据，两次读、一次写是每元素 6 字节，整行常驻时一次读一次写是 4 字节。\n\n若下游只要概率最高的 k 个位置和对应概率，就可以利用指数的单调性。扫描时维护最大的 k 个原始分数及其下标，同时更新归一化统计量。最后只对保留下来的分数算概率，全行的分母仍然包含其余位置。这会增加候选维护的开销，却省掉整行概率的写回和再次读取。",
+          "research_query": "site:arxiv.org softmax two passes memory accesses online normalizer Softmax TopK fusion 2 reads exponential memory",
+          "references": [
+            {
+              "title": "Online normalizer calculation for softmax",
+              "url": "https://arxiv.org/abs/1805.02867"
+            }
+          ]
+        },
+        {
+          "question": "已经减了最大值，每个指数都不超过 1，为什么还建议把 Softmax 的分母放到 FP32 里累加？",
+          "answer": "每个加数小不代表总和也小。拿 70000 个相等的有限分数举例，减去最大值以后全是 0，每一项指数恰好是 1，分母应为 70000。FP16 的最大有限值是 65504，分母若保存成半精度就装不下。即使行没那么长，按特定顺序逐项累加时，小贡献也可能小到不足以改变已经很大的半精度部分和。\n\n我会允许输入和最终输出使用 FP16，让最大值平移后的指数计算与归约至少在关键位置保留 FP32，尤其不能在不同片段合并时又把分母降回半精度。参考实现可以用 `torch.nn.functional.softmax(x,dim=-1,dtype=torch.float32)`。测试时既看每个位置与参考的误差，也把低精度输出转回 FP32 后检查整行和是否接近 1。",
+          "research_query": "site:docs.pytorch.org softmax dtype prevent overflow fp16 reduction float32 softmax mixed precision",
+          "references": [
+            {
+              "title": "torch.nn.functional.softmax — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.softmax.html"
+            }
+          ]
+        },
+        {
+          "question": "开启双缓冲后，每个槽只能放原来一半的数据。Softmax 应该把一行切成两半，还是把一次处理的行数减半？",
+          "answer": "如果每个槽至少还能放下一整行，我会优先沿行数切。比如原来一次处理 8 行，每个槽改成 4 行。不同的行拥有独立分母，计算前四行时可以搬入后四行，不用额外交换统计量。还要让前一个输出槽写回完成后再复用，避免下一轮计算覆盖正在搬出的结果。\n\n若沿列切，一行的两半共用最大值和分母。两边局部 Softmax 各自的和都是 1，直接拼起来行和就变成 2。要么合并局部统计后再读原值，要么暂存两份中间结果并按全行分母重新缩放。只剩一两行工作时，流水开始和结束的空档还可能占大头。因此双缓冲值不值得开，取决于实际省了多少搬运等待，以及切分有没有引入新的跨片依赖。",
+          "research_query": "site:hiascend.com Ascend C DoubleBuffer 两块 搬运 计算重叠 使能 double buffer 性能 收益 切分",
+          "references": [
+            {
+              "title": "Ascend C算子开发指南",
+              "url": "https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/83RC1alpha001/opdevg/Ascendcopdevg/CANN%E7%A4%BE%E5%8C%BA%E7%89%88%208.3.RC1.alpha001%20Ascend%20C%E7%AE%97%E5%AD%90%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf#page=74"
+            }
+          ]
+        },
+        {
+          "question": "GPU 上让四个线程块同时处理一行，能不能对全局最大值做 atomicMax，对四个局部指数和做 atomicAdd，然后马上写输出？",
+          "answer": "即使原子操作都能正确执行，四个局部指数和也未必处在同一个基准上。第一个块按自己的最大值 1 算了分母，另一个块按 9 算了分母，前者要先乘 `exp(1−9)` 才能和后者相加。两个独立的原子更新无法自动完成这组关联变换。某个块做完自己的更新，也不能推出其他块已经完成。\n\n一个容易验证的实现是第一阶段让四个块分别写出 `(mⱼ,sⱼ)`，每行只有四对 FP32 数，共 32 字节。下一阶段让负责这行的块读齐统计量，统一缩放合并，再循环处理各自负责的列并写回概率。如果第二阶段仍要多块并行，可以让它们各自重算这四对小统计量的合并，换掉一次额外的全局同步。用同一流的内核边界保证前面的统计已经写完。",
+          "research_query": "site:docs.nvidia.com CUDA cluster distributed shared memory synchronization block reduction grid synchronization cooperative groups launch kernel boundaries",
+          "references": [
+            {
+              "title": "5.7. Device-Callable APIs and Intrinsics — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/device-callable-apis.html"
+            }
+          ]
+        },
+        {
+          "question": "如果这一行是注意力分数，第一块全被掩掉、第二块才有有效位置，分块 Softmax 为什么会出现 NaN？",
+          "answer": "把掩掉的位置设成负无穷后，第一块的最大值也是负无穷。直接执行 `x−m` 就会出现 `−∞−(−∞)`，得到 NaN。它进入指数和，后面即使来了有效位置，也可能把整行结果传染成 NaN。把掩码统一改成一个很小的有限数也有问题，全掩码行会被误算成均匀分布。\n\n我会把“没有有效项”当作独立状态。局部没有有效位置时直接跳过，第一块有效数据直接初始化统计量，后续只在两份有效统计之间应用合并公式。写回时无效位置始终写零。若整行都无效，就按目标算子的约定处理，比如对齐 PyTorch SDPA 的全掩码行零输出。测试至少包括首块空、末块空、只剩一个有效值和整行空，不能用普通有限输入的行和断言套在所有行上。",
+          "research_query": "site:docs.pytorch.org scaled dot product attention safe softmax fully masked row NaN safe softmax all masked attention mask",
+          "references": [
+            {
+              "title": "PyTorch 教程 · Fully masked rows 的注意力输出",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/transformer_building_blocks.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:hiascend.com Ascend C SoftMax 算子 LocalTensor UB 临时空间 计算 归约 数据搬运 GetSoftMaxMinTmpSize | site:hiascend.com CANN 存储层次 架构 GM L2 Unified Buffer UB L1 Vector 数据搬运 片上内存 计算单元 | site:triton-lang.org tutorials fused softmax register shared memory SRAM rows GPU | site:docs.nvidia.com CUDA programming model memory hierarchy register shared memory L2 threads warp global",
+      "references": [
+        {
+          "title": "Ascend C自定义算子开发指南",
+          "url": "https://www.hiascend.com/doc_center/source/zh/canncommercial/80RC22/developmentguide/opdevg/Ascendcopdevg/CANN%208.0.RC2.2%20Ascend%20C%E8%87%AA%E5%AE%9A%E4%B9%89%E7%AE%97%E5%AD%90%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf#page=58"
+        },
+        {
+          "title": "2.3. Writing SIMT Kernels — CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html"
+        },
+        {
+          "title": "Fused Softmax — Triton documentation",
+          "url": "https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html"
+        },
+        {
+          "title": "昇腾 Ascend C · SoftMax 高阶 API 的 UB 临时空间",
+          "url": "https://www.hiascend.com/doc_center/source/zh/canncommercial/900/programug/Ascendcopdevg/atlas_ascendc_best_practices_10_0017.html"
+        }
+      ],
+      "spoken": "NVIDIA GPU 在 SM 上调度一组组线程，线程有自己的寄存器，线程块可以协作使用共享内存。全局读写有 L1、L2 等缓存支持。拿昇腾的分离架构来说，矩阵计算主要围绕 Cube 和 L1、L0 缓冲区，向量计算主要围绕 Vector 和统一缓冲区 UB。写算子时要明确规划哪些数据从全局内存搬进片上、留多久。",
+      "detail": "看一行 Softmax，先求 `m=max(x)`，再求 `s=Σexp(xᵢ−m)`，最后写 `yᵢ=exp(xᵢ−m)/s`。同一批元素前后要用几次。GPU 可以让一个线程块处理一行，各线程在寄存器里留自己的元素，先在 warp 内归约，再用少量共享内存交换各 warp 的最大值与部分和。能放下时整行只需从全局读一次。\n\n昇腾向量核上则可把若干行从全局内存 GM 搬到 UB，在本地张量上完成归约、减法、指数和归一化，最后写回。UB 还得给输入输出队列和高阶接口的临时区留位置，不能只按原始输入大小分块。两种实现的共同目标是避免把每一步中间结果都写到设备内存里。遇到超长行，就需要分片统计、合并全行的最大值和归一化系数。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG036-Q04"
+      ]
+    },
+    {
+      "prompt": "不同 GPU 生态的主要差异体现在哪些地方？把一个依赖 CUDA 的 PyTorch 项目迁到 AMD ROCm，能复用多少代码？",
+      "title": "从 CUDA 到 ROCm 的项目迁移边界",
+      "probes": [
+        {
+          "question": "项目里只要 torch.cuda.is_available() 为真就加载一个 NVIDIA 专用扩展。装了 ROCm 的 PyTorch 后，这个判断会出什么问题？",
+          "answer": "ROCm 构建的 PyTorch 也用 `torch.cuda` 表示 GPU 设备。这个判断只能说明当前构建有可用设备，无法证明进程里有可加载的 NVIDIA 二进制。对标准张量计算，可以继续使用 `torch.device(\"cuda:0\")`，也不应该一律把字符串替换成 `\"hip\"`。\n\n```python\nimport torch\nif not torch.cuda.is_available():\n    backend = \"cpu\"\nelif torch.version.hip is not None:\n    backend = \"rocm\"\nelif torch.version.cuda is not None:\n    backend = \"cuda\"\nelse:\n    backend = \"other\"\n```\n\n这个分支只解决选择哪一类实现的问题。真正加载扩展之前，还要看它是否包含现有设备架构的代码、是否匹配已安装的 PyTorch 和目标数据类型。缺少快路径时，能用标准算子完成同一计算，就先用它作为可验证的参考。",
+          "research_query": "site:docs.pytorch.org HIP semantics torch.version.hip torch.version.cuda \"rocm\" device torch.cuda is_available detection",
+          "references": [
+            {
+              "title": "HIP (ROCm) semantics — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/hip.html"
+            }
+          ]
+        },
+        {
+          "question": "有 HIPIFY 了，拿到一个带模板和内联 PTX 的 CUDA 扩展，为什么还不能承诺一键移植？",
+          "answer": "HIPIFY 擅长处理有对应关系的源代码。例如设备内存分配、流操作和常见启动语法，很多都能转换。`hipify-perl` 主要依靠文本匹配，适合快速摸清改动面。`hipify-clang` 能解析语法树，适用于需要理解类型和调用上下文的代码，但要先把编译参数、头文件路径和宏定义配对，让原文件能够被解析。\n\n内联 PTX 字符串表达的是 NVIDIA 指令语义。即使周围的 C++ 都已转换，里面的异步复制、矩阵指令和屏障仍可能没有可直接替换的目标形式。我会先把这部分抽成独立函数，写一份普通张量或 HIP 参考实现，用奇数长度、未对齐切片和极值输入对拍。确认语义后再换成 ROCm 支持的原语或平台专用实现。",
+          "research_query": "site:rocm.docs.amd.com HIPIFY hipify-clang hipify-perl limitations macros depends cuda includes unsupported PTX inline porting | site:rocm.docs.amd.com HIPIFY hipify-clang AST translater CUDA code compilation database headers hipify limitations",
+          "references": [
+            {
+              "title": "Using hipify-clang — HIPIFY Documentation",
+              "url": "https://rocm.docs.amd.com/projects/HIPIFY/en/latest/how-to/hipify-clang.html"
+            },
+            {
+              "title": "hipify-perl — HIPIFY Documentation",
+              "url": "https://rocm.docs.amd.com/projects/HIPIFY/en/docs-6.2.2/hipify-perl.html"
+            }
+          ]
+        },
+        {
+          "question": "一个 HIP 扩展在开发机上能跑，换到另一代 AMD GPU 上可以导入，第一次调用才报 invalid device function。为什么会晚到这一步？",
+          "answer": "扩展里既有主机端代码，也有针对特定 GPU 目标的设备代码。Python 能导入，说明主机可以加载这个模块，真正启动内核时运行时还要给当前设备找到匹配的代码对象。如果打包时只为开发机的 `gfx` 目标编译，另一代设备可能找不到可执行的函数，报错就会出现在首次启动。\n\n我会先在出错节点确认实际可见设备以及 `rocminfo` 报出的目标架构，再查构建日志里的 `--offload-arch` 和包内包含的目标。用相同环境编译一个最小 HIP 内核，区分工具链整体异常和某个扩展漏编。若是后者，给支持的架构分别生成设备代码，清理该扩展对应的旧构建缓存。还要核对特定指令是否在所有目标上都有实现，光加一个编译参数未必够。",
+          "research_query": "site:rocm.docs.amd.com HIP no kernel image available invalid device function gpu offload-arch gfx target hipcc rocminfo",
+          "references": [
+            {
+              "title": "HIP error codes — HIP 6.4.43484 Documentation",
+              "url": "https://rocm.docs.amd.com/projects/HIP/en/docs-6.4.3/reference/error_codes.html"
+            }
+          ]
+        },
+        {
+          "question": "把 cuBLAS 调用换成 hipBLAS 后，独立测试算对了，接入训练流就失败。有人怀疑 alpha、beta 只有两个数，不值得查。你怎么看？",
+          "answer": "这两个标量也有地址空间。`C=αAB+βC` 的库接口常通过指针传入 α 和 β。hipBLAS 的指针模式决定句柄把它们解释为主机地址还是设备地址。独立测试时若传入主机变量的地址，训练里却把上一个内核写出的设备标量直接传进来，沿用原句柄模式就可能把地址解释错。这个问题在原来的库里也存在，迁移时很容易丢掉句柄初始化逻辑。\n\n我会核对句柄当前的 pointer mode、绑定的流、标量类型和存储位置。设备端标量若由另一条流生成，还得保证 GEMM 读取前已经就绪，缓冲区在读取结束前不能复用。数值测试别只用 `α=1、β=0`，可让 A、B 都是单位阵，旧 C 为 `3I`，取 `α=2、β=4`，期望 `14I`，能覆盖旧值参与计算的路径。",
+          "research_query": "site:rocm.docs.amd.com hipBLAS rocBLAS pointer mode host device scalar alpha beta portable wrapper library hipblasSetPointerMode | site:rocm.docs.amd.com hipBLAS hipblasPointerMode HIPBLAS_POINTER_MODE_DEVICE scalar alpha beta gemm host pointer",
+          "references": [
+            {
+              "title": "hipBLAS Documentation",
+              "url": "https://rocm.docs.amd.com/_/downloads/hipBLAS/en/develop/pdf/#page=36"
+            }
+          ]
+        },
+        {
+          "question": "卷积模型切到 MIOpen 后，每遇到一个新分辨率第一次都慢。FindDb、PerfDb 和已经编好的内核是同一份缓存吗？",
+          "answer": "它们保存的内容不同。FindDb 记住某个卷积问题有哪些可用解及其选择信息，避免每次都在线比较一批算法。PerfDb 主要保存可调实现的参数，比如同一类算法在这个设备和形状上采用哪一组分块配置。内核缓存则针对已经生成的可执行代码。知道该选哪个算法，并不意味着相应设备代码已经准备好。\n\n切分辨率会改变卷积描述，可能触发新的查找、调优或编译。我会分别测空环境首轮、同一进程第二轮、保留缓存后重启进程的首轮，结合日志辨认时间落在哪个阶段。固定的几档输入可以在上线前预热。更换 GPU 型号或 ROCm 版本后，再核对旧选择是否仍适用，避免把原机器的调优结果直接当作新机器的最优解。",
+          "research_query": "site:rocm.docs.amd.com MIOpen FindDb PerfDb kernel cache first convolution warmup performance solver immediate mode | site:rocm.docs.amd.com MIOpen performance database PerfDb tuning parameters user system database kernel compile cache MIOpen",
+          "references": [
+            {
+              "title": "MIOpen Documentation",
+              "url": "https://rocm.docs.amd.com/_/downloads/MIOpen/en/develop/pdf/#page=21"
+            },
+            {
+              "title": "Using the performance database — MIOpen 3.5.1 Documentation",
+              "url": "https://rocm.docs.amd.com/projects/MIOpen/en/docs-7.1.1/conceptual/perfdb.html"
+            }
+          ]
+        },
+        {
+          "question": "一个 H100 上导出的 FP8 权重文件搬到 MI300，都是 E4M3，为什么不能把同一串字节直接换个类型名？",
+          "answer": "还要区分具体编码。若源数据是 E4M3FN，目标内核按 MI300 常见的 E4M3FNUZ 解释，这两个格式虽然都是 4 位指数和 3 位尾数，指数偏置却分别是 7 和 8。比如 `0x38` 的指数域等于 7，尾数为零，前者还原为 `2⁰=1`，后者为 `2⁻¹=0.5`。正数 1 在 FNUZ 里需要编码成 `0x40`。\n\n特殊值差别更明显。`0x80` 在 FN 中表示负零，在 FNUZ 中表示 NaN，`0x7f` 则分别表示 NaN 和 240。因此仅给尺度乘二也无法处理全部情况。我会用源格式和原始尺度解出参考值，再按目标内核真正要求的编码、范围及尺度重新量化，逐层比较输出。若加载器已完成转换，要避免重复转码。",
+          "research_query": "site:rocm.docs.amd.com AMD CDNA3 MI300 FNUZ float8 E4M3FN E4M3FNUZ bias different OCP MI350 FP8 | site:onnx.ai float8 E4M3FN E4M3FNUZ exponent bias 8 negative zero",
+          "references": [
+            {
+              "title": "Float stored in 8 bits - ONNX 1.24.0 documentation",
+              "url": "https://onnx.ai/onnx/technical/float8.html"
+            },
+            {
+              "title": "HIP Documentation",
+              "url": "https://rocm.docs.amd.com/_/downloads/HIP/en/docs-6.1.5/pdf/#page=218"
+            }
+          ]
+        },
+        {
+          "question": "CUDA 版本给共享数组多留一列就解决了冲突。HIP 版本照搬这个布局，为什么 LDS 读还是慢？",
+          "answer": "先看实际发出的访问宽度和哪些 lane 会在同一阶段访问存储。CUDA 教材里常见的多留一列，往往是针对 32 位标量的列读。ROCm 的 Composable Kernel 文档给了一个不同例子，`ds_write_b128` 一次每个 lane 写 16 字节，按连续八个 lane 一组分析。`ds_read_b128` 的一个读取组却可能由 0 到 3 和 20 到 23 号 lane 共同组成。\n\n这意味着顺着线程编号看一排写入没冲突，不能推出按矩阵指令需要的顺序读出也没冲突。我会从编译结果确认 LDS 指令，在目标架构下为每个同时服务的组列出各自覆盖的四个 32 位字，再比较填充或异或重排前后的 bank 分布。同时检查 16 字节对齐有没有被破坏，防止优化掉冲突却把向量读拆成多条小指令。",
+          "research_query": "site:rocm.docs.amd.com AMD LDS bank conflict ds_read_b128 phase groups CDNA matrix kernel LDS padding xor",
+          "references": [
+            {
+              "title": "Understanding AMD GPU LDS and Bank Conflicts — Composable Kernel 1.2.0 Documentation",
+              "url": "https://rocm.docs.amd.com/projects/composable_kernel/en/latest/conceptual/ck_tile/hardware/lds_bank_conflicts.html"
+            }
+          ]
+        },
+        {
+          "question": "两边部署清单里都写了 FlashAttention-2，能把这项依赖当成完全一致吗？",
+          "answer": "同一个算法名可以对应不同内核。以官方仓库的 ROCm 实现为例，它提供 Composable Kernel 和 Triton 两条路径。文档里 CK 的支持列表列了 FP16、BF16，前向和反向的头维度可到 256。Triton 路径又有自己的设备、精度和功能组合。即使 Python 调用外观相同，也要核对实际装上的版本和选择的后端。\n\n我会从模型提取真实形状做三组对照。先用等长自注意力比前向数值，再用查询长度为 1、历史长度很大的增量形式检查因果位置，最后加上模型实际使用的分组查询或变长批次。如果是训练，还要测梯度和所用的 dropout 配置。对照运行时执行的内核与峰值内存，才能识别哪种输入走了预期路径，哪种被拆成普通矩阵乘和 Softmax。",
+          "research_query": "site:github.com/Dao-AILab/flash-attention ROCm backends Composable kernel Triton AMD features head dimensions supported",
+          "references": [
+            {
+              "title": "FlashAttention 官方仓库 · AMD ROCm 的 CK 与 Triton 后端",
+              "url": "https://raw.githubusercontent.com/Dao-AILab/flash-attention/main/README.md"
+            }
+          ]
+        },
+        {
+          "question": "我以前习惯在 Nsight Systems 看内核时间线，换成 ROCm 后用 rocprofv3 只看见 HIP API 的耗时，哪里少配了？",
+          "answer": "`--hip-trace` 主要记录主机侧 HIP 接口的调用，异步提交返回不代表设备已算完。要同时看执行与复制，可以在支持这些选项的 rocprofv3 版本上显式打开三类跟踪。例如对自己的最小复现程序运行 `rocprofv3 --hip-trace --kernel-trace --memory-copy-trace -- ./bench`。再按关联标识、设备和流把主机调用对应到设备事件。\n\n我通常先找一个完整的推理步，看是两次设备工作之间有大段空白、拷贝与计算串行，还是某个具体内核真的很长。第一种沿着主机提交和同步点查，第二种看数据依赖，第三种才对热点内核收集硬件计数器。跨厂商时用相同输入下的时间和字节作共同尺度，不能把两个工具里名字相近的利用率直接相除。",
+          "research_query": "site:rocm.docs.amd.com rocprofv3 kernel trace hip trace memory copy rocprof compute counters AMD occupancy profiler | site:rocm.docs.amd.com \"rocprofv3\" \"--kernel-trace\" \"--memory-copy-trace\" \"--hip-trace\" example",
+          "references": [
+            {
+              "title": "Rocprofiler SDK",
+              "url": "https://rocm.docs.amd.com/_/downloads/rocprofiler-sdk/en/latest/pdf/#page=19"
+            },
+            {
+              "title": "Rocprofiler SDK",
+              "url": "https://rocm.docs.amd.com/_/downloads/rocprofiler-sdk/en/latest/pdf/#page=31"
+            }
+          ]
+        },
+        {
+          "question": "既然 Docker 镜像带上了所有用户态依赖，为什么同一个 ROCm 镜像在一台机器能看到卡，另一台一张都看不到？",
+          "answer": "容器和宿主机共用内核，镜像可以固定 ROCm 用户态库、Python 包和扩展，真正与硬件交互的内核驱动仍在宿主机。即使两台机器的镜像摘要相同，支持的 GPU、驱动版本、设备映射和进程权限也可能不同。只在容器里重复安装框架，解决不了宿主机没有枚举到设备的问题。\n\n我会先在宿主机核对 GPU 与内核驱动是否正常，再检查容器运行时是否把需要的计算设备和对应渲染节点交给了进程。Linux 下常涉及 `/dev/kfd` 与 `/dev/dri` 下相应的 render 节点。进入容器后先做设备枚举，再用最小张量加法确认运行时，最后才加载项目扩展。如果基础运算通过而特定内核失败，排查重点就转到设备代码目标和库版本。",
+          "research_query": "site:rocm.docs.amd.com ROCm GPU support compatibility matrix OS driver compute userspace Docker host kernel KFD /dev/dri container",
+          "references": [
+            {
+              "title": "Run ROCm Docker containers — ROCm installation (Linux)",
+              "url": "https://rocm.docs.amd.com/projects/install-on-linux/en/develop/how-to/docker.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:rocm.docs.amd.com HIP porting CUDA differences C++ runtime library mapping hipBLAS MIOpen rocBLAS RCCL | site:docs.pytorch.org HIP semantics torch.version.hip torch.cuda distributed torch ROCm PyTorch | site:rocm.docs.amd.com libraries mapping \"cuDNN\" \"NCCL\" ROCm HIP libraries CUDA documentation RCCL",
+      "references": [
+        {
+          "title": "HIP (ROCm) semantics — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/notes/hip.html"
+        },
+        {
+          "title": "HIP porting guide — HIP 7.0.51831 Documentation",
+          "url": "https://rocm.docs.amd.com/projects/HIP/en/docs-7.0.0/how-to/hip_porting_guide.html"
+        },
+        {
+          "title": "HIP porting guide — HIP 6.3.42131 Documentation",
+          "url": "https://rocm.docs.amd.com/projects/HIP/en/docs-6.3.0/how-to/hip_porting_guide.html"
+        },
+        {
+          "title": "What is HIP? — HIP 7.18.0 Documentation",
+          "url": "https://rocm.docs.amd.com/projects/HIP/en/develop/what_is_hip.html"
+        }
+      ],
+      "spoken": "我会先把项目拆成框架代码、算子库调用和自定义内核三层。只用 PyTorch 标准算子的模型通常能保留大部分 Python 逻辑，ROCm 版甚至沿用 `torch.cuda` 接口。直接调用厂商库的部分要找对应实现，绑定特定指令或线程组织的内核则需要重新设计和编译。能复用多少，要按实际依赖逐项看。",
+      "detail": "例如 CUDA 项目可能依赖 cuBLAS、cuDNN 和 NCCL。迁移到 ROCm，可以分别检查 hipBLAS 或 rocBLAS、MIOpen 和 RCCL。相似接口并不承诺支持完全相同的精度、布局、融合和算法。CUDA 扩展可以先用 HIP 工具转换常见运行时调用，若内嵌 PTX 或依赖某一代 Tensor Core，就要选目标平台的实现。构建工具、驱动配套、调试器和性能分析工具也随平台变化。\n\n我会先让同一份权重和样本走通标准算子参考路径，再逐个恢复性能关键扩展。每恢复一个，都比较前向、梯度、代表性形状的耗时和峰值内存。最后跑真实的多卡通信。这样能把“代码改动少”和“性能恢复得好”分开评价，避免用改了多少行代码估算整个迁移成本。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG173-Q06"
+      ]
+    },
+    {
+      "prompt": "从 NVIDIA GPU 迁到海光 DCU 或昇腾 NPU，哪些差异会真正影响自定义算子？以残差相加后做 RMSNorm 为例，你会怎么移植和验收？",
+      "title": "把残差加法与 RMSNorm 的融合算子迁到另一种设备",
+      "probes": [
+        {
+          "question": "如果我只比对归一化后的输出，误差已经很小，为什么模型多跑一层就会错得很离谱？",
+          "answer": "很多残差网络同时保留两条数据路径。以 vLLM 0.10.0 的融合实现为例，`residual` 被写成相加结果 u，`input` 则被写成归一化并乘权重后的 y。下一层可能把 y 送进线性层，又把 u 当作下一次残差相加的起点。适配器只返回 y，却让原来的 residual 维持旧值，这一层输出检查会通过，下一次相加就错了。\n\n可以用 `x=[3,4]、r=[1,−4]、γ=[1,1]` 做测试。u 应为 `[4,0]`，ε 很小时 y 约为 `[1.414,0]`。再让下一分支输出 `[0,1]`，正确残差应变为 `[4,1]`，若仍在用旧 r 就得到 `[1,−3]`。检查时先克隆原输入，同时保留一份指向原缓冲区的引用，看调用结束后旧引用能否观察到约定的更新。",
+          "research_query": "site:github.com/vllm-project/vllm \"fused_add_rms_norm\" \"residual\" input mutated torch schema Tensor(a!) Tensor(b!)",
+          "references": [
+            {
+              "title": "vLLM 0.10.0 · 残差加 RMSNorm 的写回源码",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/csrc/layernorm_kernels.cu"
+            }
+          ]
+        },
+        {
+          "question": "原 CUDA 实现就更新两个张量，昇腾接口却给出 yOut、rstdOut、xOut。输入是 [2,3,4096]，三个结果应该怎么接？",
+          "answer": "假定 `gamma` 的形状是 `[4096]`，按最后一维归一化。`xOut` 保存两路相加结果，形状为 `[2,3,4096]`，要接回残差分支。`yOut` 形状相同，保存归一化后乘 gamma 的结果，供后续模型层使用。`rstdOut` 是每行一个逆均方根，归约的维度保留为 1，形状 `[2,3,1]`，按 FP32 存储一共只需 24 字节。\n\n即使上层推理代码不消费逆均方根，也得按所用版本的接口要求准备这个输出，不能自行省略必填参数。若上层期待原地更新，还要核对后端是否明确允许输入输出地址重叠。没有这项保证时，先用独立输出保证结果，再按原接口要求拷回，并检查原有视图能看到改变。",
+          "research_query": "site:hiascend.com aclnnAddRmsNorm rstdOut shape xOut 数据类型 支持 非连续 尾轴 epsilonOptional | site:hiascend.com \"rstdOut\" \"aclnnAddRmsNorm\" shape 为1 float32 最后 | site:hiascend.com \"shape of rstdOut\" \"(2, 3, 4, 8)\" aclnnAddRmsNorm xOut reciprocal",
+          "references": [
+            {
+              "title": "昇腾 CANN 8.5 · aclnnAddRmsNorm 输入输出约束",
+              "url": "https://www.hiascend.com/document/detail/en/canncommercial/850/API/aolapi/context/ops-nn/aclnnAddRmsNorm.md"
+            }
+          ]
+        },
+        {
+          "question": "普通随机输入都能对上，一旦两条残差几乎相互抵消，输出就能差三倍。除了精度，你会先检查哪个参数？",
+          "answer": "我会先看 ε 的值和它放在根号内还是根号外。相加结果接近零时，分母主要由 ε 决定。假设一行每个数都是 `10⁻⁴`，gamma 为 1，均方就是 `10⁻⁸`。取 ε 为 `10⁻⁶`，输出约 `0.09950`。换成 `10⁻⁵`，输出约 `0.03161`，两者已经相差三倍多。普通随机输入的均方接近 1 时，这个差别很难看出来。\n\n不要让两侧各取自己的默认值。PyTorch 的 RMSNorm 文档按计算类型说明了默认 ε，FP32 的机器精度约 `1.19×10⁻⁷`，在同一例子里得到约 0.2782。移植时应从原模型配置取值，在参考与目标调用里显式传入。还要用接近零但不等于零的输入，整行恰好为零时反倒看不出这个问题。",
+          "research_query": "site:docs.pytorch.org RMSNorm eps opmath dtype default torch.finfo eps float32 fp16 torch RMSNorm normalization shape",
+          "references": [
+            {
+              "title": "RMSNorm — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.RMSNorm.html"
+            }
+          ]
+        },
+        {
+          "question": "两边都说平方和用 FP32 累加，残差结果逐位一样，逆均方根却不一样。还有哪一步可能发生了舍入？",
+          "answer": "得看相加后什么时候转回低精度。vLLM 0.10.0 的通用内核先让 `scalar_t z` 接收两路之和，再转 float 做平方累加。另一种实现可以先把两路升到 FP32，相加后保留这份高精度结果做归约，只在写出残差时转换。最终保存的残差完全相同，参与平方的数却不一定相同。\n\n取 FP16 的 `x=[1,1]`、`r=[2⁻¹¹,0]`。第一项的精确和是 1.00048828125，恰好位于两个相邻半精度值中间，按最近偶数舍入得到 1。取 ε 为 `10⁻⁶`，先舍入再归约，逆均方根约 0.99999952。保留相加精度再归约，得到约 0.99975544。要复现某个实现，就把这道转换也写进参考，不能只标一句 FP32 累加。",
+          "research_query": "site:github.com/vllm-project/vllm \"residual\" \"variance\" fused_add_rms_norm_kernel scalar_t weight residual float cast",
+          "references": [
+            {
+              "title": "vLLM 0.10.0 · 通用融合内核第 108 至 112 行",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/csrc/layernorm_kernels.cu"
+            },
+            {
+              "title": "[Bug]: vllm_c fused_add_rms_norm rounds the residual sum before variance · Issue #52104 · vllm-project/vllm · GitHub",
+              "url": "https://github.com/vllm-project/vllm/issues/52104"
+            }
+          ]
+        },
+        {
+          "question": "你把后端实现包成 PyTorch 自定义算子，原地修改了两个输入。怎么告诉编译器，避免它把这次没有返回值的调用当成没用的计算？",
+          "answer": "在注册时明确写出哪些参数会被修改。下面用 PyTorch 2.8 演示原地推理接口，假定 x、r 不重叠，与 gamma 类型一致。函数体用普通张量运算模拟原实现的舍入顺序，实际扩展可以换成对应的设备调用。\n\n```python\n@torch.library.custom_op(\"atlas::resnorm_\", mutates_args={\"x\", \"r\"})\ndef resnorm_(x: torch.Tensor, r: torch.Tensor,\n             gamma: torch.Tensor, eps: float) -> None:\n    u = x + r\n    f = u.float()\n    a = torch.rsqrt(f.square().mean(-1, keepdim=True) + eps)\n    x.copy_((f * a).to(x.dtype) * gamma)\n    r.copy_(u)\n```\n\n`mutates_args` 写出 x 和 r，调用者从原对象读取结果，函数本身返回 `None`。可以用 `torch.library.opcheck` 检查注册信息和实际修改是否一致，再在外面包一层使用两个输出的模型，比对普通执行与编译执行。接口检查通过只说明登记和调用方式符合约定，数学结果以及需要训练时的反向计算还要单独验证。",
+          "research_query": "site:docs.pytorch.org custom operators PyTorch mutates_args in-place return None torch.library.custom_op schema aliased mutable tensors",
+          "references": [
+            {
+              "title": "torch.library — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/library.html"
+            }
+          ]
+        },
+        {
+          "question": "现在要把这份推理算子用到训练，前向同时返回 y 和残差和 u。反向传播最容易漏哪一项？",
+          "answer": "最容易漏掉从 u 这条旁路直接传回的梯度。对一行记 `u=x+r`、`a=(mean(u²)+ε)⁻¹ᐟ²`、`y=a u⊙γ`。设 y 的上游梯度为 g，u 作为独立输出收到的梯度为 h，令 `v=g⊙γ`。归一化分母也依赖 u，求导得到 `du=h+a v−a³u mean(u⊙v)`。由于 u 是两路相加，`dx=dr=du`。gamma 的梯度是把 `g⊙u×a` 在所有行上相加。\n\n我会先用非原地、返回两个新结果的双精度函数做 `gradcheck`。特别设 g 为零、h 为非零，两个输入都应该原样收到 h，这能单独抓出旁路遗漏。再让两条梯度同时非零，验证归约项。原地推理接口不能自动提供这些训练语义，还要明确保存反向所需的数值。",
+          "research_query": "site:docs.pytorch.org torch.library opcheck gradcheck validate gradients autograd custom operators PyTorch",
+          "references": [
+            {
+              "title": "torch.library — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/library.html"
+            }
+          ]
+        },
+        {
+          "question": "切片输入不连续，我在适配器开头加了两次 contiguous()，内核就能跑通了。为什么调用者说张量没变？",
+          "answer": "对已经连续的张量，`contiguous()` 可能直接返回原对象。对非连续视图，它通常会分配新缓冲并复制数据。假如适配器只在这份副本上执行原地更新，原视图以及持有底层大张量的调用者当然看不到修改。所以这个错误会只在切片或转置之后出现，普通连续样本都能通过。\n\n比如从 `[2,8]` 的基底里取 `base[:,::2]`，末维步长为 2。若内核只支持连续隐藏维，就让临时张量接受计算，再用原视图的 `copy_` 写回，或者明确拒绝该布局。测试时检查偶数列得到期望结果，作为哨兵的奇数列完全不变。若两路视图有相互覆盖，还得定义是否允许这种别名，不能靠两次按顺序拷回解决所有重叠情况。",
+          "research_query": "site:github.com/vllm-project/vllm layernorm_kernels.cu torch stride input residual contiguous weight num_tokens input_stride is_contiguous",
+          "references": [
+            {
+              "title": "vLLM 0.10.0 · fused_add_rms_norm 的 stride 与连续性检查",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/csrc/layernorm_kernels.cu"
+            }
+          ]
+        },
+        {
+          "question": "默认流单测全部通过，一接入异步推理就偶尔读到上个请求的残差。移植代码中哪种写法最可疑？",
+          "answer": "我会先查适配器有没有把流写死成 0，或直接使用了另一个设备的当前流。上游线性层可能刚在框架选定的非默认流上生成 x，融合内核却被提交到一条没有依赖的流上。下游也可能在融合结果写完前继续读取。加一个设备级同步后错误消失，是定位这个问题的线索，但同步会改变并行行为。\n\n正确做法是以输入所在设备为准设置设备上下文，并从相应框架后端取得该设备的当前流。CUDA 路径可查 `getCurrentCUDAStream`，其他后端要接各自的运行时。若确实要开独立流，就为输入就绪、输出消费和临时区回收分别建立事件依赖。复现时在两条流上交替送入标记不同的残差，检查结果是否串到另一批。",
+          "research_query": "site:docs.pytorch.org C++ CUDA extension current CUDA stream getCurrentCUDAStream device guard custom kernel asynchronous default stream correct PyTorch",
+          "references": [
+            {
+              "title": "CUDA Streams — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/cppdocs/api/cuda/streams.html"
+            }
+          ]
+        },
+        {
+          "question": "连续十层都有 AddRmsNorm，能不能查一次 workspace 大小，申请一块内存让十层轮流用？",
+          "answer": "可以复用满足需求且生命周期不重叠的存储，但不能只看第一层。先按每层实际输入、输出布局和属性调用相应的工作区查询，记录所需的字节数。若十层在同一条流上依次执行，每个算子完成后不再引用临时区，就可以按最大需求准备一块对齐的空间。比如三层分别要 0、64、96 KiB，顺序执行时 96 KiB 就够了。\n\n若并发请求使用多条流，两层可能同时占用这片内存，后一层会覆盖前一层还在用的临时量。可按流分配、从池中借不同区域，或按完成事件归还。形状改变时也要重新核对预算。工作区是一片字节存储，执行器还包含本次调用信息，能否复用执行器要另看对应版本的接口约定，不能顺带当成同一个对象缓存。",
+          "research_query": "site:hiascend.com CANN 单算子 aclnnAddRmsNorm workspaceSize executor 内存 申请 性能 复用 异步",
+          "references": [
+            {
+              "title": "CANN Ascend C 自定义算子开发指南 文档版本 01 发布日期 2024-12-10 华为",
+              "url": "https://hiascend.com/doc_center/source/zh/CANNCommunityEdition/80RC2alpha001/devguide/opdevg/ascendcopdevg/CANN%208.0.RC2.alpha001%20Ascend%20C%E8%87%AA%E5%AE%9A%E4%B9%89%E7%AE%97%E5%AD%90%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97%2001.pdf#page=122"
+            }
+          ]
+        },
+        {
+          "question": "原来两个算子现在合成一个，为什么在另一台设备上可能一点也没快？能算一下最多省下哪几次读写吗？",
+          "answer": "先按双方都要保留 u 和 y 来算，暂时忽略 gamma 和行统计量。分开做时，加法读 x、r，写 u，理想的归一化再读一次 u、写一次 y，合计五份张量流量。融合后若能把 u 保留到归一化完成，读两份、写两份，只省了重读 u。每行 4096 个半精度数，按这套模型从 40 KiB 降到 32 KiB。不能把 u 的写入也删掉，下一层还要用它。\n\n有些实现为了降低寄存器占用，求出分母后会再读一遍已写出的 residual。vLLM 0.10.0 的通用内核就有这种代码。此时仍可能省掉一次启动，但上面那份读取并没有消失。如果适配器还得生成连续副本或把结果拷回原地址，额外搬运足以抵消收益。要在同样的输出约定下比较完整调用。",
+          "research_query": "site:github.com/vllm-project/vllm fused_add_rms_norm bandwidth benchmark bytes input residual weight read writes benchmark layernorm",
+          "references": [
+            {
+              "title": "vLLM 0.10.0 · 融合内核中对 residual 的再次读取",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/csrc/layernorm_kernels.cu"
+            },
+            {
+              "title": "vllm/tests/kernels/core/test_layernorm.py at main · vllm-project/vllm · GitHub",
+              "url": "https://github.com/vllm-project/vllm/blob/main/tests/kernels/core/test_layernorm.py"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:hiascend.com aclnnAddRmsNorm x1 x2 gamma eps rstd y xOut 输出 接口 | site:github.com/vllm-project/vllm fused_add_rms_norm residual in place layernorm_kernels.cu output input epsilon | site:developer.sourcefind.cn DCU RMSNorm 算子 mctlass vllm hip 自定义扩展 | site:docs.pytorch.org RMSNorm gamma normalized shape eps torch nn formula | site:developer.sourcefind.cn/dtk DTK HIP 运行时 DCU 平台",
+      "references": [
+        {
+          "title": "aclnnAddRmsNorm--昇腾社区",
+          "url": "https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/80RC3alpha003/apiref/aolapi/context/aclnnAddRmsNorm.md"
+        },
+        {
+          "title": "vllm/csrc/layernorm_kernels.cu at main · vllm-project/vllm · GitHub",
+          "url": "https://github.com/vllm-project/vllm/blob/main/csrc/layernorm_kernels.cu"
+        },
+        {
+          "title": "RMSNorm — PyTorch main documentation",
+          "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.RMSNorm.html"
+        },
+        {
+          "title": "DTK-光合开发者社区",
+          "url": "https://developer.sourcefind.cn/dtk"
+        }
+      ],
+      "spoken": "真正影响移植的是算子的输入输出约定、线程与片上内存组织，以及框架怎样调用它。比如残差加 RMSNorm，有的 CUDA 实现直接改写输入和残差，昇腾库接口则有单独的归一化结果、逆均方根和相加结果。即使最后一行公式相同，漏接一个输出，下一层读到的残差就错了。",
+      "detail": "设最后一维宽度是 H，先算 `u=x+r`，再算 `a=(Σuᵢ²/H+ε)⁻¹ᐟ²`，输出 `yᵢ=uᵢaγᵢ`。我会用标准张量操作写一份独立参考，明确 u 在哪一步舍入、a 用什么精度累加、y 和 u 是否需要写回原来的缓冲区。先给两种后端相同的小矩阵，分别比对这些值。\n\n在 DCU 上，如果继续走 HIP 内核，就要核对原代码的归约宽度、向量加载、共享空间和流。昇腾上先检查现成的 `aclnnAddRmsNorm` 能否覆盖目标形状和类型，再决定要不要自己按 UB 容量分块。接回 PyTorch 时还要处理原地修改声明、异步执行和下游别名。最后把需要的格式转换与额外拷贝一起计时，不能只计厂商算子内部。",
+      "format": "independent-v2",
+      "origins": [
+        "web:aiinfra-014"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C Programming Guide",
+      "https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html"
+    ],
+    [
+      "牛客 · 科大讯飞推理工程部面经",
+      "https://www.nowcoder.com/discuss/944282956095320064?sourceSSR=post"
+    ],
+    [
+      "AIInfraGuide · 阿里 AI Infra 面经",
+      "https://github.com/caomaolufei/AIInfraGuide/blob/main/docs/interview/%E9%98%BF%E9%87%8C%E5%B7%B4%E5%B7%B4-AI-Infra-%E5%AE%9E%E4%B9%A0-%E4%B8%80%E4%BA%8C%E9%9D%A2.md"
+    ],
+    [
+      "头条 · 英特尔 AI Infra 工程师面经",
+      "https://www.toutiao.com/w/1878271336199244/"
+    ],
+    [
+      "Triton Tutorials",
+      "https://triton-lang.org/main/getting-started/tutorials/"
+    ],
+    [
+      "vLLM · Metrics",
+      "https://docs.vllm.ai/en/latest/design/metrics/"
+    ]
+  ]
+}

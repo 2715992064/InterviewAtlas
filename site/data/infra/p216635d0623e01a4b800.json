@@ -1,1 +1,299 @@
-@site/data/infra/p216635d0623e01a4b800.json
+{
+  "id": "point:p216635d0623e01a4b800",
+  "title": "缓存感知分块",
+  "questions": [
+    {
+      "title": "缓存感知分块与连续访存",
+      "prompt": "编写 GPU 算子时，如何安排 tile 和访问顺序，让访存连续并提高 L1、L2 的有效复用？",
+      "spoken": "缓存感知分块的核心是让一个 warp 的线程尽量访问连续、对齐且可复用的数据。先按输出 tile 组织线程块，让全局内存加载合并成少量 32B 事务，再把会被同一 block 多次使用的数据放进 shared memory 或寄存器，计算阶段反复复用。tile 大小要同时受 shared memory、寄存器、occupancy、边界浪费和算子算术强度约束，不能只追求更大。",
+      "detail": "以矩阵乘或卷积为例，一个 thread block 负责输出的二维 tile。线程先沿连续维加载 A/B 的子块，使同一 warp 的地址落在尽量少的 32B segment 中。加载后把数据放入 shared memory，并用 `__syncthreads()` 保证 block 内可见。随后每个线程从 shared memory 和寄存器中重复读取，完成多个 FMA，减少对 global memory 的重复访问。下一轮 tile 再加载，直到覆盖 K 维。\n\nL1 是每个 SM 附近的缓存，L2 在 GPU 内共享。它们是硬件管理的，代码不能假设“我写进 L1 就一定命中”。可以通过连续访问、地址对齐、合理 tile 顺序和适当的 cache hint 提高命中概率。shared memory 则是程序显式管理的片上存储，适合 block 内确定的复用，但会占用 SM 资源并可能发生 bank conflict。\n\ntile 选择要用资源方程约束。若 block 需要 `S_tile` 字节 shared memory、每线程 `R` 个寄存器、线程数为 `T`，则至少要满足 `S_tile` 不超过每个 SM 可分配的共享内存，`R×T` 不超过寄存器预算，同时还要保留足够 block 数维持 occupancy。tile 过小会增加 global load 和同步次数，过大会降低并发并增加边界浪费。最终应以 Nsight Compute 的 global load efficiency、L1/L2 hit rate、shared bank conflict、achieved occupancy、DRAM throughput 和 kernel 时间验证。",
+      "probes": [
+        {
+          "question": "怎样判断一个访问模式是否合并？",
+          "answer": "以一个 warp 的一次 load 为单位，看 32 个线程请求覆盖多少个 32B segment。连续的 float 地址通常能用少量事务完成，跨大步长访问会让每个线程触发独立事务。用 Nsight Compute 的 global load efficiency 和 sector 计数验证，不要只凭代码直觉。",
+          "interviewer_checks": "检查是否能把缓存、合并访问、tile 资源和性能证据联系起来。",
+          "answer_route": "先给判断标准，再说明实现细节和验证指标。",
+          "detail": "以一个 warp 的一次 load 为单位，看 32 个线程请求覆盖多少个 32B segment。连续的 float 地址通常能用少量事务完成，跨大步长访问会让每个线程触发独立事务。用 Nsight Compute 的 global load efficiency 和 sector 计数验证，不要只凭代码直觉。"
+        },
+        {
+          "question": "shared memory 和 L1 该怎么分工？",
+          "answer": "shared memory 适合 block 内明确且高复用的数据，程序可控但要付出搬运和同步成本。L1 适合小而不规则、由硬件管理的局部性。两者还共享片上资源，增大 shared allocation 可能减少可用 L1 和 block 并发。",
+          "interviewer_checks": "检查是否能把缓存、合并访问、tile 资源和性能证据联系起来。",
+          "answer_route": "先给判断标准，再说明实现细节和验证指标。",
+          "detail": "shared memory 适合 block 内明确且高复用的数据，程序可控但要付出搬运和同步成本。L1 适合小而不规则、由硬件管理的局部性。两者还共享片上资源，增大 shared allocation 可能减少可用 L1 和 block 并发。"
+        },
+        {
+          "question": "tile 变大为什么可能更慢？",
+          "answer": "tile 变大会增加 shared memory 和寄存器占用，导致每个 SM 同时驻留的 block 变少，甚至发生寄存器溢出到 local memory。边界 tile 的无效元素也更多。应扫一组 tile 形状，而不是默认越大越好。",
+          "interviewer_checks": "检查是否能把缓存、合并访问、tile 资源和性能证据联系起来。",
+          "answer_route": "先给判断标准，再说明实现细节和验证指标。",
+          "detail": "tile 变大会增加 shared memory 和寄存器占用，导致每个 SM 同时驻留的 block 变少，甚至发生寄存器溢出到 local memory。边界 tile 的无效元素也更多。应扫一组 tile 形状，而不是默认越大越好。"
+        },
+        {
+          "question": "如何处理边界 tile？",
+          "answer": "加载和写回都用谓词判断行列是否越界，越界线程不参与内存访问或写回。边界分支应尽量集中，避免让整个 warp 大量分化。还要验证 mask 不会把未初始化 shared 数据送入计算。",
+          "interviewer_checks": "检查是否能把缓存、合并访问、tile 资源和性能证据联系起来。",
+          "answer_route": "先给判断标准，再说明实现细节和验证指标。",
+          "detail": "加载和写回都用谓词判断行列是否越界，越界线程不参与内存访问或写回。边界分支应尽量集中，避免让整个 warp 大量分化。还要验证 mask 不会把未初始化 shared 数据送入计算。"
+        },
+        {
+          "question": "为什么连续访问仍可能性能差？",
+          "answer": "除了地址合并，还要看访问是否对齐、是否被重复加载、是否受到 bank conflict、L2 竞争或低 occupancy 影响。一个 warp 的 load 可能很漂亮，但如果每个元素只做一次简单运算，算子仍会受 DRAM 带宽限制。",
+          "interviewer_checks": "检查是否能把缓存、合并访问、tile 资源和性能证据联系起来。",
+          "answer_route": "先给判断标准，再说明实现细节和验证指标。",
+          "detail": "除了地址合并，还要看访问是否对齐、是否被重复加载、是否受到 bank conflict、L2 竞争或低 occupancy 影响。一个 warp 的 load 可能很漂亮，但如果每个元素只做一次简单运算，算子仍会受 DRAM 带宽限制。"
+        },
+        {
+          "question": "shared memory bank conflict 怎么识别？",
+          "answer": "同一 warp 同时访问同一 bank 的不同地址会串行化。Nsight Compute 能报告 bank conflict，代码上可通过改变 tile 的 leading dimension、加 padding 或转置布局减少冲突。访问同一地址的广播与不同地址冲突要区分。",
+          "interviewer_checks": "检查是否能把缓存、合并访问、tile 资源和性能证据联系起来。",
+          "answer_route": "先给判断标准，再说明实现细节和验证指标。",
+          "detail": "同一 warp 同时访问同一 bank 的不同地址会串行化。Nsight Compute 能报告 bank conflict，代码上可通过改变 tile 的 leading dimension、加 padding 或转置布局减少冲突。访问同一地址的广播与不同地址冲突要区分。"
+        },
+        {
+          "question": "L2 复用和 shared memory 复用有什么差别？",
+          "answer": "L2 复用发生在不同 SM 或不同 block 之间，由硬件缓存和调度决定，延迟与容量不可由 kernel 精确控制。shared memory 复用发生在 block 内，容量小但可显式安排。两者可以同时利用，不能把 L2 命中当成确定性保证。",
+          "interviewer_checks": "检查是否能把缓存、合并访问、tile 资源和性能证据联系起来。",
+          "answer_route": "先给判断标准，再说明实现细节和验证指标。",
+          "detail": "L2 复用发生在不同 SM 或不同 block 之间，由硬件缓存和调度决定，延迟与容量不可由 kernel 精确控制。shared memory 复用发生在 block 内，容量小但可显式安排。两者可以同时利用，不能把 L2 命中当成确定性保证。"
+        },
+        {
+          "question": "如何根据算术强度决定是否分块？",
+          "answer": "估算每次从 DRAM 取入的字节数与完成的 FLOP 比值。算术强度低的算子优先减少字节和提高合并访问，高算术强度算子则要把 tile 复用做足以隐藏加载成本。最终用 roofline 和实测带宽验证。",
+          "interviewer_checks": "检查是否能把缓存、合并访问、tile 资源和性能证据联系起来。",
+          "answer_route": "先给判断标准，再说明实现细节和验证指标。",
+          "detail": "估算每次从 DRAM 取入的字节数与完成的 FLOP 比值。算术强度低的算子优先减少字节和提高合并访问，高算术强度算子则要把 tile 复用做足以隐藏加载成本。最终用 roofline 和实测带宽验证。"
+        },
+        {
+          "question": "非连续 Tensor 的 stride 会怎样影响 tile？",
+          "answer": "若线程沿 stride 很大的维度加载，warp 请求会分散到更多 segment。可在 kernel 前做布局转换，或重新映射线程让连续维度由 lane 负责。转换本身有成本，需比较一次性转置与长期复用收益。",
+          "interviewer_checks": "检查是否能把缓存、合并访问、tile 资源和性能证据联系起来。",
+          "answer_route": "先给判断标准，再说明实现细节和验证指标。",
+          "detail": "若线程沿 stride 很大的维度加载，warp 请求会分散到更多 segment。可在 kernel 前做布局转换，或重新映射线程让连续维度由 lane 负责。转换本身有成本，需比较一次性转置与长期复用收益。"
+        },
+        {
+          "question": "怎样证明优化没有牺牲正确性？",
+          "answer": "对齐边界、随机 stride、不同 dtype 和奇异尺寸做 bitwise 或容差比较，再跑 sanitizer 检查越界和 race。性能数据要固定 GPU、频率、输入和 warmup，避免把首次分配或编译时间算进 kernel。",
+          "interviewer_checks": "检查是否能把缓存、合并访问、tile 资源和性能证据联系起来。",
+          "answer_route": "先给判断标准，再说明实现细节和验证指标。",
+          "detail": "对齐边界、随机 stride、不同 dtype 和奇异尺寸做 bitwise 或容差比较，再跑 sanitizer 检查越界和 race。性能数据要固定 GPU、频率、输入和 warmup，避免把首次分配或编译时间算进 kernel。"
+        }
+      ],
+      "origins": [
+        "infra:IG147-Q03",
+        "infra:IG161-Q03"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "先让 warp 访问连续并对齐的 global memory，再把 block 内会复用的数据搬到 shared memory/寄存器，tile 大小由复用、资源和并发共同决定。"
+          },
+          {
+            "label": "原理链路",
+            "body": "输出 tile 映射线程块 → 合并加载 global memory → shared memory 暂存 → 寄存器累加 → 同步复用 → 写回连续输出。"
+          },
+          {
+            "label": "工程落地",
+            "body": "同时检查 tile 形状、stride、对齐、shared bank、寄存器、occupancy、边界处理和不同架构的 L1/shared 配置。"
+          },
+          {
+            "label": "性能证据",
+            "body": "使用 Nsight Compute 看 global load efficiency、L1/L2 hit、shared bank conflict、achieved occupancy、DRAM 带宽和 kernel 时间。"
+          },
+          {
+            "label": "故障边界",
+            "body": "tile 过大可能寄存器溢出或 occupancy 降低，过小会增加加载和同步；非连续 stride、边界掩码和 bank conflict 也会抵消收益。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "显式 shared tiling 提供可控复用，代价是同步、资源占用和代码复杂度；纯依赖硬件 cache 更简单，但对访问模式的稳定性要求更高。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "memory",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "CUDA Programming Guide SIMT Kernels",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html",
+          "summary": "官方说明 warp 合并访问、32B 事务、tile kernel 和共享内存使用。"
+        },
+        {
+          "title": "CUDA Programming Model GPU Memory",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html",
+          "summary": "官方介绍每个 SM 的 L1/统一数据缓存、共享内存以及 GPU 共享 L2。"
+        },
+        {
+          "title": "CUDA C++ Best Practices Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html",
+          "summary": "官方给出合并访问、事务利用率和共享内存优化原则。"
+        }
+      ]
+    },
+    {
+      "title": "专家深挖 · 缓存感知分块 · 并发与调度",
+      "prompt": "面试官围绕 缓存感知分块 的并发与调度会怎么拷问？",
+      "spoken": "缓存感知分块的追问应落在并发和调度细节。真正要回答的是一个 tile 由哪些线程加载、何时同步、怎样避免 bank conflict 和寄存器溢出、不同 tile 之间如何保持 L2 复用，以及如何用 profiler 证明性能改善来自更少的内存事务。",
+      "detail": "一个可解释的实现通常把 block 映射到输出 tile，把 warp 映射到 tile 的行或列。global load 阶段让 lane 以连续地址搬入 shared memory，必要时用向量化 load 或异步 copy。完成搬运后用 block 级同步，再在寄存器中做内层累加。若使用 `cp.async` 或类似流水线，可以把当前 tile 的计算与下一 tile 的加载重叠，但必须管理 group commit、wait 和 shared memory 生命周期。\n\n调度上要看三个层面。SM 能同时驻留多少 block 取决于线程数、寄存器和 shared memory；block 太大可能减少并发，block 太小则无法摊平同步和调度开销。warp 内的 load/store 要尽量同构，否则分支会让部分 lane 空转。跨 block 的复用不能依赖执行顺序，只能寄希望于 L2 或重新设计数据分区。\n\n验证时固定输入和 GPU，比较优化前后每个 warp 的 global transaction 数、shared bank conflict、L1/L2 命中、active warps、stall reason、DRAM 带宽和总时延。若只看到 occupancy 上升，却没有内存事务下降或 kernel 时间改善，说明调度优化可能没有击中瓶颈。",
+      "probes": [
+        {
+          "question": "一个 warp 应该负责 tile 的哪一部分？",
+          "answer": "常见做法是让 warp 负责连续的一行、列或子块，使 lane 的地址连续并易于向量化。具体映射要结合输入布局和计算复用，不能固定套用“一个 warp 一行”。用事务数量和寄存器访问模式验证映射是否合理。",
+          "interviewer_checks": "检查能否从线程映射、异步流水、资源预算和分析指标回答并发追问。",
+          "answer_route": "先说明调度策略，再给出可验证证据和失败边界。",
+          "detail": "常见做法是让 warp 负责连续的一行、列或子块，使 lane 的地址连续并易于向量化。具体映射要结合输入布局和计算复用，不能固定套用“一个 warp 一行”。用事务数量和寄存器访问模式验证映射是否合理。"
+        },
+        {
+          "question": "异步 copy 怎样和计算重叠？",
+          "answer": "把 shared memory 划成多个 stage，当前 stage 做矩阵乘时，另一个 stage 由异步 copy 预取下一 tile。每次提交后要等待对应 stage 完成，再覆盖旧数据。同步点和生命周期管理错了会读到未完成或已覆盖的数据。",
+          "interviewer_checks": "检查能否从线程映射、异步流水、资源预算和分析指标回答并发追问。",
+          "answer_route": "先说明调度策略，再给出可验证证据和失败边界。",
+          "detail": "把 shared memory 划成多个 stage，当前 stage 做矩阵乘时，另一个 stage 由异步 copy 预取下一 tile。每次提交后要等待对应 stage 完成，再覆盖旧数据。同步点和生命周期管理错了会读到未完成或已覆盖的数据。"
+        },
+        {
+          "question": "block 数量很多时，如何保证 L2 复用？",
+          "answer": "不能依赖 block 执行顺序。可通过 grid swizzle 让相邻 block 重用相近区域，或把公共数据显式搬到更高层缓存/共享内存。即便如此，仍要用 L2 hit 和 DRAM 流量验证，因为其他 kernel 和多租户会改变缓存状态。",
+          "interviewer_checks": "检查能否从线程映射、异步流水、资源预算和分析指标回答并发追问。",
+          "answer_route": "先说明调度策略，再给出可验证证据和失败边界。",
+          "detail": "不能依赖 block 执行顺序。可通过 grid swizzle 让相邻 block 重用相近区域，或把公共数据显式搬到更高层缓存/共享内存。即便如此，仍要用 L2 hit 和 DRAM 流量验证，因为其他 kernel 和多租户会改变缓存状态。"
+        },
+        {
+          "question": "寄存器压力从哪里来？",
+          "answer": "每线程累加器数量、展开因子、临时地址和向量化变量都会增加寄存器。使用 `ptxas` 或 profiler 查看 registers/thread 和 local memory，必要时减少展开、缩小 tile 或把部分状态放回 shared。",
+          "interviewer_checks": "检查能否从线程映射、异步流水、资源预算和分析指标回答并发追问。",
+          "answer_route": "先说明调度策略，再给出可验证证据和失败边界。",
+          "detail": "每线程累加器数量、展开因子、临时地址和向量化变量都会增加寄存器。使用 `ptxas` 或 profiler 查看 registers/thread 和 local memory，必要时减少展开、缩小 tile 或把部分状态放回 shared。"
+        },
+        {
+          "question": "如何判断是延迟受限还是带宽受限？",
+          "answer": "看 DRAM throughput、memory pipe utilization 和 stall reason。带宽接近峰值且计算单元空闲时优先减少字节或提高合并，带宽不高但等待内存长时可能是延迟、低 occupancy 或访问不规则。",
+          "interviewer_checks": "检查能否从线程映射、异步流水、资源预算和分析指标回答并发追问。",
+          "answer_route": "先说明调度策略，再给出可验证证据和失败边界。",
+          "detail": "看 DRAM throughput、memory pipe utilization 和 stall reason。带宽接近峰值且计算单元空闲时优先减少字节或提高合并，带宽不高但等待内存长时可能是延迟、低 occupancy 或访问不规则。"
+        },
+        {
+          "question": "为什么 occupancy 高不等于更快？",
+          "answer": "occupancy 只表示驻留 warps 的上限，不代表它们有效执行。若 kernel 已被带宽、指令依赖、bank conflict 或同步限制，提高 occupancy 不会改善关键瓶颈，甚至会增加资源竞争。",
+          "interviewer_checks": "检查能否从线程映射、异步流水、资源预算和分析指标回答并发追问。",
+          "answer_route": "先说明调度策略，再给出可验证证据和失败边界。",
+          "detail": "occupancy 只表示驻留 warps 的上限，不代表它们有效执行。若 kernel 已被带宽、指令依赖、bank conflict 或同步限制，提高 occupancy 不会改善关键瓶颈，甚至会增加资源竞争。"
+        },
+        {
+          "question": "warp 分支会怎样影响 tile 边界？",
+          "answer": "边界 mask 让部分 lane 不加载或不写回，warp 仍按最长路径执行。可为主体区域走无分支快路径，把边界单独处理，或选择合适 tile 降低尾块比例。",
+          "interviewer_checks": "检查能否从线程映射、异步流水、资源预算和分析指标回答并发追问。",
+          "answer_route": "先说明调度策略，再给出可验证证据和失败边界。",
+          "detail": "边界 mask 让部分 lane 不加载或不写回，warp 仍按最长路径执行。可为主体区域走无分支快路径，把边界单独处理，或选择合适 tile 降低尾块比例。"
+        },
+        {
+          "question": "shared layout 如何减少 bank conflict？",
+          "answer": "让相邻 lane 映射到不同 bank，矩阵转置时常在 leading dimension 加一列 padding，避免同一列落到同一 bank。需要结合元素大小和硬件 bank 宽度检查，不能只凭二维数组直觉。",
+          "interviewer_checks": "检查能否从线程映射、异步流水、资源预算和分析指标回答并发追问。",
+          "answer_route": "先说明调度策略，再给出可验证证据和失败边界。",
+          "detail": "让相邻 lane 映射到不同 bank，矩阵转置时常在 leading dimension 加一列 padding，避免同一列落到同一 bank。需要结合元素大小和硬件 bank 宽度检查，不能只凭二维数组直觉。"
+        },
+        {
+          "question": "怎样做公平的前后对比？",
+          "answer": "固定 GPU 型号、时钟策略、驱动、输入分布、warmup、迭代次数和同步方式。报告中位数、P95 和 kernel-only 时间，同时记录编译、分配和 H2D 时间是否被排除。",
+          "interviewer_checks": "检查能否从线程映射、异步流水、资源预算和分析指标回答并发追问。",
+          "answer_route": "先说明调度策略，再给出可验证证据和失败边界。",
+          "detail": "固定 GPU 型号、时钟策略、驱动、输入分布、warmup、迭代次数和同步方式。报告中位数、P95 和 kernel-only 时间，同时记录编译、分配和 H2D 时间是否被排除。"
+        },
+        {
+          "question": "异步流水出现错误时优先查什么？",
+          "answer": "先检查每个 stage 的写入完成、wait、使用和覆盖顺序，再用 compute-sanitizer 检查 race 和越界。确认单 stage 同步版本正确后，再逐步增加 stage 数，避免同时引入多个变量。",
+          "interviewer_checks": "检查能否从线程映射、异步流水、资源预算和分析指标回答并发追问。",
+          "answer_route": "先说明调度策略，再给出可验证证据和失败边界。",
+          "detail": "先检查每个 stage 的写入完成、wait、使用和覆盖顺序，再用 compute-sanitizer 检查 race 和越界。确认单 stage 同步版本正确后，再逐步增加 stage 数，避免同时引入多个变量。"
+        }
+      ],
+      "origins": [
+        "web:expert-115-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "并发优化要同时安排加载、同步、计算和下一 tile 的预取，并用资源预算保证足够驻留 block；跨 block 复用不能靠执行顺序假设。"
+          },
+          {
+            "label": "原理链路",
+            "body": "block/warp 映射 tile → 连续 global load → shared/寄存器复用 → 同步或异步流水 → 下一 tile 预取 → 写回。"
+          },
+          {
+            "label": "工程落地",
+            "body": "调节 block、warp、tile、stage 数和 shared layout，检查寄存器溢出、bank conflict、边界 mask 与多架构差异。"
+          },
+          {
+            "label": "性能证据",
+            "body": "比较 global transactions、L1/L2 hit、bank conflict、active warps、stall reason、DRAM 带宽与端到端时间。"
+          },
+          {
+            "label": "故障边界",
+            "body": "过度流水会增加 shared 占用和同步复杂度，过度并发会降低 occupancy；错误的跨 block 依赖会造成竞态或结果不稳定。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "更复杂的异步分块能隐藏内存延迟，代价是状态管理和调试成本；简单同步版本更易验证，应以瓶颈证据决定。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "kernel",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "CUDA Programming Guide SIMT Kernels",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html",
+          "summary": "官方说明 2D tile、warp 合并访问以及共享内存中的同步和访问模式。"
+        },
+        {
+          "title": "CUDA Programming Model",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html",
+          "summary": "官方说明 block 调度到 SM、寄存器和 shared memory 对并发的约束。"
+        },
+        {
+          "title": "CUDA Best Practices Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html",
+          "summary": "官方建议用合并访问和分析器指标验证内存效率。"
+        }
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C++ Best Practices Guide：Strided Accesses and L2 Cache",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#strided-accesses"
+    ],
+    [
+      "CUDA C++ Best Practices Guide：Shared Memory Tiling",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#shared-memory-in-matrix-multiplication-c-ab"
+    ],
+    [
+      "SGLang Documentation",
+      "https://docs.sglang.ai/"
+    ]
+  ]
+}

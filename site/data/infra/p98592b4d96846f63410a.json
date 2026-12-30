@@ -1,1 +1,297 @@
-@site/data/infra/p98592b4d96846f63410a.json
+{
+  "id": "point:p98592b4d96846f63410a",
+  "title": "异步 RL 调度与策略滞后",
+  "questions": [
+    {
+      "title": "异步 RL 调度与策略滞后",
+      "prompt": "异步 RL 调度与策略滞后：在 RL 训练流程中，如何将预训练权重同步至推理引擎？",
+      "spoken": "异步 RL 中，trainer 更新 policy 后要把一个带版本号的权重快照发送给 rollout/inference engine。实现上先做一次完整 seed，同步所有参数、分片布局、dtype 和 tokenizer/config，再在每个训练 step 产出增量或分片 checkpoint，通过 NCCL/HCCL、共享存储或 RPC 传到 rollout worker。rollout worker 在安全的 reload 边界应用权重，校验 checksum 和版本，随后用新 policy 生成样本。样本必须携带生成时的 policy_version，trainer 计算时据此限制或修正 policy lag，不能把旧策略样本当成当前策略样本。",
+      "detail": "把流程拆成四个状态。trainer 维护当前训练版本 v，完成 optimizer step 后冻结一个可导出的权重视图，按 HF/引擎坐标转换并写入 checkpoint engine。rollout worker 接收 seed 或 delta，先校验参数清单、shape、dtype、分片和 checksum，再在请求边界或双缓冲中完成 reload，提交成功后把 active_version 更新为 v。正在生成的请求通常继续使用旧版本，不能在 kernel 中途换权重。\n\n同步方式按拓扑选择。共享 GPU 可用进程内或共享内存方式，分离 trainer/rollout 可用 NCCL、HCCL、RPC 或共享存储。全量广播简单但流量随模型大小增长。verl 的 delta weight sync 会对每个 rank 的本地 shard 做 bit-exact diff，只发送 changed positions/values，并用 checksum 验证无损重建，适合更新稀疏且链路昂贵的场景。\n\n调度器需要同时处理权重刷新、rollout 生成、训练消费和过期样本。设置最大 policy lag、样本 TTL、队列水位和 reload 超时，记录 produced_version、consumed_version、active_version、样本年龄和丢弃率。验收要比较同步流量、reload 时间、生成吞吐、KL/importance ratio、reward、训练稳定性和故障恢复。",
+      "probes": [
+        {
+          "question": "为什么异步 RL 样本必须带 policy_version？【题库索引:p98592b4d96846f63410a.json-0-0】",
+          "answer": "因为样本可能由旧版本 policy 生成，trainer 需要知道行为策略与当前策略的距离。版本号用于计算样本年龄、限制最大 lag、做 importance correction 或丢弃过期样本。没有它就无法解释训练不稳定或 reward 变化。【题库索引:p98592b4d96846f63410a.json-0-0】",
+          "interviewer_checks": "检查版本、seed/delta、reload 原子性、policy lag、样本 TTL 和恢复。",
+          "answer_route": "先给权重生命周期，再说明传输、版本和训练校正。",
+          "detail": "围绕异步 RL 权重同步展开。"
+        },
+        {
+          "question": "第一次同步为什么通常要做完整 seed？【题库索引:p98592b4d96846f63410a.json-0-1】",
+          "answer": "rollout engine 需要一个完整且一致的基线，后续 delta 才有明确的比较快照。seed 同时建立参数命名、分片、dtype、tokenizer/config 和 checksum 约定。seed 失败时不能继续应用增量。【题库索引:p98592b4d96846f63410a.json-0-1】",
+          "interviewer_checks": "检查版本、seed/delta、reload 原子性、policy lag、样本 TTL 和恢复。",
+          "answer_route": "先给权重生命周期，再说明传输、版本和训练校正。",
+          "detail": "围绕异步 RL 权重同步展开。"
+        },
+        {
+          "question": "权重 reload 应该在什么边界发生？【题库索引:p98592b4d96846f63410a.json-0-2】",
+          "answer": "应在请求/批次边界或双缓冲切换点发生，等待正在使用旧权重的 kernel 和 KV 生命周期完成。不能在一个生成序列或一个 batch 的中间替换参数，否则同一序列会混用两个 policy 版本。【题库索引:p98592b4d96846f63410a.json-0-2】",
+          "interviewer_checks": "检查版本、seed/delta、reload 原子性、policy lag、样本 TTL 和恢复。",
+          "answer_route": "先给权重生命周期，再说明传输、版本和训练校正。",
+          "detail": "围绕异步 RL 权重同步展开。"
+        },
+        {
+          "question": "全量广播和 delta sync 怎么选？【题库索引:p98592b4d96846f63410a.json-0-3】",
+          "answer": "全量广播实现简单、每次状态完整，但流量和 staging 随模型大小增长。delta sync 只传 changed positions/values，更新稀疏时节省链路，但需要基线快照、索引编码和 checksum。按更新稀疏度、网络拓扑和同步频率测量。【题库索引:p98592b4d96846f63410a.json-0-3】",
+          "interviewer_checks": "检查版本、seed/delta、reload 原子性、policy lag、样本 TTL 和恢复。",
+          "answer_route": "先给权重生命周期，再说明传输、版本和训练校正。",
+          "detail": "围绕异步 RL 权重同步展开。"
+        },
+        {
+          "question": "delta sync 怎样保证不丢更新？【题库索引:p98592b4d96846f63410a.json-0-4】",
+          "answer": "每个 rank 对自己的 shard 做 bit-exact diff，发送位置和值以及参数 manifest，接收端按同一静态 slot table 重建，并在 flush 后校验 checksum。计数触发器和参数顺序必须在所有 rank 一致，异常时回退完整 seed。【题库索引:p98592b4d96846f63410a.json-0-4】",
+          "interviewer_checks": "检查版本、seed/delta、reload 原子性、policy lag、样本 TTL 和恢复。",
+          "answer_route": "先给权重生命周期，再说明传输、版本和训练校正。",
+          "detail": "围绕异步 RL 权重同步展开。"
+        },
+        {
+          "question": "policy lag 应该如何限制？【题库索引:p98592b4d96846f63410a.json-0-5】",
+          "answer": "设 active_version−sample_version 或 step 差值上限，并按样本 TTL、队列水位和训练阶段丢弃/降权旧样本。高吞吐场景可允许小 lag，但要监控 KL、importance ratio、reward 和训练稳定性，超过阈值暂停 rollout 或强制刷新。【题库索引:p98592b4d96846f63410a.json-0-5】",
+          "interviewer_checks": "检查版本、seed/delta、reload 原子性、policy lag、样本 TTL 和恢复。",
+          "answer_route": "先给权重生命周期，再说明传输、版本和训练校正。",
+          "detail": "围绕异步 RL 权重同步展开。"
+        },
+        {
+          "question": "训练和 rollout 同时更新时如何避免读写冲突？【题库索引:p98592b4d96846f63410a.json-0-6】",
+          "answer": "trainer 导出冻结视图或 checkpoint shard，rollout 端写入 inactive buffer，校验完成后原子切换 active pointer。旧版本仍被在途请求引用时保留到引用计数归零，再回收，避免半更新和 use-after-free。【题库索引:p98592b4d96846f63410a.json-0-6】",
+          "interviewer_checks": "检查版本、seed/delta、reload 原子性、policy lag、样本 TTL 和恢复。",
+          "answer_route": "先给权重生命周期，再说明传输、版本和训练校正。",
+          "detail": "围绕异步 RL 权重同步展开。"
+        },
+        {
+          "question": "同步链路故障怎样恢复？【题库索引:p98592b4d96846f63410a.json-0-7】",
+          "answer": "记录 checkpoint id、版本、分片、checksum 和重试次数。rollout worker 保留上一个有效版本，delta 失败或 checksum 不一致时丢弃临时状态并重新拉取完整 seed，训练端根据 lag 策略暂停或降低样本消费。【题库索引:p98592b4d96846f63410a.json-0-7】",
+          "interviewer_checks": "检查版本、seed/delta、reload 原子性、policy lag、样本 TTL 和恢复。",
+          "answer_route": "先给权重生命周期，再说明传输、版本和训练校正。",
+          "detail": "围绕异步 RL 权重同步展开。"
+        },
+        {
+          "question": "如何判断同步开销是否拖慢 RL？【题库索引:p98592b4d96846f63410a.json-0-8】",
+          "answer": "测权重导出、网络传输、接收重建、reload、阻塞时间和 rollout throughput，按模型大小、更新频率和 delta 稀疏度分桶。把同步时间与生成、训练、队列等待对齐，不能只看网络带宽峰值。【题库索引:p98592b4d96846f63410a.json-0-8】",
+          "interviewer_checks": "检查版本、seed/delta、reload 原子性、policy lag、样本 TTL 和恢复。",
+          "answer_route": "先给权重生命周期，再说明传输、版本和训练校正。",
+          "detail": "围绕异步 RL 权重同步展开。"
+        },
+        {
+          "question": "异步权重同步的上线验收看什么？【题库索引:p98592b4d96846f63410a.json-0-9】",
+          "answer": "固定模型、拓扑和采样配置，验证版本单调、checksum、reload 原子性、最大 lag、过期样本处理、reward/KL/importance ratio、吞吐、同步流量、故障恢复和回滚。任何混版生成或无界 lag 都应阻断上线。【题库索引:p98592b4d96846f63410a.json-0-9】",
+          "interviewer_checks": "检查版本、seed/delta、reload 原子性、policy lag、样本 TTL 和恢复。",
+          "answer_route": "先给权重生命周期，再说明传输、版本和训练校正。",
+          "detail": "围绕异步 RL 权重同步展开。"
+        }
+      ],
+      "origins": [
+        "infra:IG067-Q08",
+        "infra:IG117-Q04",
+        "infra:IG133-Q03",
+        "infra:IG133-Q04"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "异步 RL 中，trainer 更新 policy 后要把一个带版本号的权重快照发送给 rollout/inference engine。实现上先做一次完整 seed，同步所有参数、分片布局、dtype 和 tokenizer/config，再在每个训练 step 产出增量或分片 checkpoint，通过 NCCL/HCCL、共享存储或 RPC 传到 rollout worker。rollout worker 在安全的 reload 边界应用权重，校验 checksum 和版本，随后用新 policy 生成样本。样本必须携带生成时的 policy_version，trainer 计算时据此限制或修正 policy lag，不能把旧策略样本当成当前策略样本。"
+          },
+          {
+            "label": "原理链路",
+            "body": "把流程拆成四个状态。trainer 维护当前训练版本 v，完成 optimizer step 后冻结一个可导出的权重视图，按 HF/引擎坐标转换并写入 checkpoint engine。rollout worker 接收 seed 或 delta，先校验参数清单、shape、dtype、分片和 checksum，再在请求边界或双缓冲中完成 reload，提交成功后把 active_version 更新为 v。正在生成的请求通常继续使用旧版本，不能在 kernel 中途换权重。\n\n同步方式按拓扑选择。共享 GPU 可用进程内或共享内存方式，分离 trainer/rollout 可用 NCCL、HCCL、RPC 或共享存储。全量广播简单但流量随模型大小增长。verl 的 delta weight sync 会对每个 rank 的本地 shard 做 bit-exact diff，只发送 changed positions/values，并用 checksum 验证无损重建，适合更新稀疏且链路昂贵的场景。\n\n调度器需要同时处理权重刷新、rollout 生成、训练消费和过期样本。设置最大 policy lag、样本 TTL、队列水位和 reload 超时，记录 produced_version、consumed_version、active_version、样本年龄和丢弃率。验收要比较同步流量、reload 时间、生成吞吐、KL/importance ratio、reward、训练稳定性和故障恢复。"
+          },
+          {
+            "label": "工程落地",
+            "body": "建立 seed/delta、版本、checksum、双缓冲 reload、样本 TTL 和最大 lag 机制，保留完整 seed 回退。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录导出、传输、重建、reload、同步阻塞、生成吞吐、训练吞吐和 delta 稀疏度。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖半更新、checksum 失败、网络中断、worker 重启、过期样本、版本回退和在途请求。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "delta 降低同步流量，原子 reload 与 lag 控制保证训练语义，最终按吞吐、稳定性和恢复验收。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "distributed",
+      "probe_subtype": "distributed",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "Delta Weight Sync — verl",
+          "url": "https://verl.readthedocs.io/en/latest/advance/delta_weight_sync.html",
+          "summary": "官方文档说明分离 trainer/rollout 的增量权重同步、bit-exact diff、checksum 和 sharded gather。"
+        },
+        {
+          "title": "FP8 RL in verl",
+          "url": "https://verl.readthedocs.io/en/latest/low_precision/fp8.html",
+          "summary": "说明 rollout engine 的权重 reload、量化权重同步与训练/推理精度分离。"
+        },
+        {
+          "title": "Ascend Backend Features Guide — verl",
+          "url": "https://verl.readthedocs.io/en/latest/ascend_tutorial/en/feature_support/ascend_backend_features.html",
+          "summary": "说明 checkpoint engine 作为 trainer 与 inference 侧的统一权重同步抽象，以及 HCCL/NCCL 后端。"
+        }
+      ]
+    },
+    {
+      "title": "专家深挖 · 异步 RL 调度与策略滞后 · 并发与调度",
+      "prompt": "面试官围绕 异步 RL 调度与策略滞后 的并发与调度会怎么拷问？",
+      "spoken": "异步 RL 的调度目标是让 trainer、rollout、reward/environment 和 weight-sync 链路互相解耦，同时把 policy lag 控制在可接受范围。核心队列要有版本、样本年龄、状态和 deadline，调度器按 rollout capacity、训练 batch 水位和最大 off-policy threshold 决定生成、等待、丢弃或刷新。长尾环境请求要异步 co-route，避免占住整个 batch。监控 gen、update_actor、update_weights、switch_wait、队列深度、sampleable_count、lag 和丢弃率，才能看出 GPU 空转或过期样本。",
+      "detail": "将系统拆成 rollout server、transfer queue、trainer consumer 和 weight-sync coordinator。rollout 请求进入可取消队列，生成完成的 trajectory 带 policy_version、token、reward、log-prob 和时间戳，TransferQueue 按完整 group 或 batch 组装后交给 trainer。trainer 只消费满足 batch size、TTL 和 lag 条件的样本，旧样本可等待刷新、降权或丢弃。\n\nverl 的 V1 async trainer 把 `separate_async`、`colocate_async` 和 switching 作为不同资源模式，并暴露 timing_s/gen、update_actor、update_weights、switch_wait、switch_to_rollout、switch_to_trainer 等指标。调度时先平衡 trainer/rollout 资源，再设置 parameter_sync_step，按 workload 选择 max_off_policy_threshold 与 drop/wait，最后根据 trainer idle time 决定是否启用切换。\n\n并发控制要同时限制 rollout worker 数、每 worker in-flight 请求、环境 session、KV/cache 预算和 transfer queue 水位。长尾请求采用异步 co-routing 或独立池，避免 head-of-line blocking。异常、取消、worker 重启和 checkpoint 恢复要保留样本状态，未完成轨迹可重发，已完成 sibling 不应重复训练。验收看吞吐、GPU idle、lag 分布、reward/KL、丢弃率、P99 和恢复时间。",
+      "probes": [
+        {
+          "question": "队列里一条 trajectory 需要带哪些元数据？【题库索引:p98592b4d96846f63410a.json-1-0】",
+          "answer": "至少带 prompt/group id、token 序列、policy_version、生成时间、reward、old log-prob、mask、环境状态、重试次数和完成状态。trainer 依靠这些字段判断样本是否完整、是否过期、是否能组成 group，以及如何做 KL/importance correction。【题库索引:p98592b4d96846f63410a.json-1-0】",
+          "interviewer_checks": "检查 queue 元数据、lag threshold、drop/wait、长尾并发、switch 指标和恢复。",
+          "answer_route": "先画队列/版本流，再给调度策略与质量证据。",
+          "detail": "围绕异步 RL 并发与调度展开。"
+        },
+        {
+          "question": "max_off_policy_threshold 该怎么设？【题库索引:p98592b4d96846f63410a.json-1-1】",
+          "answer": "先用实验观察 policy lag 对 KL、importance ratio、reward 和训练稳定性的影响，再设置可接受的版本差或样本年龄上限。吞吐优先场景可放宽，质量敏感场景应缩小并选择 wait/drop。上线后按 lag 分布和丢弃率持续校准。【题库索引:p98592b4d96846f63410a.json-1-1】",
+          "interviewer_checks": "检查 queue 元数据、lag threshold、drop/wait、长尾并发、switch 指标和恢复。",
+          "answer_route": "先画队列/版本流，再给调度策略与质量证据。",
+          "detail": "围绕异步 RL 并发与调度展开。"
+        },
+        {
+          "question": "为什么要同时有 drop 和 wait 两种策略？【题库索引:p98592b4d96846f63410a.json-1-2】",
+          "answer": "wait 保留样本但可能让 trainer 或 rollout 空等，drop 保证新鲜度却浪费已生成计算。策略取决于 lag 容忍度、生成成本、队列水位和 batch 组装难度。应把选择写入指标和回滚配置，不能固定一种策略。【题库索引:p98592b4d96846f63410a.json-1-2】",
+          "interviewer_checks": "检查 queue 元数据、lag threshold、drop/wait、长尾并发、switch 指标和恢复。",
+          "answer_route": "先画队列/版本流，再给调度策略与质量证据。",
+          "detail": "围绕异步 RL 并发与调度展开。"
+        },
+        {
+          "question": "如何避免长尾 rollout 阻塞整个 batch？【题库索引:p98592b4d96846f63410a.json-1-3】",
+          "answer": "把环境调用和生成请求拆成异步任务，使用 co-routing、超时和独立长尾池。batcher 允许先组装完整且未过期的 group，长尾请求单独重试或取消。监控 per-sample time、remaining、sampleable_count 和队列年龄。【题库索引:p98592b4d96846f63410a.json-1-3】",
+          "interviewer_checks": "检查 queue 元数据、lag threshold、drop/wait、长尾并发、switch 指标和恢复。",
+          "answer_route": "先画队列/版本流，再给调度策略与质量证据。",
+          "detail": "围绕异步 RL 并发与调度展开。"
+        },
+        {
+          "question": "parameter_sync_step 会影响什么？【题库索引:p98592b4d96846f63410a.json-1-4】",
+          "answer": "它控制训练更新几步后刷新 rollout 权重。同步更频繁可减小 policy lag，但增加 weight-sync 流量和 reload 阻塞。同步更稀疏提高生成吞吐，却可能让样本更 off-policy。按 batch-size invariant、同步成本和 lag 上限共同选择。【题库索引:p98592b4d96846f63410a.json-1-4】",
+          "interviewer_checks": "检查 queue 元数据、lag threshold、drop/wait、长尾并发、switch 指标和恢复。",
+          "answer_route": "先画队列/版本流，再给调度策略与质量证据。",
+          "detail": "围绕异步 RL 并发与调度展开。"
+        },
+        {
+          "question": "trainer idle time 为什么是重要指标？【题库索引:p98592b4d96846f63410a.json-1-5】",
+          "answer": "separate_async 中 trainer 可能在等待 rollout 或样本组装，GPU 空转并不等于系统计算不足。若 `timing_s/gen` 持续占据空闲时间，可用 hybrid switching 或增加 rollout capacity。若 rollout 已满而 trainer 忙，则应优化 actor update 或 transfer。【题库索引:p98592b4d96846f63410a.json-1-5】",
+          "interviewer_checks": "检查 queue 元数据、lag threshold、drop/wait、长尾并发、switch 指标和恢复。",
+          "answer_route": "先画队列/版本流，再给调度策略与质量证据。",
+          "detail": "围绕异步 RL 并发与调度展开。"
+        },
+        {
+          "question": "队列水位怎样设置才不会爆显存？【题库索引:p98592b4d96846f63410a.json-1-6】",
+          "answer": "按 rollout KV/cache、trajectory token、environment session 和 trainer staging 的峰值估算容量，设置 high/low watermark。超过 high watermark 就暂停新 rollout、降低 generation batch 或丢弃过期样本，降到 low watermark 再恢复。监控 bytes 和 token 数，不能只看条目数。【题库索引:p98592b4d96846f63410a.json-1-6】",
+          "interviewer_checks": "检查 queue 元数据、lag threshold、drop/wait、长尾并发、switch 指标和恢复。",
+          "answer_route": "先画队列/版本流，再给调度策略与质量证据。",
+          "detail": "围绕异步 RL 并发与调度展开。"
+        },
+        {
+          "question": "worker 重启后如何恢复异步任务？【题库索引:p98592b4d96846f63410a.json-1-7】",
+          "answer": "checkpoint 保存 model/dataloader、TransferQueue 和 trajectory 状态时，恢复未完成 prompt 的重发，已完成 sibling 只保留一次。每条任务要有幂等 id 和版本校验，防止重试造成重复训练。【题库索引:p98592b4d96846f63410a.json-1-7】",
+          "interviewer_checks": "检查 queue 元数据、lag threshold、drop/wait、长尾并发、switch 指标和恢复。",
+          "answer_route": "先画队列/版本流，再给调度策略与质量证据。",
+          "detail": "围绕异步 RL 并发与调度展开。"
+        },
+        {
+          "question": "如何判断调度优化没有牺牲训练质量？【题库索引:p98592b4d96846f63410a.json-1-8】",
+          "answer": "按样本 age、policy_version lag、reward、KL、importance ratio、loss 和评估指标分桶比较。吞吐增加但 lag、KL 或 reward 恶化时，应收紧 threshold、提高 sync 频率或改用 wait。【题库索引:p98592b4d96846f63410a.json-1-8】",
+          "interviewer_checks": "检查 queue 元数据、lag threshold、drop/wait、长尾并发、switch 指标和恢复。",
+          "answer_route": "先画队列/版本流，再给调度策略与质量证据。",
+          "detail": "围绕异步 RL 并发与调度展开。"
+        },
+        {
+          "question": "异步 RL 调度上线验收看哪些门槛？【题库索引:p98592b4d96846f63410a.json-1-9】",
+          "answer": "固定资源和 workload，验证队列不越界、lag P99、drop/wait 率、rollout/actor/update_weights 时间、GPU idle、生成吞吐、训练吞吐、reward/KL、取消/重试和恢复时间。任何无界 lag、重复样本或版本混用都应阻断上线。【题库索引:p98592b4d96846f63410a.json-1-9】",
+          "interviewer_checks": "检查 queue 元数据、lag threshold、drop/wait、长尾并发、switch 指标和恢复。",
+          "answer_route": "先画队列/版本流，再给调度策略与质量证据。",
+          "detail": "围绕异步 RL 并发与调度展开。"
+        }
+      ],
+      "origins": [
+        "web:expert-091-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "异步 RL 的调度目标是让 trainer、rollout、reward/environment 和 weight-sync 链路互相解耦，同时把 policy lag 控制在可接受范围。核心队列要有版本、样本年龄、状态和 deadline，调度器按 rollout capacity、训练 batch 水位和最大 off-policy threshold 决定生成、等待、丢弃或刷新。长尾环境请求要异步 co-route，避免占住整个 batch。监控 gen、update_actor、update_weights、switch_wait、队列深度、sampleable_count、lag 和丢弃率，才能看出 GPU 空转或过期样本。"
+          },
+          {
+            "label": "原理链路",
+            "body": "将系统拆成 rollout server、transfer queue、trainer consumer 和 weight-sync coordinator。rollout 请求进入可取消队列，生成完成的 trajectory 带 policy_version、token、reward、log-prob 和时间戳，TransferQueue 按完整 group 或 batch 组装后交给 trainer。trainer 只消费满足 batch size、TTL 和 lag 条件的样本，旧样本可等待刷新、降权或丢弃。\n\nverl 的 V1 async trainer 把 `separate_async`、`colocate_async` 和 switching 作为不同资源模式，并暴露 timing_s/gen、update_actor、update_weights、switch_wait、switch_to_rollout、switch_to_trainer 等指标。调度时先平衡 trainer/rollout 资源，再设置 parameter_sync_step，按 workload 选择 max_off_policy_threshold 与 drop/wait，最后根据 trainer idle time 决定是否启用切换。\n\n并发控制要同时限制 rollout worker 数、每 worker in-flight 请求、环境 session、KV/cache 预算和 transfer queue 水位。长尾请求采用异步 co-routing 或独立池，避免 head-of-line blocking。异常、取消、worker 重启和 checkpoint 恢复要保留样本状态，未完成轨迹可重发，已完成 sibling 不应重复训练。验收看吞吐、GPU idle、lag 分布、reward/KL、丢弃率、P99 和恢复时间。"
+          },
+          {
+            "label": "工程落地",
+            "body": "用可取消队列、版本/TTL、长尾池、high/low watermark、drop/wait 和 checkpoint 恢复控制并发。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录 gen/update_actor/update_weights/switch 时间、队列水位、lag、GPU idle、吞吐、P99 和丢弃率。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖长尾环境、worker 重启、取消、过期样本、同步超时、队列爆满和重复训练。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "更高并发提高吞吐但会放大 lag 和显存，最终按 reward/KL、lag、成本和恢复能力调度。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "distributed",
+      "probe_subtype": "moe",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "V1 Async Trainer — verl",
+          "url": "https://verl.readthedocs.io/en/latest/advance/v1_async_trainer.html",
+          "summary": "官方文档说明 separate_async/colocate_async、max_off_policy_threshold、drop/wait 和 timing 指标。"
+        },
+        {
+          "title": "Agentic RL Training — verl",
+          "url": "https://verl.readthedocs.io/en/latest/start/agentic_rl.html",
+          "summary": "说明 server-based asynchronous rollout、co-routing、load balancing 和 token-level API。"
+        },
+        {
+          "title": "SkipManager: Cache and Replay Rollouts — verl",
+          "url": "https://verl.readthedocs.io/en/latest/advance/skip_manager.html",
+          "summary": "说明 TransferQueue trajectory 缓存/回放、完整 step cache 和恢复语义。"
+        }
+      ]
+    }
+  ],
+  "references": [
+    [
+      "NVIDIA NCCL · Operations",
+      "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/operations.html"
+    ],
+    [
+      "SGLang Documentation",
+      "https://docs.sglang.ai/"
+    ]
+  ]
+}

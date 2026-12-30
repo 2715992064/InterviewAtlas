@@ -1,1 +1,265 @@
-@site/data/infra/p8674975265cba746bf1c.json
+{
+  "id": "point:p8674975265cba746bf1c",
+  "title": "GridSample 与插值",
+  "questions": [
+    {
+      "title": "GridSample 双线性插值",
+      "prompt": "GridSample 双线性插值是怎么实现的？",
+      "spoken": "对 4D 输入 N×C×H×W，grid 的每个位置给出归一化坐标 (x,y)。先根据 align_corners 把 [-1,1] 映射到输入像素坐标，再取左上、右上、左下、右下四个邻点，按距离做双线性加权。`align_corners=True` 时 -1 和 1 对应角点中心，映射为 `(coord+1)(size-1)/2`。False 时坐标对应图像边界，映射为 `((coord+1)size-1)/2`。越界点按 zeros、border 或 reflection 处理，最后对每个 channel 计算加权和。反向传播对四个邻点按同样权重累加 input 梯度，对坐标按输入差值乘链式法则求梯度。",
+      "detail": "输入形状为 `(N,C,H_in,W_in)`，grid 形状为 `(N,H_out,W_out,2)`，输出是 `(N,C,H_out,W_out)`。对每个 `(n,h,w)` 读取 `grid[n,h,w]=(gx,gy)`。若 `align_corners=True`，像素坐标为 `ix=(gx+1)(W_in-1)/2`、`iy=(gy+1)(H_in-1)/2`。若为 False，像素中心模型把坐标映射到 `[-0.5,W_in-0.5]` 和 `[-0.5,H_in-0.5]`，即 `ix=((gx+1)W_in-1)/2`，`iy=((gy+1)H_in-1)/2`。\n\n令 `x0=floor(ix)`、`x1=x0+1`、`wx=ix-x0`，y 方向同理。双线性结果为 `v=(1-wx)(1-wy)V[y0,x0]+wx(1-wy)V[y0,x1]+(1-wx)wyV[y1,x0]+wxwyV[y1,x1]`，每个 channel 独立计算。边界处理决定邻点地址，zeros 把越界邻点当作 0，border 把坐标钳制到边缘，reflection 反射坐标后再取样。NaN grid 坐标在 PyTorch 语义中按 -1 处理，工程上要单独测试。\n\n反向传播时，`grad_input` 的一个像素可能被多个输出位置使用，因此多个线程会同时累加同一个地址，CUDA 实现需要 atomicAdd 或等价的归约。`grad_grid` 对 x 的导数是 y 方向两点插值后的左右差值，对 y 的导数是上下差值，再乘 unnormalize 的比例因子。实现必须固定 layout、dtype 和 padding 语义，并用 PyTorch reference 做 forward 与 backward 的数值对比。",
+      "probes": [
+        {
+          "question": "align_corners=True 和 False 的坐标公式分别是什么？【题库索引:p8674975265cba746bf1c.json-0-0】",
+          "answer": "True 把 -1、1 对应到第一个和最后一个像素中心，`p=(g+1)(S-1)/2`。False 把 -1、1 对应到图像边界，`p=((g+1)S-1)/2`，范围是 -0.5 到 S-0.5。两者在尺寸变化和角点数值上会产生不同结果，模型导出时必须保持同一设置。【题库索引:p8674975265cba746bf1c.json-0-0】",
+          "interviewer_checks": "检查是否能把回答落到坐标公式、邻点权重、边界语义或梯度实现。",
+          "answer_route": "先写公式，再说明 CUDA 数据访问和验证方法。",
+          "detail": "坐标公式决定采样几何，不能把两个模式混用。"
+        },
+        {
+          "question": "双线性插值为什么需要四个邻点？【题库索引:p8674975265cba746bf1c.json-0-1】",
+          "answer": "二维坐标同时落在 x 和 y 两个网格区间内，先在 x 方向线性插值，再在 y 方向线性插值，等价于四个角点按面积权重加权。权重之和为 1，分别是 `(1-wx)(1-wy)`、`wx(1-wy)`、`(1-wx)wy` 和 `wxwy`。【题库索引:p8674975265cba746bf1c.json-0-1】",
+          "interviewer_checks": "检查是否能把回答落到坐标公式、邻点权重、边界语义或梯度实现。",
+          "answer_route": "先写公式，再说明 CUDA 数据访问和验证方法。",
+          "detail": "四邻点和权重公式是 forward 正确性的核心。"
+        },
+        {
+          "question": "padding_mode=zeros、border、reflection 有什么不同？【题库索引:p8674975265cba746bf1c.json-0-2】",
+          "answer": "zeros 把越界邻点贡献设为 0，边缘附近的值会衰减。border 把坐标钳制到 [0,S-1]，越界会重复边缘像素。reflection 把坐标按边界反射回有效区间，反射规则还要处理多次越界。实现必须与框架的 exact 语义一致，不能只做一次 clamp 代替 reflection。【题库索引:p8674975265cba746bf1c.json-0-2】",
+          "interviewer_checks": "检查是否能把回答落到坐标公式、邻点权重、边界语义或梯度实现。",
+          "answer_route": "先写公式，再说明 CUDA 数据访问和验证方法。",
+          "detail": "padding 语义会影响 forward、grad_input 和 grad_grid。"
+        },
+        {
+          "question": "为什么 `grad_input` 需要原子加？【题库索引:p8674975265cba746bf1c.json-0-3】",
+          "answer": "多个输出位置可能采样到同一个输入像素，反向时它们都要把各自的权重乘上 grad_output 后加到同一个 `grad_input` 地址。不同 CUDA 线程并发写入时若普通 `+=` 会丢更新，因此需要 atomicAdd 或先局部归约再合并。【题库索引:p8674975265cba746bf1c.json-0-3】",
+          "interviewer_checks": "检查是否能把回答落到坐标公式、邻点权重、边界语义或梯度实现。",
+          "answer_route": "先写公式，再说明 CUDA 数据访问和验证方法。",
+          "detail": "反向的写冲突来自采样映射的多对一关系。"
+        },
+        {
+          "question": "`grad_grid` 的 x 梯度如何推导？【题库索引:p8674975265cba746bf1c.json-0-4】",
+          "answer": "把双线性式看成 x 的线性函数，固定 y 权重后，x 梯度等于“右侧两点的 y 插值”减去“左侧两点的 y 插值”，再乘 `d ix / d gx`。True 时比例是 `(W-1)/2`，False 时是 `W/2`。y 梯度同理。【题库索引:p8674975265cba746bf1c.json-0-4】",
+          "interviewer_checks": "检查是否能把回答落到坐标公式、邻点权重、边界语义或梯度实现。",
+          "answer_route": "先写公式，再说明 CUDA 数据访问和验证方法。",
+          "detail": "先对像素坐标求导，再乘归一化坐标的链式因子。"
+        },
+        {
+          "question": "为什么 align_corners 会影响缩放后的结果？【题库索引:p8674975265cba746bf1c.json-0-5】",
+          "answer": "True 让两端像素中心始终对齐，缩放因子依赖 S-1。False 让边界对齐，采样中心间距依赖 S。输入输出尺寸改变时两种坐标网格不同，所以同一个 grid 会取到不同像素，模型训练和部署必须使用一致设置。【题库索引:p8674975265cba746bf1c.json-0-5】",
+          "interviewer_checks": "检查是否能把回答落到坐标公式、邻点权重、边界语义或梯度实现。",
+          "answer_route": "先写公式，再说明 CUDA 数据访问和验证方法。",
+          "detail": "这是几何约定差异，不是数值噪声。"
+        },
+        {
+          "question": "如何处理 grid 中的 NaN 或无穷值？【题库索引:p8674975265cba746bf1c.json-0-6】",
+          "answer": "先遵循框架语义，PyTorch 文档规定 NaN grid 按 -1 解释。实现中要避免 NaN 直接进入 floor、地址计算或边界函数，最好在坐标归一化后显式处理并加测试。无穷值要定义为边界策略或拒绝输入，不能让它产生未定义的整数转换。【题库索引:p8674975265cba746bf1c.json-0-6】",
+          "interviewer_checks": "检查是否能把回答落到坐标公式、邻点权重、边界语义或梯度实现。",
+          "answer_route": "先写公式，再说明 CUDA 数据访问和验证方法。",
+          "detail": "特殊浮点值要在地址计算之前被规范化。"
+        },
+        {
+          "question": "为什么 forward 对 contiguous 和 channels-last 不能使用同一套 stride？【题库索引:p8674975265cba746bf1c.json-0-7】",
+          "answer": "采样地址由 N、C、H、W 的 stride 决定。NCHW contiguous 的 channel stride 是 H×W，而 channels-last 的相邻元素布局不同。若 kernel 写死连续布局，结果会在非 contiguous 输入上错误。通用实现应传入 stride，或在入口处明确 contiguous 要求并做转换。【题库索引:p8674975265cba746bf1c.json-0-7】",
+          "interviewer_checks": "检查是否能把回答落到坐标公式、邻点权重、边界语义或梯度实现。",
+          "answer_route": "先写公式，再说明 CUDA 数据访问和验证方法。",
+          "detail": "布局契约必须写进接口和测试。"
+        },
+        {
+          "question": "如何验证自定义 CUDA GridSample 的数值正确性？【题库索引:p8674975265cba746bf1c.json-0-8】",
+          "answer": "对随机和手工小尺寸输入分别比较 forward，覆盖四种角点、越界和每种 padding。反向用 `torch.autograd.gradcheck` 或 double precision reference 比较 `grad_input`、`grad_grid`，并记录绝对误差和相对误差。对重复采样地址要专门测原子累加是否稳定。【题库索引:p8674975265cba746bf1c.json-0-8】",
+          "interviewer_checks": "检查是否能把回答落到坐标公式、邻点权重、边界语义或梯度实现。",
+          "answer_route": "先写公式，再说明 CUDA 数据访问和验证方法。",
+          "detail": "forward 和 backward 都要独立验证。"
+        },
+        {
+          "question": "双线性实现的主要性能瓶颈在哪里？【题库索引:p8674975265cba746bf1c.json-0-9】",
+          "answer": "每个输出位置要读取 grid 和最多四个邻点，channel 维度还会重复访问同一坐标。瓶颈通常是非规整 global load、地址计算、边界分支和 backward atomicAdd。可按 channel/空间维度映射线程、缓存 grid、对连续 channel 做向量化，并用 Nsight Compute 看 global transactions、branch efficiency、occupancy 和 atomic throughput。【题库索引:p8674975265cba746bf1c.json-0-9】",
+          "interviewer_checks": "检查是否能把回答落到坐标公式、邻点权重、边界语义或梯度实现。",
+          "answer_route": "先写公式，再说明 CUDA 数据访问和验证方法。",
+          "detail": "优化要先用 profiler 证明是访存、分支还是原子瓶颈。"
+        }
+      ],
+      "origins": [
+        "infra:IG008-Q28",
+        "infra:IG170-Q07"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "GridSample 先把归一化坐标映射到像素坐标，再对四个邻点做双线性加权，边界由 padding_mode 决定。"
+          },
+          {
+            "label": "原理链路",
+            "body": "读取 grid，按 align_corners 反归一化，计算 floor/权重，加载四邻点并按面积权重求和。"
+          },
+          {
+            "label": "工程落地",
+            "body": "处理 layout stride、NaN、越界、padding 语义和 forward/backward 的原子累加。"
+          },
+          {
+            "label": "性能证据",
+            "body": "用 PyTorch reference 和 gradcheck 校验数值，用 profiler 分析非规整访存、分支、原子和 occupancy。"
+          },
+          {
+            "label": "故障边界",
+            "body": "align_corners 混用、padding 语义不一致、非 contiguous 输入和特殊浮点坐标都会造成结果差异。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "通用 stride 和完整 padding 语义提高兼容性，但增加地址计算和分支，固定布局的专用 kernel 更快。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "kernel",
+      "review_status": "已联网逐题核对"
+    },
+    {
+      "title": "专家追问：GridSample 的故障排查",
+      "prompt": "面试官围绕 GridSample 双线性插值 的故障排查会怎么拷问？",
+      "spoken": "我会先用一个 2×2 或 3×3 的手算样例确认坐标公式和四邻点权重，再把问题分成 forward 错误、backward 错误和性能问题。forward 重点查 align_corners、padding_mode、grid 的坐标范围、layout stride 和 NaN 处理。backward 重点查多个输出对同一输入的梯度累加、grad_grid 的链式比例和边界梯度。工具上用 PyTorch reference、gradcheck、Compute Sanitizer 和 profiler 逐层定位，不会只看最终模型精度。",
+      "detail": "排查先固定输入尺寸、grid、dtype、layout 和框架版本，用 2×2 输入手算四个邻点的权重。若 forward 不一致，分别切换 align_corners、padding_mode 和坐标边界，确认自定义 kernel 的归一化公式与 PyTorch `grid_sample` 一致。对非 contiguous 输入传入真实 stride，检查 NCHW 与 channels-last 是否使用了不同地址。对 NaN、±inf 和恰好落在边界的坐标做单独测试。\n\n若 backward 错误，先用 double precision `gradcheck` 比较 grad_input 和 grad_grid。随机采样会让多个输出位置写同一个 input 地址，因此重点检查 atomicAdd 或局部归约是否完整。grad_grid 还要检查 `d pixel / d normalized` 的比例在 align_corners 两种模式下是否正确。zeros、border、reflection 的边界梯度不同，不能只验证有效区域。\n\n若结果正确但变慢，用 Nsight Compute 看 global load transaction、branch efficiency、L1/L2 命中、寄存器和 occupancy。若 backward 的 atomic throughput 很高，说明采样映射造成写热点。用 Nsight Systems 看是否存在额外的 layout 转换、同步或重复 kernel launch。所有修复都要回归 forward、backward、特殊坐标和端到端时间。",
+      "probes": [
+        {
+          "question": "手算样例为什么是排查 GridSample 的第一步？【题库索引:p8674975265cba746bf1c.json-1-0】",
+          "answer": "取 2×2 输入和一个简单 grid，可以直接写出四个邻点及权重。若手算结果与 kernel 不同，问题在坐标反归一化、floor 或 padding，和复杂模型无关。先缩小几何问题能避免被训练误差或随机输入掩盖。【题库索引:p8674975265cba746bf1c.json-1-0】",
+          "interviewer_checks": "检查是否能把排查步骤对应到具体语义、工具和可重复实验。",
+          "answer_route": "先复现并分类，再给最小实验和证据。",
+          "detail": "小尺寸 reference 是定位坐标语义错误的最快方法。"
+        },
+        {
+          "question": "align_corners 配置错了会出现什么症状？【题库索引:p8674975265cba746bf1c.json-1-1】",
+          "answer": "角点和缩放后的位置会系统性偏移，输入输出尺寸越大，边缘误差越明显。模型可能看起来大部分区域接近，但检测框、采样边界或关键点会有稳定偏差。对同一 grid 依次用 True 和 False 与框架 reference 比较，通常能迅速确认。【题库索引:p8674975265cba746bf1c.json-1-1】",
+          "interviewer_checks": "检查是否能把排查步骤对应到具体语义、工具和可重复实验。",
+          "answer_route": "先复现并分类，再给最小实验和证据。",
+          "detail": "这是确定性的几何偏差，不应归因于浮点误差。"
+        },
+        {
+          "question": "padding_mode 错误如何定位？【题库索引:p8674975265cba746bf1c.json-1-2】",
+          "answer": "构造大量越界坐标，分别期望 zeros、border 和 reflection 的输出。zeros 应产生零贡献，border 应重复边缘，reflection 应按框架规则反射。若只在边缘测试失败，说明核心双线性权重可能正确，问题集中在边界变换。【题库索引:p8674975265cba746bf1c.json-1-2】",
+          "interviewer_checks": "检查是否能把排查步骤对应到具体语义、工具和可重复实验。",
+          "answer_route": "先复现并分类，再给最小实验和证据。",
+          "detail": "边界专用输入比随机输入更容易暴露 padding bug。"
+        },
+        {
+          "question": "为什么自定义 kernel 在 contiguous 输入正确，换成 channels-last 就错？【题库索引:p8674975265cba746bf1c.json-1-3】",
+          "answer": "因为 kernel 可能把地址写死为 NCHW 连续布局，而 channels-last 的 channel stride 和空间 stride 不同。检查输入的实际 stride，并在 kernel 中用 stride 计算 offset，或者在接口处显式 contiguous。测试要包含 transpose、permute 和 channels-last。【题库索引:p8674975265cba746bf1c.json-1-3】",
+          "interviewer_checks": "检查是否能把排查步骤对应到具体语义、工具和可重复实验。",
+          "answer_route": "先复现并分类，再给最小实验和证据。",
+          "detail": "布局假设必须显式化，不能依赖张量形状。"
+        },
+        {
+          "question": "backward 出现随机误差时如何判断是 atomic 问题？【题库索引:p8674975265cba746bf1c.json-1-4】",
+          "answer": "固定随机种子，多次运行同一个 grid，并用高重复采样让多个输出落到同一个输入像素。如果误差随运行变化，且 `grad_input` 的差异集中在热点像素，优先检查并发累加。使用 deterministic 的分块归约作对照，可以区分原子顺序误差和公式错误。【题库索引:p8674975265cba746bf1c.json-1-4】",
+          "interviewer_checks": "检查是否能把排查步骤对应到具体语义、工具和可重复实验。",
+          "answer_route": "先复现并分类，再给最小实验和证据。",
+          "detail": "重复写入和运行间不稳定是 atomic 累加的重要信号。"
+        },
+        {
+          "question": "如何排查 grad_grid 的比例因子错误？【题库索引:p8674975265cba746bf1c.json-1-5】",
+          "answer": "选一个内部坐标，分别计算像素坐标对归一化坐标的导数。align_corners=True 的比例是 `(S-1)/2`，False 是 `S/2`。对 x、y 单独做有限差分，再与 grad_grid 比较，能直接定位链式法则中的比例或符号错误。【题库索引:p8674975265cba746bf1c.json-1-5】",
+          "interviewer_checks": "检查是否能把排查步骤对应到具体语义、工具和可重复实验。",
+          "answer_route": "先复现并分类，再给最小实验和证据。",
+          "detail": "有限差分适合验证坐标梯度公式。"
+        },
+        {
+          "question": "为什么 zeros padding 的边界梯度和 border 不一样？【题库索引:p8674975265cba746bf1c.json-1-6】",
+          "answer": "zeros 把越界邻点视为常数 0，坐标移动到边界外时可能减少有效像素权重。border 把坐标钳制到边缘，越界区域的输入值保持边缘像素，梯度在 clamp 处有不同的分段行为。实现反向时必须沿用与 forward 相同的边界变换。【题库索引:p8674975265cba746bf1c.json-1-6】",
+          "interviewer_checks": "检查是否能把排查步骤对应到具体语义、工具和可重复实验。",
+          "answer_route": "先复现并分类，再给最小实验和证据。",
+          "detail": "forward 和 backward 的 padding 语义必须成对实现。"
+        },
+        {
+          "question": "Compute Sanitizer 能发现哪些 GridSample 错误？【题库索引:p8674975265cba746bf1c.json-1-7】",
+          "answer": "memcheck 可发现越界、未对齐和非法地址，racecheck 可发现 shared-memory hazard，initcheck 可发现未初始化 global memory，synccheck 可发现无效同步。它们不能替代数值 reference，所以仍要做 forward 和 gradcheck。【题库索引:p8674975265cba746bf1c.json-1-7】",
+          "interviewer_checks": "检查是否能把排查步骤对应到具体语义、工具和可重复实验。",
+          "answer_route": "先复现并分类，再给最小实验和证据。",
+          "detail": "工具用于定位内存与同步根因，reference 用于验证数学结果。"
+        },
+        {
+          "question": "结果数值正确但性能突然下降，先看什么？【题库索引:p8674975265cba746bf1c.json-1-8】",
+          "answer": "先用 Nsight Systems 排除新增的 layout conversion、host-device sync 或额外 kernel launch。再用 Nsight Compute 看 global transactions、L1/L2 命中、branch efficiency、寄存器、occupancy 和 backward atomic throughput。不同输入尺寸可能触发不同专用 kernel，需固定 shape 比较。【题库索引:p8674975265cba746bf1c.json-1-8】",
+          "interviewer_checks": "检查是否能把排查步骤对应到具体语义、工具和可重复实验。",
+          "answer_route": "先复现并分类，再给最小实验和证据。",
+          "detail": "端到端回归要拆成时间线和单 kernel 两层证据。"
+        },
+        {
+          "question": "如何设计一套 GridSample 回归测试？【题库索引:p8674975265cba746bf1c.json-1-9】",
+          "answer": "至少包含 2D/3D、两种 align_corners、三种 padding、nearest/bilinear、contiguous/non-contiguous、边界与越界坐标、NaN、随机和重复采样。forward 逐元素比较，backward 用 double precision gradcheck，并记录性能基线。【题库索引:p8674975265cba746bf1c.json-1-9】",
+          "interviewer_checks": "检查是否能把排查步骤对应到具体语义、工具和可重复实验。",
+          "answer_route": "先复现并分类，再给最小实验和证据。",
+          "detail": "回归矩阵要覆盖语义组合和地址布局。"
+        }
+      ],
+      "origins": [
+        "web:expert-102-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "先用手算样例和框架 reference 固定坐标语义，再分别排查 forward、backward 和性能。"
+          },
+          {
+            "label": "原理链路",
+            "body": "按 align_corners、padding、stride、边界和原子梯度的依赖关系逐层缩小问题。"
+          },
+          {
+            "label": "工程落地",
+            "body": "用 gradcheck、Compute Sanitizer、Nsight Systems 和 Nsight Compute 建立可重复的定位链路。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录单 kernel 与端到端时间、global transactions、分支效率、缓存命中、occupancy 和 atomic throughput。"
+          },
+          {
+            "label": "故障边界",
+            "body": "角点公式混用、非 contiguous、特殊浮点、越界 padding 和重复采样会分别造成不同故障。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "通用实现覆盖更多 layout 和语义，专用固定布局 kernel 性能更好，选择要由接口契约和基准决定。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "memory",
+      "review_status": "已联网逐题核对"
+    }
+  ],
+  "references": [
+    [
+      "torch.nn.functional.grid_sample",
+      "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.grid_sample.html"
+    ],
+    [
+      "NVIDIA Compute Sanitizer",
+      "https://docs.nvidia.com/compute-sanitizer/ComputeSanitizer/"
+    ],
+    [
+      "Nsight Compute Profiling Guide",
+      "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+    ]
+  ]
+}

@@ -1,1 +1,982 @@
-@site/data/infra/p09869d1b7a8ee1ab6582.json
+{
+  "id": "point:p09869d1b7a8ee1ab6582",
+  "title": "GPU 共享内存",
+  "questions": [
+    {
+      "prompt": "CUDA 的共享内存能怎样减少对全局内存的重复访问？以分块矩阵乘为例，讲清谁搬数据、谁复用、在哪些地方要等其他线程。",
+      "title": "矩阵乘中共享内存的协作与复用",
+      "probes": [
+        {
+          "question": "就看线程 (5,3) 在 i=7 的这次乘加，它要的两个数最初是谁搬的？这三个线程在同一个 warp 吗？",
+          "answer": "负责 `(5,3)` 的线程要把 `As[3][7]` 和 `Bs[7][5]` 相乘。第一项由线程 `(7,3)` 搬来，对应全局矩阵 A 的第 `r+3` 行、第 `t+7` 列。第二项由 `(5,7)` 搬来，对应 B 的第 `t+7` 行、第 `c+5` 列。这两个输入正好在相同的 K 坐标相遇。\n\n二维块的线性线程号按 `y×16+x` 算，三个线程分别是 53、55、117，落在从 0 编号的第 1、1、3 个 warp。于是这个乘加对 A 的依赖在同一 warp 里，对 B 的依赖跨了 warp。假如只等第 1 个 warp 内的线程互相写完，它仍可能看到第 3 个 warp 还没填好的 B。画清读写者的编号，就能确定最小需要协调到什么范围。",
+          "research_query": "site:docs.nvidia.com CUDA thread hierarchy warp consecutive increasing thread ID x y two dimensional block linearized",
+          "references": [
+            {
+              "title": "3.2. Advanced Kernel Programming — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html?hl=en-US"
+            }
+          ]
+        },
+        {
+          "question": "输出是 17×17，K 等于 16。右下角那个块只有一个结果需要写，能让其他 255 个线程一进来就 return 吗？",
+          "answer": "按题目的搬运分工会漏数。这个块从 `(16,16)` 开始，只有 `(0,0)` 负责有效输出。可它要算的是 `Σᵢ A[16,i]B[i,16]`。A 的 16 个数由 `(0,0)` 到 `(15,0)` 搬，B 的 16 个数由 `(0,0)` 到 `(0,15)` 搬。除了它自己，还有 30 个不写结果的线程在给它准备数据。\n\n让两个矩阵全为 1，正确输出就是 16。若只有一个线程搬运，其他共享位置即使碰巧全为零，也只会得到 1。实际未初始化的内容还可能是任意值。应分别检查 A 的行和 K 下标、B 的列和 K 下标，越界输入填零。保持块内同步，只在最终写 C 时用输出范围判断。若专门改成一个线程负责全部 16 项，才可以换另一套分工。",
+          "research_query": "site:docs.nvidia.com cuda matrix multiply tiles boundary zero padding out of bounds shared memory threads barrier early exits",
+          "references": [
+            {
+              "title": "CUDA C++ Best Practices Guide",
+              "url": "https://docs.nvidia.com/cuda/pdf/CUDA_C_Best_Practices_Guide.pdf#page=50"
+            }
+          ]
+        },
+        {
+          "question": "一个 warp 跨了两行，每行只读 16 个 float，这种全局加载还算合并访问吗？把行跨度从 32 改到 33 会怎样？",
+          "answer": "按一次 warp 加载触及的 32 字节区段数算。假设起始指针对齐，第一个 warp 从前两行的第 0 列开始。第一行 16 个 float 占 64 字节，正好两个区段。行跨度是 32 个 float 时，第二行从第 128 字节开始，又是两个区段。中间虽然隔了一段，合起来仍然只需要四个区段，传输的 128 字节全有用。\n\n跨度变成 33 时，第二行从第 132 字节读到第 195 字节，会跨过 128、160、192 三个区段的起点所在区域。整个 warp 现在需要五个区段，有效比例是 `128/160=80%`。这个数字针对该条加载和这个起点，后续相邻块可能命中相同的缓存区段。改全局矩阵的行跨度影响的是加载合并，和共享数组怎样填充要分开看。",
+          "research_query": "site:docs.nvidia.com best practices CUDA memory coalescing 32-byte segments misaligned access V100 offset copy",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/"
+            }
+          ]
+        },
+        {
+          "question": "按照这个循环，一个 warp 读 A 时只有两个地址，读 B 时也只有 16 个地址，会造成很严重的 bank conflict 吗？",
+          "answer": "要把同一地址被读很多次和同一 bank 里有多个不同地址分开。假设 32 个 bank、每个字 4 字节，一次标量读。固定 i，第一个 warp 的前 16 个线程都读 `As[0][i]`，后 16 个都读 `As[1][i]`。这两个字的编号相差 16，落在不同 bank，各自广播即可。对 B，两排线程的相同 x 都读 `Bs[i][x]`，16 个不同的字连续排开，也没有不同字争抢同一个 bank。\n\n若把 A 的共享行跨度擅自扩大成 32，情况会反过来。两行相同列就相差 32 个字，映射到同一 bank 的两个地址，即使每个地址内部能广播，这个 bank 仍得分开处理。可见要看的是一次指令里的地址集合，不能只看线程数和不同地址数。",
+          "research_query": "site:docs.nvidia.com best practices shared memory broadcast multicast banks same address warp 32 banks float",
+          "references": [
+            {
+              "title": "CUDA C++ Best Practices Guide",
+              "url": "https://docs.nvidia.com/cuda/pdf/CUDA_C_Best_Practices_Guide.pdf#page=49"
+            }
+          ]
+        },
+        {
+          "question": "既然一行 A 只在 16 个相邻线程之间传递，能让它完全不进共享内存吗？",
+          "answer": "能。让每个线程把自己负责的 A 元素放在寄存器 `av` 里，越界就放零。按 `dim3(16,16)` 启动，warp 的两半恰好各是一行。`__shfl_sync(0xffffffffu,av,i,16)` 让每半行都从本组第 i 个线程取值。下面这段保留 B 的块内同步，因为同一列 B 仍由不同 warp 使用。\n\n```cuda\nextern \"C\" __global__ void mm16(const float *a,const float *b,float *c,int M,int N,int K) {\n  __shared__ float bs[16][16];\n  int x=threadIdx.x, y=threadIdx.y;\n  int r=blockIdx.y*16+y, col=blockIdx.x*16+x;\n  float sum=0.f;\n  for (int t=0;t<K;t+=16) {\n    float av=(r<M && t+x<K) ? a[r*K+t+x] : 0.f;\n    bs[y][x]=(t+y<K && col<N) ? b[(t+y)*N+col] : 0.f;\n    __syncthreads();\n    #pragma unroll\n    for (int i=0;i<16;++i)\n      sum+=__shfl_sync(0xffffffffu,av,i,16)*bs[i][x];\n    __syncthreads();\n  }\n  if (r<M && col<N) c[r*N+col]=sum;\n}\n```\n\n全掩码要求这里的 32 个线程都参加，所以尾块也不提前退出。这一版 FP32 共享存储从 2 KiB 减到 1 KiB。代价是每轮的寄存器交换指令。若原来限制驻留的是线程数或寄存器，少用这 1 KiB 未必能增加并发。",
+          "research_query": "site:docs.nvidia.com cuda __shfl_sync width 16 subwarps lane source active mask register broadcast",
+          "references": [
+            {
+              "title": "CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.0.1/cuda-c-programming-guide/"
+            }
+          ]
+        },
+        {
+          "question": "把共享数组声明成 volatile，再在写完以后放一个 __threadfence_block()，能不能省掉全块等待？",
+          "answer": "这两步没有建立“所有生产者都已到达”的条件。假设第 0 个 warp 写完了 B 的前两行，执行自己的 fence 后开始访问第 7 行。此时负责第 7 行的第 3 个 warp 可能还没轮到执行。即便这次读取真的从共享内存发出，也读不到一个尚未完成的写入。`volatile` 无法强迫另一个线程先执行，fence 约束的是调用线程内存操作的顺序。\n\n对这个块，让所有参与线程完成写入后执行 `__syncthreads()`，既提供集合等待，又保证此前共享写入对块内后续读取可见。若想让生产者和消费者分开推进，需要明确表示某个缓冲槽已经就绪、又已经被用完，并用有相应同步语义的屏障或原子协议实现。只换一个声明或加一次 fence，不具备这个条件。",
+          "research_query": "site:docs.nvidia.com CUDA __syncthreads memory ordering threadfence_block barrier volatile threads visibility synchronization",
+          "references": [
+            {
+              "title": "CUDA C++ Programming Guide 12.5 · Memory Fence 与 Synchronization",
+              "url": "https://docs.nvidia.com/cuda/archive/12.5.0/cuda-c-programming-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "K 取 16 从没错过，换成 32 偶尔出错，插一条 printf 又好了。怎样把这个问题缩小到某一次共享内存访问？",
+          "answer": "K 从 16 到 32 刚好多了一轮缓冲区复用。我会先用 `16×16` 输出排除尾块，让 A 全为 1，B 的前 16 行全是 1、后 16 行全是 10。正确值是 `16+160=176`。如果某个旧值被下一轮的 10 抢先覆盖，结果里可能出现以 9 为单位的偏差。插入打印会改变执行先后，无法证明同步已正确。\n\n编译时带 `-lineinfo`，先用 `compute-sanitizer --tool memcheck ./mm` 排除越界，再跑 `compute-sanitizer --tool racecheck ./mm`。把报告中的读写源码行、共享地址和线程号还原到 `Bs[i][x]`。写后读的冲突重点查本轮填充是否完成，读后写的冲突重点查下轮是否提前覆盖。若屏障本身处在分歧路径里，再用 synccheck 定位。",
+          "research_query": "site:docs.nvidia.com compute sanitizer racecheck shared memory WAR RAW reported hazard synccheck memcheck tool CUDA",
+          "references": [
+            {
+              "title": "Compute Sanitizer",
+              "url": "https://docs.nvidia.com/cuda/compute-sanitizer/index.html"
+            }
+          ]
+        },
+        {
+          "question": "如果算的是 A 乘自己的转置，想省掉专门转置整个矩阵的一步，这个线程块内部能怎么改？",
+          "answer": "输出 `C[r+y,c+x]` 是 A 的第 `r+y` 行与第 `c+x` 行做内积。左块仍按原方法读取，右块也从 A 的行里顺序取。让线程 `(x,y)` 取 `A[c+y,t+x]`，但把它放进 `Bs[x][y]`。同步后，原循环里的 `Bs[i][x]` 恰好就是 `A[c+x,t+i]`。全局加载仍沿连续的 K 方向走，转置只发生在当前小块里。\n\n若直接让 x 变化时去读不同的全局行，线程间地址就会隔着整行的距离。现在节省了单独写出并重读整张转置矩阵的开销，代价转移到了共享写入的布局。还可以利用结果对称性，非对角块只计算上三角并把转置结果写到镜像位置。对角块只让一个块负责，尾部的行、列边界要对两次写回分别判断。",
+          "research_query": "site:docs.nvidia.com CUDA shared memory C=AA transpose strided global reads transpose block C=AA^T shared memory example",
+          "references": [
+            {
+              "title": "CUDA C++ Best Practices Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/11.4.1/pdf/CUDA_C_Best_Practices_Guide.pdf#page=50"
+            }
+          ]
+        },
+        {
+          "question": "你说全局读取次数少了 16 倍，可我在 Nsight Compute 里看 DRAM 读字节几乎没变。该相信哪个数？",
+          "answer": "两个数在数不同的事情。对这一轮，朴素实现每个线程每次乘加都从全局取两项，源码中的标量请求有 `256×16×2=8192` 个。分块后合起来有 512 个。假定每次是标量加载且没有额外编译优化，按 warp 指令数也可以从 `8×16×2` 降到 `8×2`。这一步还没有算合并访问。\n\n例如朴素实现同一 warp 的很多线程要读 A 的同一个地址，相同区段只需取一次。后续 warp 再访问相同的 B，还可能命中缓存。我会先对照机器指令和 Memory Workload Analysis 里的全局加载请求、区段数，再看 L1、L2 未命中后有多少读流量到达 DRAM。若请求确实下降而 DRAM 没变，共享内存可能省了加载指令，却又增加了共享访问和等待，最后要看总时间。",
+          "research_query": "site:docs.nvidia.com Nsight compute kernel profiling global load requests l1tex sectors dram bytes shared memory bank conflicts hit L1 L2 sections",
+          "references": [
+            {
+              "title": "Kernel Profiling Guide",
+              "url": "https://docs.nvidia.com/nsight-compute/pdf/ProfilingGuide.pdf#page=25"
+            }
+          ]
+        },
+        {
+          "question": "最后一轮 K 只剩两项。把同步加载改成每次搬 16 字节的 cp.async 后，跳过越界的那条指令就够了吗？",
+          "answer": "跳过复制只代表这次没有写入，共享槽里可能还留着上一轮的数。以 K=18、每轮 16 项的 FP32 内积为例，第二轮只有索引 16 和 17 有效。如果两个输入都只覆盖前两项，另外 14 项保留前一轮的 1，全 1 输入就可能累加到 32，正确值应该是 18。\n\n对沿 K 连续且起址满足 16 字节对齐的片段，PTX `cp.async` 可以把复制宽度设为 16 字节，有效源长度 `src-size` 设成 8 字节，多出的目标部分补零。完全无效的片段也得显式置零或用支持忽略源的形式。若实际行跨度破坏了对齐，就改用较窄的合法加载。B 的 K 维若沿行走，尾部要按整行屏蔽。异步复制完成并协调好其他读者之后才能消费。",
+          "research_query": "site:docs.nvidia.com CUDA asynchronous data copies zero fill cp.async src-size shared memory zero padding global sm_80 PTX",
+          "references": [
+            {
+              "title": "PTX ISA · cp.async 的 src-size 与补零语义",
+              "url": "https://docs.nvidia.com/cuda/parallel-thread-execution/index.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com best practices shared memory matrix multiplication redundant transfers shared memory A B tiles syncwarp syncthreads | site:docs.nvidia.com programming guide matrix multiplication shared memory tiles __syncthreads Csub",
+      "references": [
+        {
+          "title": "CUDA C++ Best Practices Guide",
+          "url": "https://docs.nvidia.com/cuda/pdf/CUDA_C_Best_Practices_Guide.pdf#page=50"
+        },
+        {
+          "title": "CUDA C++ Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/archive/11.0_GA/pdf/CUDA_C_Programming_Guide.pdf#page=51"
+        }
+      ],
+      "spoken": "共享内存是线程块内可以一起读写的片上存储，程序自己决定搬哪些数进去。矩阵乘里，同一行的输出都要读 A 的同一行，同一列的输出都要读 B 的同一列。可以让大家分头从全局内存搬一次，写完后等齐，再从共享内存里交叉取数。下一轮要覆盖这片空间前，还要等所有人用完。",
+      "detail": "以一个 `16×16` 线程块为例，线程 `(x,y)` 负责输出 `C[r+y,c+x]`。沿 K 每次走 16 步，起点为 t。它把 `A[r+y,t+x]` 放到 `As[y][x]`，把 `B[t+y,c+x]` 放到 `Bs[y][x]`，越界位置写零。执行 `__syncthreads()` 后，按 `i=0…15` 累加 `As[y][i]×Bs[i][x]` 到自己的寄存器里。第二次块同步把本轮读取和下轮覆盖隔开。最后只让坐标合法的线程写回 C。\n\n这一轮需要 4096 次乘加，每个 A 元素给一行 16 个线程用，每个 B 元素给一列 16 个线程用。全块只需显式加载 256 个 A 和 256 个 B，两个 FP32 共享数组一共 2 KiB。它减少的是重复的全局读取请求，缓存原本也能命中一部分，所以显存流量和运行时间不会机械地缩小 16 倍。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG002-Q07",
+        "infra:IG053-Q03",
+        "infra:IG131-Q12"
+      ]
+    },
+    {
+      "prompt": "矩阵转置每个数只读一次、写一次，为什么还值得用共享内存中转？怎样做到读和写都连续？",
+      "title": "转置中共享内存如何让读写两边都连续",
+      "probes": [
+        {
+          "question": "我的单块测试完全正确，换成 64×64 后，左下角和右上角的内容对调了。共享数组的两个下标明明已经交换过，还漏了什么？",
+          "answer": "一个元素有两组坐标。用大小 32 的块写成 `r=32p+u，c=32q+v`，它在输出中的位置应该是 `(32q+v,32p+u)`。`tile[x][y]` 调换的是内部坐标 u、v，线程块原点 `(32p,32q)` 还得换成 `(32q,32p)`。单块时 p 和 q 都是 0，遗漏这一步完全看不出来，对角块也一样。\n\n可以做两份输入定位。第一份让每块都填一个不同的常数，比如 `10p+q`，只检查右上与左下两块的位置。第二份在所有块里重复 `100u+v`，只检查块内方向。两项都过了，再用非方阵检查输出行跨度是否从 N 变成 M。三种错误分别会出现在不同测试里。",
+          "research_query": "site:github.com/NVIDIA/cuda-samples transposeFineGrained transposeCoarseGrained shared tile coordinates transpose.cu",
+          "references": [
+            {
+              "title": "code-samples/series/cuda-cpp/transpose/transpose.cu at master · NVIDIA-developer-blog/code-samples · GitHub",
+              "url": "https://github.com/NVIDIA-developer-blog/code-samples/blob/master/series/cuda-cpp/transpose/transpose.cu"
+            }
+          ]
+        },
+        {
+          "question": "如果输入只有 2 行、列数特别多，朴素转置还有每个 warp 分散到 32 个区段那么糟吗？",
+          "answer": "不会。输入 `[2,N]` 转成 `[N,2]` 后，输出的行跨度只有两个 float。假设首地址对齐，一排线程负责第 0 行输入的连续 32 列，写回的字节偏移是 `0,8,16,…,248`，会触及 8 个 32 字节区段。第 1 行输入写到相邻的另外 32 个位置，也落在这批区段内。一般地，第一排从 0 开始，标量步长为 M 个 float 时，区段数是集合 `⌊lane×M/8⌋` 的不同取值个数。\n\n这种窄矩阵更适合把两行一起处理。每个线程读两行相同列的值，得到输出一整行，若地址满足对齐，可以合成一次 `float2` 写。这样两次输入读都是连续的，输出也整段连续，还省了共享内存同步。M 等于 1 时连物理顺序都不需要改变。",
+          "research_query": "site:docs.nvidia.com CUDA best practices global stores 32 byte transaction coalesced adjacent threads strided writes compute capability 6.0",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "能把两行转置写成一个实际内核吗？列数是奇数，比如 101，就不能用 float2 了吗？",
+          "answer": "能用。连续输入的两行分别做标量加载，第二行即使从奇数个 float 的偏移开始，也仍满足标量对齐。拼成一对的是同一列的两个数，向量化发生在输出侧。输出分配成连续且至少 8 字节对齐的 `float2` 数组，每个元素对应一行。\n\n```cuda\nextern \"C\" __global__ void rows2(const float *a, float2 *b, int n) {\n  int c=blockIdx.x*blockDim.x+threadIdx.x;\n  if(c<n) b[c]=make_float2(a[c],a[n+c]);\n}\n```\n\n这里 n=101 就让 101 个有效线程各写一对，末尾没有半个向量。以 sm_80 为目标编译这段代码，反汇编可见两条 `LDG.E` 和一条 `STG.E.64`。如果调用者给的是从原缓冲区偏移一个 float 的输出视图，地址会错开 4 字节，强转成 `float2*` 失去对齐保证，这时应改成两次标量写或换一个对齐的输出。",
+          "research_query": "site:docs.nvidia.com CUDA vectorized memory access float2 aligned 8 byte stores built-in type cuda coalesced writing nvcc",
+          "references": [
+            {
+              "title": "CUDA C Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.3.0/cuda-c-programming-guide/"
+            }
+          ]
+        },
+        {
+          "question": "PyTorch 里我转置一个很大的张量，时间线上甚至找不到对应的 CUDA kernel。前面那些搬运到底在哪儿发生？",
+          "answer": "对于普通稠密张量，`x.transpose(0,1)` 可以只交换形状和步长。连续的 `[3,5]` 张量步长是 `(5,1)`，转置后形状 `[5,3]`、步长 `(1,5)`，访问 `y[i,j]` 仍按 `i+5j` 找到原来的 `x[j,i]`。在这个例子里两者的 `data_ptr()` 相同，没有新写一份矩阵，所以时间线上可以没有数据搬运内核。\n\n若下一步调用 `z=y.contiguous()`，为了得到步长 `(3,1)` 的连续布局，就需要实际拷贝。也可能下一个算子能按原步长读取，根本不需要物化。我会同时检查 `stride()`、`is_contiguous()` 和消费算子的时间线。只测创建视图那一行得出的带宽没有物理意义，比较不同布局时要把下游读取也纳入。",
+          "research_query": "site:docs.pytorch.org torch.transpose storage strided tensor contiguous view tensor stride torch permute contiguous",
+          "references": [
+            {
+              "title": "PyTorch · torch.transpose 的存储语义",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.transpose.html"
+            }
+          ]
+        },
+        {
+          "question": "下一步就是全连接层 XWᵀ。两份输入都按行主序存，老式列主序的 cuBLAS 接口能直接算吗？",
+          "answer": "可以利用同一片数据的两种解释。设 X 为 M×K，W 为 N×K，想得到行主序的 Y 为 M×N。把地址原封不动交给列主序接口，它看到的分别是 K×M 的 `Xᵀ` 和 K×N 的 `Wᵀ`。输出缓冲区也会按 N×M 的 `Yᵀ` 来写。把目标式转置，得到 `Yᵀ=W Xᵀ`，于是先传 W 的指针，给它转置标志，再传 X 的指针，不转置。\n\n对连续 FP32 矩阵，参数可写成 `cublasSgemm(h,CUBLAS_OP_T,CUBLAS_OP_N,N,M,K,&one,W,K,X,K,&zero,Y,N)`。两个输入的 leading dimension 都是 K，输出是 N。如果每行有填充，要改成各自实际行跨度。这样由 GEMM 在读取时完成方向选择，省掉先写整张转置副本的步骤。",
+          "research_query": "site:docs.nvidia.com cublasGemmEx op(A) op(B) CUBLAS_OP_T column major transpose leading dimension lda ldb",
+          "references": [
+            {
+              "title": "cuBLAS",
+              "url": "https://docs.nvidia.com/cuda/pdf/CUBLAS_Library.pdf#page=162"
+            }
+          ]
+        },
+        {
+          "question": "一次处理上万个紧密排列的 4×8 小矩阵，能让一个 warp 直接转完一个，连块同步也不要吗？",
+          "answer": "每个矩阵正好 32 个数，可以让 lane l 先读连续输入的第 l 个数，最后写连续输出的第 l 个位置。输出是 8×4，所以位置 l 表示第 `l/4` 行、第 `l%4` 列，除法取整。它需要的原始位置是 `(l%4)×8+l/4`。比如前四个线程分别从 0、8、16、24 号线程取值，正好拼成原矩阵第一列。\n\n```cuda\nextern \"C\" __global__ void t4x8(const float *a,float *b,int batch) {\n  int t=blockIdx.x*blockDim.x+threadIdx.x;\n  int m=t>>5, lane=t&31;\n  if(m>=batch) return;\n  int src=(lane%4)*8+lane/4;\n  b[t]=__shfl_sync(0xffffffffu,a[t],src);\n}\n```\n\n用一维线程块，块大小取 32 的倍数，并让输入输出分开存放。越过 batch 的判断按整个 warp 一起返回，剩下每组 32 个源线程都有效。这个映射只适合矩阵紧密连续、整块输入恰好能在 warp 内交换的情况。更大矩阵若要跨 warp 取数，就要换分块方式。",
+          "research_query": "site:docs.nvidia.com cuda warp shuffle __shfl_sync transpose warp registers variable source lane index width",
+          "references": [
+            {
+              "title": "1. Introduction — CUDA C Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.5.0/cuda-c-programming-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "卷积前要把 NCHW 变成 NHWC，四维张量也能复用二维转置的做法吗？",
+          "answer": "如果原张量连续，H、W 相邻且转换前后它们的顺序不变，可以先把它们合成 `p=h×W+w`。每个样本里，输入偏移是 `c×HW+p`，输出偏移是 `p×C+c`。这正是把一张 C×HW 的矩阵转成 HW×C。比如 `[8,64,56,56]` 对应八次 64×3136 转置。可以把样本号放在网格的第三维，块内仍按两个维度交换坐标。\n\n如果数据来自裁剪视图，行尾还有多余的像素间隔，就不能用一个连续的 p 直接寻址，要按原步长拆回 h、w。还要看这次转换能否被后续多层共用。卷积连续几层都适合 NHWC 时，可以只在入口换一次。每层之前转过去、之后再转回来，布局开销很容易抵消卷积的收益。",
+          "research_query": "site:docs.nvidia.com NVIDIA cuDNN tensor layouts NCHW NHWC transposes performance channels last convolution transpose tensor cores",
+          "references": [
+            {
+              "title": "Convolutional Layers User's Guide",
+              "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-convolutional/"
+            }
+          ]
+        },
+        {
+          "question": "CUDA 示例里有种“沿对角线转置”的版本。它是让硬件先执行对角线上的块吗？这样会不会漏掉某个小块？",
+          "answer": "它改的是给定线程块去处理哪一片数据，调度器依然可以按自己的顺序运行这些块。对于每边有 G 个块的方形网格，示例把物理编号 `(x,y)` 映射为逻辑块 `(u,v)=((x+y)%G,x)`。比如 G=4，固定 y=0，让 x 从 0 到 3 变化，得到的四块就在主对角线上。下一排是错开一列的环形对角线。\n\n反过来，给定任意逻辑块，取 `x=v`、`y=(u−v+G)%G` 就能唯一找回物理块，所以不会重复或遗漏。这样有机会让编号相邻的块分散访问显存的不同区域，效果受硬件地址映射和实际并发影响。矩形网格里两条轴的范围不一样，示例先把编号展平再重排，不能原样套用这个方形公式。",
+          "research_query": "site:docs.nvidia.com CUDA transpose diagonal block ordering partition camping transpose sample NVIDIA cuda samples diagonal reordering",
+          "references": [
+            {
+              "title": "NVIDIA CUDA Samples · transposeDiagonal 实现",
+              "url": "https://raw.githubusercontent.com/NVIDIA/cuda-samples/master/cpp/6_Performance/transpose/transpose.cu"
+            }
+          ]
+        },
+        {
+          "question": "转置以后还要给每个元素乘一个常数，能把这两步合在一起吗？如果改成每个输入通道一个系数，应该按哪条轴取？",
+          "answer": "常数缩放和元素置换可以交换顺序。共享块已经读出 `tile[x][y]` 时，把要写的值改成 `α×tile[x][y]` 就够了。设有 P 个 FP32 元素，先转置再单独缩放要经历两轮完整读写，按显式输入输出算是 `16P` 字节。合成一次读和一次写后只要 `8P`，还少了一次内核启动。cuTENSOR 的带缩放置换接口就表达了这种运算。\n\n如果输入形状是 `[通道,位置]`，系数按输入行 r 取。转置后 `B[c,r]=s[r]A[r,c]`，同一输出行不同列对应的系数反而不同。可以在加载时按原行广播，或写回时按输出列读连续系数。用每行常数不同的输入和互不相同的系数验证，避免方阵上把行列写反却没越界。",
+          "research_query": "site:docs.nvidia.com cutensor permutation scaled tensor out of place elementwise unary permutation layout C++ alpha",
+          "references": [
+            {
+              "title": "cuTENSOR Functions — cuTENSOR 1.0.0 documentation",
+              "url": "https://docs.nvidia.com/cuda/archive/10.2/cutensor/api/cutensor.html"
+            }
+          ]
+        },
+        {
+          "question": "转置没有做浮点运算，单元测试还要设 1e−5 的容差吗？输入里有 NaN 和负零该怎么比？",
+          "answer": "如果约定是同一类型、纯粹搬运，就可以按位精确验证。对 FP32，把输入和输出的 32 位模式重解释为无符号整数，逐项检查 `bits(B[c,r])==bits(A[r,c])`。设备端可以用 `__float_as_uint`，在 NumPy 里可以用 `a.view(np.uint32)`。不要把浮点值数值转换成整数，那会把位模式改掉。\n\n普通浮点相等比较会让没变过的 NaN 也报错，却把正零和负零视作相等。容差更可能漏掉相邻的近似数被交换。测试时我会放几种不同载荷的 NaN、正负零、无穷以及能标识原位置的普通数，再挑一组长宽不等且跨过块边界的尺寸。若已经融合了缩放或精度转换，需要另按新运算定义检查舍入和特殊值，纯搬运的逐位规则就不再适用。",
+          "research_query": "site:docs.nvidia.com cuda math __float_as_uint reinterpret bits float NaN signed zero IEEE floating point",
+          "references": [
+            {
+              "title": "CUDA Math API · 浮点位模式重解释",
+              "url": "https://docs.nvidia.com/cuda/archive/9.2/pdf/CUDA_Math_API.pdf#page=183"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:developer.nvidia.com efficient matrix transpose CUDA shared memory copy 32 8 transpose coalesced example Mark Harris",
+      "references": [
+        {
+          "title": "An Efficient Matrix Transpose in CUDA C/C++ | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/efficient-matrix-transpose-cuda-cc"
+        }
+      ],
+      "spoken": "这里借共享内存换的是线程分工。同一个线程直接做 `B[c,r]=A[r,c]`，一排线程顺着 A 的一行读，就得隔着 B 的整行去写。先让一排线程把 A 的一行顺着读进共享内存，等整块到齐，再让另一排线程取出其中一列，顺着 B 的一行写回。数据没有被重复使用，减少的是零散的显存访问。",
+      "detail": "设输入 A 是 M×N 的行主序矩阵，输出 B 是 N×M。一个块处理左上角为 `(r₀,c₀)` 的 32×32 区域。把线程的 x 坐标对应到 warp 内编号，先写 `tile[y][x]=A[r₀+y,c₀+x]`，块同步后再写 `B[c₀+y,r₀+x]=tile[x][y]`。两次全局下标的最后一维都随 x 加一。跨行访问留在片上，FP32 的共享数组可排成 `[32][33]`，避免列读时 32 个不同的字挤到同一 bank。\n\n以 1024 列的输出为例，朴素写法里相邻线程写入地址相差 4096 字节，同一个 warp 要触及 32 个不同的 32 字节区段。分块后若行首对齐，连续 32 个 float 只占 4 个区段。每个元素仍然只读一次、写一次，改的是这些请求怎样组合。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG004-Q03"
+      ]
+    },
+    {
+      "prompt": "RTX 3090 上，一个 CUDA 线程块最多能用多少共享内存？为什么程序里经常看到的是 48 KiB？",
+      "title": "RTX 3090 的单块共享内存上限与显式申请",
+      "probes": [
+        {
+          "question": "同事的 deviceQuery 只打印出 49152 字节。换你写一个小程序，会再打印哪些字段，避免把默认值当成最大值？",
+          "answer": "先查当前选择的设备，尤其在多卡机器上，不要默认编号 0 就是要运行的卡。下面的函数返回 CUDA 错误码给调用者处理，所有容量都按字节打印。\n\n```cpp\n#include <cuda_runtime.h>\n#include <cstdio>\ncudaError_t showLimits() {\n  int dev;\n  cudaDeviceProp p{};\n  auto e=cudaGetDevice(&dev);\n  if(e!=cudaSuccess) return e;\n  e=cudaGetDeviceProperties(&p, dev);\n  if(e!=cudaSuccess) return e;\n  std::printf(\"%s sm_%d%d default=%zu optin=%zu SM=%zu reserved=%zu\\n\",\n      p.name,p.major,p.minor,p.sharedMemPerBlock,\n      p.sharedMemPerBlockOptin,p.sharedMemPerMultiprocessor,\n      p.reservedSharedMemPerBlock);\n  return cudaSuccess;\n}\n```\n\n按 8.6 架构的容量换算，对应的上限是 49152、101376、102400 字节。`reservedSharedMemPerBlock` 解释了为何单块最大值比 SM 总量少一截。`optin` 已经是用户可用值，计算申请量时不用再从中减一遍驱动预留。",
+          "research_query": "site:docs.nvidia.com cudaDeviceProp sharedMemPerBlockOptin sharedMemPerBlock reservedSharedMemPerBlock sharedMemPerMultiprocessor CUDA runtime API",
+          "references": [
+            {
+              "title": "7.14. cudaDeviceProp — CUDA Runtime API Reference Manual 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/structcudaDeviceProp.html"
+            }
+          ]
+        },
+        {
+          "question": "能写个最小例子，让一个块真的申请 64 KiB 吗？只把启动参数改成 65536 够不够？",
+          "answer": "先让内核声明动态区，设置函数可用的动态上限，再在具体启动里给出实际字节数。以下代码约定 `out` 已在当前设备上分配至少 256 个 float，调用者检查返回的 CUDA 错误码。\n\n```cuda\n__global__ void work(float *out) {\n  extern __shared__ float buf[];\n  int i=threadIdx.x;\n  for(int j=i;j<16384;j+=256) buf[j]=float(j);\n  __syncthreads();\n  out[i]=buf[16383-i];\n}\ncudaError_t run(float *out) {\n  constexpr int bytes=16384*sizeof(float);\n  auto e=cudaFuncSetAttribute(work,\n      cudaFuncAttributeMaxDynamicSharedMemorySize,bytes);\n  if(e!=cudaSuccess) return e;\n  work<<<1,256,bytes>>>(out);\n  e=cudaGetLastError();\n  if(e!=cudaSuccess) return e;\n  return cudaDeviceSynchronize();\n}\n```\n\n这里 256 个线程共同写满 16384 个元素，同步后倒着取末尾的 256 个，预期第一项是 16383，最后一项是 16128。启动参数单独改大并不会自动提高函数的动态上限。反过来，只提高上限却用 `<<<1,256>>>` 启动，实际动态区仍然是零字节。",
+          "research_query": "site:docs.nvidia.com cudaFuncSetAttribute MaxDynamicSharedMemorySizeBytes per kernel static sharedSizeBytes cannot exceed optin",
+          "references": [
+            {
+              "title": "6.17. Execution Control — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__EXECUTION.html"
+            }
+          ]
+        },
+        {
+          "question": "我把上面的 buf 写成 __shared__ float buf[16384]，连编译都过不了。运行时再设置函数属性为什么救不了它？",
+          "answer": "这个数组的字节数在编译时已经确定，`16384×4=65536`。以 CUDA 12.9 的 NVRTC 编译到 sm_86，这个静态版本会报 `uses too much shared data (0x10000 bytes, 0xc000 max)`。两个十六进制数分别对应 64 KiB 和 48 KiB，报错发生在设备代码生成阶段，主机根本还没机会对一个可启动的函数设置属性。\n\n可以把整个缓冲区改成 `extern __shared__ float buf[]`，也可以把固定的小数组留在静态区，较大的工作区改为动态。前者编译时不知道启动要给多少字节，只记录动态区的使用，具体容量在主机端配置。若保留多个静态数组，要合起来看编译后的静态用量，把一个 64 KiB 数组拆成两个 32 KiB 静态数组仍然超限。",
+          "research_query": "site:docs.nvidia.com CUDA static allocations remain limited 48 KB extern __shared__ dynamic Ampere static allocations sm86",
+          "references": [
+            {
+              "title": "3.2. Advanced Kernel Programming — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html"
+            }
+          ]
+        },
+        {
+          "question": "库函数里藏了几块静态共享内存，源码里又有模板特化。能在运行时算出当前这个版本最多还能申请多少吗？",
+          "answer": "对最终要启动的函数或模板特化调用 `cudaFuncGetAttributes(&a, kernel)`。`a.sharedSizeBytes` 给出每块已经占用的静态字节数，包含编译后实际保留的对象。查当前设备的 `sharedMemPerBlockOptin` 后，先检查静态值没有超过它，再做减法，得到动态申请的设备上界。直接对无符号数做减法而不检查，出错时可能反而得到一个特别大的数。\n\n比如编译结果是 12288 字节，3090 上界为 `101376−12288=89088` 字节，也就是 87 KiB。`a.maxDynamicSharedSizeBytes` 描述当前函数允许的动态大小，它可能还处在默认配置。需要更大时给相同的函数实例设置属性并检查返回值，再查询一次确认。不同模板参数可能生成不同内核，不能用一个版本的静态量去推另一个版本。",
+          "research_query": "site:docs.nvidia.com cudaFuncAttributes sharedSizeBytes maxDynamicSharedSizeBytes numRegs static shared function attributes runtime",
+          "references": [
+            {
+              "title": "7.30. cudaFuncAttributes — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/structcudaFuncAttributes.html"
+            }
+          ]
+        },
+        {
+          "question": "已经把 PreferredSharedMemoryCarveout 设置为 100 了，为什么 64 KiB 的块还是起不来？这个 100 到底指什么？",
+          "answer": "它表示希望给共享内存划出最大可配置容量的百分之百，作用在 SM 上 L1 和共享内存的容量分配。3090 所属的 8.6 架构可选的共享容量档位是 0、8、16、32、64、100 KiB。设置 50% 时，目标 50 KiB 会向上落到支持的 64 KiB 档。这个值属于偏好，驱动可以根据内核执行需要调整。\n\n单个块使用多少字节走另一套参数。要让一个没有静态区的块使用 64 KiB，要用 `cudaFuncAttributeMaxDynamicSharedMemorySize` 显式允许 65536 字节，再启动时传入 65536。还要给每个块留驱动预留量，所以恰好 64 KiB 的 SM 划分也装不下 64 KiB 的用户区加预留。把三件事分开查，才知道失败发生在配置、申请还是资源不足。",
+          "research_query": "site:docs.nvidia.com cudaFuncAttributePreferredSharedMemoryCarveout percentages rounded up supported shared memory Ampere 8.6 0 8 16 32 64 100",
+          "references": [
+            {
+              "title": "1. NVIDIA Ampere GPU Architecture Tuning Guide — Ampere Tuning Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/ampere-tuning-guide/index.html"
+            },
+            {
+              "title": "3.2. Advanced Kernel Programming — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html"
+            }
+          ]
+        },
+        {
+          "question": "一个块用 50 KiB，SM 有 100 KiB，所以刚好能同时跑两块。这笔账成立吗？",
+          "answer": "如果 50 KiB 是用户静态加动态的总量，还要给每个驻留块算上 CUDA 预留的 1 KiB。两块合计 `2×(50+1)=102 KiB`，超过 100 KiB，所以单看共享内存就只容得下一块。把用户区压到 49 KiB，理论上 `2×(49+1)=100 KiB`，刚好有机会容纳两块。\n\n这只是共享内存给的上界。比如每块 1024 个线程，两块要 2048 个线程，而 8.6 的单 SM 上限是 1536，仍只能驻留一块。还要考虑寄存器分配、资源对齐和函数限制。我会先配置所需动态额度，再对具体内核调用 `cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n,kernel,threads,dynamicBytes)`。最后一个参数只传动态部分，接口会考虑该内核的静态资源。",
+          "research_query": "site:docs.nvidia.com cudaOccupancyMaxActiveBlocksPerMultiprocessor shared memory dynamic bytes cudaOccupancyAvailableDynamicSMemPerBlock occupancy API",
+          "references": [
+            {
+              "title": "CUDA Runtime API",
+              "url": "https://docs.nvidia.com/cuda/pdf/CUDA_Runtime_API.pdf#page=149"
+            }
+          ]
+        },
+        {
+          "question": "我想让每个 SM 至少驻留三个块，每块 256 个线程。能反过来推最多能开几级流水缓冲吗？",
+          "answer": "可以先把问题换成每块的动态字节预算。比如静态区域 4 KiB，每级动态缓冲包含两块各 6 KiB 的数据。按 100 KiB 平分给三块，扣掉每块 1 KiB 预留和 4 KiB 静态，动态部分的理想上限约 `100/3−1−4=28.33 KiB`。两级要 24 KiB，有可能放下。三级要 36 KiB，单靠容量就能排除。\n\n程序里用 `size_t bytes` 接收 `cudaOccupancyAvailableDynamicSMemPerBlock(&bytes,kernel,3,256)` 的输出，先检查返回状态。把对齐填充、同步状态等也计入每级分配，按整级向下取整，再将候选字节数代回最大活动块数接口。如果零动态内存时都不能驻留三块，就要先排查寄存器等资源。最后看减少一级缓冲是否损失了更多访存重叠。",
+          "research_query": "site:docs.nvidia.com cudaOccupancyAvailableDynamicSMemPerBlock dynamic memory maximum number of blocks per multiprocessor blockSize occupancy runtime",
+          "references": [
+            {
+              "title": "6.27. Occupancy — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__OCCUPANCY.html"
+            }
+          ]
+        },
+        {
+          "question": "我需要两段动态共享内存，前面放 17 个 short，后面放 1024 个 float4。分别写两次 extern __shared__ 就会分成两块吗？",
+          "answer": "不会。启动时每个块只收到一片动态区域，多条外部共享声明并不会自动依次分配。需要用一个对齐合适的基址，自己决定各段的偏移。17 个 short 占 34 字节，`float4` 要按 16 字节对齐，不能直接从偏移 34 开始。向上取整得到 `((34+15)/16)×16=48`，留出 14 字节空隙。\n\n```cuda\nextern __shared__ __align__(16) unsigned char raw[];\nshort *ids = reinterpret_cast<short*>(raw);\nfloat4 *v = reinterpret_cast<float4*>(raw + 48);\n```\n\n启动第三个参数传 `48+1024×16=16432` 字节。若主机按有效数据之和只传 16418，最后一个向量就会越界。可以把计算每一段起点和最终总长的逻辑写成主机、设备都能用的函数，避免两边布局不同。",
+          "research_query": "site:docs.nvidia.com CUDA dynamic shared memory arrays multiple extern alignment partition pointers shared bytes float4 extern shared one variable",
+          "references": [
+            {
+              "title": "2.2. Writing CUDA SIMT Kernels — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/13.2.2/cuda-programming-guide/02-basics/writing-cuda-kernels.html"
+            }
+          ]
+        },
+        {
+          "question": "同是 Ampere，A100 上每块用了 112 KiB 的内核搬到 3090 报错。把编译目标从 sm_80 改成 sm_86 会好吗？",
+          "answer": "重新编译可以解决目标指令的问题，不能改变物理容量。A100 是计算能力 8.0，SM 最大共享内存 164 KiB，单块上限 163 KiB。3090 是 8.6，对应的是 100 和 99 KiB。两个计算能力的数字大小并不表示所有资源都随之变大。112 KiB 即使全部动态申请并且每个 SM 只放一个块，在 3090 上也超出上限。\n\n迁移时先分解这 112 KiB 的用途。假设其中 16 KiB 是固定工作区，其余是三级、每级 32 KiB 的输入缓冲。降成两级后只需要 80 KiB，可以针对 8.6 保留这个变体。还可以缩小某个分块维度，但要重新核对数据搬运和边界。运行时按设备和函数资源选择可行版本，再比较速度，别让一个架构名代替实际容量检查。",
+          "research_query": "site:docs.nvidia.com CUDA A100 163 KB 3090 sm 86 Ampere 8.0 164 SM capacity architecture comparison shared",
+          "references": [
+            {
+              "title": "Ampere Tuning Guide",
+              "url": "https://docs.nvidia.com/cuda/pdf/Ampere_Tuning_Guide.pdf#page=13"
+            }
+          ]
+        },
+        {
+          "question": "我把每块用量从 60 KiB 优化到 36 KiB，代码也改了很多。怎样判断提速里有多少和能多驻留一个块有关？",
+          "answer": "可以拿同一个 36 KiB 版本做对照。确保函数已允许更高的动态上限，算法实际索引范围保持不变，只在启动时多申请 24 KiB 不使用的动态共享空间。若 36 KiB 里还有静态部分，就在原来的动态申请值上加 24 KiB。这样执行的代码、每块处理的元素个数和有效访存都不变，但每块总用量又回到 60 KiB。\n\n先核实两个启动配置分别能驻留几块。假设确实从两块降到一块，保持同一输入、启动网格和预热条件，用 CUDA 事件测多次。若多占空间后明显变慢，说明性能对这种资源变化敏感。若时间接近，原来的改善可能主要来自代码改动。共享内存划分还会影响 L1，最好同时检查缓存命中和实际驻留，别把全部时间差都硬算给并发。",
+          "research_query": "site:docs.nvidia.com CUDA best practices dynamic shared memory occupancy experiment increase extra shared memory performance sensitivity",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com Ampere tuning guide 8.6 shared memory 99 KB 100 KB 48 KB per block | site:developer.nvidia.com CUDA compute capability RTX 3090 8.6 compute",
+      "references": [
+        {
+          "title": "CUDA GPU Compute Capability | NVIDIA Developer",
+          "url": "https://developer.nvidia.com/cuda/gpus"
+        },
+        {
+          "title": "1. NVIDIA Ampere GPU Architecture Tuning Guide — Ampere Tuning Guide 13.5 documentation",
+          "url": "https://docs.nvidia.com/cuda/ampere-tuning-guide/index.html"
+        }
+      ],
+      "spoken": "RTX 3090 属于计算能力 8.6，单个线程块最多能用 99 KiB，也就是 101376 字节。常看到的 48 KiB 是默认单块限制，也是静态共享内存的上限。想让一个块用到 64 KiB 或更大，就得用动态共享内存，并针对具体内核显式申请更高额度。",
+      "detail": "这张卡每个 SM 的共享内存最多 100 KiB，CUDA 为每个驻留块预留 1 KiB，因此一个块能交给用户的上限是 99 KiB。查询 `cudaDeviceProp` 时，`sharedMemPerMultiprocessor` 对应 SM 级容量，`sharedMemPerBlock` 是普通单块上限，`sharedMemPerBlockOptin` 才是显式启用后可用的单块上限。\n\n比如内核里已经静态分配 8 KiB，最多再申请 91 KiB 动态空间。用 `extern __shared__` 声明动态区，通过 `cudaFuncSetAttribute` 设置该函数的动态上限，启动时在 `<<<grid,block,bytes>>>` 第三个参数传入这一次实际需要的动态字节数。静态部分会自动计入，别把它重复加到第三个参数里。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG008-Q11"
+      ]
+    },
+    {
+      "prompt": "用了 shared memory 的 CUDA 算子，在大部分输入上都正确，只有几个特殊形状会算错。你会怎样把问题定位到具体一行代码？",
+      "title": "从失败形状反推共享内存读写错误",
+      "probes": [
+        {
+          "question": "异常明明是下一次 cudaMemcpy 才报的，为什么还要怀疑前面的计算内核？怎么把启动失败和执行错误分开？",
+          "answer": "内核通常异步提交，主机从启动语句返回时，设备可能还没执行到出错的那条指令。后面的拷贝碰到同步点，才把之前的非法地址访问带回来。因此报错位置只能说明哪里收到了错误。先在可复现的小程序里让此前操作完成并检查返回值，避免把旧错误归给新内核。\n\n目标内核启动后立刻检查 `cudaGetLastError()`，用来发现配置非法、资源超限等启动阶段错误。再检查相应的 `cudaStreamSynchronize(stream)`，让执行阶段的问题在这个范围内暴露。多流时先缩到一个流或在有关事件上划清依赖。若同步后只剩数值偏差，就去看数据路径。非法访问一旦使上下文无法继续使用，应结束这个复现进程重新跑，清一下错误码并不能修复已经受损的执行状态。",
+          "research_query": "site:docs.nvidia.com CUDA asynchronous errors launch cudaGetLastError cudaDeviceSynchronize kernel execution illegal memory access debugging",
+          "references": [
+            {
+              "title": "2.1. Intro to CUDA C++ — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/intro-to-cuda-cpp.html"
+            }
+          ]
+        },
+        {
+          "question": "9 行输入只有最后一行不对。怎么区分压根没有线程写它，还是线程跑了却算错了？",
+          "answer": "我会把输出预先填成普通结果里不可能出现的值，再用一份固定的有限输入运行。比如全是 −1 的行最大值应该都是 −1，先填 12345。最后一行还留着 12345，就再开一个每行一个元素的写入计数数组，在真正写结果的分支里对相应行做调试用的 `atomicAdd`。计数为零说明漏写，大于一说明多个线程都以为自己负责该行。只写一次但值不对时，才往上追归约过程。\n\n每块负责 8 行时，9 行应该启动两块。用整数除法 `rows/8` 只发了一块，可以改成 `rows/8+(rows%8!=0)`，空输入直接返回。若第二块确实启动了，就检查 `row=blockIdx.x*8+threadIdx.y` 是否和实际网格轴匹配，再看写回条件有没有把最后一行排除。",
+          "research_query": "site:docs.nvidia.com cuda create grid ceiling division threads per block out of bounds 2D grid kernel example valid data",
+          "references": [
+            {
+              "title": "2.4. Writing Tile Kernels — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-tile-kernels.html"
+            }
+          ]
+        },
+        {
+          "question": "31 列全负数会出错，32 列正常。明明已经给越界位置补零了，为什么还会错？",
+          "answer": "先看补进去的值参加了什么操作。加法的单位元是 0，最大值的单位元却是负无穷。31 个有效输入从 −31 到 −1，最后一个位置补 0，整行最大值自然变成 0。32 列全有效时没有补值，这个错误就隐藏起来了。对支持无穷的浮点最大值归约，可以让无效线程提供 `−∞`，最小值归约则提供 `+∞`。\n\n还要检查每个线程的局部初值和跨轮合并的初值。只修共享数组，外层仍用 0 初始化最大值，负数行仍会错。若还要输出最大值下标，真实输入也可能全是负无穷，必须优先选有效位置，再按约定处理并列值。空行和 NaN 的语义要与参考算子对齐，不能靠随便选一个填充值来决定结果。",
+          "research_query": "site:docs.nvidia.com CUDA reduction identity maximum negative infinity invalid items CUB block reduce valid num valid max",
+          "references": [
+            {
+              "title": "Reductions and Scans — CUDA Tile C++ API Reference 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/archive/13.4.2/cuda-tile-cpp-api-reference/reductions_and_scans.html"
+            }
+          ]
+        },
+        {
+          "question": "memcheck 和 initcheck 都没有报错，可是改变上一轮输入，最后一个不满块的结果也跟着变。工具漏掉了什么？",
+          "answer": "先确认查的是哪块内存。memcheck 主要检查地址越界和对齐，合法地址里的旧数不会自动报越界。支持地址空间选择的 Compute Sanitizer 中，initcheck 默认查全局内存，检查共享区可用 `compute-sanitizer --tool initcheck --initcheck-address-space shared ./rowmax`。这能发现某些从未初始化就被读取的位置。\n\n还有一类错误是前一轮已写入，下一轮跳过无效位置的写入，消费者却继续把整片当成当前块。对工具来说这个地址确实曾被初始化。调试时可以给每个共享槽附一个轮次标签，写入数据时一起写当前 t，块同步后让读者核对标签。或固定最后一轮有效输入，单独观察它的局部归约值，改前一轮的无关槽位。如果局部值随之变化，就抓到了跨轮残留。",
+          "research_query": "site:docs.nvidia.com ComputeSanitizer initcheck shared memory --initcheck-address-space shared uninitialized shared reads supported limitations",
+          "references": [
+            {
+              "title": "Compute Sanitizer — Compute Sanitizer",
+              "url": "https://docs.nvidia.com/compute-sanitizer/ComputeSanitizer/index.html"
+            }
+          ]
+        },
+        {
+          "question": "两个输入 shape 都是 [9,33]，一个是直接创建的，另一个是切片。只有切片会错，怎么查是共享下标错了还是一开始就读错了？",
+          "answer": "先查 `stride()`、`storage_offset()`，再对照内核取指针的方式。比如 `base` 是连续的 `[9,40]`，取 `x=base[:,1:34]` 得到 `[9,33]`，步长仍为 `(40,1)`。从视图第一个元素的地址开始，第二行开头应该加 40 个元素。若照 `row*33+col` 取，会早读 7 个元素，还可能完全落在合法的底层存储里。\n\n我会让 `base[r,c]=1000r+c`，调试版把首次加载到共享数组里的值拷到独立输出。第二行第一项应该是 1001，若看到 34，错误在加载之前就成立。可以改为传真实步长，或入口处检查并转换布局。若传入的是视图的 `data_ptr()`，它已经指向首个逻辑元素，不能再加一次 storage offset。",
+          "research_query": "site:docs.pytorch.org as_strided tensor stride storage offset transpose contiguous view slices torch cpp data_ptr tensor sizes",
+          "references": [
+            {
+              "title": "torch.Storage — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/storage"
+            }
+          ]
+        },
+        {
+          "question": "33 列的连续矩阵，第一行正常，后面每隔四行又正常一次。把 float4 读换成标量就好了，这个周期怎么解释？",
+          "answer": "每个 float 是 4 字节，33 列的行跨度是 132 字节。假定首地址按 16 字节对齐，第 r 行起点相对 16 的余数是 `132r mod 16=4r mod 16`，依次为 0、4、8、12、0。`float4` 的起点需要 16 字节对齐，只有每第四行满足条件。第一行合法并不能保证后面也合法，强转一个指针也不会移动它指向的地址。\n\n另一个独立问题是 33 列不能整分成四个一组。即使起点对齐，最后一个向量只有一个元素有效，也不能先整向量读完再丢掉三个。可以把物理行跨度补到 36，保留逻辑宽度 33，最后一项标量处理。若布局不能改，按行处理未对齐的前缀、完整向量和标量尾部。再用起点偏移一列的切片验证。",
+          "research_query": "site:docs.nvidia.com CUDA global memory 16 byte misaligned float4 row pitch offset vectorized memory 8 16 incorrect results programming guide",
+          "references": [
+            {
+              "title": "CUDA C Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/9.1/cuda-c-programming-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "有效列只有 19 个，我已经用 ballot 得到前 19 个线程的掩码了。为什么用这个掩码做 shfl_down 归约还是会错？",
+          "answer": "掩码指定哪些线程共同参加这次交换，不会自动给缺席的源线程提供一个合法值。比如第一步距离是 16，lane 0 去拿 lane 16 有效，但 lane 3 要从 lane 19 取数，它已经不在参与集合里。即便 lane 3 自己是活跃的，取回的值也没有定义。只要它被纳入后面的最大值，结果就不可靠。\n\n这里一个物理 warp 正好负责一行，最简单的做法是让全部 32 个线程都执行归约。有效列装载真实数据，其他线程给负无穷，所有线程用全掩码执行相同的交换。若必须只让前 19 个参与，要保证掩码里的所有线程都到达每次交换，并且只有 `lane+offset<19` 时才能把返回值用于合并。有空洞的掩码还要另算实际来源，不能再把人数当连续上界。",
+          "research_query": "site:docs.nvidia.com CUDA __shfl_down_sync mask inactive lanes partial warp undefined behavior warp level primitives sum reduce",
+          "references": [
+            {
+              "title": "1. Introduction — CUDA C Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.5.0/cuda-c-programming-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "每行恰好一个 warp，行号越界时整组都不进 if。为什么把 __syncthreads() 放在 if 里面，尾块还是有问题？",
+          "answer": "`row<rows` 对一行的 32 个线程确实一致，但 `__syncthreads()` 的集合是整个块。比如块里有八个 warp，最后只剩一行有效。第一个 warp 进入条件分支执行块屏障，其他七个跳过它继续走后面的代码。整块没有一致执行这道屏障。可以用 `compute-sanitizer --tool synccheck ./rowmax` 检查分歧的同步位置，再把报告对应到最后一块。\n\n若共享数组的值确实要被其他行读取，就把条件放在数据加载和结果写回上，越界位置提供合法的中性值，块屏障放到所有线程都执行的路径。若不同线程束完全不交换数据，可以把每行的临时区隔开，在同一 warp 内用恰当的 `__syncwarp` 协调共享访问，或直接用寄存器交换。能缩小同步范围的依据是读写依赖。",
+          "research_query": "site:docs.nvidia.com synccheck barrier divergence block threads invalid arguments dynamic synchronization CUDA Compute Sanitizer __syncthreads same conditional",
+          "references": [
+            {
+              "title": "Compute Sanitizer",
+              "url": "https://docs.nvidia.com/cuda/archive/11.5.0/sanitizer-docs/pdf/ComputeSanitizer.pdf#page=26"
+            }
+          ]
+        },
+        {
+          "question": "小尺寸全通过，行数超过 65536 才开始出错。每块共享内存占用完全没变，还能是哪儿溢出了？",
+          "answer": "共享数组下标很小，全局地址的乘法却可能溢出。设每行跨度 32768 个元素，从 0 数到第 65536 行时，行首偏移是 `65536×32768=2147483648`，已经超过有符号 32 位最大值。把 `int row, stride` 相乘后再赋给 `int64_t` 也来不及，表达式会先按原类型求值。可以写成 `int64_t off=int64_t(row)*stride+col`，网格与块号相乘时也要在乘之前扩宽。\n\n排查时不用真的分配整张大矩阵。把索引计算独立出来，给定临界行号，在主机或设备上只输出偏移，与 64 位参考核对。带步长的视图要按可达的最大偏移判断，不能只看元素总数。若最后又把元素偏移换成字节，还要检查乘元素大小的那一步。",
+          "research_query": "site:docs.nvidia.com cuda 64 bit indexing integer overflow large tensors 32 bit index arithmetic strides grid stride loops compute | site:github.com pytorch canUse32BitIndexMath max_elem tensor strides offset IndexingUtils 32 bit IndexMath",
+          "references": [
+            {
+              "title": "PyTorch · AdaptiveMaxPooling2d 的索引宽度选择",
+              "url": "https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/native/cuda/AdaptiveMaxPooling2d.cu"
+            }
+          ]
+        },
+        {
+          "question": "所有地址和同步都查过了，只有包含 NaN 的行和框架对不上。继续在共享内存里找错还有意义吗？",
+          "answer": "先用一行 `[-5,NaN,−3]` 做最小对照。CUDA 的 `fmaxf` 在只有一个参数是 NaN 时会选另一个数，反复用它做最大值可能得到 −3。如果参考算子约定任意有效元素为 NaN 就返回 NaN，那即使每次共享读写都完全正确，两边也会不一致。列数变化时若恰好切换了两套归约实现，就很像一个形状问题。\n\n要实现传播语义，可以让每个线程同时维护 `has_nan` 和有效数值最大值，合并时分别做逻辑或与最大值，最后根据标志决定是否输出 NaN。无效的填充位置不参与标志统计。若约定忽略 NaN，还要单测整行都是 NaN 的情况，避免负无穷初值被误当成有效结果。把相同数据放到第一列、最后一列和跨块位置，就能检查两条路径是否一致。",
+          "research_query": "site:docs.nvidia.com CUDA fmaxf Nan maximum value reduction floating point semantic signed zero CUDA Math API fmaxf",
+          "references": [
+            {
+              "title": "CUDA Math API · fmaxf 的 NaN 处理规则",
+              "url": "https://docs.nvidia.com/cuda/archive/11.4.4/pdf/CUDA_Math_API.pdf#page=229"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com compute sanitizer memcheck racecheck initcheck shared synccheck lineinfo debugging NVIDIA shared memory errors shapes",
+      "references": [
+        {
+          "title": "Compute Sanitizer",
+          "url": "https://docs.nvidia.com/cuda/compute-sanitizer/index.html"
+        },
+        {
+          "title": "Compute Sanitizer — Compute Sanitizer",
+          "url": "https://docs.nvidia.com/compute-sanitizer/ComputeSanitizer/index.html"
+        }
+      ],
+      "spoken": "我会把失败输入留住，固定数值、数据类型、步长和启动配置，每次只改一个维度，在分块边界两侧找最小反例。拿参考实现找出第一个错的坐标，反推它所属的块、线程和共享内存下标。沿着这个位置往回查，谁该写它、这轮有没有写、读之前是否等齐、下一轮会不会提前覆盖。",
+      "detail": "例如每块算 8 行、每次处理 32 列的行最大值。先试行数 7、8、9 和列数 31、32、33。如果只有第 9 行错，就看网格有没有向上取整，最后一个块里越界的行是否干扰了同步。如果全负输入在 31 列时突然得到 0，要检查无效列是否用错了归约初值。如果 33 列开始错，就重点看第二轮加载、跨轮累加和缓冲区复用。\n\n我会用 `-lineinfo` 保留源码位置，在最小反例上先查内核启动和执行错误，再跑 Compute Sanitizer。memcheck 看越界与对齐，racecheck 看共享读写冲突，synccheck 查同步原语的使用。工具报告指向某次读取时，还得按线程号还原写入者。两个下标算错但仍落在合法地址的情况，需要针对性输入才能发现。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG016-Q06"
+      ]
+    },
+    {
+      "prompt": "一个算子改成共享内存之后反而更慢。什么时候值得继续消除 bank conflict，什么时候应该直接读全局内存、让缓存负责复用？",
+      "title": "决定是否保留共享内存的实测方法",
+      "probes": [
+        {
+          "question": "像 y[i]=a*x[i]+y[i] 这样的逐元素计算，能不能先把 x、y 都搬到共享内存，靠片上带宽提速？",
+          "answer": "假设 a 是所有线程共用的标量，x、y 都是连续 FP32 数组。每个输出至少读 x 和旧 y 各 4 字节，再写新 y 4 字节，共 12 字节，只做一次乘和一次加。线程拿到两个数之后用寄存器直接完成乘加，全程没有另一条线程要复用它们。把数组放进共享内存既没有减少这 12 字节，也没有改变全局访问的合并方式。\n\n若新增的存取没被编译器消掉，就多了共享写和读。假如还加块屏障，就让本来独立的线程互相等待。更有价值的是看下一步是否马上对 y 做逐元素裁剪。两步融合后，乘加的结果可以留在寄存器，裁剪完再写回，少了一次中间 y 的写和读，每元素能少搬 8 字节。",
+          "research_query": "site:developer.nvidia.com CUDA vector addition shared memory SAXPY coalesced bandwidth memory global loads stores effective bandwidth",
+          "references": [
+            {
+              "title": "Unlock GPU Performance: Global Memory Access in CUDA | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/unlock-gpu-performance-global-memory-access-in-cuda/"
+            }
+          ]
+        },
+        {
+          "question": "三点平均只看左右各一个值。如果改成左右各取四个，为什么同样 256 个线程，64×4 的块可能胜过 16×16？",
+          "answer": "设 x 是内存连续方向，只有 x 方向需要邻居。用 `16×16` 个输出，每行要多搬左右各 4 个数，所以一个内部块要读 `(16+8)×16=384` 个数。换成 `64×4`，同样给出 256 个输出，只需要 `(64+8)×4=288` 个数。前一种相邻块之间重复读取的边缘占输出量的 50%，后一种只有 12.5%。\n\n如果整行就 64 个数，还用了周期边界，宽度 64 的块可以直接从已加载的另一端复制邻居，连额外的全局边缘读都省掉。反过来，若 y 方向也需要四层邻居，64×4 这个窄条的上下边缘会很贵。要先沿实际依赖方向算重复搬了多少，再结合线程访问是否连续选择块形状。",
+          "research_query": "site:developer.nvidia.com CUDA finite difference halo stencil overlap tile size redundant loads 16 16 64",
+          "references": [
+            {
+              "title": "Finite Difference Methods in CUDA C/C++, Part 1 | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/finite-difference-methods-cuda-cc-part-1/"
+            }
+          ]
+        },
+        {
+          "question": "三点平均能不能只在 warp 里传左右邻居？第 31 个和第 32 个元素之间怎么接上？",
+          "answer": "每个线程先读自己的中心值，再向两边各交换一个寄存器。相邻的两个 warp 之间不能用 shuffle 直接取数，所以每组的 0 号线程额外读前一个全局位置，31 号线程读后一个。下面采用两端补零、始终除以三的定义，块大小是 32 的倍数，输入输出分开。\n\n```cuda\nextern \"C\" __global__ void avg(const float *x, float *y, int n) {\n  int i=blockIdx.x*blockDim.x+threadIdx.x;\n  int lane=threadIdx.x&31;\n  float v=i<n?x[i]:0.f;\n  float l=__shfl_up_sync(0xffffffffu,v,1);\n  float r=__shfl_down_sync(0xffffffffu,v,1);\n  if(lane==0) l=(i>0 && i<n)?x[i-1]:0.f;\n  if(lane==31) r=(i+1<n)?x[i+1]:0.f;\n  if(i<n) y[i]=(l+v+r)/3.f;\n}\n```\n\n即使最后一个 warp 只有几个有效输出，仍让无效线程携带零参加交换，不能让它们先退掉。对连续的 128 个内部输出，四个 warp 总共读 `128+8=136` 个输入元素，比整个块共享时的 130 个略多，但没有块级等待。每个边缘加载只有一个线程取数，区段利用率可能低，所以还得看实际生成的指令和耗时。",
+          "research_query": "site:developer.nvidia.com CUDA warp shuffle stencil neighboring threads left right exchange __shfl_up_sync boundary lane",
+          "references": [
+            {
+              "title": "Using CUDA Warp-Level Primitives | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/using-cuda-warp-level-primitives/"
+            }
+          ]
+        },
+        {
+          "question": "我在循环里反复测同一块输入，直接读的版本总比共享版快。换到真实推理流水线里顺序却反了，怎么验证是不是 L2 的原因？",
+          "answer": "先把输入地址和前序工作做成两个可控条件。第一组固定同一批地址，先跑几轮让缓存预热。第二组在总容量明显超过 L2 的多组输入间轮换，每次只测目标内核。第三组恢复真实的上游算子，因为它既可能刚刚写热目标数据，也可能把别的数据挤出去。各组都让两个版本处理相同的元素和边界，交替顺序运行。\n\n分别看请求数、L2 命中与实际 DRAM 读取，还要用独立的事件计时确认性能排序。Nsight Compute 重放时可能刷新缓存。要保留应用自己建立的缓存状态，可以采用应用重放，并设置 `--cache-control none`，让每次采集都从相同前序计算进入目标内核。若只有固定小工作集的直接读占优，就不能把这个结果推广到整条流水线。",
+          "research_query": "site:docs.nvidia.com Nsight Compute profiling guide cache control flush default replay warm caches --cache-control none application replay",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "工具给共享访问标出了八路冲突。是不是把这一处处理掉，整个内核就能接近八倍加速？",
+          "answer": "先定位是哪条指令、执行了多少次、额外波次占全部共享访问多少。假设一条有冲突的列读只在块结束时执行一次，而前面主要在做几百次乘加，冲突倍数再高也未必影响总时间。即便这部分真占可单独缩短时间的 10%，并且局部耗时降到八分之一，理想加速也只有 `1/(0.9+0.1/8)≈1.096` 倍。\n\n我会只改这一处存储布局，例如给行跨度补一个元素，保持其余访问和指令路径尽量一致。确认额外波次下降后，再比较内核时间与驻留块数。如果额外波次下降但时间不动，可能原来有足够的独立工作掩盖等待，或者多占空间抵消了收益。此时就没有必要为了一个漂亮的冲突数继续增加布局复杂度。",
+          "research_query": "site:docs.nvidia.com nsight compute excessive wavefronts shared memory bank conflict actual ideal performance analysis shared memory throughput",
+          "references": [
+            {
+              "title": "4. Nsight Compute — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/NsightCompute/"
+            }
+          ]
+        },
+        {
+          "question": "把平均换成九点加权滤波，九个系数每个线程都要读，复用这么高，是不是最该放共享内存？",
+          "answer": "要看它们是怎样被读取的。若整个网格共用同一组九个只读系数，每次循环第 j 步一个 warp 都在读 `coeff[j]`，这正是常量缓存适合的广播模式。九个 FP32 系数只占 36 字节，预先放入常量内存或将固定值编进内核即可。为每个块都搬一遍、等齐再用，就多了一次初始化和协调。\n\n如果不同输出通道用不同系数，而同一个 warp 中的线程又分属许多通道，单条常量读取可能拆成多个地址请求并串行服务。这时可以让一个 warp 专注同一通道，或把系数表按线程连续访问的方向排在全局内存。只有当每块确实需要反复读取同一小片系数，且这些读取很分散，才值得再测共享缓存。",
+          "research_query": "site:docs.nvidia.com CUDA programming guide constant memory warp broadcast different addresses serialization read only uniform coefficients stencil",
+          "references": [
+            {
+              "title": "CUDA C++ Best Practices Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/11.3.0/pdf/CUDA_C_Best_Practices_Guide.pdf#page=56"
+            }
+          ]
+        },
+        {
+          "question": "好几个内核都要反复查同一张只读表，能不能让它尽量留在 L2，省得每个块都重新搬进共享内存？",
+          "answer": "这种复用跨了线程块和内核，普通块级共享内存在块结束时就失效。支持 L2 持久化访问策略的设备可以先查询预留容量和窗口上限，给 L2 设置预留空间，再给相应流上表所在的地址范围设置访问策略窗口，让选中的访问使用 `cudaAccessPropertyPersisting`。这只是增加缓存保留的倾向，表的正确性仍得按正常全局内存读写保证。\n\n假设可预留 4 MiB，两条流各自都想保护一张 4 MiB 的表，全部设为持久化可能互相挤占。可以从每个窗口 `hitRatio=0.5` 开始比较。这个比例指定被赋予该策略的访问份额，不保证实测命中率等于 50%。热点阶段结束后要恢复普通访问属性，避免冷表继续占用后续内核需要的缓存。",
+          "research_query": "site:docs.nvidia.com CUDA L2 access policy window hitRatio persisting set aside multiple streams reset persisting cache Ampere",
+          "references": [
+            {
+              "title": "4.15. L2 Cache Control — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/l2-cache-control.html"
+            }
+          ]
+        },
+        {
+          "question": "二维 9×9 滤波能拆成横向和纵向两次。要不要把两次都塞进同一个共享内存块，省掉中间图？",
+          "answer": "先确认核可以写成两个一维向量的外积。满足这个条件时，分两趟做每个输出约需 18 次乘加，而直接二维做需要 81 次。两趟实现的好处是布局简单，代价是横向结果整图写回一次，纵向再读一次。对 FP32，每个中间像素涉及额外 8 字节的显式读写。\n\n若将两趟融合到一个负责 `16×16` 输出的块，纵向半径为 4，横向阶段就要生成 `24×16` 个中间值，先读 `24×24` 的输入区域。每个最终输出平均约需 `(24×16×9+16×16×9)/256=22.5` 次乘加，多出来的是相邻块重复计算的边缘。比较时要同时看中间图有多少实际落到显存、边缘重算和同步有多贵。中间图还能被别的算子直接复用时，保留它也有价值。",
+          "research_query": "site:github.com/NVIDIA/cuda-samples convolutionSeparable CUDA row column kernels halo shared memory 2D filter sample",
+          "references": [
+            {
+              "title": "NVIDIA CUDA Samples · convolutionSeparable 的行与列内核",
+              "url": "https://raw.githubusercontent.com/NVIDIA/cuda-samples/master/cpp/2_Concepts_and_Techniques/convolutionSeparable/convolutionSeparable.cu"
+            }
+          ]
+        },
+        {
+          "question": "查表地址特别散，我把一段连续的表搬进共享内存，再让线程各查各的，为什么有时比原来慢很多？",
+          "answer": "先量一个块实际用到多少位置。假设 128 个线程各查一个 float，最小下标和最大下标之间跨了 4096 个元素，直接把整个区间搬入要读 16 KiB，真正消费的最多才 512 字节。即使粗略地按直接读时每个线程各占一个 32 字节区段算，128 个区段也只有 4 KiB。把稀疏读取改成连续读取，却把总数据量放大了。\n\n如果同一块随后还有几十轮查询，且热点集中在很窄的一段，结论可能改变。我会按块统计唯一地址数、覆盖区间宽度以及后续复用次数，并试着只缓存最热的部分。若能预先按索引分组，还要把排序和恢复原输出顺序的时间算进去。只有同样的访问模式能反复利用，预处理的代价才容易摊薄。",
+          "research_query": "site:docs.nvidia.com CUDA best practices global access strided misaligned load unused data bandwidth sparse random gathers shared reuse",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/"
+            }
+          ]
+        },
+        {
+          "question": "共享版本的访存量确实降了，冲突也消了，可时间线显示很多 warp 停在 barrier。怎样判断该换回直接读，还是重新安排搬运分工？",
+          "answer": "我会先看屏障之前各个 warp 干了什么。比如 8 个 warp 各算一行，但只有第一个 warp 负责补齐全部边界数据，其他 7 个会先到屏障。工具在等待位置采到许多样本，真正拖慢进度的可能是最后一个到达者。还要看调度器有没有其他就绪 warp 可以发射，单看等待占比不能直接推出损失的时间。\n\n先保持共享布局和同步位置不变，把多出来的加载按线性线程号分散给各个 warp，比较就绪 warp 数和内核总时间。如果等待显著下降并且超过直接读的性能，就保留重排后的版本。若数据量很少、重排后仍要为极少的跨线程复用付出整块同步，试着让一个 warp 独立处理一段，或让边界直接从全局读。所有版本都用相同边界条件核对结果。",
+          "research_query": "site:docs.nvidia.com Nsight Compute warp stall barrier wait divergent workloads eligible warps scheduler issue WarpStateStats barrier",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com CUDA Best Practices guide when use shared memory reuse L2 caching coalescing bank conflicts cost occupancy | site:developer.nvidia.com CUDA finite difference shared memory halo data reuse 64 4 stencil",
+      "references": [
+        {
+          "title": "CUDA C++ Best Practices Guide",
+          "url": "https://docs.nvidia.com/cuda/pdf/CUDA_C_Best_Practices_Guide.pdf#page=49"
+        },
+        {
+          "title": "Finite Difference Methods in CUDA C/C++, Part 1 | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/finite-difference-methods-cuda-cc-part-1/"
+        }
+      ],
+      "spoken": "我会先问这片共享内存替我们省了哪一步。如果每个线程只读一个连续元素、算完就写回，中转一次只会多出存取和同步。如果邻近线程反复用相同数据，或能把分散访问改成连续访问，共享内存才有明确收益。遇到 bank conflict，要看消掉它之后能否赢过原来直接读的版本。",
+      "detail": "比如做一维三点平均，连续 128 个输出理论上会发出 `128×3=384` 次标量读取，但只涉及 130 个不同输入。共享内存可以把这 130 个数连同两端的邻居一次搬进来。直接读的三个指令也各自接近连续，同一批区段可能已经留在 L1 或 L2。所以少发了 254 个标量请求，未必能少读那么多显存。\n\n我会保留直接读、原共享布局、消除冲突后的布局三个可比版本。在相同输入和块大小下，先对齐输出，再测总时间。若共享访问波次明显下降而耗时仍高，就去看屏障等待和驻留块数。若直接读已能利用缓存，而且在真实工作集下持续更快，就保留直接读。若问题只在某种尺寸出现，可以让那段尺寸走单独的实现。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG016-Q08"
+      ]
+    },
+    {
+      "prompt": "优化 CUDA 共享内存时，除了减少全局访存，还会检查什么？怎么认出 bank conflict，选一个不容易冲突的布局？",
+      "title": "从并行前缀和看共享内存布局优化",
+      "probes": [
+        {
+          "question": "你说要把前缀从树根传回去。能用 [3,1,4,2] 走一遍，说明共享数组里的值先后代表什么吗？",
+          "answer": "要求的是不含当前位置的前缀和，也就是第 i 个输出等于它左边所有数之和。向上合并时，先让位置 1、3 各存自己那一对的和，数组变成 `[3,4,4,6]`。再把左半和 4 加到右端，得到 `[3,4,4,10]`。这时根位置 10 是总和，但整个区间左边没有数，所以先把根改为 0。\n\n向下时，每个区间带着一个“到它之前已经累加了多少”的值。左半继承这个值，右半要再加上左半原来的和。先把位置 1、3 改成 0、4，得到 `[3,0,4,4]`。最后两对独立处理，结果是 `[0,3,4,8]`。写代码时必须先保存左半原来的和，再覆盖它。插空位只改变这些逻辑位置放在哪儿，不改变这套依赖。",
+          "research_query": "site:developer.nvidia.com gpu gems parallel prefix sum up sweep down sweep exclusive scan root zero example",
+          "references": [
+            {
+              "title": "Chapter 39. Parallel Prefix Sum (Scan) with CUDA | NVIDIA Developer",
+              "url": "https://developer.nvidia.com/gpugems/gpugems3/part-vi-gpu-computing/chapter-39-parallel-prefix-sum-scan-cuda"
+            }
+          ]
+        },
+        {
+          "question": "512 个元素建树，到步长 32 的时候，全落在同一个 bank，不就应该是 32 路冲突吗？",
+          "answer": "这层每 32 个元素只需要一个线程合并两个子区间，512 个元素总共还有 16 个有效线程。它们读的右端点是 31、63、95 到 511，确实都在 bank 31，但只有 16 个不同字，所以是 16 路。再往上一层，步长变 64，只剩 8 个线程，最多就是 8 路。最后合并根节点时参与的只有一个线程，步长再大也不会与别人冲突。\n\n把各层有效线程和端点地址一起列出来，未填充的 512 元素树从底到顶，最重的单条标量读取依次是 `2、4、8、16、16、8、4、2、1` 路。若改成 1024 个元素，步长 32 时才有完整的 32 个线程。这就是计算时必须把活动集合也算进去的原因。",
+          "research_query": "site:docs.nvidia.com shared memory addressing banks bank conflicts strides 32 warp inactive lanes bank conflict size",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "每 32 个元素留一个空位，512 个 float 究竟要申请 527 个还是 528 个？最后那一格要不要留？",
+          "answer": "直接算最大的可达下标。逻辑下标从 0 到 511，`p(511)=511+⌊511/32⌋=526`，因此 `float s[527]` 足以覆盖最后一个元素，共 2108 字节。512 个数分为 16 组，每两组之间一个空位，组间只有 15 条缝。申请 528 个也能正常工作，多出来的一个是末尾没有访问的位置。\n\n一般地，对于正长度 n，单层填充所需元素数为 `n+⌊(n−1)/32⌋`。空数组要单独处理，别让无符号的 `n−1` 下溢。若后面紧跟另一段需要 16 字节对齐的共享数组，2108 除以 16 余 12，刚好可以多留那一个 float，把下一段起点推到 2112 字节。此时多出来的空间为对齐服务，和前面消除冲突的空位用途不同。",
+          "research_query": "site:developer.nvidia.com GPU Gems scan padding conflict free offset extra shared memory elements 16 banks offsets load shared scan",
+          "references": [
+            {
+              "title": "Chapter 39. Parallel Prefix Sum (Scan) with CUDA | NVIDIA Developer",
+              "url": "https://developer.nvidia.com/gpugems/gpugems3/part-vi-gpu-computing/chapter-39-parallel-prefix-sum-scan-cuda"
+            }
+          ]
+        },
+        {
+          "question": "我把数组扩大到 2048 个元素，依然每 32 个数插一个空位，为什么步长 64 那层又冒出了冲突？",
+          "answer": "这层有 32 个有效线程，右端点是 `i=64t+63`。按一次填充，`p(i)=64t+63+2t+1=66t+64`，对 32 取余得到 `2t mod 32`。所以第 0 和第 16 个线程又会撞到同一个 bank，32 个线程只能用到 16 个 bank。512 元素时这一层只有 8 个线程，同样的重复周期当时还没碰上。\n\n针对这个访问序列，可以再加一层偏移 `p(i)=i+⌊i/32⌋+⌊i/1024⌋`。这一层前 16 个端点的新增偏移为 0，后 16 个为 1，于是前半用偶数 bank，后半用奇数 bank。旧教材可能按 16 个 bank 来写宏，实际应从目标硬件和访问宽度重新推导，并把最大下标与其他层也一并核对。",
+          "research_query": "site:developer.nvidia.com GPU gems3 parallel scan conflict_free_offset log_num_banks second term 2 LOG_NUM_BANKS bank conflict",
+          "references": [
+            {
+              "title": "Chapter 39. Parallel Prefix Sum (Scan) with CUDA | NVIDIA Developer",
+              "url": "https://developer.nvidia.com/gpugems/gpugems3/part-vi-gpu-computing/chapter-39-parallel-prefix-sum-scan-cuda"
+            }
+          ]
+        },
+        {
+          "question": "256 个线程搬 512 个元素，为什么常让线程 t 搬 t 和 t+256，而不是把相邻两个数分给它？",
+          "answer": "若编译成两条独立的标量加载，给线程 t 分配 `2t` 和 `2t+1`，第一条指令让整个 warp 读偶数下标，第二条读奇数下标。每条都只取相邻两个 float 中的一个。即使第二次有机会命中刚读过的缓存区段，每条指令触及的区段数也偏多。改成先读 t、再读 `t+256`，每条指令里相邻线程都读取连续的字。\n\n这不会把扫描的顺序改成先扫偶数再扫奇数。加载线程只负责把逻辑位置 i 的数据放进 `s[p(i)]`，树仍按原始下标相邻的元素合并。若输入支持对齐的 `float2`，也可以一次取两个相邻值，再分别写到映射后的共享位置。比较时要确认实际生成的是一条向量加载还是两条标量加载，不能只凭源码里的“每线程两个数”判断。",
+          "research_query": "site:developer.nvidia.com GPU Gems scan avoid bank conflicts two halves array first load thread consecutive elements memory coalesced scan",
+          "references": [
+            {
+              "title": "Chapter 39. Parallel Prefix Sum (Scan) with CUDA | NVIDIA Developer",
+              "url": "https://developer.nvidia.com/gpugems/gpugems3/part-vi-gpu-computing/chapter-39-parallel-prefix-sum-scan-cuda"
+            }
+          ]
+        },
+        {
+          "question": "如果只有 333 个输入，这棵树还能用吗？能写出带空位映射的块内扫描，让我看每道屏障放在哪儿吗？",
+          "answer": "可以固定一棵 512 叶的加法树，多出来的叶子写 0。下面限定 `0≤n≤512`，按 `<<<1,256>>>` 启动，输入和各段和都要能用 int 表示，输出不包括当前位置本身。\n\n```cuda\n__device__ int pos(int i) { return i+(i>>5); }\n\nextern \"C\" __global__ void scan512(const int *x,int *out,int n) {\n  __shared__ int s[527];\n  int t=threadIdx.x;\n  for(int i=t;i<512;i+=256)\n    s[pos(i)]=(i<n)?x[i]:0;\n  __syncthreads();\n  for(int d=1;d<512;d*=2) {\n    int b=(t+1)*2*d-1;\n    if(b<512) s[pos(b)]+=s[pos(b-d)];\n    __syncthreads();\n  }\n  if(t==0) s[pos(511)]=0;\n  __syncthreads();\n  for(int d=256;d;d/=2) {\n    int b=(t+1)*2*d-1;\n    if(b<512) {\n      int l=pos(b-d), r=pos(b), tmp=s[l];\n      s[l]=s[r];\n      s[r]+=tmp;\n    }\n    __syncthreads();\n  }\n  for(int i=t;i<n;i+=256)\n    out[i]=s[pos(i)];\n}\n```\n\n每层有工作的线程数不断变化，屏障始终在条件外。向下阶段先保存左子树的和，再让左侧继承父前缀，右侧加上这份和。最后只写 n 个有效输出。对全 1 的 333 元素输入，最后一个输出应为 332。数组物理大小 527 个 int，以 sm_86 为目标编译时静态共享内存为 2108 字节。",
+          "research_query": "site:developer.nvidia.com GPU Gems work-efficient parallel prefix sum CUDA upsweep downsweep conflict-free indexing zero padding exclusive scan algorithm",
+          "references": [
+            {
+              "title": "Chapter 39. Parallel Prefix Sum (Scan) with CUDA | NVIDIA Developer",
+              "url": "https://developer.nvidia.com/gpugems/gpugems3/part-vi-gpu-computing/chapter-39-parallel-prefix-sum-scan-cuda"
+            }
+          ]
+        },
+        {
+          "question": "这棵树每一层都要全块同步。能把大部分计算留在 warp 里，只用几格共享内存交换结果吗？",
+          "answer": "可以把 256 个线程看作 8 个 warp。让每个线程负责相邻两个数，先在寄存器里算这两个数的和。每个 warp 内用向上交换做前缀和，最后一个线程把本组总和写入共享数组，共写 8 个值。块同步后由第一个 warp 给这 8 个总和做不含当前项的扫描，剩余线程提供零。再同步一次，所有 warp 就能读到自己之前的总量。\n\n若线程拿的是 a、b，设本 warp 内此前线程的总和是 L，更早 warp 的总和是 W，那么两个输出就是 `W+L` 和 `W+L+a`。加载若采用先取 t 和 t+256 的方式，就不能直接把这两个相距很远的数当相邻项算，得先重排。这样的分层方法省了很多块级屏障，代价是更多寄存器和组内交换，可与 CUB 的 BlockScan 实现比较。",
+          "research_query": "site:nvidia.github.io/cccl cub BlockScan warp scans raking memoize shared memory register trade offs BLOCK_SCAN_WARP_SCANS",
+          "references": [
+            {
+              "title": "cub::BlockScanAlgorithm — CUDA Core Compute Libraries",
+              "url": "https://nvidia.github.io/cccl/unstable/cub/api/namespacecub_1abec44bba36037c547e7e84906d0d23ab.html"
+            }
+          ]
+        },
+        {
+          "question": "把加法换成按顺序拼接字符串，消除冲突的下标改法还适用吗？上扫时直接写“右边加上左边”会怎样？",
+          "answer": "填充只改变存储位置，保持逻辑顺序就能照用。并行扫描需要操作满足结合律，这允许把连续区间拆开再合并。它可以不满足交换律。比如拼接时 `(\"a\"+\"b\")+\"c\"` 和 `\"a\"+(\"b\"+\"c\")` 相同，但 `\"b\"+\"a\"` 和 `\"a\"+\"b\"` 不同。整数相加看不出来的次序错误，在这里就会暴露。\n\n向上时，右端点要写成 `op(左半和,右半和)`。向下时，左边继承父前缀，右边拿 `op(父前缀,左半和)`，根的初值换成空串。用 a、b、c、d 四个标记测试，正确的排他前缀依次是空串、a、ab、abc。代码里如果沿用 `right += left` 的操作数顺序，左半和会变成 ba。实际设备上可用小型矩阵乘法这样的固定大小类型验证同一性质。",
+          "research_query": "site:nvidia.github.io cccl cub BlockScan exclusive scan non commutative operator order input prefix",
+          "references": [
+            {
+              "title": "cub::BlockScan — CUDA Core Compute Libraries",
+              "url": "https://nvidia.github.io/cccl/unstable/cub/api/classcub_1_1BlockScan.html"
+            }
+          ]
+        },
+        {
+          "question": "把 512 项的内核复制成多个块，为什么第 513 个输出又从零开始？需要让块之间也能读彼此的共享内存吗？",
+          "answer": "每个块独立扫描，根都置零，得到的自然是本块的局部前缀。还要补上所有更早块的总和。把单块实现改成按 `blockIdx.x×512` 取输入后，第一阶段在根清零前把该块总和写到全局数组。第二阶段对这些总和做排他扫描。第三阶段让每个块给自己的局部结果统一加上对应偏移。三个阶段按依赖顺序执行即可。\n\n例如输入有 1300 个 1，分成 512、512、276 三段。总和数组为 `[512,512,276]`，扫描后得到 `[0,512,1024]`。于是第 513 个输出是 512，最后一个是 `1024+275=1299`。若块总和数组也装不进单个块，就继续分层扫描。注意写回偏移时仍按原始逻辑下标，片上给 bank 插的空位无需带到全局数组里。",
+          "research_query": "site:developer.nvidia.com GPU gems scan large arrays block sums add offsets prefix sum arbitrary size",
+          "references": [
+            {
+              "title": "Chapter 39. Parallel Prefix Sum (Scan) with CUDA | NVIDIA Developer",
+              "url": "https://developer.nvidia.com/gpugems/gpugems3/part-vi-gpu-computing/chapter-39-parallel-prefix-sum-scan-cuda"
+            }
+          ]
+        },
+        {
+          "question": "上机之前能不能自动验证这个填充公式对所有树层都有效？只看第一组 32 个线程够不够？",
+          "answer": "可以在主机上枚举每层的线程和地址。对跨度 s，线程 t 操作的两个位置是 `(t+1)s−1` 和 `(t+1)s−1−s/2`。把左右端点的访问分开统计，按 `t//32` 分 warp，剔除越界线程。每个 bank 建一个集合，键为 `p(i)%32`，集合里加入实际字下标 `p(i)`，最大的集合长度就是这条标量读的理论冲突度。集合还能把广播的同一地址去重。\n\n不能只查最前面的 warp，因为偏移函数在 32、1024 等位置会跳变。按这个方法枚举 512 项的九层，使用一层填充时左右端点每层最大值都为 1。再检查所有有效 p(i) 唯一且未超过分配长度。最后在 GPU 上对照真实共享指令的理想与实际波次，因为编译器可能合并或改变访问宽度，标量模型只预测这一种访问方式。",
+          "research_query": "site:docs.nvidia.com CUDA Nsight compute source metrics L1 wavefronts shared ideal actual excessive shared load instruction source view",
+          "references": [
+            {
+              "title": "4. Nsight Compute — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/NsightCompute/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com shared memory bank conflicts concurrent addresses words broadcast optimization layout padding CUDA shared memory instructions | site:developer.nvidia.com GPU gems chapter 39 prefix sums avoiding bank conflicts padding GPU scan",
+      "references": [
+        {
+          "title": "2.3. Writing SIMT Kernels — CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html"
+        },
+        {
+          "title": "Chapter 39. Parallel Prefix Sum (Scan) with CUDA | NVIDIA Developer",
+          "url": "https://developer.nvidia.com/gpugems/gpugems3/part-vi-gpu-computing/chapter-39-parallel-prefix-sum-scan-cuda"
+        }
+      ],
+      "spoken": "我会看一个 warp 执行同一条共享访问指令时，各线程实际碰到哪些地址。连续的 32 位字依次映射到 32 个 bank。若多个线程要读同一个 bank 里的不同字，就得分次服务，这叫 bank conflict。如果它们读的是同一个字，可以直接广播。优化时可以改物理下标、调整每个线程负责的元素，或者减少需要经过共享内存的交换。",
+      "detail": "用并行前缀和举例。把一组数放在共享数组里建加法树，第一层让线程 t 把 `s[2t]` 加到 `s[2t+1]`。一次读右端点时，32 个线程访问 1、3、5 一直到 63，这些字只落在 16 个 bank，每个 bank 有两个不同的字。树往上走，端点间距翻倍，冲突还会加重。\n\n对一个 512 元素的 32 位数组，可以每 32 个逻辑元素插一个空位，让逻辑下标 i 写到 `p(i)=i+⌊i/32⌋`。例如 1 和 33 原先都落到 bank 1，现在变成 1 和 34，后者落到 bank 2。加载、树上合并、把前缀传回叶子、写出时都要沿用同一个映射。最后还要算多花的容量、下标计算和同步，确认整体确实更快。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG068-Q07"
+      ]
+    },
+    {
+      "prompt": "共享内存和 L1 cache 都在 SM 上，它们到底是什么关系？同一份数据放在两边，程序能控制的事情有什么不同？",
+      "title": "共享内存与 L1 缓存共用硬件时的区别",
+      "probes": [
+        {
+          "question": "数据只顺序扫一遍，L1 命中率接近零。能说 L1 在这个算子里完全没有作用吗？",
+          "answer": "L1 和纹理单元形成的访问路径还承担请求合并和数据分发。假设一个 warp 的 32 个线程各读一个连续的 float，起点对齐，128 字节可以由 4 个 32 字节区段供给。若同一批线程每隔 32 个 float 取一个值，就可能分散到 32 个区段。两种方式都可能一次也不复用数据，都接近零命中，但后者获取相同有效字节要处理更多区段。\n\n我会先看这条指令每次请求产生多少个区段、有效字节占比以及实际带宽。流式扫描本来就很难靠时间复用提高命中率。顺序访问若已经把带宽用得很好，单纯增加共享缓存把数据再存一遍，并不会让没有第二次使用的输入变得有价值。",
+          "research_query": "site:docs.nvidia.com cuda L1 texture cache coalescing buffer gather data warp threads sectors cache hits Ampere",
+          "references": [
+            {
+              "title": "Tuning CUDA Applications for NVIDIA Ampere GPU Architecture",
+              "url": "https://docs.nvidia.com/cuda/archive/11.4.2/ampere-tuning-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "设备函数收到一个普通 float 指针。能判断它指向共享内存还是 L1 里的一行数据吗？",
+          "answer": "CUDA 可以判断一个有效通用指针所属的地址空间。例如用 `__isShared(p)` 检查它是否指向共享对象，用 `__isGlobal(p)` 检查是否指向全局对象。下面让偶数线程选全局地址、奇数线程选共享地址，按一个 32 线程块启动，g 和 out 都至少分配 32 个元素，预期输出交替为 2、1。\n\n```cuda\nextern \"C\" __global__ void space(float *g,int *out) {\n  __shared__ float s[32];\n  int t=threadIdx.x;\n  float *p=(t&1) ? s+t : g+t;\n  out[t]=__isShared(p) ? 1 : (__isGlobal(p) ? 2 : 0);\n}\n```\n\n这里没有一个可以代表“目前在 L1”的指针类型。全局地址刚被读进缓存，指针仍然属于全局地址空间。过一会儿缓存行被替换，地址也不会改变。若要了解加载有没有命中，需要看访存指令和性能计数器。把同一指针强转成共享空间地址并不能把数据搬进去。",
+          "research_query": "site:docs.nvidia.com CUDA programming guide __isShared __isGlobal __cvta_generic_to_shared pointer address space predicates",
+          "references": [
+            {
+              "title": "CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/11.0_GA/pdf/CUDA_C_Programming_Guide.pdf#page=187"
+            }
+          ]
+        },
+        {
+          "question": "一边读反复使用的小表，一边扫很大的输入流。能让大数组的读取尽量不挤占 L1 吗？",
+          "answer": "可以给两种加载不同的缓存策略。PTX 的 `ld.global.ca` 表达在各级缓存的意图，`ld.global.cg` 则针对全局层级缓存，让流式数据绕开 L1、在 L2 等层级处理。CUDA C++ 有 `__ldca` 和 `__ldcg` 这类加载函数。若大数组只用一次，小表却每轮都要读，把流式访问改成后一种是值得验证的候选。\n\n我会维持地址序列、步长、并发和计算不变，只改大数组的加载方式，核对设备代码是否真的变化，再看小表的命中、L2 流量和总时间。若前后几次大数组加载原本会共用同一区段，绕过 L1 也可能适得其反。这些缓存操作符是性能提示，不能替代线程之间的发布与等待，也无法让小表永久驻留。",
+          "research_query": "site:docs.nvidia.com PTX ISA cache operators ld.ca ld.cg bypass L1 cache global level no memory consistency",
+          "references": [
+            {
+              "title": "PTX ISA",
+              "url": "https://docs.nvidia.com/cuda/pdf/ptx_isa_9.1.pdf#page=263"
+            }
+          ]
+        },
+        {
+          "question": "两个线程块碰巧落在同一个 SM，共用一套 L1。我能让一个块写全局数组，另一个块马上读吗？",
+          "answer": "调度位置不能提供执行顺序。即使同一时刻驻留在同一个 SM，消费者也可能先读，生产者还没有写完。两块各自调用 `__syncthreads()` 也只会等各自的线程。更不能把“这次可能命中同一片缓存”当作数据已经发布的证据。\n\n阶段间没有必要重叠时，最直接的方式是拆成同一流里先后启动的两个内核，让第二个在第一个完成后读取。如果确实需要单内核通信，举单生产线程与单消费线程为例，生产者先写数据，再用设备作用域的原子变量做 release 发布，消费者通过 acquire 读到对应标志后再取数据。还要保证生产者有机会被调度。让一批消费者先占满所有资源忙等尚未启动的生产块，会造成推进问题。",
+          "research_query": "site:docs.nvidia.com CUDA C++ memory model release acquire cuda atomic_ref inter block global memory communication data race scope thread_scope_device",
+          "references": [
+            {
+              "title": "5.8. CUDA C++ Memory Model — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cuda-cpp-memory-model.html"
+            }
+          ]
+        },
+        {
+          "question": "Hopper 有分布式共享内存，那“每个块只能用自己的共享内存”这个说法还准确吗？",
+          "answer": "要加上线程块簇这个条件。普通执行模型里，每个块有独立的共享内存实例。计算能力 9.0 引入线程块簇后，同一个簇的块可以通过分布式共享内存访问彼此的那一份。比如四个块各申请 16 KiB，簇内总共可访问 64 KiB，但分配单位仍是块，每个块的本地数组仍只有 16 KiB。\n\n可以让每个块初始化自己负责的一段直方图，做一次 `cluster.sync()`，保证参与块都已存在且初始化完成。随后通过 `cluster.map_shared_rank` 得到目标块对应位置的指针，对远端桶做原子累加。退出前还要保证其他块不再访问本块的对象，常用第二次簇同步。这个例外依赖显式的簇和寻址机制，两个普通块仅仅共享 L1 并不会获得这种能力。",
+          "research_query": "site:docs.nvidia.com CUDA thread block cluster distributed shared memory cluster sync remote shared memory Hopper 9.0 lifetime",
+          "references": [
+            {
+              "title": "2.3. Writing SIMT Kernels — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html"
+            }
+          ]
+        },
+        {
+          "question": "写成 cp.async 从全局内存直达共享内存，是不是说明数据一定绕过了 L1？",
+          "answer": "“直达”首先描述的是不需要把搬运的数据先放到线程的通用寄存器，再由另一条指令存进共享内存。传统同步路径常见全局加载和共享写入两步，支持的异步复制可以由专门指令完成这次传输，减少中间寄存器占用。源数据走哪一种缓存策略是另一个选择。\n\n以 Ampere 的 PTX 为例，`cp.async.ca.shared.global` 可以利用各级缓存，`cp.async.cg.shared.global` 采用全局层级缓存策略，后者的复制宽度为 16 字节。对齐和大小要满足指令约束。如果源数据装进共享区后只从那里复用，避免占用 L1 可能有益。如果下一批线程还会直接读相同全局地址，保留 L1 可能更合适。两种方式都要在消费目标数据前正确等待复制完成。",
+          "research_query": "site:docs.nvidia.com Ampere cp.async 16 bytes bypass L1 cache data transfer register global shared memory asynchronous .cg .ca | site:docs.nvidia.com CUDA best practices asynchronous copy bypass L1 16 bytes element per thread hardware",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/"
+            },
+            {
+              "title": "3. Compute Triage Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/"
+            }
+          ]
+        },
+        {
+          "question": "函数里没有写 __shared__ 数组，换了编译选项，为什么 ptxas 却报告用了十几 KiB 共享内存？",
+          "answer": "可以检查有没有启用 CUDA 13.0 引入的 `enable_smem_spilling`。通常寄存器不够时，某些值会溢出到线程私有的局部内存，它有设备内存后备并可能被缓存。显式启用这项优化后，编译器会优先用可用共享空间容纳溢出值，放不下的部分再用局部内存。虽然物理位置变了，其他线程也不能据此随意读取这些私有值。\n\n一个让 280 个 float 同时存活、限制每块最多 64 线程的测试，用 NVRTC 13.5 编到 sm_86，两版都是每线程 255 个寄存器。默认版报告溢出写、读各 236 字节，启用后两项都变成零，同时每块出现 15616 字节共享内存。这些是编译报告，不能当成实测流量。它用片上容量换取访问成本，还要检查驻留块数，以及动态共享内存等使用限制。",
+          "research_query": "site:docs.nvidia.com CUDA local memory spills L1 cache global per thread local cache L1 unified shared memory tuning register spill | site:developer.nvidia.com CUDA 13.0 shared memory register spilling enable_smem_spilling .pragma spill L1 local memory limits",
+          "references": [
+            {
+              "title": "How to Improve CUDA Kernel Performance with Shared Memory Register Spilling | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/how-to-improve-cuda-kernel-performance-with-shared-memory-register-spilling/"
+            },
+            {
+              "title": "1.2. Programming Model — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html"
+            }
+          ]
+        },
+        {
+          "question": "一个内核偏爱大 L1，另一个偏爱大共享内存。分别设置偏好后，单测都快了，交替运行却变慢了，是什么原因？",
+          "answer": "当两个内核共享可配置的片上资源时，上一轮采用的划分未必适合下一轮。CUDA 的缓存配置接口说明，启动带不同缓存偏好的内核时，设备端可能出现同步点。还有一种代价来自可用容量变化，前一个内核留下的热点不再像单独循环测试时那样容易被复用。单独测一百次 A 和一百次 B，看不到交替切换的成本。\n\n我会固定工作量，比较按真实顺序运行的 `ABAB`，以及采用统一配置、默认配置的同样序列。若业务依赖允许，再测把相同类型工作合在一起的方式。用时间线看相邻内核间是否出现空档，配合实际命中和内核耗时区分切换开销与数据变化。偏好设置也可能被运行时调整，所以不能看到不同配置就断言一定发生了同步。",
+          "research_query": "site:docs.nvidia.com CUDA set cache config cudaFuncSetCacheConfig device side synchronization shared cache partition different launches carveout preference",
+          "references": [
+            {
+              "title": "6.17. Execution Control — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__EXECUTION.html"
+            },
+            {
+              "title": "6.2. Context Management — CUDA Driver API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__CTX.html"
+            }
+          ]
+        },
+        {
+          "question": "既然 L1 和纹理缓存共用硬件，能把一个先写后读的数组改成 __ldg 只读加载，再用块同步保证看见新值吗？",
+          "answer": "不能把物理上的合并理解成不同访问方式拥有相同的可见性保证。`__ldg` 适合内核执行期间保持只读的数据。假如内核前半段通过普通全局指针修改数组，后半段又通过只读路径访问同一位置，已经不符合这个前提。即使所有线程都经过块屏障，也不能依赖只读缓存自动刷新这次修改。\n\n可靠的做法取决于使用范围。若写入者和读取者在同一块，可以用共享数组配合块同步，或使用有正确同步关系的普通全局访问。若要跨块产生新表、随后大量只读查询，可以把写表与读表分成有顺序依赖的两个内核。`const` 只限制通过该指针写入，其他别名仍可能改数据，不能靠给参数加限定符来修补语义。",
+          "research_query": "site:docs.nvidia.com cuda global local memory L1 texture read-only cache __ldg read-only during kernel lifetime const restrict global memory",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            },
+            {
+              "title": "1. Introduction — CUDA C Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.5.0/cuda-c-programming-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "有人说共享内存一定比 L1 命中快。让你在一张新卡上验证，你会设计什么实验，避免只测到吞吐量？",
+          "answer": "如果要比较加载到下一条依赖指令之间的延迟，我会准备一个打乱顺序的索引环，让每次读取都依赖上一步的返回值，循环做 `i=next[i]`。共享版本先把环搬好并同步，全局版本先预热，再进入计时区间。使用同样的访问序列和很少的并发线程，保留最终下标作为可检查输出，防止循环被优化掉。\n\n用不同迭代次数的计时差估计单次成本，检查机器指令没有被替换成寄存器常量，并通过工作集大小扫描和命中统计验证全局版本到底有没有命中 L1。`clock64()` 的差还包含调度等待，不能把一次读数当成固定硬件延迟。若要决定真实内核用哪种方案，还要用足够并发测吞吐，把提前搬运和块同步算回来。",
+          "research_query": "site:docs.nvidia.com cuda architecture cache L1 working set pointer chasing clock64 latency shared memory timing CUDA compiler optimizations single warp cycle count | site:arxiv.org GPU microbenchmarking shared memory L1 cache pointer chasing latency clock cycle NVIDIA Ampere",
+          "references": [
+            {
+              "title": "Demystifying the Nvidia Ampere Architecture through Microbenchmarking and Instruction-level Analysis",
+              "url": "https://arxiv.org/abs/2208.11174"
+            },
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com CUDA Ampere tuning guide unified L1 texture shared memory 128 KB 192 8.6 caching benefits | site:docs.nvidia.com CUDA memory hierarchy shared memory block lifetime private per block L1 cache address spaces best practices",
+      "references": [
+        {
+          "title": "1.2. Programming Model — CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html"
+        },
+        {
+          "title": "Tuning CUDA Applications for NVIDIA Ampere GPU Architecture",
+          "url": "https://docs.nvidia.com/cuda/archive/11.2.0/ampere-tuning-guide/index.html"
+        }
+      ],
+      "spoken": "L1 是硬件替你保存近期访问数据的缓存。程序仍然读原来的全局地址，能否命中、哪一行先被替换由硬件处理。共享内存则是程序显式分配、能直接读写的一片片上空间。普通线程块各有自己的实例，装什么、什么时候可以读、何时覆盖，都由程序安排。",
+      "detail": "例如线程要多次用 `A[i]`。直接加载时，后面的访问可能在 L1 命中，也可能因为别的访存挤掉了旧数据而去 L2。若先写 `s[j]=A[i]`，让同块消费者等写入完成再读 `s[j]`，只要块还活着且没人覆盖这个位置，副本就一直可用。不过之后修改 A 不会自动更新 s，修改 s 也不会自动写回 A。\n\n物理上，两者在一些架构上共用片上资源。以计算能力 8.6 为例，每个 SM 的 L1、纹理缓存和共享内存使用一套总容量 128 KiB 的资源，最多能划出 100 KiB 给共享内存。划多了可能挤压缓存，也可能限制活跃块数。这是容量上的取舍，两种地址空间和数据管理规则仍然不同。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG071-Q22",
+        "infra:IG161-Q11"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C++ Best Practices Guide：Shared Memory, Banks, and Cache Optimization",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#shared-memory"
+    ],
+    [
+      "CUDA C++ Programming Guide：Compute Capability Shared Memory Limits",
+      "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html"
+    ],
+    [
+      "CUDA Runtime API：Device Attributes for Shared Memory Limits",
+      "https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__DEVICE.html"
+    ],
+    [
+      "PyTorch · DTensor",
+      "https://docs.pytorch.org/docs/main/distributed/tensor.html"
+    ],
+    [
+      "Triton Tutorials",
+      "https://triton-lang.org/main/getting-started/tutorials/"
+    ]
+  ]
+}

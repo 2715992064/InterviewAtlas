@@ -1,1 +1,386 @@
-@site/data/infra/p6ab2ffab41b9d8f0acf9.json
+{
+  "id": "point:p6ab2ffab41b9d8f0acf9",
+  "title": "Triton 与 CUDA 选型",
+  "questions": [
+    {
+      "title": "Triton 与 CUDA 编程模型",
+      "prompt": "Triton 和 CUDA 编程接口的主要差异是什么？",
+      "spoken": "CUDA 以线程为基本抽象，开发者显式组织 grid、block、thread、warp、shared memory 和同步。Triton 以一个 program instance 处理一块数据，开发者写 block pointer、mask 和向量化张量运算，编译器负责把 blocked program 映射到线程、warp、寄存器、shared memory 和异步拷贝。Triton 更适合规则的深度学习算子和快速迭代，CUDA 在复杂控制流、精确同步、硬件新特性和极限性能调优上更灵活。",
+      "detail": "CUDA kernel 直接操作 `threadIdx`、`blockIdx`、`blockDim`，线程块内可用 shared memory 和 `__syncthreads()`，线程以 warp 方式执行。开发者负责线程到元素的映射、访存合并、shared-memory tile、同步、向量化和资源限制。\n\nTriton 采用 blocked programming model。一个 `@triton.jit` program 以 `tl.program_id` 获得 program id，用 `tl.arange` 构造一块 offsets，以 `tl.load/store` 和 mask 处理边界。开发者通过 `BLOCK_SIZE`、`num_warps`、`num_stages` 和 `@triton.autotune` 提供调优空间，编译器可以自动做 coalescing、thread swizzling、vectorization、tensor-core instruction selection、shared-memory allocation/synchronization 和预取。\n\n两者不是绝对的高低关系。规则的 elementwise、reduction、矩阵块和 attention 子问题用 Triton 可少写很多线程级样板，编译迭代快；复杂 producer-consumer、细粒度 warp shuffle、特殊 barrier、cluster/TMA、跨 kernel 协议或已有高性能库集成时，CUDA 更能表达硬件细节。最终要看生成的 SASS、occupancy、memory transactions、数值结果和端到端时间，而不是代码行数。",
+      "probes": [
+        {
+          "question": "Triton 的 program instance 和 CUDA thread block 如何对应？【题库索引:p6ab2ffab41b9d8f0acf9.json-0-0】",
+          "answer": "一个 Triton program 通常处理一个逻辑数据块，类似 CUDA 的 block，但内部线程/warp 映射由编译器决定。`program_id` 决定块编号，`tl.arange` 生成块内 offsets，mask 处理尾部。它不是一个单独的硬件线程。【题库索引:p6ab2ffab41b9d8f0acf9.json-0-0】",
+          "interviewer_checks": "检查是否能把 Triton 的块级抽象与 CUDA 的线程级控制对应起来。",
+          "answer_route": "先比较编程模型，再说明自动化范围和性能证据。",
+          "detail": "Triton 暴露块级抽象，CUDA 暴露线程级抽象。"
+        },
+        {
+          "question": "Triton 里如何处理边界？【题库索引:p6ab2ffab41b9d8f0acf9.json-0-1】",
+          "answer": "用 offsets 构造指针并传入 mask，越界 load 指定 other 值，store 只对有效元素写入。它对应 CUDA 中 `if (idx < N)`，但 mask 会以向量化方式参与执行。【题库索引:p6ab2ffab41b9d8f0acf9.json-0-1】",
+          "interviewer_checks": "检查是否能把 Triton 的块级抽象与 CUDA 的线程级控制对应起来。",
+          "answer_route": "先比较编程模型，再说明自动化范围和性能证据。",
+          "detail": "mask 是 Triton 正确性和尾部处理的核心。"
+        },
+        {
+          "question": "Triton 编译器自动做了哪些 CUDA 开发者常做的工作？【题库索引:p6ab2ffab41b9d8f0acf9.json-0-2】",
+          "answer": "可自动进行访存合并、线程 swizzle、向量化、tensor core 指令选择、shared memory 分配/同步和预取等，但前提是 kernel 的 block 形状和数据访问表达清楚。复杂同步和特殊硬件路径仍可能需要 CUDA。【题库索引:p6ab2ffab41b9d8f0acf9.json-0-2】",
+          "interviewer_checks": "检查是否能把 Triton 的块级抽象与 CUDA 的线程级控制对应起来。",
+          "answer_route": "先比较编程模型，再说明自动化范围和性能证据。",
+          "detail": "自动化减少样板，不代表消除性能建模。"
+        },
+        {
+          "question": "Triton 的 num_warps 和 num_stages 分别影响什么？【题库索引:p6ab2ffab41b9d8f0acf9.json-0-3】",
+          "answer": "num_warps 影响一个 program 使用的 warp 数和并行粒度，num_stages 影响软件流水线和预取缓冲的阶段数。它们会改变寄存器/shared memory、occupancy 和吞吐，需要 autotune 或 benchmark 选择。【题库索引:p6ab2ffab41b9d8f0acf9.json-0-3】",
+          "interviewer_checks": "检查是否能把 Triton 的块级抽象与 CUDA 的线程级控制对应起来。",
+          "answer_route": "先比较编程模型，再说明自动化范围和性能证据。",
+          "detail": "调优参数会联动资源占用。"
+        },
+        {
+          "question": "什么时候 CUDA 更适合？【题库索引:p6ab2ffab41b9d8f0acf9.json-0-4】",
+          "answer": "需要精确 warp-level primitive、复杂控制流、异步 barrier、thread-block cluster/TMA、特殊 shared-memory 布局、低层通信或硬件新特性时，CUDA 的表达能力更直接。已有成熟 CUDA 库也可能比重写 Triton 更稳。【题库索引:p6ab2ffab41b9d8f0acf9.json-0-4】",
+          "interviewer_checks": "检查是否能把 Triton 的块级抽象与 CUDA 的线程级控制对应起来。",
+          "answer_route": "先比较编程模型，再说明自动化范围和性能证据。",
+          "detail": "选择依据是控制需求和生态，而不是偏好。"
+        },
+        {
+          "question": "什么时候 Triton 更适合？【题库索引:p6ab2ffab41b9d8f0acf9.json-0-5】",
+          "answer": "规则的 elementwise、fused pointwise、reduction、matmul、attention 和快速实验适合 Triton。它用 Python DSL 表达块级计算，容易和 PyTorch 集成，编译器承担很多线程映射细节。【题库索引:p6ab2ffab41b9d8f0acf9.json-0-5】",
+          "interviewer_checks": "检查是否能把 Triton 的块级抽象与 CUDA 的线程级控制对应起来。",
+          "answer_route": "先比较编程模型，再说明自动化范围和性能证据。",
+          "detail": "适合高层块状算子和快速迭代。"
+        },
+        {
+          "question": "Triton kernel 性能不如 CUDA 时先看什么？【题库索引:p6ab2ffab41b9d8f0acf9.json-0-6】",
+          "answer": "先看 block size、num_warps/stages、mask 比例、内存合并、寄存器/shared memory 和生成的 SASS。确认是否因为边界 mask 太多、类型转换、非连续 stride 或缺少融合，而不是简单归因于 DSL 开销。【题库索引:p6ab2ffab41b9d8f0acf9.json-0-6】",
+          "interviewer_checks": "检查是否能把 Triton 的块级抽象与 CUDA 的线程级控制对应起来。",
+          "answer_route": "先比较编程模型，再说明自动化范围和性能证据。",
+          "detail": "性能差异要落到生成代码和访问模式。"
+        },
+        {
+          "question": "Triton 能否使用 shared memory？【题库索引:p6ab2ffab41b9d8f0acf9.json-0-7】",
+          "answer": "开发者通常不直接声明 CUDA 风格 shared array，编译器会根据 dot、pipeline 和数据复用生成 shared-memory staging。若需要精确 bank layout、跨 warp 协作或特殊同步，CUDA 可能更合适。【题库索引:p6ab2ffab41b9d8f0acf9.json-0-7】",
+          "interviewer_checks": "检查是否能把 Triton 的块级抽象与 CUDA 的线程级控制对应起来。",
+          "answer_route": "先比较编程模型，再说明自动化范围和性能证据。",
+          "detail": "Triton 管理一部分片上缓存细节。"
+        },
+        {
+          "question": "Triton autotune 如何避免选错配置？【题库索引:p6ab2ffab41b9d8f0acf9.json-0-8】",
+          "answer": "给出代表性 shape、dtype、硬件和约束，使用多个 `Config` 测量并缓存结果。要覆盖小/大 shape、尾部和不同 batch，避免只在一个 benchmark 上过拟合。【题库索引:p6ab2ffab41b9d8f0acf9.json-0-8】",
+          "interviewer_checks": "检查是否能把 Triton 的块级抽象与 CUDA 的线程级控制对应起来。",
+          "answer_route": "先比较编程模型，再说明自动化范围和性能证据。",
+          "detail": "自动调优依赖真实 workload 分布。"
+        },
+        {
+          "question": "如何公平比较 Triton 和 CUDA？【题库索引:p6ab2ffab41b9d8f0acf9.json-0-9】",
+          "answer": "固定算法、输入布局、dtype、数值误差阈值、GPU 时钟和 warmup，分别测 kernel 与端到端时间。比较 memory transactions、occupancy、寄存器、shared memory、tensor core 利用率和 launch 数，确认功能一致。【题库索引:p6ab2ffab41b9d8f0acf9.json-0-9】",
+          "interviewer_checks": "检查是否能把 Triton 的块级抽象与 CUDA 的线程级控制对应起来。",
+          "answer_route": "先比较编程模型，再说明自动化范围和性能证据。",
+          "detail": "性能比较要让生成代码和测量口径可复现。"
+        }
+      ],
+      "origins": [
+        "infra:IG088-Q05"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "CUDA 暴露线程/block/warp 和内存同步，Triton 暴露 blocked program，由编译器完成部分映射与优化。"
+          },
+          {
+            "label": "原理链路",
+            "body": "Triton program_id、offset、mask、load/store 经编译器变成线程、warp、访存和片上缓存路径。"
+          },
+          {
+            "label": "工程落地",
+            "body": "用 BLOCK_SIZE、num_warps、num_stages 和 autotune 调优，复杂硬件控制保留 CUDA。"
+          },
+          {
+            "label": "性能证据",
+            "body": "比较 SASS、访存事务、寄存器/shared memory、occupancy、tensor core 利用率和端到端时间。"
+          },
+          {
+            "label": "故障边界",
+            "body": "非连续布局、mask 过多、复杂同步、特殊硬件特性和不合理 autotune 会让 Triton 变慢或不适用。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "Triton 减少线程级样板并加快迭代，CUDA 提供更细控制，选择由算子结构和性能目标决定。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "cuda",
+      "review_status": "已联网逐题核对"
+    },
+    {
+      "title": "Triton 与 CUDA 的选型",
+      "prompt": "已有 CUDA 实现时，什么情况下应该选择 Triton 重写？",
+      "spoken": "我不会只按代码量决定。规则的块状计算、频繁 tile/融合实验、需要和 PyTorch 快速迭代的算子，可以用 Triton 做原型和 benchmark。若 CUDA 使用复杂 warp 协作、TMA/cluster、精细 shared-memory 布局、特殊同步或跨 kernel 协议，重写风险很高，通常保留 CUDA。迁移必须用数值、kernel、端到端和维护成本四组证据判断。",
+      "detail": "选型先看算子结构。elementwise、normalization、softmax、reduction、matmul 和 attention 等规则 blocked computation 适合 Triton，尤其需要快速试验 tile、融合和数据布局时。Triton 用 program_id、offset 和 mask 表达块级计算，autotune 探索 BLOCK_SIZE、num_warps、num_stages。\n\nCUDA 更适合 warp shuffle/ballot、复杂 shared-memory swizzle、异步 barrier/TMA、thread-block cluster、低层通信、动态控制流、稀疏不规则访问以及已有高性能库集成。若 CUDA 已接近硬件上限，重写可能只减少代码而不减少延迟。\n\n迁移先做功能等价 kernel，覆盖 dtype、layout、边界、backward，再比较 kernel/端到端时间、显存、SASS、occupancy、memory transactions 和 launch 数。若 Triton 只在少数 shape 快，就按 shape 路由或保留 CUDA fallback。",
+      "probes": [
+        {
+          "question": "已有 CUDA 很快，为什么还考虑 Triton？【题库索引:p6ab2ffab41b9d8f0acf9.json-1-0】",
+          "answer": "可能需要快速支持新 shape、融合相邻算子或降低维护成本。只有在真实 workload 的 kernel 和端到端性能不回退时才值得迁移。【题库索引:p6ab2ffab41b9d8f0acf9.json-1-0】",
+          "interviewer_checks": "检查是否基于算子结构、后端能力和真实基准做选型。",
+          "answer_route": "先列约束，再给迁移验证和 fallback。",
+          "detail": "迁移价值包括开发效率。"
+        },
+        {
+          "question": "哪些 CUDA 特性会让迁移风险高？【题库索引:p6ab2ffab41b9d8f0acf9.json-1-1】",
+          "answer": "显式 warp primitive、shared-memory swizzle、异步 barrier/TMA、cluster、低层 peer communication、动态控制流和特殊硬件指令。【题库索引:p6ab2ffab41b9d8f0acf9.json-1-1】",
+          "interviewer_checks": "检查是否基于算子结构、后端能力和真实基准做选型。",
+          "answer_route": "先列约束，再给迁移验证和 fallback。",
+          "detail": "看控制依赖和硬件特性。"
+        },
+        {
+          "question": "block size 和 num_warps 怎么选？【题库索引:p6ab2ffab41b9d8f0acf9.json-1-2】",
+          "answer": "根据元素量、访存合并、寄存器/shared memory 和 GPU 资源给候选配置，用 autotune 在代表性 shape 上测量，覆盖小大 shape 和尾部。【题库索引:p6ab2ffab41b9d8f0acf9.json-1-2】",
+          "interviewer_checks": "检查是否基于算子结构、后端能力和真实基准做选型。",
+          "answer_route": "先列约束，再给迁移验证和 fallback。",
+          "detail": "配置选择要结合资源与 workload。"
+        },
+        {
+          "question": "迁移后数值不一致怎么办？【题库索引:p6ab2ffab41b9d8f0acf9.json-1-3】",
+          "answer": "固定 dtype、accumulator、舍入、mask 和 reduction 顺序，与 CUDA reference 比较中间结果，定义误差阈值并验证任务指标。【题库索引:p6ab2ffab41b9d8f0acf9.json-1-3】",
+          "interviewer_checks": "检查是否基于算子结构、后端能力和真实基准做选型。",
+          "answer_route": "先列约束，再给迁移验证和 fallback。",
+          "detail": "区分精度口径和逻辑 bug。"
+        },
+        {
+          "question": "单 kernel 更快但端到端更慢为什么？【题库索引:p6ab2ffab41b9d8f0acf9.json-1-4】",
+          "answer": "可能多了 layout conversion、编译等待、launch 或同步。用 Nsight Systems 看完整时间线。【题库索引:p6ab2ffab41b9d8f0acf9.json-1-4】",
+          "interviewer_checks": "检查是否基于算子结构、后端能力和真实基准做选型。",
+          "answer_route": "先列约束，再给迁移验证和 fallback。",
+          "detail": "端到端路径决定收益。"
+        },
+        {
+          "question": "如何做 CUDA/Triton shape 路由？【题库索引:p6ab2ffab41b9d8f0acf9.json-1-5】",
+          "answer": "按 batch、序列、hidden、dtype 和硬件离线 benchmark，运行时选择后端，保留默认 fallback、版本和回归测试。【题库索引:p6ab2ffab41b9d8f0acf9.json-1-5】",
+          "interviewer_checks": "检查是否基于算子结构、后端能力和真实基准做选型。",
+          "answer_route": "先列约束，再给迁移验证和 fallback。",
+          "detail": "混合后端能降低迁移风险。"
+        },
+        {
+          "question": "Triton 的 debug 成本是什么？【题库索引:p6ab2ffab41b9d8f0acf9.json-1-6】",
+          "answer": "需要结合生成的 LLVM/PTX/SASS、mask/shape 检查和 profiler，CUDA 则有更细的线程级 sanitizer 与工具链。【题库索引:p6ab2ffab41b9d8f0acf9.json-1-6】",
+          "interviewer_checks": "检查是否基于算子结构、后端能力和真实基准做选型。",
+          "answer_route": "先列约束，再给迁移验证和 fallback。",
+          "detail": "调试路径也是选型成本。"
+        },
+        {
+          "question": "为什么 sparse kernel 可能更适合 CUDA？【题库索引:p6ab2ffab41b9d8f0acf9.json-1-7】",
+          "answer": "稀疏索引、动态分支和不规则同步会让块模型产生大量 mask/gather，CUDA 能按 warp/CTA 设计专用调度。【题库索引:p6ab2ffab41b9d8f0acf9.json-1-7】",
+          "interviewer_checks": "检查是否基于算子结构、后端能力和真实基准做选型。",
+          "answer_route": "先列约束，再给迁移验证和 fallback。",
+          "detail": "规则性决定块级 DSL 收益。"
+        },
+        {
+          "question": "如何评估维护成本？【题库索引:p6ab2ffab41b9d8f0acf9.json-1-8】",
+          "answer": "比较可读性、编译链、测试、硬件升级、debug 工具、依赖版本和团队技能。Triton 减少样板，CUDA 低层控制与生态更成熟。【题库索引:p6ab2ffab41b9d8f0acf9.json-1-8】",
+          "interviewer_checks": "检查是否基于算子结构、后端能力和真实基准做选型。",
+          "answer_route": "先列约束，再给迁移验证和 fallback。",
+          "detail": "维护成本要纳入决策。"
+        },
+        {
+          "question": "何时保留双实现？【题库索引:p6ab2ffab41b9d8f0acf9.json-1-9】",
+          "answer": "Triton 在主流 shape 更快或更易迭代，CUDA 在极端 shape或特殊硬件更强时保留双实现并 dispatch。统一 reference、误差口径、监控和回滚。【题库索引:p6ab2ffab41b9d8f0acf9.json-1-9】",
+          "interviewer_checks": "检查是否基于算子结构、后端能力和真实基准做选型。",
+          "answer_route": "先列约束，再给迁移验证和 fallback。",
+          "detail": "双实现需要治理避免漂移。"
+        }
+      ],
+      "origins": [
+        "infra:IG162-Q09"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "规则块状算子适合 Triton，复杂同步和架构特性适合 CUDA，选型由功能、性能、工具和维护证据决定。"
+          },
+          {
+            "label": "原理链路",
+            "body": "识别访问与同步模式，选择 DSL，再通过生成代码和端到端 benchmark 验证。"
+          },
+          {
+            "label": "工程落地",
+            "body": "先做等价 kernel，覆盖 dtype/layout/shape/backward，必要时按 shape 保留双实现。"
+          },
+          {
+            "label": "性能证据",
+            "body": "比较 kernel/端到端时间、SASS、资源、事务、显存、编译和缓存开销。"
+          },
+          {
+            "label": "故障边界",
+            "body": "非规则 sparse、TMA/cluster、warp primitive、动态控制流和特殊指令会限制 Triton。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "Triton 降低迭代成本，CUDA 提供底层控制，双实现增加测试和维护。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "cuda",
+      "review_status": "已联网逐题核对"
+    },
+    {
+      "title": "专家追问：Triton 与 CUDA 选型排查",
+      "prompt": "面试官围绕 Triton 与 CUDA 选型 的正确性、性能和部署会怎么追问？",
+      "spoken": "我会先固定 reference 和输入矩阵，再把问题拆成编译失败、数值错误、kernel 变慢和端到端回退。Triton 侧重点查 block/mask、layout、autotune 配置和生成的 PTX/SASS，CUDA 侧重点查线程映射、同步、资源和边界。两者都要在相同 dtype、shape、误差阈值、GPU 时钟和 warmup 下比较，最后保留可回滚的后端路由。",
+      "detail": "排查先建立小输入 reference，覆盖连续/非连续 layout、动态 shape、尾部、dtype 和 backward。编译失败看 Triton kernel 的 shape/constexpr、target feature 和编译缓存，CUDA 看 nvcc/ptxas、sm 目标和资源限制。数值错误逐层比较 load、accumulator、mask、reduction 和输出，避免直接比较最终模型分数。\n\n性能回归用 Nsight Systems 看 launch、同步、转换和编译，Nsight Compute 看 SASS、内存事务、分支、寄存器/shared memory、occupancy、tensor core 和 warp stall。Triton 可能因 mask 比例、非连续 stride 或错误 num_warps 变慢，CUDA 可能因 shared bank conflict、寄存器 spill 或 barrier 过多变慢。\n\n部署上要固定 Triton/LLVM/CUDA/driver 版本和 cache，预热编译，监控后端选择、shape、kernel latency、错误率和显存。出现回退时按 shape 切回 CUDA，不要把临时 autotune 结果当成稳定配置。",
+      "probes": [
+        {
+          "question": "Triton 编译失败怎么分层定位？【题库索引:p6ab2ffab41b9d8f0acf9.json-2-0】",
+          "answer": "先检查 constexpr、pointer shape、mask 和 target capability，再看 Triton/LLVM 编译日志和生成的 IR/PTX。若是部署节点差异，核对 driver、CUDA 和编译缓存版本。【题库索引:p6ab2ffab41b9d8f0acf9.json-2-0】",
+          "interviewer_checks": "检查是否能把选型问题拆成编译、数值、性能和部署证据。",
+          "answer_route": "先建立 reference，再按层次给工具与回滚。",
+          "detail": "编译问题先区分 DSL、编译器和环境。"
+        },
+        {
+          "question": "CUDA 能跑但 Triton 结果错，先比较什么？【题库索引:p6ab2ffab41b9d8f0acf9.json-2-1】",
+          "answer": "比较同一输入下的地址、mask、accumulator、reduction 顺序和输出，重点查尾部、stride、dtype 转换和边界。用小尺寸逐元素对照，而不是直接看模型 loss。【题库索引:p6ab2ffab41b9d8f0acf9.json-2-1】",
+          "interviewer_checks": "检查是否能把选型问题拆成编译、数值、性能和部署证据。",
+          "answer_route": "先建立 reference，再按层次给工具与回滚。",
+          "detail": "中间张量能把逻辑问题定位。"
+        },
+        {
+          "question": "Triton 只在尾部 shape 变慢为什么？【题库索引:p6ab2ffab41b9d8f0acf9.json-2-2】",
+          "answer": "尾部 mask 让一个 program 中大量 lane 无效，访存和计算利用率下降。可以选择不同 BLOCK_SIZE、专用小 shape kernel 或 CUDA fallback，不能只扩大 block。【题库索引:p6ab2ffab41b9d8f0acf9.json-2-2】",
+          "interviewer_checks": "检查是否能把选型问题拆成编译、数值、性能和部署证据。",
+          "answer_route": "先建立 reference，再按层次给工具与回滚。",
+          "detail": "尾部效率是块化 DSL 的常见边界。"
+        },
+        {
+          "question": "CUDA kernel 迁移后寄存器暴涨怎么办？【题库索引:p6ab2ffab41b9d8f0acf9.json-2-3】",
+          "answer": "查看 ptxas 和 Nsight Compute 的寄存器/occupancy，减少 unroll、降低 block tile、拆分融合或改变 num_warps/stages。确认是否发生 local memory spill。【题库索引:p6ab2ffab41b9d8f0acf9.json-2-3】",
+          "interviewer_checks": "检查是否能把选型问题拆成编译、数值、性能和部署证据。",
+          "answer_route": "先建立 reference，再按层次给工具与回滚。",
+          "detail": "资源压力要用编译器和 profiler 双证据。"
+        },
+        {
+          "question": "如何判断是 layout conversion 导致回退？【题库索引:p6ab2ffab41b9d8f0acf9.json-2-4】",
+          "answer": "用 Nsight Systems 看 kernel 前后的 contiguous/cast/copy，记录 tensor stride 和转换耗时。让 Triton 支持真实 stride或在上游统一布局，再比较端到端时间。【题库索引:p6ab2ffab41b9d8f0acf9.json-2-4】",
+          "interviewer_checks": "检查是否能把选型问题拆成编译、数值、性能和部署证据。",
+          "answer_route": "先建立 reference，再按层次给工具与回滚。",
+          "detail": "布局转换常被忽略但会吞掉 kernel 收益。"
+        },
+        {
+          "question": "autotune 在生产环境如何防止抖动？【题库索引:p6ab2ffab41b9d8f0acf9.json-2-5】",
+          "answer": "预先离线测量并缓存配置，按硬件、dtype、shape 版本化。运行时避免每次首次请求搜索，设置 fallback 和超时，监控选中的 config 与延迟。【题库索引:p6ab2ffab41b9d8f0acf9.json-2-5】",
+          "interviewer_checks": "检查是否能把选型问题拆成编译、数值、性能和部署证据。",
+          "answer_route": "先建立 reference，再按层次给工具与回滚。",
+          "detail": "autotune 要有离线产物和线上边界。"
+        },
+        {
+          "question": "如何处理 Triton 和 CUDA 的数值差异？【题库索引:p6ab2ffab41b9d8f0acf9.json-2-6】",
+          "answer": "定义绝对/相对误差，固定累加精度和 reduction 顺序，在 FP16/BF16 与 FP32 reference 上分别比较。若模型对低位敏感，选择更高精度或保留 CUDA 路径。【题库索引:p6ab2ffab41b9d8f0acf9.json-2-6】",
+          "interviewer_checks": "检查是否能把选型问题拆成编译、数值、性能和部署证据。",
+          "answer_route": "先建立 reference，再按层次给工具与回滚。",
+          "detail": "误差口径先于后端选择。"
+        },
+        {
+          "question": "编译缓存失效会造成什么？【题库索引:p6ab2ffab41b9d8f0acf9.json-2-7】",
+          "answer": "首请求出现长编译延迟、CPU 占用和吞吐抖动，多个进程可能重复编译。需要预热、共享只读 cache 或把常用 kernel 预编译，监控 cache hit。【题库索引:p6ab2ffab41b9d8f0acf9.json-2-7】",
+          "interviewer_checks": "检查是否能把选型问题拆成编译、数值、性能和部署证据。",
+          "answer_route": "先建立 reference，再按层次给工具与回滚。",
+          "detail": "编译路径属于端到端延迟。"
+        },
+        {
+          "question": "如何做后端切换的回滚？【题库索引:p6ab2ffab41b9d8f0acf9.json-2-8】",
+          "answer": "按 shape/hardware 配置路由，保留 CUDA fallback 和 feature flag，记录后端、版本、延迟、错误率。发现数值或性能回归时切回并保留复现输入。【题库索引:p6ab2ffab41b9d8f0acf9.json-2-8】",
+          "interviewer_checks": "检查是否能把选型问题拆成编译、数值、性能和部署证据。",
+          "answer_route": "先建立 reference，再按层次给工具与回滚。",
+          "detail": "回滚要能定位到具体后端与配置。"
+        },
+        {
+          "question": "如何证明选择 Triton 而不是 CUDA 是长期合理的？【题库索引:p6ab2ffab41b9d8f0acf9.json-2-9】",
+          "answer": "每次编译器/driver/GPU 升级重跑功能和性能矩阵，观察维护工时、shape 覆盖、SLO、显存和错误率。若优势只存在单一版本或单一 shape，应重新评估双实现或回到 CUDA。【题库索引:p6ab2ffab41b9d8f0acf9.json-2-9】",
+          "interviewer_checks": "检查是否能把选型问题拆成编译、数值、性能和部署证据。",
+          "answer_route": "先建立 reference，再按层次给工具与回滚。",
+          "detail": "选型是持续验证，不是一次性结论。"
+        }
+      ],
+      "origins": [
+        "web:expert-110-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "先用统一 reference 和输入矩阵，再分别排查编译、数值、kernel、端到端和部署。"
+          },
+          {
+            "label": "原理链路",
+            "body": "Triton/CUDA 代码、编译 IR/PTX/SASS、资源与访存、框架 launch 和业务延迟逐级验证。"
+          },
+          {
+            "label": "工程落地",
+            "body": "固定版本与 cache，离线 autotune，按 shape 路由，保留 CUDA fallback 和 feature flag。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录 launch/转换/编译时间、内存事务、寄存器、occupancy、warp stall、显存和 p99。"
+          },
+          {
+            "label": "故障边界",
+            "body": "mask、stride、尾部、spill、同步、cache miss 和版本差异都会造成回退。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "Triton 适合快速迭代，CUDA 适合细粒度控制，最终以长期回归和可回滚部署决定。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "cuda",
+      "review_status": "已联网逐题核对"
+    }
+  ],
+  "references": [
+    [
+      "Triton Programming Guide - Introduction",
+      "https://triton-lang.org/main/programming-guide/chapter-1/introduction.html"
+    ],
+    [
+      "CUDA Programming Guide - Writing SIMT Kernels",
+      "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html"
+    ],
+    [
+      "CUDA Programming Guide - Advanced Kernel Programming",
+      "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html"
+    ]
+  ]
+}

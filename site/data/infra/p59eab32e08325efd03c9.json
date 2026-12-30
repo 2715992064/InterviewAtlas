@@ -1,1 +1,572 @@
-@site/data/infra/p59eab32e08325efd03c9.json
+{
+  "id": "point:p59eab32e08325efd03c9",
+  "title": "计算图捕获与静动态图",
+  "questions": [
+    {
+      "prompt": "不用自动求导框架，怎样用 Python 实现一个支持加法、乘法和反向传播的计算图？",
+      "title": "从零实现可反向求导的标量计算图",
+      "probes": [
+        {
+          "question": "既然已经有 `seen` 给节点去重，为什么不把每个节点的输入边也换成集合？",
+          "answer": "两者代表的东西不同。`seen` 只决定一个节点的反向规则执行几次。输入边代表算子中不同的参数位置，一个对象可以同时占两个位置。以 `t=x*x` 为例，当 `x=3` 时两条边都是 `(x,3)`。若用普通集合存，剩一条边，直接求 t 对 x 的导数就成了 3，正确值是 6。\n\n可以把输入边按父节点合并，但合并时要把局部导数相加。在这个例子里等效边就是 `(x,6)`。另外两个数值都等于 3 的叶子也未必是同一个变量。若计算 `a*b`，即使 a 和 b 数值相等，仍要分别返回梯度。这里用对象身份标记节点，不能直接用浮点值做键。",
+          "research_query": "site:docs.pytorch.org autograd accumulate gradients multiple paths chain rule same tensor x x gradient torch",
+          "references": [
+            {
+              "title": "torch.autograd.backward — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.autograd.backward.html"
+            }
+          ]
+        },
+        {
+          "question": "我想省掉拓扑排序，递归第一次碰到共享节点就把它的梯度传下去，能举出会算错的图吗？",
+          "answer": "设 `t=x*x`、`u=t*V(2)`、`v=t*V(3)`，最后 `y=u+v`。如果先从 u 遍历到 t，手里的 `dL/dt` 只有 2。此时向 x 传播并把 t 标成已访问，等 v 再带来 3，就没机会把这份贡献传到 x。取 `x=4`，这种写法给出 16，而正确结果是 `(2+3)×8=40`。\n\n反向拓扑顺序保证 u、v 在 t 之前处理，等 t 被执行时，贡献已经全部到齐。另一种可行做法是统计每个节点还在等待的下游边数，收到一次贡献就减一，减到零才把节点放进就绪队列。这样即使两条分支并行完成，t 的反向规则也只需执行一次。",
+          "research_query": "site:mlsysbook.ai automatic differentiation reverse topological order backprop gradient accumulation intermediate nodes computational graph",
+          "references": [
+            {
+              "title": "Machine Learning Systems 教材中的反向模式遍历",
+              "url": "https://mlsysbook.ai/vol1/frameworks/frameworks.html"
+            }
+          ]
+        },
+        {
+          "question": "如果连续加两万次，递归会撞上 Python 的深度限制。怎样改成非递归，还能发现有人手工接出了环？",
+          "answer": "用显式栈找出输出可达的依赖，再交给标准库做拓扑排序。把原 `grad` 中的递归遍历换成 `order=topo(y)`，下面的梯度传播保持不变。\n\n```python\nfrom graphlib import TopologicalSorter\n\ndef topo(y):\n    deps={}\n    stack=[y]\n    while stack:\n        v=stack.pop()\n        if v not in deps:\n            deps[v]={u for u,_ in v.edges}\n            stack.extend(deps[v])\n    return list(TopologicalSorter(deps).static_order())\n```\n\n这里依赖集合仅用于排序，真正求导仍遍历原有的 `edges`。从 `V(2)` 开始连续加两万个新建的 `V(1)`，实测得到 40,001 个可达节点，包含初值、两万个常量和两万个加法结果。故意让初值反过来依赖最终输出，排序就抛出 `CycleError`。正常的运算符每次只连到已有输入，自然不会生成这种环。",
+          "research_query": "site:docs.python.org graphlib TopologicalSorter CycleError iterative stack recursion maximum depth DAG",
+          "references": [
+            {
+              "title": "graphlib — Functionality to operate with graph-like structures — Python 3.12.16 documentation",
+              "url": "https://docs.python.org/3.12/library/graphlib.html"
+            }
+          ]
+        },
+        {
+          "question": "`grad` 为什么把输出梯度设成 1？如果同时返回 `x²` 和 `x³`，这个 1 该放在哪个输出上？",
+          "answer": "单个标量 y 对自身的导数为 1，所以从它开始向后传。多个输出时得先指定想看哪一个标量组合。例如 `u=x²,v=x³`，要算 `2u−v` 对 x 的导数，就给 u、v 分别传 2 和 −1。这是在计算雅可比矩阵转置乘上向量 `[2,−1]`，结果为 `4x−3x²`。取 `x=3` 得到 −15。\n\n在这个小引擎中可以直接调用 `grad(V(2)*u+V(-1)*v)[x]`。如果给两个输出都设成 1，得到的是 `u+v` 的梯度。若想分别拿到两个输出的导数，就要分别用 `[1,0]` 和 `[0,1]` 两个方向，或做一次支持批量方向的反向传播。",
+          "research_query": "site:docs.pytorch.org torch.autograd.grad grad_outputs vector jacobian product outputs tuple inputs sum gradients",
+          "references": [
+            {
+              "title": "torch.autograd.grad — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.autograd.grad.html"
+            }
+          ]
+        },
+        {
+          "question": "同一张图调用两次 `grad(y)` 都得到 114，PyTorch 的 `backward()` 却可能报错或者变成 228，差异在哪里？",
+          "answer": "这里的每次 `grad` 都创建新的字典，旧梯度不会留在 x 上，边里存下来的局部导数也一直保留。PyTorch 的 `backward()` 通常把梯度累积进叶张量的 `.grad`。用同一个叶子重新前向两遍，每遍的梯度都是 114，中间不清空就会累积到 228。\n\n复用同一个前向结果还涉及另一件事。乘法的反向依赖保存的输入，默认反向执行后这些中间值会被释放，再走同一条路径就可能报错。第一次用 `retain_graph=True` 可以保留所需数据，但它不会把 `.grad` 清零。要分别拿到两次导数，可以重做前向并用 `torch.autograd.grad` 返回值进行比较。",
+          "research_query": "site:docs.pytorch.org autograd backward accumulate grad leaf zero_grad retain_graph free tensors repeated backwards",
+          "references": [
+            {
+              "title": "torch.autograd.backward — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.autograd.backward.html"
+            }
+          ]
+        },
+        {
+          "question": "前向算完 `y=x*x`，我把 `x.val` 从 3 改到 5 再反向。这段实现给 6 还是 10？",
+          "answer": "给 6。创建乘法节点时，两条边里已经把当时另一个输入的数值 3 存成了浮点常数，后续传播读取的是这两个旧值。y 的前向值也始终是 9。若想得到 5 处的梯度 10，必须基于新值重新算一次乘法，再对新生成的节点求导。\n\n如果为了节省内存，把边权改成反向时才读取 `x.val` 的闭包，修改后就可能给出与原前向不匹配的梯度。一个办法是禁止修改被图引用的值，另一个办法是为可变存储维护版本号。保存反向所需输入时记录版本，使用前发现版本变了就报错。PyTorch 对为反向保存的张量也做类似检查。",
+          "research_query": "site:docs.pytorch.org autograd in-place version counter saved tensors correctness checks backward",
+          "references": [
+            {
+              "title": "Autograd mechanics — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/notes/autograd.html"
+            }
+          ]
+        },
+        {
+          "question": "把标量扩展成张量之后，`[2,3]` 矩阵加一个 `[3]` 偏置，反向还能给两条边各乘 1 吗？",
+          "answer": "矩阵那条边可以直接传回上游梯度，偏置那条边要把广播出去的贡献收回来。若 `yᵢⱼ=xᵢⱼ+bⱼ`，同一项 `bⱼ` 同时影响两行，所以 `dbⱼ=Σᵢdyᵢⱼ`。上游梯度若为 `[[1,2,3],[4,5,6]]`，偏置梯度就是 `[5,7,9]`。直接复制上游梯度，连形状都和原偏置不一致。\n\n所以张量版更适合在边上保存一个把上游梯度映射为输入梯度的函数。对广播加法，可以把多出来的前导维求和，再沿原来大小为 1 的扩展维求和并保留维度，最后恢复输入形状。PyTorch 的 `dy.sum_to_size(b.shape)` 就能表达这里的归约。",
+          "research_query": "site:docs.pytorch.org sum_to_size autograd gradient broadcasting tensor summed size backward | site:docs.pytorch.org \"Tensor.sum_to_size\" summed to size broadcastable",
+          "references": [
+            {
+              "title": "torch.Tensor.sum_to_size — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.Tensor.sum_to_size.html"
+            }
+          ]
+        },
+        {
+          "question": "要给这个引擎加一个矩阵乘节点，边上难道得存完整的雅可比矩阵？",
+          "answer": "不用显式构造。设 `Y=AB`，上游梯度 `G=∂L/∂Y`。因为 `dY=dA·B+A·dB`，把它代入 `dL=ΣᵢⱼGᵢⱼdYᵢⱼ`，按 dA 和 dB 的系数分别收集，就有 `∂L/∂A=GBᵀ`、`∂L/∂B=AᵀG`。边上只需能调用这两个从 G 到输入梯度的计算规则。\n\n例如两个 1024 阶方阵相乘，输出对 A 的完整雅可比会有 `1024⁴` 个位置，若按稠密 FP32 存储要 4 TiB。直接算 `GBᵀ` 则只需用到 G 和 B，结果与 A 同形，只有 4 MiB。若只有 A 需要梯度，前向为了这个节点的反向只需要保留 B。",
+          "research_query": "site:docs.pytorch.org extending torch autograd Function backward matrix multiply linear input weight gradients grad_output mm double backward",
+          "references": [
+            {
+              "title": "Extending PyTorch — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/extending.html"
+            }
+          ]
+        },
+        {
+          "question": "拿到一阶梯度 114 之后，再把这个结果传给 `grad`，能得到二阶导数吗？",
+          "answer": "当前实现返回的是普通浮点数 114，它只记录导数在 `x=3` 的数值，没有指向 x 的计算边。乘法节点保存的偏导数也已经转为常数。即使外面再包一层 `V(114)`，得到的也是和 x 无关的新叶子，没法沿着它找到原来的求导路径。\n\n要支持二阶导，就要让反向里的加法和乘法本身也参与建图。例如乘法对第一个输入的梯度要用上游梯度节点乘以另一个输入节点，保留原依赖。对 `y=x⁴+x²`，一阶表达式是 `4x³+2x`，再求一次得到 `12x²+2`，代入 3 为 110。PyTorch 的 `create_graph=True` 用于记录求导过程，单纯保留旧前向图并不会生成这张导数图。",
+          "research_query": "site:docs.pytorch.org torch autograd create_graph higher order gradient derivatives autograd.grad function differentiable backward",
+          "references": [
+            {
+              "title": "Gradient Computation — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/cppdocs/api/autograd/gradient.html"
+            }
+          ]
+        },
+        {
+          "question": "只验一个多项式可能碰巧过关。如果不信自己的求导公式，该怎么从前向结果独立检查梯度？",
+          "answer": "可以只用函数值做中心差分。固定 y，数值估计 `∂f/∂x≈[f(x+h,y)−f(x−h,y)]/(2h)`，再换到另一个坐标。两边都用普通浮点数重新前向，避免复用手写的反向规则。为了专门测试共享节点，取 `t=xy+x`，`f=t²+ty+x²`，这样 t 有多条回传路径，x 也在多个位置出现。\n\n用 Python 的 `random.Random(732)` 从 `[−2,2]` 抽取 100 对输入，步长 `10⁻⁵`，实测 200 个偏导的最大绝对差约 `3.58×10⁻¹⁰`。步长过大有截断误差，过小又会让相近数相减损失有效位。扩展到 ReLU 时，还要避开折点或单独检查规定的次梯度。",
+          "research_query": "site:docs.pytorch.org gradcheck finite differences double precision non differentiable points small eps gradient check",
+          "references": [
+            {
+              "title": "torch.autograd.gradcheck.gradcheck — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.autograd.gradcheck.gradcheck.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org autograd mechanics graph nodes Function saved tensors reverse mode chain rule operations | site:github.com karpathy micrograd engine Value topological backward scalar autograd",
+      "references": [
+        {
+          "title": "Autograd mechanics — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/notes/autograd"
+        },
+        {
+          "title": "micrograd/README.md at master · karpathy/micrograd · GitHub",
+          "url": "https://github.com/karpathy/micrograd/blob/master/README.md?plain=1"
+        }
+      ],
+      "spoken": "我会边算边建图。每个标量对象保存前向值和指向输入的边，边上记这个输出对该输入位置的局部导数。求导时从目标出发做一次深度优先遍历，把输入放在依赖它的节点前面。再倒过来走，用链式法则把梯度累加给每个输入。",
+      "detail": "下面只支持两个 `V` 对象之间的标量加法和乘法。加法的两条边权都是 1，乘法的边权分别等于前向时另一个输入的值。每次求导都新建梯度表。\n\n```python\nclass V:\n    def __init__(self, value, edges=()):\n        self.val, self.edges = float(value), edges\n\n    def __add__(a, b):\n        return V(a.val+b.val, ((a,1.), (b,1.)))\n\n    def __mul__(a, b):\n        return V(a.val*b.val, ((a,b.val), (b,a.val)))\n\ndef grad(y, seed=1.):\n    seen, order = set(), []\n    def visit(v):\n        if v in seen:\n            return\n        seen.add(v)\n        for u,_ in v.edges:\n            visit(u)\n        order.append(v)\n    visit(y)\n    g={v:0. for v in order}\n    g[y]=seed\n    for v in reversed(order):\n        for u,partial in v.edges:\n            g[u]+=g[v]*partial\n    return g\n\nx=V(3)\nt=x*x\ny=t*t+t\nprint(y.val, grad(y)[x])\n```\n\n实测打印 `90.0 114.0`。因为 `t=9`，`y=t²+t` 对 t 的导数是 19，t 对 x 的导数是 6，乘积为 114。遍历时对节点去重，传播时却必须保留重复的输入边，这样 `x*x` 两个位置的贡献才能都算进去。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG010-Q49"
+      ]
+    },
+    {
+      "prompt": "静态图和动态图有什么区别？框架怎样把一段程序变成计算图，输入尺寸每次变化时又该怎么办？",
+      "title": "图的构建时机与可变输入形状",
+      "probes": [
+        {
+          "question": "同一个模型、同样形状的输入，为什么两次前向得到的反向图会不一样？",
+          "answer": "假设标量输入走 `x*x if x>0 else 3*x`。在 PyTorch 的普通即时执行中，Python 先判断条件，只执行选中的分支。取 `x=2`，真正参与输出的是平方，梯度为 4。换成 `x=−2`，参与输出的是乘 3，梯度就是 3。两次输入都是标量，差别来自数据决定的执行路径。\n\nAutograd 在每次执行中记录这次求导需要的操作。后续求导沿着已执行的那条路径走，不会再把另一支补进来，也不会对 Python 的真假选择本身求导。边界处尤其要当心。例如 `x=0` 时程序走后一支，得到 3，但这个分段函数在 0 的左右导数不同，不能把分支导数当成唯一数学导数。",
+          "research_query": "site:docs.pytorch.org autograd mechanics graph recreated from scratch every iteration arbitrary python control flow",
+          "references": [
+            {
+              "title": "Autograd mechanics — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/autograd.html"
+            }
+          ]
+        },
+        {
+          "question": "用一个正数做样例，追踪出来的图跟原函数输出一致。上线换成负数，为什么连符号都错了？",
+          "answer": "传统的 `torch.jit.trace` 记录样例执行时发生的张量运算。对 `x*x if x>0 else 3*x`，用 2 作样例，Python 已经把条件判断成 True。查看追踪结果，里面只有 `aten::mul(x,x)`，没有比较和另一个分支。追踪时张量转 Python 布尔值的警告正是在提示这种风险。\n\n我在 PyTorch 2.8 CPU 上实测，输入 2 时两者都返回 4，输入 −2 时原函数返回 −6，追踪图仍返回 4。更隐蔽的是输入 0，两者都输出 0，走的分支却不同。验证这种图要覆盖条件两侧和边界，训练用途还要检查导数。若确实依赖运行时数据，应保留分支语义。",
+          "research_query": "site:docs.pytorch.org torch.jit.trace only record operations on example inputs control flow branches tracing will not record",
+          "references": [
+            {
+              "title": "PyTorch 2 论文第 2 节，样例追踪的控制流局限",
+              "url": "https://docs.pytorch.org/assets/pytorch2-2.pdf#page=3"
+            }
+          ]
+        },
+        {
+          "question": "既然要提前导出一张图，怎样让它运行时还能根据输入的正负选择不同计算？",
+          "answer": "把条件本身和两条分支都交给图表示。下面 x 是标量张量，条件 `x>0` 也是张量。两个分支都接收一个参数，返回相同形状、相同类型的结果。\n\n```python\nimport torch\nfrom torch import nn\nclass Piece(nn.Module):\n    def forward(self,x):\n        return torch.cond(x>0,lambda a:a*a,lambda a:3*a,(x,))\n\nep=torch.export.export(Piece(),(torch.tensor(2.),))\nrun=ep.module()\nprint(ep.graph)\nprint([run(torch.tensor(v)).item() for v in (2.,-2.,0.)])\n```\n\n在本机 PyTorch 2.8 导出的图中，可以看到比较节点、`true_graph_0`、`false_graph_0` 和 `higher_order.cond`。同一份导出程序分别得到 `[4.0,-6.0,0.0]`。图结构提前确定的是“比较之后二选一”这个动作，具体选择仍由运行时数据决定。部署时还要确认目标后端支持这种高阶控制流算子。",
+          "research_query": "site:docs.pytorch.org torch.cond export true false functions operands branch shape dtype structured control flow",
+          "references": [
+            {
+              "title": "torch.cond — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.cond.html"
+            }
+          ]
+        },
+        {
+          "question": "两个输入的批量都能变，但它们必须一样大。怎么在导出时表达这条约束？",
+          "answer": "复用同一个符号，表达两个维度之间的相等关系。下面的例子把第 0 维声明为共享的 B，特征宽度 4 沿用样例中的固定值。\n\n```python\nimport torch\nfrom torch import nn\nclass Pair(nn.Module):\n    def forward(self,x,y):\n        return (x+y).relu()\n\nB=torch.export.Dim(\"batch\",min=2,max=8)\nargs=(torch.randn(3,4),torch.randn(3,4))\npair=torch.export.export(Pair(),args,\n    dynamic_shapes=({0:B},{0:B})).module()\n```\n\n本机 PyTorch 2.8 实测，批量配对 `(2,2)`、`(8,8)` 都能运行，`(4,5)` 被第二个输入的相等约束拦住，`(9,9)` 被上界拦住。这里只改变批量，矩阵形状依赖仍然在图里。还要留意这个版本对很小下界的处理，实测 `(1,1)` 也通过了。如果业务要求批量绝不能小于 2，就在入口显式校验。",
+          "research_query": "site:docs.pytorch.org torch.export Dim dynamic_shapes min max reuse shared dimension batch error runtime input constraints",
+          "references": [
+            {
+              "title": "torch.export — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/export.html"
+            }
+          ]
+        },
+        {
+          "question": "刚才指定 `min=2`，批量 1 却也进来了。这是导出没有生效，还是运行时检查有特殊规则？",
+          "answer": "我会先做对照。保持图和样例不变，分别试批量 1、2、8、9。既然 9 触发了上界检查，两个输入批量不一致也会报错，说明输入约束确实在执行。再看 PyTorch 2.8.0 的 `torch/_export/utils.py`，这条路径只有在 `min_val>2` 时才显式检查下界，有限上界则会单独检查。\n\n把例子改成 `min=3` 重新导出后，实测 1 和 2 都被拒绝，8 正常。不能因此把下界一律改成 3，否则原本合法的 2 也进不来。我的做法是让应用入口检查真正的业务范围，并针对实际部署版本验证最小值、最大值和越界输入，避免把符号约束当成完整的请求校验器。",
+          "research_query": "site:github.com pytorch export \"_check_input_constraints_for_graph\" min_val > 2 lower bound symbolic dim 0 1 runtime_assert",
+          "references": [
+            {
+              "title": "PyTorch 2.8.0 的导出输入约束检查源码",
+              "url": "https://raw.githubusercontent.com/pytorch/pytorch/v2.8.0/torch/_export/utils.py"
+            }
+          ]
+        },
+        {
+          "question": "普通追踪可能悄悄选错分支，为什么换成 `torch.fx.symbolic_trace` 却在 `if` 那一行直接报错？",
+          "answer": "FX 符号追踪用 `Proxy` 代表输入。执行 `x.sum()>0` 时，它可以记下求和与比较这两个节点，却不知道未来张量的实际内容。Python 要进入 `if` 的某一支，就得立即把比较结果转成布尔值。标准追踪器无法替未来所有输入作出这个选择，因此会在布尔转换处拒绝追踪。\n\n如果条件是模块初始化时就固定的 `self.use_bias`，追踪时有实际的 Python 布尔值，可以直接走配置选定的一支。若条件来自张量内容，应该保留图内控制流，或把选择留给图外程序。把某个参数设为具体常量只适合这个参数在部署期间确实固定的情况。",
+          "research_query": "site:docs.pytorch.org torch.fx symbolic_trace Proxy symbolic tracing modules control flow bool leaf function",
+          "references": [
+            {
+              "title": "torch.fx — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/fx.html"
+            }
+          ]
+        },
+        {
+          "question": "不用追踪，也没有现成模型文件，怎么把 `relu(x@w+b)` 直接写成一张能执行的图？",
+          "answer": "可以显式声明图的输入、输出和每个节点之间的值名。这里用 ONNX，故意把 w 和 b 也作为输入，以便每次调用传不同参数。第一维 B 是符号批量。\n\n```python\nfrom onnx import helper as h, TensorProto as T, checker\ndef tensor(name,dims):\n    return h.make_tensor_value_info(name,T.FLOAT,dims)\ng=h.make_graph([\n    h.make_node(\"MatMul\",[\"x\",\"w\"],[\"u\"]),\n    h.make_node(\"Add\",[\"u\",\"b\"],[\"v\"]),\n    h.make_node(\"Relu\",[\"v\"],[\"y\"])],\n    \"dense\",[tensor(\"x\",[\"B\",2]),tensor(\"w\",[2,3]),\n             tensor(\"b\",[3])],[tensor(\"y\",[\"B\",3])])\nmodel=h.make_model(g,opset_imports=[h.make_opsetid(\"\",17)],\n                   ir_version=9)\nchecker.check_model(model,full_check=True)\n```\n\n`u` 把矩阵乘连到加法，`v` 再把加法连到激活。构图时没用任何真实的 x。结构检查之后，我用 ONNX Runtime 的 CPU 后端传入两组 FP32 数据，批量 1 和 7 分别得到 `[1,3]`、`[7,3]`，与 NumPy 的 `maximum(0,x@w+b)` 在这组整数值样例上完全一致。",
+          "research_query": "site:onnx.ai ONNX Python API helper make_node make_graph make_model Add MatMul Relu checker shape inference",
+          "references": [
+            {
+              "title": "ONNX | Get Started",
+              "url": "https://onnx.ai/get-started.html"
+            }
+          ]
+        },
+        {
+          "question": "给函数加上 `tf.function` 后，模型明明跑了十次，我放进去的 Python `print` 却只出现一次，发生了什么？",
+          "answer": "默认图执行下，第一次遇到一组输入签名时，TensorFlow 会运行 Python 函数来构建可执行图。普通 `print` 在追踪时就执行了。后续调用命中已有图，运行的是记录下来的 TensorFlow 操作，Python 中那条打印语句没有被作为运行时节点留下。如果新的签名触发重新追踪，打印还会再次出现。\n\n我会在同一位置分别放 `print(\"trace\",x)` 和 `tf.print(\"value\",x)`。前者帮助定位何时构图，后者查看每次图执行时的张量值。类似地，如果要在图内逐步记录数据，普通 Python 列表的 `append` 也有同样的问题，应使用能进入图的张量操作，如 `tf.TensorArray`，或者把需要记录的值直接返回。",
+          "research_query": "site:tensorflow.org tf.function tracing python print tf.print side effects append tf.Variable graph trace execution",
+          "references": [
+            {
+              "title": "tf.function | TensorFlow v2.16.1",
+              "url": "https://www.tensorflow.org/api_docs/python/tf/function"
+            }
+          ]
+        },
+        {
+          "question": "批量 B 是动态的，`nonzero()` 输出的行数也是动态的。为什么编译器处理后者更困难？",
+          "answer": "B 可以从输入描述直接读取，运行前就知道这次是多少。输入 `[B,4]` 与 `[4,8]` 做矩阵乘，编译器可以写下输出 `[B,8]`，在分配内存前用本次 B 代入。`nonzero()` 的结果却由内容决定。同样是 `[3,4]`，全零时返回 `[0,2]`，全非零时返回 `[12,2]`，只看输入形状无法区分。\n\n这类输出维度通常只能先记成未知符号，并给出 `0≤K≤12` 这样的范围。后端可以运行时先计数再分配，或者按上限留空间并额外传有效长度。如果下游只是对满足条件的元素求和，还可以保持原形状，把未选中的值替换为零再归约，完全避开变长索引张量。",
+          "research_query": "site:docs.pytorch.org torch compiler dynamic shapes backed unbacked nonzero output shape data dependent symbolic dimensions item",
+          "references": [
+            {
+              "title": "Backed vs Unbacked Symints — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/dynamic_shapes_backed_unbacked.html"
+            }
+          ]
+        },
+        {
+          "question": "部署时输入长度从 64 到 8192 都有。TensorRT 只设一个很宽的动态范围，能把所有长度都跑好吗？",
+          "answer": "一个优化配置里的 MIN 和 MAX 给出允许运行的尺寸边界，OPT 是构建时重点选择执行策略的尺寸。范围能覆盖一个请求，只说明它有机会用这份引擎执行。有些策略要求特定维度固定，宽范围会减少可选策略，还可能提高内存需求。\n\n若流量集中在 128 和 4096 两处，我会试两组覆盖，例如短段 `64/128/512`，长段 `513/4096/8192`，这里三项分别代表 MIN、OPT、MAX。运行时按实际长度选择配置并设置输入尺寸，测试两个热点以及 512、513 交界处。再把显存占用、配置切换成本和按真实流量加权的延迟，与单一宽范围方案比较。",
+          "research_query": "site:docs.nvidia.com TensorRT dynamic shapes optimization profiles min opt max multiple shapes tactics performance",
+          "references": [
+            {
+              "title": "Dynamic Shapes: Core Concepts — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/latest/inference-library/dynamic-shapes-basics.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:tensorflow.org guide intro to graphs eager execution graph execution tracing tf.function autograph input signature | site:docs.pytorch.org torch.export dynamic shapes control flow symbolic shape dynamic inputs graph guards",
+      "references": [
+        {
+          "title": "Introduction to graphs and tf.function | TensorFlow Core",
+          "url": "https://www.tensorflow.org/guide/intro_to_graphs"
+        },
+        {
+          "title": "torch.export API Reference — PyTorch 2.16 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/export/api_reference.html"
+        }
+      ],
+      "spoken": "动态图是在程序执行时决定这次要做哪些运算，Python 的分支和循环可以随输入值变化。静态图先把算子、数据依赖和必要的控制流表示出来，之后多次执行。它提供了提前分析整段计算的机会。图结构能复用，输入的每个维度仍然可以变化。",
+      "detail": "比如 `y=relu(x@W+b)`。框架可以显式创建输入、矩阵乘、加法和激活节点，也可以用样例运行记录实际调用，用符号对象代替真实输入追踪运算，或从程序控制流中捕获可编译的区域。构图方式决定它能否同时看见两个分支、需要哪些运行条件。\n\n若 `x:[B,T,768]`、`W:[768,3072]`，通常可以固定最后一维，把批量 B 和长度 T 声明为有范围的符号，输出为 `[B,T,3072]`。新请求满足这些约束就能复用图。若长度会触发完全不同的运算，要把选择逻辑表示为图内控制流，或分别生成合适的图。调试时我会用不同形状和分支输入对照原程序。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG029-Q13",
+        "infra:IG030-Q09",
+        "infra:IG035-Q03",
+        "infra:IG097-Q05"
+      ]
+    },
+    {
+      "prompt": "调用 `torch.compile` 以后，PyTorch 如何从 Python 抓到计算图，再把它优化成实际执行的代码？",
+      "title": "从 torch.compile 追到生成的内核",
+      "probes": [
+        {
+          "question": "我想先看 Dynamo 抓到了什么，暂时不让 Inductor 生成代码，最小的调试方法是什么？",
+          "answer": "传一个自己写的后端。Dynamo 会把捕获的 `GraphModule` 和样例输入交给它。打印节点之后直接返回 `gm.forward`，就能把捕获过程和代码生成分开观察。\n\n```python\nimport torch\ndef inspect_graph(gm,inputs):\n    print([(n.op,n.name) for n in gm.graph.nodes])\n    return gm.forward\n\ndef f(x,b):\n    return torch.relu(x+b)*2+1\ng=torch.compile(f,backend=inspect_graph,dynamic=False)\nfor n in (4,4,8,4):\n    print(g(torch.ones(n,3),torch.ones(3)).shape)\n```\n\n本机打印的计算节点依次是 `add`、`relu`、`mul` 和 `add_1`，前面有两个输入占位符，末尾是输出。四次调用只打印了两张图。批量 4 第一次触发捕获，第二次复用，批量 8 触发另一次，最后的 4 又命中旧版本。这个后端没有做内核融合，所以不能拿这次的耗时代表默认编译后端。",
+          "research_query": "site:docs.pytorch.org torch compile custom backend gm graph example_inputs print FX graph custom compiler gm.forward",
+          "references": [
+            {
+              "title": "Custom Backends — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_custom_backends.html"
+            }
+          ]
+        },
+        {
+          "question": "输入的形状和类型明明一样，为什么偶尔还是会重新编译？",
+          "answer": "我会先打印 `shape`、`stride()`、设备和 `requires_grad`，再打开 `TORCH_LOGS=\"guards,recompiles\"` 查看失败的具体检查。比如 `torch.randn(4,3)` 与 `torch.randn(3,4).t()` 都是 `[4,3]` 的 FP32 张量，步幅分别是 `(3,1)` 和 `(1,4)`。第一种沿最后一维连续，第二种沿第一维连续。按第一种布局生成的连续加载不能直接套在第二种上。\n\n用前面打印 FX 图的后端、固定 `dynamic=False`，实测第一次传入转置布局就捕获了新图，之后两种布局都能复用各自版本。若变化只来自少数转置输入，可以统一布局再测。但 `contiguous()` 可能复制整张量，要连它的时间一起算。",
+          "research_query": "site:docs.pytorch.org torch.compile guards tensor check stride recompiles dynamic shape python scalars specialize constant",
+          "references": [
+            {
+              "title": "Dynamo Core Concepts — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.dynamo_core_concepts.html"
+            }
+          ]
+        },
+        {
+          "question": "日志里既有 `graph break` 又有 `recompile`，哪一种会让函数中间回到 Python，哪一种会让同一段代码多编一份？",
+          "answer": "断图发生在一次捕获的中间。比如先算 `z=x.sin()`，再用 Python 的 `if z.sum()>0` 选不同后处理。普通模式下，编译器可以把前半段交给后端，回到 Python 判条件，再捕获后续部分。即使输入形状固定，这次函数调用也可能横跨多个区域。设置 `fullgraph=True` 能把这类中断变成显式错误，方便定位。\n\n重编译发生在复用已有代码时。原来捕获的一段可能从头到尾都完整，但新输入不满足旧版本的条件，需要再生成一个版本。排查时我会用 `TORCH_LOGS=\"graph_breaks,recompiles\"` 分开看源码断点和检查失败原因。把数据分支改成图内条件可以减少断图，却不会自动消除布局变化带来的重编译。",
+          "research_query": "site:docs.pytorch.org torch.compile graph breaks data dependent control flow tensor.item capture_scalar_outputs fullgraph",
+          "references": [
+            {
+              "title": "Common Graph Breaks — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/2.16/user_guide/torch_compiler/compile/programming_model.common_graph_breaks.html"
+            }
+          ]
+        },
+        {
+          "question": "前向只返回一个张量，为什么 Inductor 生成文件里还返回了一张布尔表？它是谁要用的？",
+          "answer": "训练时前向还有一个内部消费者，就是反向。AOTAutograd 可以先得到前后向联合图，再把它切成两部分，决定哪些中间量要从前向传给反向。`y=2×relu(x+b)+1` 的反向需要知道哪些位置激活了。若上游梯度是 G，正区间传回 `2G`，其余位置传回 0。\n\n在这个 FP32 例子的生成代码里，融合的前向函数同时写浮点结果和一个布尔缓冲区，反向读取后者做掩码。对形状 `[128,256]`，保存每元素一字节的掩码约 32 KiB，保存同形 FP32 中间量则为 128 KiB。实际分图器还可以选择保存输入、反向重算部分表达式。用户看到的函数返回值不必暴露这些内部数据。",
+          "research_query": "site:docs.pytorch.org aotautograd joint graph forward backward partition saved activations min cut recomputation PyTorch",
+          "references": [
+            {
+              "title": "AOT Autograd - How to use and optimize? — functorch nightly documentation",
+              "url": "https://docs.pytorch.org/functorch/stable/notebooks/aot_autograd_optimizations.html"
+            }
+          ]
+        },
+        {
+          "question": "FX 图里仍然有四个算子，你凭什么说最后只遍历了一遍数据？",
+          "answer": "FX 图表达程序要算什么，最终遍历次数得看调度和生成代码。可以用 `TORCH_COMPILE_DEBUG=1` 在一次新编译时保留调试输出。对比 `ir_pre_fusion.txt`、`ir_post_fusion.txt`，再打开 `output_code.py`，从实际调用的位置追进生成函数，数循环和临时缓冲区读写。\n\n在这次 CPU 实验里，外层走 128 行，内层每次走 8 个 FP32 元素。每次循环读一段 x 和同列的偏置，接着做向量加法、下限截到 0、乘 2、加 1，最后存结果和反向掩码。没有在这些算术步骤之间存下完整的 `x+b` 或 ReLU 结果。这个观察能证明前向逐元素链合成了一次遍历，不能据此推断反向也只用一次遍历。",
+          "research_query": "site:docs.pytorch.org torchinductor debug generated code output_code TORCH_COMPILE_DEBUG ir pre fusion post fusion CPU C++ vectorization",
+          "references": [
+            {
+              "title": "Inductor CPU backend debugging and profiling — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/inductor_debug_cpu.html"
+            }
+          ]
+        },
+        {
+          "question": "编译前后，前向和 x 的梯度完全一样，只有 b 的梯度差了约十万分之一。怎么判断是融合算错了还是浮点误差？",
+          "answer": "偏置沿 128 行广播，前向没有跨行相加，反向却要对每列求和。令 `D=2G·1[x+b>0]`，就有 `dx=D`、`db=D.sum(0)`。如果两边的 dx 完全一致，已经可以把问题缩到同一批数怎样求和。我会对 D 做一次双精度归约，再显式按行做 FP32 累加，对照两种执行路径。\n\n本机这个例子固定种子 780，编译和即时执行的 db 最大绝对差为 `1.53×10⁻⁵`。与双精度求和相比，两者分别差约 `1.58×10⁻⁵` 和 `9.79×10⁻⁶`。显式按行做 FP32 加法与编译结果逐项相同，符合归约顺序改变造成的舍入差异。若 dx 本身已经不同，就应往前查激活掩码和输入精度。",
+          "research_query": "site:docs.pytorch.org numerical accuracy floating point operation order addition non associative reduction sums batched slice",
+          "references": [
+            {
+              "title": "Numerical accuracy — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/numerical_accuracy.html"
+            }
+          ]
+        },
+        {
+          "question": "一开 `torch.compile` 就报错，堆栈里全是编译器函数。你会先动哪三个开关来缩小范围？",
+          "answer": "先确认原始函数在同一份输入上确实能前向和反向。然后依次改 `backend`。`\"eager\"` 让 Dynamo 抓图，直接执行抓到的图，这里失败就优先排查捕获与 Python 行为。`\"aot_eager\"` 在此基础上加入 AOTAutograd，能暴露前后向追踪、函数化和分图相关的问题。最后用 `\"inductor\"` 加入后端代码生成。\n\n例如只有最后一档失败，我会保留相同的形状、步幅、类型和梯度开关，缩小到最短的触发算子链，并查看生成代码和后端异常。若只跑前向，很多反向问题不会出现。这个分层试验提供的是定位线索，不同后端可能采用不同分解，还要看第一次产生差异的具体操作。",
+          "research_query": "site:docs.pytorch.org torch compile troubleshooting debugging isolate backend eager aot_eager inductor aot_eager_decomp_partition",
+          "references": [
+            {
+              "title": "Reporting Issues — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.reporting_issues.html"
+            }
+          ]
+        },
+        {
+          "question": "图优化把原地 `add_` 改成普通 `add`，那调用者手里的输入张量还能看到修改吗？",
+          "answer": "如果改的是输入本身或它的视图，调用者就有权观察到变化。考虑 `t=x.view(-1)`，接着 `t.add_(3)`，最后 `return x.sum()`。t 和 x 共享存储，原程序既改变了返回值，也改变了调用者手中的 x。只把 `add_` 简单替换成返回新值的 `add`，却继续读旧 x，就会破坏两处行为。\n\n我用 `torch.func.functionalize` 配合 `make_fx` 检查了这个例子。图里先生成新加法结果，再恢复 `[2,2]` 视图，从新值求和，末尾通过 `copy_` 把更新写回原输入。输入是四个 1 时，实测返回 16，原输入也都变成了 4。如果变化只发生在函数内部临时量上，就没有这次对外写回的需求。",
+          "research_query": "site:docs.pytorch.org torch.compile AOTAutograd functionalization in place graph mutation aliasing input copy_ functionalize view tensor",
+          "references": [
+            {
+              "title": "torch.func.functionalize — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.func.functionalize.html"
+            }
+          ]
+        },
+        {
+          "question": "请求批量会在 4、8、12、16 之间变化。把 `dynamic=True` 打开，就一定只编译一次吗？",
+          "answer": "对前面的 `relu(x+b)*2+1`，我在本机用打印 FX 图的后端分三轮测，每轮先重置 Dynamo 缓存，再按 4、8、12、16 输入。`dynamic=False` 捕获了 4 次。默认的 `None` 捕获 2 次，第二次发现批量在变，生成带符号批量的版本，之后两次复用。`True` 从第一次就尝试符号化，这组输入只捕获 1 次。\n\n这个结果针对没有尺寸分支的简单函数。若源码有 `if x.shape[0]>8` 并且两边算法不同，仍可能要为两个范围各准备一张图。只知道批量可变时，也可在进入编译函数前标记那一维。最后同时比较编译次数和稳定运行时间，通用图未必在每个固定形状上都更快。",
+          "research_query": "site:docs.pytorch.org torch.compile dynamic automatic generalization dynamic None False True mark_dynamic recompiles python scalars",
+          "references": [
+            {
+              "title": "Dynamic Shapes Core Concepts — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/dynamic_shapes_core_concepts.html"
+            }
+          ]
+        },
+        {
+          "question": "我已经调用 `torch.compiler.reset()`，为什么第二次测首次编译还是快很多？怎么判断这项优化能否回本？",
+          "answer": "`reset()` 清理的是进程内的编译状态，Inductor 生成并写入磁盘的缓存仍可能被复用。若要模拟真正冷启动，我会新起进程，使用独立的空 `TORCHINDUCTOR_CACHE_DIR`，同时确认其他已配置的缓存来源。再分别测复用磁盘缓存的新进程和同一进程内反复执行的耗时。只量 `torch.compile(f)` 的包装动作会漏掉第一次实际调用的工作。\n\n假设额外编译成本为 3 秒，每次稳定执行从 10 毫秒降到 7 毫秒，约需 `3000/(10−7)=1000` 次才抵消。若多种形状分别编译，分子要加上它们各自的额外成本，分母则按真实请求频率评估节省时间。训练任务还要把第一次反向包括进去。",
+          "research_query": "site:docs.pytorch.org torch compiler benchmarking cold start caching time to first inference torch.compiler reset cache warmup benchmark | site:docs.pytorch.org torch compiler caching TORCHINDUCTOR_FORCE_DISABLE_CACHES cache benchmarking cold start",
+          "references": [
+            {
+              "title": "torch.compiler.reset — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.compiler.reset.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org torch.compile compiler overview Dynamo AOTAutograd TorchInductor FX graph CPU Triton",
+      "references": [
+        {
+          "title": "torch.compiler — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/torch.compiler.html"
+        },
+        {
+          "title": "Dynamo Overview — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/torch.compiler_dynamo_overview.html"
+        }
+      ],
+      "spoken": "`torch.compile` 通常先包装函数，等真实调用时再编译。TorchDynamo 分析 Python 字节码，把可以交给后端的张量运算提成 FX 图，同时记下这张图成立的条件。训练时 AOTAutograd 还会处理反向图。默认后端 TorchInductor 决定怎么融合、排循环和生成目标代码。",
+      "detail": "以 `torch.relu(x+b)*2+1` 为例。原程序有广播相加、激活、乘法和加法。编译器知道后续算子只需要当前位置的前一步结果，就可以在寄存器里把这几步连着执行，省去完整中间张量的多次写回和重读。在本机 PyTorch 2.8 CPU 的生成文件里，这段前向确实只调用了一次融合的 C++ 函数。因为还要求导，它额外写出一份布尔掩码供反向使用。\n\n下一次调用先检查缓存图对应的条件，比如数据类型、尺寸和步幅。条件成立可以复用，失败可能选择别的缓存版本或重新编译。遇到暂时不能捕获的 Python 行为，默认模式还可能把程序分成几段，中间交回 Python 执行。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG025-Q04"
+      ]
+    },
+    {
+      "prompt": "动态图里的算子为什么常常要先抓成图再融合？如果输入形状不停变化，怎样控制捕获和编译本身的代价？",
+      "title": "动态图融合的收益与编译开销",
+      "probes": [
+        {
+          "question": "这三个操作融合后，拿 `[4096,1024]` 的 FP32 输入算一遍，理论上少搬了多少字节？",
+          "answer": "张量有 `4096×1024=4,194,304` 个元素，每个 4 字节，共 16 MiB。乘常数、加常数、ReLU 如果各自独立完整遍历一次，每一步都读一张写一张，合计 `3×2×16=96 MiB`。融合后只读原输入、写最终输出，按这个口径是 32 MiB，省掉 64 MiB 的逻辑张量读写。\n\n我会特别说明这个推导忽略了常数开销，假设中间值没有额外用途。缓存可能让分开执行时的中间结果不用每次都走到显存，融合后也可能出现额外临时存储。实际外部内存流量应看对应层级的计数器。即使逻辑读写变成三分之一，启动、分配和算术成本仍在，不能直接断言速度就是三倍。",
+          "research_query": "site:docs.nvidia.com cuda effective bandwidth bytes read write cached dram traffic actual memory throughput",
+          "references": [
+            {
+              "title": "CUDA C++ Best Practices Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.5.0/pdf/CUDA_C_Best_Practices_Guide.pdf#page=41"
+            }
+          ]
+        },
+        {
+          "question": "如果外面还要拿到 ReLU 之前的值，融合就做不成了吗？",
+          "answer": "仍然可以做多输出融合。令 `u=x*1.25+0.5`，需要同时返回 `u` 和 `relu(u)`。一个循环里读到 x 后先算 u，写一份给第一个输出，再用寄存器里的 u 算第二个输出并写回。对 16 MiB 的张量，这时最少读 16 MiB、写 32 MiB，共 48 MiB。上一个例子只返回 ReLU 结果时的 32 MiB 已经不适用。\n\n若另一个分支只是对 u 再做一次便宜的逐元素操作，可以把两个消费者放进同一个循环。若另一支要转置、排序或按完全不同的轴归约，共用一次遍历可能难以高效实现。此时可以比较保留 u、在两处分开重算 u、或只融合其中一条支路的完整耗时。",
+          "research_query": "site:openxla.org XLA GPU fusion multi output duplication producer multiple consumers expensive computation",
+          "references": [
+            {
+              "title": "From HLO to Thunks | OpenXLA Project",
+              "url": "https://openxla.org/xla/hlo_to_thunks"
+            }
+          ]
+        },
+        {
+          "question": "模型有 80 层结构相同的 Transformer。为了让编译器看得更远，应该一次性把整条网络全编进去吗？",
+          "answer": "我会先拿一层重复的 Transformer 块做编译区域。只要前向代码、输入布局、配置和相关守卫兼容，不同实例可以让相同代码处理各自权重。这样能保留层内注意力、残差和前馈的优化机会，又不必把 80 份近似重复的逻辑全部交给编译器一次分析。共享执行代码不意味着共享参数值。\n\n整网捕获的好处是有机会消掉更多边界开销、复用跨层缓冲区。分层编译则可能多出 Python 调度和跨区域中间值。我的比较对象会包括单层、几层一组和整网，分别测新进程首次请求及固定输入下的稳定延迟。若只有开头和结尾结构特殊，可以把它们单独处理，让中间重复块复用。",
+          "research_query": "site:docs.pytorch.org compiler regional compilation repeated transformer blocks compile time reducing torch compile",
+          "references": [
+            {
+              "title": "Reducing Compile Time — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.reducing_compile_time.html"
+            }
+          ]
+        },
+        {
+          "question": "程序里夹着日志、请求字典处理和分词。想少断图，是不是得把这些代码全部改写成张量操作？",
+          "answer": "先画出每次请求真正重复的计算路径。比如分词和整理字典各做一次，中间的解码块反复运行几十次，我会把输入整理放在编译函数之前，只让编译区域接收需要的张量和稳定的配置。统计信息由函数返回，外层再按频率打印。这样日志格式变化也不会影响矩阵乘那段图的缓存。\n\n若难以改动整个调用链，可以用 `@torch.compiler.disable` 标记确实不适合捕获的辅助函数。普通编译模式经过这里会结束当前图，在 Python 中执行辅助函数，再继续捕获后面的区域。它仍产生边界，放在每层内部反复调用会损失融合机会。若要求 `fullgraph=True`，就得把这段操作移出被编译函数。",
+          "research_query": "site:docs.pytorch.org torch compiler disable function graph breaks preprocessing logging skip compilation nested model hot path",
+          "references": [
+            {
+              "title": "Disabling and Suppressing Errors — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.compiler_disable.html"
+            }
+          ]
+        },
+        {
+          "question": "输入尺寸固定，只有 `x*gain` 里的 Python 浮点数 gain 每步都变，也会多编几张图吗？",
+          "answer": "可能会。编译器若把系数 1.25 直接嵌进乘法，新系数 1.5 就不能复用那段代码。但不同版本和配置对标量的特化策略不同。我用 PyTorch 2.8 和一个记录 FX 图的后端，依次传入 `1.25,1.5,2.0,1.25`。实际捕获两次，第一张图把 1.25 写成常量，第二张图已经把系数当作额外输入读取。\n\n把同样的四个值从一开始就作为零维浮点张量传入，保持类型和设备一致，实测只捕获一次。这个改法适用于系数只参与张量算术的情况。若又在 Python 层读取数值决定分支，变化仍会影响图结构。测试时还要把构造和传输这个标量的额外时间算进去。",
+          "research_query": "site:docs.pytorch.org torch compile recompilation guard python float scalars changing loss learning rate wrap tensor",
+          "references": [
+            {
+              "title": "Dealing with Recompilations — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/compile/programming_model.recompilation.html"
+            },
+            {
+              "title": "PyTorch 2.8 Dynamo 的标量特化配置",
+              "url": "https://raw.githubusercontent.com/pytorch/pytorch/v2.8.0/torch/_dynamo/config.py"
+            }
+          ]
+        },
+        {
+          "question": "vLLM 已经编译了能处理动态 token 数的图，为什么还会出现一组固定的 CUDA Graph 捕获尺寸？",
+          "answer": "两层优化处理的问题不同。编译出的内核可以接收符号长度，按本次 token 数决定循环边界。CUDA Graph 重放则要复用捕获时的一系列设备工作和缓冲区，常见做法是为几个固定规模准备好输入存储和执行路径。于是同一套可变长的编译代码有可能在多个尺寸下分别被捕获。\n\n例如准备 32 和 64 两档，实际调度 47 个 token 时，支持填充的路径可以把它放入 64 档，另 17 个位置必须被正确屏蔽。若注意力需要的元数据或执行方式不适合重放，也能把它作为分段边界，前后的投影等区域分别重放。评估时要把捕获档位占用的显存和多算的填充一起计入。",
+          "research_query": "site:docs.vllm.ai torch compile piecewise compilation dynamic shapes sizes splitting ops attention compile specific sizes",
+          "references": [
+            {
+              "title": "torch.compile integration - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/design/torch_compile/"
+            }
+          ]
+        },
+        {
+          "question": "为了减少编译版本，所有长度都补到 2048。为什么投影层开销只涨几倍，注意力却可能涨十几倍？",
+          "answer": "看一个真实长度为 512 的样本。逐 token 的线性投影在隐藏宽度不变时，工作量近似正比于长度。补到 2,048 后，要处理的位置变为 4 倍。若注意力内核仍然遍历整个补齐后的分数矩阵，查询和键两个方向都会拉长，位置对从 `512²` 增加到 `2048²`，正好是 16 倍。\n\n掩码可以保证填充不改变有效位置的结果，却未必让底层跳过这些乘加。若内核支持按真实长度处理连续打包的序列，实际代价又会不同。我的做法是按真实长度分布尝试几个桶，分别统计有效 token、补齐 token 和内核实际访问的分块。再比较减少编译版本省下的时间能否抵消额外计算。",
+          "research_query": "site:docs.pytorch.org torch compiler dynamic shapes bucketing variable sequence length padding attention quadratic nested tensor transformer building blocks | site:docs.pytorch.org transformer building blocks tutorial nested tensor padding compute memory savings SDPA",
+          "references": [
+            {
+              "title": "Getting Started with Nested Tensors — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/unstable/nestedtensor.html"
+            },
+            {
+              "title": "Dynamic Shapes — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_dynamic_shapes.html"
+            }
+          ]
+        },
+        {
+          "question": "同一个融合内核，小输入和大输入上的节省差多少？你能用实际测量说明什么时候值得开编译吗？",
+          "answer": "我在 WSL、PyTorch 2.8、单线程 CPU 上，用 FP32 测 `(x*1.25+0.5).relu()`。空的 Inductor 缓存下使用 `dynamic=True,fullgraph=True`，第一次传 `[128,1024]`，整次调用约 4.68 秒。之后每个尺寸先预热 6 轮，再交替测即时和编译路径各 30 次取中位数。\n\n小尺寸两者约 42.7 和 28.7 微秒，单次省 14 微秒。换到 `[4096,1024]` 时是 13.78 和 4.22 毫秒，约省 9.56 毫秒。按同一份 4.68 秒启动成本粗算，如果后续都是小请求，需要约 33 万次，若都是大请求约 490 次就能抵消。这组结果包含分配和调度开销，只代表这台 CPU 上的这条表达式。",
+          "research_query": "site:docs.pytorch.org torch compiler benchmark inductor cpu single thread warmup torch compile benefits compile cold benchmarking",
+          "references": [
+            {
+              "title": "Reducing Compile Time — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.reducing_compile_time.html"
+            }
+          ]
+        },
+        {
+          "question": "服务扩容时每个新进程都等好几秒编译。能把一台机器预热好的结果交给其他进程用吗？",
+          "answer": "可以尝试复用编译缓存。先在与目标环境一致的实例上，用代表性输入跑过需要的分支和尺寸。在支持这些接口的 PyTorch 版本中，用 `torch.compiler.save_cache_artifacts()` 获取缓存数据，在新进程首次调用前用 `torch.compiler.load_cache_artifacts()` 加载。模型程序和权重仍需按原流程准备。\n\n要核对 PyTorch、Triton 版本，CUDA 路径还要核对 GPU 型号等兼容条件。预热只覆盖实际见过的路径，特殊步幅或控制流仍可能生成新版本。我会分别测全新进程空缓存、加载缓存后的第一次请求和同一进程的稳定请求。若加载后仍慢，就拆开看初始化、图捕获、代码生成与运行时准备各用了多久。",
+          "research_query": "site:docs.pytorch.org torch compile precompile cache artifacts save_cache_artifacts load_cache_artifacts distributed deployment cache hardware invalidation",
+          "references": [
+            {
+              "title": "Compile Time Caching in torch.compile — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/recipes/torch_compile_caching_tutorial.html"
+            }
+          ]
+        },
+        {
+          "question": "融合之后内核数量少了，线上却只在某些请求突然变慢。拿到一份 PyTorch 性能时间线，你会怎么判断问题在哪？",
+          "answer": "我会先按请求把时间线和输入形状、步幅、标量配置对齐。找同一份代码对应的 `Torch-Compiled Region`，在支持的版本里比较 frame ID 和编译编号。若慢请求前出现了新的编译区间，之后重复同一请求又恢复，就结合 `recompiles` 日志找到触发新版本的条件。若同一版本持续变慢，优先检查实际执行工作。\n\n例如长度 513 进到 1,024 桶，可能比 512 多算很多填充。也可能图里少了三个逐元素内核，入口却多了一次大的连续化复制。我会把 512 和 513 两种输入各自预热，核对实际张量大小、复制和主计算耗时，再决定调整分桶还是移动融合边界。",
+          "research_query": "site:docs.pytorch.org torch compile compiler profiler benchmarking correctness fusion automatic mixed precision accuracy numerics performance profiler graph break",
+          "references": [
+            {
+              "title": "Profiling to understand torch.compile performance — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_profiling_torch_compile.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org torch compile fusion pointwise memory bandwidth kernel launch eager mode optimization tuning guide | site:openxla.org XLA fusion intermediate results HBM memory not written fused computation",
+      "references": [
+        {
+          "title": "Getting Started — PyTorch main documentation",
+          "url": "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_get_started.html"
+        },
+        {
+          "title": "XLA:GPU Architecture Overview | OpenXLA Project",
+          "url": "https://openxla.org/xla/gpu_architecture"
+        }
+      ],
+      "spoken": "在即时执行里，第一个算子被调用时，后续谁要读它的结果通常还不知道，只能先把结果交出去。先抓出一段图，编译器就能看到生产者、消费者和中间值的用途，判断能否把几步塞进同一轮循环。输入经常变化时，我会先找能反复执行的区域，控制要编多少个版本。",
+      "detail": "举个推理例子，`(x*1.25+0.5).relu()` 分开做要写两次中间张量。若它们没有别的用途，融合后可以每次读取一组 x，连续乘、加、截断，再写一次输出。这里需要看到这一小段依赖关系，整个业务程序里的请求分发和 Python 控制流都可以留在外面。\n\n我会先把能共享执行逻辑的长度表示为符号维。若某些尺寸值得专门优化，再为它们编译固定版本，低频路径保留即时执行。评估时分开测首次编译、后续每种尺寸的耗时和结果误差。最终比较一段真实请求序列的累计时间，单看最快那次调用没法回答编译是否划算。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG030-Q03",
+        "infra:IG155-Q04"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "PyTorch FX 文档",
+      "https://docs.pytorch.org/docs/stable/fx.html"
+    ],
+    [
+      "PyTorch 动态形状编译指南",
+      "https://docs.pytorch.org/docs/stable/torch.compiler_dynamic_shapes.html"
+    ],
+    [
+      "PyTorch torch.compile 文档",
+      "https://docs.pytorch.org/docs/stable/torch.compiler.html"
+    ],
+    [
+      "AI-Infra-101 · 100 Questions",
+      "https://github.com/ShengxuanQiu/AI-Infra-101/blob/main/interview/100-questions.md"
+    ],
+    [
+      "vLLM · Architecture Overview",
+      "https://docs.vllm.ai/en/latest/design/arch_overview/"
+    ]
+  ]
+}

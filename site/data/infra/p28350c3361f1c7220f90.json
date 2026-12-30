@@ -1,1 +1,412 @@
-@site/data/infra/p28350c3361f1c7220f90.json
+{
+  "id": "point:p28350c3361f1c7220f90",
+  "title": "NCCL Timeout 排查",
+  "questions": [
+    {
+      "title": "NCCL Timeout 的含义与定位",
+      "prompt": "NCCL Timeout 在训练中通常意味着什么，如何区分失步、GPU 卡死和网络故障？",
+      "spoken": "NCCL Timeout 表示某个 collective 在配置的超时时间内没有完成，但报错的 rank 不一定是根因。更常见的是 collective desync：不同 rank 进入了不同顺序、不同 shape 或不同数量的 collective，某些 rank 在等一个永远不会匹配的通信。也可能是某个 rank 先发生 CUDA kernel hang、OOM、进程退出，或网络/IB 链路故障。排查要记录每个 rank 的 collective 序列、CUDA 错误、最后一个成功 step 和 NCCL transport 日志，不能只把 timeout 调大。",
+      "detail": "NCCL collective 在 CUDA stream 上异步执行。watchdog 超时时，某个 rank 观察到操作超过 process group timeout，但真正的根因可能发生在更早的 CPU 逻辑、CUDA kernel 或其他 rank。PyTorch 文档指出 NCCL 默认超时后会异步 abort 并终止进程，因为继续执行可能使用不完整或损坏的数据。\n\n优先假设失步并验证：检查所有 rank 是否执行同样的 collective 类型、顺序、tensor shape/dtype、group 和 world size；是否有条件分支、异常样本、dataloader 长度不一致、某 rank 提前退出或 checkpoint/评估路径只在部分 rank 运行。用 `TORCH_DISTRIBUTED_DEBUG=DETAIL`、`NCCL_DEBUG=INFO`、`NCCL_DEBUG_SUBSYS=COLL,NET` 和 collective fingerprint 记录证据。\n\n如果 collective 序列一致，再区分执行卡死与通信故障。看 GPU 是否有长期运行 kernel、Xid、ECC/OOM、stream 未完成；看 NCCL 日志中的 socket/IB/RDMA 建链、重试、transport 和网卡选择；检查 `NCCL_SOCKET_IFNAME`、IB 配置、端口、防火墙、MTU、PCIe/NVLink 和节点间连通性。增加 timeout 只适合确实是合法长 collective 的场景，不能修复失步。",
+      "probes": [
+        {
+          "question": "为什么报错 rank 不一定是根因 rank？【题库索引:p28350c3361f1c7220f90.json-0-0】",
+          "answer": "watchdog 只在某个 rank 等待 collective 超时后报告，真正卡住的 rank 可能在前一个 CUDA kernel、数据加载或异常分支里。其他 rank 只是等待匹配的 collective，最后一起被 abort。要对齐所有 rank 的最后成功操作和日志时间。【题库索引:p28350c3361f1c7220f90.json-0-0】",
+          "interviewer_checks": "检查是否能区分 timeout 观察点与根因，并给出跨 rank 证据。",
+          "answer_route": "先分类失步、计算卡死、网络故障，再说明日志和实验。",
+          "detail": "超时观察点和故障起点可能不同。"
+        },
+        {
+          "question": "什么叫 collective desync？【题库索引:p28350c3361f1c7220f90.json-0-1】",
+          "answer": "不同 rank 没有以相同顺序和相同参数进入 collective，例如 rank 0 做 all_reduce，rank 1 进入 broadcast，或某个 rank 少跑一个 batch。NCCL 会在某个操作上互等，直到 watchdog 超时。【题库索引:p28350c3361f1c7220f90.json-0-1】",
+          "interviewer_checks": "检查是否能区分 timeout 观察点与根因，并给出跨 rank 证据。",
+          "answer_route": "先分类失步、计算卡死、网络故障，再说明日志和实验。",
+          "detail": "desync 是训练逻辑不一致导致的通信等待。"
+        },
+        {
+          "question": "为什么只调大 timeout 通常无效？【题库索引:p28350c3361f1c7220f90.json-0-2】",
+          "answer": "如果是失步、rank 崩溃或 kernel hang，等待时间再长也不会出现匹配的 collective。调大 timeout 只会延迟失败并增加恢复成本。只有合法的大消息或负载确实接近上限时，才应结合吞吐和网络证据调整。【题库索引:p28350c3361f1c7220f90.json-0-2】",
+          "interviewer_checks": "检查是否能区分 timeout 观察点与根因，并给出跨 rank 证据。",
+          "answer_route": "先分类失步、计算卡死、网络故障，再说明日志和实验。",
+          "detail": "先解决根因，再讨论 timeout 取值。"
+        },
+        {
+          "question": "如何用日志判断是网络建链问题还是 collective 失步？【题库索引:p28350c3361f1c7220f90.json-0-3】",
+          "answer": "建链问题通常在 communicator 初始化阶段出现 socket/IB connection、interface、timeout 或 retry 日志。失步多发生在训练中某个 collective 序列不一致，NCCL transport 可能正常但某个 rank 没有发出匹配操作。结合启动阶段和出错 step 区分。【题库索引:p28350c3361f1c7220f90.json-0-3】",
+          "interviewer_checks": "检查是否能区分 timeout 观察点与根因，并给出跨 rank 证据。",
+          "answer_route": "先分类失步、计算卡死、网络故障，再说明日志和实验。",
+          "detail": "时间位置和 NCCL 子系统日志是重要线索。"
+        },
+        {
+          "question": "哪些训练逻辑最容易造成失步？【题库索引:p28350c3361f1c7220f90.json-0-4】",
+          "answer": "只在部分 rank 触发的异常样本、不同长度的 dataloader、条件评估/保存、early return、梯度累积步数不一致和异常后继续训练。所有 collective 路径应由同一控制流驱动，并对输入 shape 做一致性检查。【题库索引:p28350c3361f1c7220f90.json-0-4】",
+          "interviewer_checks": "检查是否能区分 timeout 观察点与根因，并给出跨 rank 证据。",
+          "answer_route": "先分类失步、计算卡死、网络故障，再说明日志和实验。",
+          "detail": "失步通常来自上层控制流，而非 NCCL 算法本身。"
+        },
+        {
+          "question": "CUDA kernel hang 怎么影响 NCCL？【题库索引:p28350c3361f1c7220f90.json-0-5】",
+          "answer": "NCCL kernel 与计算 kernel 在 GPU stream 上排队，前置 kernel 若无限循环、触发 device fault 或占满资源，后续 collective 无法完成，CPU 侧最终看到 timeout。查看 GPU Xid、kernel 时间线和 `cudaGetLastError`/synchronize 结果。【题库索引:p28350c3361f1c7220f90.json-0-5】",
+          "interviewer_checks": "检查是否能区分 timeout 观察点与根因，并给出跨 rank 证据。",
+          "answer_route": "先分类失步、计算卡死、网络故障，再说明日志和实验。",
+          "detail": "通信超时可能是前置计算未完成。"
+        },
+        {
+          "question": "PyTorch 为什么超时后要 abort 进程？【题库索引:p28350c3361f1c7220f90.json-0-6】",
+          "answer": "CUDA 执行异步，某个 collective 失败后，后续 kernel 可能读取不完整数据。继续运行会让模型状态不一致，因此 ProcessGroupNCCL 会异步 abort 并终止进程，要求上层重新初始化或恢复。【题库索引:p28350c3361f1c7220f90.json-0-6】",
+          "interviewer_checks": "检查是否能区分 timeout 观察点与根因，并给出跨 rank 证据。",
+          "answer_route": "先分类失步、计算卡死、网络故障，再说明日志和实验。",
+          "detail": "abort 是为了避免继续使用损坏的通信结果。"
+        },
+        {
+          "question": "NCCL_DEBUG 和 TORCH_DISTRIBUTED_DEBUG 各自看什么？【题库索引:p28350c3361f1c7220f90.json-0-7】",
+          "answer": "NCCL_DEBUG/NCCL_DEBUG_SUBSYS 提供 NCCL transport、collective、网络和拓扑日志。TORCH_DISTRIBUTED_DEBUG 提供 PyTorch 分布式层的 collective 检查、fingerprint 和更详细状态。两者结合能把上层序列与底层 transport 对齐。【题库索引:p28350c3361f1c7220f90.json-0-7】",
+          "interviewer_checks": "检查是否能区分 timeout 观察点与根因，并给出跨 rank 证据。",
+          "answer_route": "先分类失步、计算卡死、网络故障，再说明日志和实验。",
+          "detail": "分布式框架日志和 NCCL 日志关注层次不同。"
+        },
+        {
+          "question": "如何验证 IB/RDMA 是根因？【题库索引:p28350c3361f1c7220f90.json-0-8】",
+          "answer": "在隔离环境中固定相同 rank/节点，用 NCCL tests 或小规模 all_reduce 复现，检查 IB 设备、GID、MTU、端口、PCIe/NVLink 和网卡错误计数。临时切换 socket transport 只能作为诊断对照，不能直接当生产修复。【题库索引:p28350c3361f1c7220f90.json-0-8】",
+          "interviewer_checks": "检查是否能区分 timeout 观察点与根因，并给出跨 rank 证据。",
+          "answer_route": "先分类失步、计算卡死、网络故障，再说明日志和实验。",
+          "detail": "网络故障需要独立通信基准和硬件计数。"
+        },
+        {
+          "question": "timeout 后如何安全恢复训练？【题库索引:p28350c3361f1c7220f90.json-0-9】",
+          "answer": "让所有 rank 退出或销毁旧 process group，保存的 checkpoint 只在确认一致时使用。重新初始化通信组后从最近的全局一致 checkpoint 恢复，不能让部分 rank 继续使用旧 communicator。【题库索引:p28350c3361f1c7220f90.json-0-9】",
+          "interviewer_checks": "检查是否能区分 timeout 观察点与根因，并给出跨 rank 证据。",
+          "answer_route": "先分类失步、计算卡死、网络故障，再说明日志和实验。",
+          "detail": "恢复必须以全局一致状态为起点。"
+        }
+      ],
+      "origins": [
+        "infra:IG006-Q06",
+        "infra:IG164-Q03"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "NCCL Timeout 只说明 collective 未按时完成，最常见根因是 rank 失步、前置 kernel 卡死或进程/网络故障。"
+          },
+          {
+            "label": "原理链路",
+            "body": "CUDA 异步排队、rank collective 序列、watchdog timeout、communicator abort 形成故障链路。"
+          },
+          {
+            "label": "工程落地",
+            "body": "用 PyTorch collective fingerprint、NCCL transport 日志、GPU Xid 和网络基准逐层排查。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录最后成功 collective、rank 时间线、kernel 时长、socket/IB 重试、带宽和错误计数。"
+          },
+          {
+            "label": "故障边界",
+            "body": "调大 timeout 不能修复 desync、rank 崩溃或 kernel hang，超时 rank 也不一定是根因。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "更长 timeout 只适用于合法长操作，诊断期间可增加日志，但生产环境应移除临时 debug 配置。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "distributed",
+      "probe_subtype": "collective",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "NCCL Troubleshooting",
+          "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting.html",
+          "note": "NCCL 拓扑、错误和故障排查"
+        }
+      ]
+    },
+    {
+      "title": "NCCL 集体通信与链路定位",
+      "prompt": "NCCL 集体通信如何选择算法和协议，如何通过 timeout 日志判断 rank、链路和故障？",
+      "spoken": "NCCL 的 collective 要求所有 rank 以相同 count、datatype 和调用顺序进入。AllReduce 常见实现是 ring 或 tree，协议可能是 LL、LL128 或 Simple，实际选择由消息大小、GPU 拓扑和网络条件决定。定位 timeout 时先看 collective fingerprint 和每个 rank 的最后操作，再看 NCCL INIT/COLL/NET 日志、拓扑和 transport，最后用 NCCL tests、P2P 和网络带宽检查把应用失步与硬件链路故障分开。",
+      "detail": "NCCL 文档要求组成一次 collective 的每个 rank 使用相同 count 和 datatype 调用，顺序不一致会导致 hang、crash 或数据损坏。AllReduce 的语义是每个 rank 最终得到所有输入的归约结果。ring 通常通过分片的 reduce-scatter 和 all-gather 传输，带宽利用好；tree 的步骤深度更小，适合某些消息和拓扑。NCCL 还提供 LL/LL128/Simple 等协议，LL 偏低延迟，Simple 更适合大块传输，实际 kernel 名称会随版本演进。\n\n日志定位按层次来做。`NCCL_DEBUG=INFO` 配合 `NCCL_DEBUG_SUBSYS=INIT,COLL,NET` 可看到 communicator 建立、collective 序列、网卡/transport 和算法协议。把 rank、seq、op type、count、dtype、stream 和时间对齐，若某 rank 缺少对应 seq，优先查上层控制流；若所有 rank 都进入同一 seq 但某条链路重试或报 transport error，查网络/拓扑。\n\n硬件侧检查 GPU P2P、NVLink/PCIe、GDR、IB/RDMA、NIC 选择和错误计数。NCCL diagnostics 的 P2P check 能定位具体 GPU 对之间的路径，network bandwidth check 能判断跨节点链路。临时设置 `NCCL_P2P_DISABLE`、`NCCL_IB_DISABLE` 或指定 `NCCL_SOCKET_IFNAME` 只适合作为隔离实验，不能在没有证据时长期保留。",
+      "probes": [
+        {
+          "question": "AllReduce 为什么要求所有 rank 使用相同 count 和 datatype？【题库索引:p28350c3361f1c7220f90.json-1-0】",
+          "answer": "NCCL 需要为每个 rank 建立匹配的通信计划和缓冲区偏移。count 或 datatype 不一致会让一侧发送/接收的字节数不同，可能 hang、越界或产生错误结果。上层应在进入 collective 前校验 shape、dtype 和 group。【题库索引:p28350c3361f1c7220f90.json-1-0】",
+          "interviewer_checks": "检查是否掌握 collective 契约、算法协议和日志分层定位。",
+          "answer_route": "先说明通信语义，再按 rank/transport/硬件层给证据。",
+          "detail": "参数一致性是 collective 的基本契约。"
+        },
+        {
+          "question": "ring 和 tree 的取舍是什么？【题库索引:p28350c3361f1c7220f90.json-1-1】",
+          "answer": "ring 通过分片在环上流水传输，带宽利用率高，通信步骤随 rank 数量增长。tree 的路径深度较小，某些规模和延迟场景更有优势。NCCL 会结合消息大小、拓扑和协议选择，应用侧不应只凭名称判断性能。【题库索引:p28350c3361f1c7220f90.json-1-1】",
+          "interviewer_checks": "检查是否掌握 collective 契约、算法协议和日志分层定位。",
+          "answer_route": "先说明通信语义，再按 rank/transport/硬件层给证据。",
+          "detail": "算法选择要结合拓扑与消息规模。"
+        },
+        {
+          "question": "LL、LL128 和 Simple 代表什么？【题库索引:p28350c3361f1c7220f90.json-1-2】",
+          "answer": "它们是 NCCL 的传输协议，LL 以较小粒度和内联标记降低同步延迟，LL128 扩展了吞吐/延迟折中，Simple 更适合大块传输。具体 kernel 名称和选择规则属于实现细节，版本升级可能变化。【题库索引:p28350c3361f1c7220f90.json-1-2】",
+          "interviewer_checks": "检查是否掌握 collective 契约、算法协议和日志分层定位。",
+          "answer_route": "先说明通信语义，再按 rank/transport/硬件层给证据。",
+          "detail": "协议是实现选择，不能当成固定 ABI。"
+        },
+        {
+          "question": "日志中某 rank 的 seq 比其他 rank 小说明什么？【题库索引:p28350c3361f1c7220f90.json-1-3】",
+          "answer": "它可能没有完成前一个 collective、在 CPU 数据加载或条件分支里停住，也可能先发生 CUDA 错误。要把 seq 与每个 rank 的最后一次 forward/backward、dataloader 和异常日志对齐，不能只看最终 timeout 行。【题库索引:p28350c3361f1c7220f90.json-1-3】",
+          "interviewer_checks": "检查是否掌握 collective 契约、算法协议和日志分层定位。",
+          "answer_route": "先说明通信语义，再按 rank/transport/硬件层给证据。",
+          "detail": "seq 差异是失步线索，不是单独的根因证明。"
+        },
+        {
+          "question": "如何判断是 GPU P2P 链路故障？【题库索引:p28350c3361f1c7220f90.json-1-4】",
+          "answer": "运行 NCCL P2P check 或 `nvidia-smi topo -p2p`，检查具体 GPU 对的 NVLink/PCIe 访问和错误。若 P2P 失败且小规模 all_reduce 复现，优先查驱动、容器权限、BIOS、PCIe 和硬件。P2P 正常则继续查跨节点网络或应用。【题库索引:p28350c3361f1c7220f90.json-1-4】",
+          "interviewer_checks": "检查是否掌握 collective 契约、算法协议和日志分层定位。",
+          "answer_route": "先说明通信语义，再按 rank/transport/硬件层给证据。",
+          "detail": "P2P 诊断可以缩小到具体 GPU 对。"
+        },
+        {
+          "question": "如何判断是 IB/RDMA 故障？【题库索引:p28350c3361f1c7220f90.json-1-5】",
+          "answer": "查看 NCCL NET 日志中的 IB device、GID、transport、retry 和 connection error，运行跨节点 NCCL tests 与网络带宽检查，核对网卡、端口、MTU、RDMA 链路和错误计数。临时禁用 IB 用 socket 对照，只能用于隔离根因。【题库索引:p28350c3361f1c7220f90.json-1-5】",
+          "interviewer_checks": "检查是否掌握 collective 契约、算法协议和日志分层定位。",
+          "answer_route": "先说明通信语义，再按 rank/transport/硬件层给证据。",
+          "detail": "网络问题需要独立的通信基准。"
+        },
+        {
+          "question": "指定 NCCL_SOCKET_IFNAME 有什么作用？【题库索引:p28350c3361f1c7220f90.json-1-6】",
+          "answer": "它限制 NCCL 使用的 IP 接口前缀，避免选到管理网、容器虚拟网卡或不可达网卡。配置错误会导致建链失败或性能下降，应该结合 `NCCL_DEBUG=INFO` 确认实际选中的接口。【题库索引:p28350c3361f1c7220f90.json-1-6】",
+          "interviewer_checks": "检查是否掌握 collective 契约、算法协议和日志分层定位。",
+          "answer_route": "先说明通信语义，再按 rank/transport/硬件层给证据。",
+          "detail": "接口选择是 bootstrap 和 socket transport 的系统配置。"
+        },
+        {
+          "question": "为什么不能长期保留 NCCL_DEBUG 或禁用传输的环境变量？【题库索引:p28350c3361f1c7220f90.json-1-7】",
+          "answer": "调试变量会增加日志和开销，禁用 P2P/IB 会强制走更慢或不同的路径，甚至掩盖真实故障。NCCL 文档明确建议 debug workaround 只在定位期间使用，问题解决后移除。【题库索引:p28350c3361f1c7220f90.json-1-7】",
+          "interviewer_checks": "检查是否掌握 collective 契约、算法协议和日志分层定位。",
+          "answer_route": "先说明通信语义，再按 rank/transport/硬件层给证据。",
+          "detail": "诊断配置和生产配置要分离。"
+        },
+        {
+          "question": "NCCL tests 在定位中起什么作用？【题库索引:p28350c3361f1c7220f90.json-1-8】",
+          "answer": "它把上层模型和 dataloader 变量去掉，只验证给定拓扑、消息大小和 transport 的 collective。若 tests 也失败，优先查硬件、驱动、网络或 NCCL 配置；若 tests 正常而训练失败，优先查 rank 控制流和张量参数。【题库索引:p28350c3361f1c7220f90.json-1-8】",
+          "interviewer_checks": "检查是否掌握 collective 契约、算法协议和日志分层定位。",
+          "answer_route": "先说明通信语义，再按 rank/transport/硬件层给证据。",
+          "detail": "最小通信基准能把应用问题与基础设施问题分开。"
+        },
+        {
+          "question": "如何把 timeout 定位结果写成可复盘证据？【题库索引:p28350c3361f1c7220f90.json-1-9】",
+          "answer": "保存所有 rank 的日志、seq/op/count/dtype、最后成功 step、CUDA 错误、NCCL INIT/COLL/NET 信息、拓扑和 NCCL test 结果。标记临时环境变量和节点版本，修复后用同一 workload 回归。【题库索引:p28350c3361f1c7220f90.json-1-9】",
+          "interviewer_checks": "检查是否掌握 collective 契约、算法协议和日志分层定位。",
+          "answer_route": "先说明通信语义，再按 rank/transport/硬件层给证据。",
+          "detail": "复盘需要跨 rank、跨层次和可重复实验。"
+        }
+      ],
+      "origins": [
+        "web:aiinfra-more-001"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "NCCL collective 要求 rank 的参数和调用顺序一致，算法/协议由消息、拓扑和 transport 决定。"
+          },
+          {
+            "label": "原理链路",
+            "body": "collective fingerprint、NCCL INIT/COLL/NET 日志、GPU P2P 和网络诊断组成定位链路。"
+          },
+          {
+            "label": "工程落地",
+            "body": "用 NCCL tests、P2P check、network check 和临时 transport 开关做隔离实验。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录算法协议、链路带宽、重试、错误计数、rank seq 和端到端通信时间。"
+          },
+          {
+            "label": "故障边界",
+            "body": "count/dtype/顺序不一致会导致 hang，P2P/IB 配置错误会导致 transport 失败，debug 环境变量不能长期保留。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "ring 偏带宽，tree 偏步骤深度，LL 偏延迟，Simple 偏大消息，选择交给版本实现并用 benchmark 验证。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "distributed",
+      "probe_subtype": "collective",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "NCCL Troubleshooting",
+          "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting.html",
+          "note": "NCCL 拓扑、错误和故障排查"
+        }
+      ]
+    },
+    {
+      "title": "专家追问：NCCL Timeout 多租户排查",
+      "prompt": "面试官围绕 NCCL Timeout 的多租户场景会怎么追问？",
+      "spoken": "多租户场景先保证作业边界清楚：每个 job 使用独立的 rendezvous、world size、rank 映射和日志目录，避免不同作业误连同一端口或混用 communicator。GPU 通过调度器或容器设备注入隔离，NIC、端口、网络接口和 IB 资源也要有明确策略。出现 timeout 时按 job id 关联所有 rank，区分本作业失步、节点资源抢占、别的作业拖慢链路和硬件故障。恢复时终止整个 communicator，不能只重启一个 rank。",
+      "detail": "多租户 NCCL 问题容易被“同一台机器上还有别的作业”掩盖。每个 job 应使用唯一 rendezvous 标识、端口、world size 和 rank-to-device 映射，日志包含 job_id、node、local_rank、global_rank、communicator/group。容器内只暴露被分配的 GPU/MIG，避免不同作业共享同一设备；网络侧明确 `NCCL_SOCKET_IFNAME`、端口范围和 IB/RDMA 设备，避免管理网或其他租户网卡干扰。\n\ntimeout 发生时先按 job 聚合日志。若只有一个 job 的 rank 序列不一致，查该 job 的数据/控制流；若多个 job 同时出现 NET error，查节点、交换机、NIC、IB fabric 或驱动；若单 job 变慢而无通信错误，查 GPU/CPU oversubscription、PCIe/NVLink 争用、节点频率和网络带宽。容器的 PID、网络 namespace、host port 和共享 IPC 也要纳入检查。\n\n隔离策略包括 GPU/MIG 资源不可超卖、CPU/内存 request/limit、NUMA/Topology Manager、节点 taint/affinity、网络 QoS 和每租户并发限制。NCCL debug 环境变量要在故障复现作业中单独设置，避免全节点日志爆炸。超时后回收整个 job 的进程和 communicator，清理僵尸进程、共享端口和临时文件，再从一致 checkpoint 恢复。",
+      "probes": [
+        {
+          "question": "不同 job 如何避免误连同一个 NCCL rendezvous？【题库索引:p28350c3361f1c7220f90.json-2-0】",
+          "answer": "为每个 job 生成唯一 rendezvous id、端口或 store 命名空间，并在日志中记录 world size、rank 和 job id。复用固定端口但没有隔离时，旧进程或另一作业可能接入，表现为初始化异常或奇怪的 collective hang。【题库索引:p28350c3361f1c7220f90.json-2-0】",
+          "interviewer_checks": "检查是否从 job 隔离、设备分配、网络资源和恢复边界回答多租户问题。",
+          "answer_route": "先划定租户边界，再按 job 聚合日志并给出恢复策略。",
+          "detail": "rendezvous 隔离是多租户通信的第一道边界。"
+        },
+        {
+          "question": "容器只看到一张 MIG，为什么仍可能有 NCCL 冲突？【题库索引:p28350c3361f1c7220f90.json-2-1】",
+          "answer": "GPU 可见性只是设备层隔离，host network、端口、共享 IPC、节点上的 NIC 和 CPU 仍可能被多个作业共享。不同作业误用同一 store、网卡拥塞或 CPU oversubscription 都会造成 timeout。【题库索引:p28350c3361f1c7220f90.json-2-1】",
+          "interviewer_checks": "检查是否从 job 隔离、设备分配、网络资源和恢复边界回答多租户问题。",
+          "answer_route": "先划定租户边界，再按 job 聚合日志并给出恢复策略。",
+          "detail": "设备隔离不等于作业全链路隔离。"
+        },
+        {
+          "question": "如何判断 timeout 是单租户失步还是节点级网络故障？【题库索引:p28350c3361f1c7220f90.json-2-2】",
+          "answer": "按 job_id 聚合 rank 日志。单个 job 的 seq/fingerprint 不一致而其他 job 正常，优先查应用控制流。多个 job 同时出现 NET retry、IB error 或带宽下降，优先查节点、NIC、交换机和 fabric。【题库索引:p28350c3361f1c7220f90.json-2-2】",
+          "interviewer_checks": "检查是否从 job 隔离、设备分配、网络资源和恢复边界回答多租户问题。",
+          "answer_route": "先划定租户边界，再按 job 聚合日志并给出恢复策略。",
+          "detail": "跨作业相关性是区分应用与基础设施的证据。"
+        },
+        {
+          "question": "多租户共享 NIC 会造成 NCCL timeout 吗？【题库索引:p28350c3361f1c7220f90.json-2-3】",
+          "answer": "会。高并发流量可能导致拥塞、丢包、RDMA 重试或链路错误，合法 collective 也可能超时。要看 NIC/IB 计数、带宽、ECN/PFC、QoS 和租户流量，必要时按 job 绑定网卡或限速。【题库索引:p28350c3361f1c7220f90.json-2-3】",
+          "interviewer_checks": "检查是否从 job 隔离、设备分配、网络资源和恢复边界回答多租户问题。",
+          "answer_route": "先划定租户边界，再按 job 聚合日志并给出恢复策略。",
+          "detail": "通信资源需要和 GPU 一样做容量治理。"
+        },
+        {
+          "question": "如何避免 GPU oversubscription 让 collective 变慢？【题库索引:p28350c3361f1c7220f90.json-2-4】",
+          "answer": "调度器必须把 GPU/MIG 当作不可超卖资源，容器设备注入要与 Pod request 一致。检查节点 allocatable、已分配 UUID、容器可见设备和 `nvidia-smi` 进程列表，防止两个 job 共享同一整卡或切片。【题库索引:p28350c3361f1c7220f90.json-2-4】",
+          "interviewer_checks": "检查是否从 job 隔离、设备分配、网络资源和恢复边界回答多租户问题。",
+          "answer_route": "先划定租户边界，再按 job 聚合日志并给出恢复策略。",
+          "detail": "GPU 资源分配要以设备 ID 核对。"
+        },
+        {
+          "question": "为什么多租户环境要记录 local_rank 和 global_rank？【题库索引:p28350c3361f1c7220f90.json-2-5】",
+          "answer": "global_rank 用于重建 collective 顺序，local_rank 用于定位节点内 GPU、NIC 和设备映射。只记录“rank 3”无法判断它属于哪台机器和哪张卡，跨 job 排查更容易误判。【题库索引:p28350c3361f1c7220f90.json-2-5】",
+          "interviewer_checks": "检查是否从 job 隔离、设备分配、网络资源和恢复边界回答多租户问题。",
+          "answer_route": "先划定租户边界，再按 job 聚合日志并给出恢复策略。",
+          "detail": "日志字段要能唯一定位进程和硬件。"
+        },
+        {
+          "question": "如何处理一个 job 的 debug 日志不影响其他租户？【题库索引:p28350c3361f1c7220f90.json-2-6】",
+          "answer": "只在该 job 的环境或容器中设置 `NCCL_DEBUG`/`NCCL_DEBUG_SUBSYS`，把日志写入带 job id 的独立目录，并限制采样时长。不要在节点级配置文件中临时打开全量 debug，避免日志和 CPU 开销影响其他作业。【题库索引:p28350c3361f1c7220f90.json-2-6】",
+          "interviewer_checks": "检查是否从 job 隔离、设备分配、网络资源和恢复边界回答多租户问题。",
+          "answer_route": "先划定租户边界，再按 job 聚合日志并给出恢复策略。",
+          "detail": "诊断开关应有租户和生命周期边界。"
+        },
+        {
+          "question": "timeout 之后只重启一个 rank 可以吗？【题库索引:p28350c3361f1c7220f90.json-2-7】",
+          "answer": "通常不安全。ProcessGroupNCCL 已经可能 abort，其他 rank 的 communicator 状态不一致，单独重启会继续读写不同步数据。应终止整个 job、清理旧进程和 rendezvous，再从全局一致 checkpoint 重新初始化。【题库索引:p28350c3361f1c7220f90.json-2-7】",
+          "interviewer_checks": "检查是否从 job 隔离、设备分配、网络资源和恢复边界回答多租户问题。",
+          "answer_route": "先划定租户边界，再按 job 聚合日志并给出恢复策略。",
+          "detail": "恢复边界是整个 communicator/job。"
+        },
+        {
+          "question": "如何判断是 CPU oversubscription 而非网络慢？【题库索引:p28350c3361f1c7220f90.json-2-8】",
+          "answer": "观察每个 rank 的 CPU run queue、数据加载耗时、线程池和 NCCL helper thread 是否被抢占。若 collective 进入时间在不同 rank 上明显错开，且网络基准正常，CPU 调度或数据加载更可疑。【题库索引:p28350c3361f1c7220f90.json-2-8】",
+          "interviewer_checks": "检查是否从 job 隔离、设备分配、网络资源和恢复边界回答多租户问题。",
+          "answer_route": "先划定租户边界，再按 job 聚合日志并给出恢复策略。",
+          "detail": "rank 到达 collective 的时间线能揭示 CPU 侧问题。"
+        },
+        {
+          "question": "多租户集群如何做 NCCL 资源治理回归？【题库索引:p28350c3361f1c7220f90.json-2-9】",
+          "answer": "按租户和规模建立小型 all_reduce 基准，记录 GPU/NIC 拓扑、带宽、P99、错误率和 timeout。加入节点故障、网络拥塞、GPU/MIG 混合和并发 job 场景，验证调度隔离、日志关联和整 job 恢复。【题库索引:p28350c3361f1c7220f90.json-2-9】",
+          "interviewer_checks": "检查是否从 job 隔离、设备分配、网络资源和恢复边界回答多租户问题。",
+          "answer_route": "先划定租户边界，再按 job 聚合日志并给出恢复策略。",
+          "detail": "治理要覆盖正常吞吐和异常恢复。"
+        }
+      ],
+      "origins": [
+        "web:expert-106-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "多租户 NCCL 排查先隔离 job 的 rendezvous、设备、网络和日志，再按 job 关联 rank 证据。"
+          },
+          {
+            "label": "原理链路",
+            "body": "job 标识、rank/设备映射、GPU/NIC 资源、collective 序列和 communicator 恢复构成完整链路。"
+          },
+          {
+            "label": "工程落地",
+            "body": "用调度器不可超卖、唯一端口、网卡选择、CPU/NUMA 约束和独立 debug 日志降低串扰。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录跨 job 的带宽、P99、NIC/IB 错误、CPU run queue、GPU 进程和 timeout 相关性。"
+          },
+          {
+            "label": "故障边界",
+            "body": "GPU 可见性不代表网络隔离，单 rank 重启不能修复已 abort 的 communicator。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "更强的资源和网络隔离提高确定性，但降低装箱率，需要以租户 SLO 和通信基准平衡。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "distributed",
+      "probe_subtype": "collective",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "NCCL Troubleshooting",
+          "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting.html",
+          "note": "NCCL 拓扑、错误和故障排查"
+        }
+      ]
+    }
+  ],
+  "references": [
+    [
+      "NCCL Environment Variables",
+      "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html"
+    ],
+    [
+      "NCCL Collective Operations",
+      "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html"
+    ],
+    [
+      "PyTorch Distributed",
+      "https://docs.pytorch.org/docs/stable/distributed.html"
+    ],
+    [
+      "NCCL Diagnostics",
+      "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/diagnostics.html"
+    ]
+  ]
+}

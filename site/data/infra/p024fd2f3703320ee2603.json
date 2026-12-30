@@ -1,1 +1,446 @@
-@site/data/infra/p024fd2f3703320ee2603.json
+{
+  "id": "point:p024fd2f3703320ee2603",
+  "title": "FlashDecoding",
+  "questions": [
+    {
+      "title": "解码阶段的并行瓶颈",
+      "prompt": "FlashAttention 在单 token 解码时为什么可能没有充分利用 GPU，Flash-Decoding 如何改进？",
+      "spoken": "单 token decode 时，FlashAttention 传统的并行维度主要是 batch 和 query length。query length 通常等于 1，batch 又可能很小，导致只有少量 thread blocks 处理整段 KV，GPU 大量 SM 空闲。与此同时，attention 仍要从 KV cache 读取与上下文长度成正比的数据，成为带宽和尾延迟瓶颈。Flash-Decoding 增加 KV sequence 维度，把历史 K/V 切成多个 split 并行计算，再用 log-sum-exp 合并，既提高 GPU 占用，又避免把完整中间 attention 矩阵写回显存。",
+      "detail": "解码一步的注意力是 O(L·d) 的读取和计算，query 只有一个新 token，QK^T 的行数很少。FlashAttention-2 在训练和较长 query 上能按 batch/query tile 并行，但 batch=1、长上下文时可并行实例不足。Flash-Decoding 把 K/V 序列切为若干块，每个 block 计算该块的局部 attention 输出，并额外保存该块的 log-sum-exp。\n\n局部结果不能直接平均，因为每个 split 的 softmax 分母不同。设第 s 个 split 的局部最大值为 m_s，局部归一化分母为 l_s，局部输出为 o_s，则可用 m=max_s m_s，把权重重标定为 w_s=exp(m_s-m)·l_s，最终输出为 Σ_s w_s o_s / Σ_s w_s。combine kernel 只处理 split 数量和 head 维度的较小归约，避免物化完整注意力矩阵。\n\nsplit 数并非越多越好。split 太少仍不能填满 SM，太多会增加局部 kernel、临时 workspace、combine 时间和浮点归约误差。短上下文或大 batch 时原始 FlashAttention 可能更快，实际实现通常用序列长度、batch、SM 数和 head 配置选择 split。",
+      "probes": [
+        {
+          "question": "单 token decode 为什么会让 GPU 大量空闲？【题库索引:p024fd2f3703320ee2603.json-0-0】",
+          "answer": "传统 FlashAttention 主要沿 batch 和 query length 分块。decode 的 query length 通常是 1，batch 小时只有少量 query tile，能运行的 thread blocks 远少于 SM 数。历史 KV 的读取量很大，却没有足够的独立 query 来隐藏延迟，所以带宽和 GPU occupancy 都不理想。【题库索引:p024fd2f3703320ee2603.json-0-0】",
+          "interviewer_checks": "是否说清 query 维度不足、KV split、log-sum-exp combine、动态选择和数值/显存边界。",
+          "answer_route": "先解释瓶颈，再推导 split/combine，最后给 workload 基准和切换规则。",
+          "detail": "围绕 Flash-Decoding 瓶颈的真实工程追问。"
+        },
+        {
+          "question": "Flash-Decoding 具体把哪一个维度拿来并行？【题库索引:p024fd2f3703320ee2603.json-0-1】",
+          "answer": "它把历史 keys/values 的 sequence length 切成多个 split。每个 split 独立读取一段 KV，计算该段的局部 attention，并保存局部输出和 log-sum-exp。这样即使 batch=1，也能用多个 block 覆盖更多 SM。【题库索引:p024fd2f3703320ee2603.json-0-1】",
+          "interviewer_checks": "是否说清 query 维度不足、KV split、log-sum-exp combine、动态选择和数值/显存边界。",
+          "answer_route": "先解释瓶颈，再推导 split/combine，最后给 workload 基准和切换规则。",
+          "detail": "围绕 Flash-Decoding 瓶颈的真实工程追问。"
+        },
+        {
+          "question": "为什么各 split 的 attention 输出不能直接求平均？【题库索引:p024fd2f3703320ee2603.json-0-2】",
+          "answer": "每个 split 的 softmax 只在自己的分母上归一化，分母大小不同，直接平均会改变全局概率。需要保存局部最大值和归一化因子，用 log-sum-exp 把每个局部输出重新缩放后再加权合并。【题库索引:p024fd2f3703320ee2603.json-0-2】",
+          "interviewer_checks": "是否说清 query 维度不足、KV split、log-sum-exp combine、动态选择和数值/显存边界。",
+          "answer_route": "先解释瓶颈，再推导 split/combine，最后给 workload 基准和切换规则。",
+          "detail": "围绕 Flash-Decoding 瓶颈的真实工程追问。"
+        },
+        {
+          "question": "split 数量应该如何选择？【题库索引:p024fd2f3703320ee2603.json-0-3】",
+          "answer": "考虑上下文长度、batch、SM 数、head 数、head dim、KV cache 布局和 combine 成本。短上下文或大 batch 可用一个 split，长上下文小 batch 才增加 split。用自动启发式或基准扫描选择，让主 kernel 的并行收益大于 combine 和 workspace 开销。【题库索引:p024fd2f3703320ee2603.json-0-3】",
+          "interviewer_checks": "是否说清 query 维度不足、KV split、log-sum-exp combine、动态选择和数值/显存边界。",
+          "answer_route": "先解释瓶颈，再推导 split/combine，最后给 workload 基准和切换规则。",
+          "detail": "围绕 Flash-Decoding 瓶颈的真实工程追问。"
+        },
+        {
+          "question": "Flash-Decoding 会不会增加显存？【题库索引:p024fd2f3703320ee2603.json-0-4】",
+          "answer": "会增加局部输出、max/log-sum-exp 和可能的临时 workspace，但不需要写完整 QK 矩阵。额外空间大致随 batch、heads、split 和 head dim 增长。应把 workspace 纳入 KV cache 预算，避免长上下文下因为 split 数过高 OOM。【题库索引:p024fd2f3703320ee2603.json-0-4】",
+          "interviewer_checks": "是否说清 query 维度不足、KV split、log-sum-exp combine、动态选择和数值/显存边界。",
+          "answer_route": "先解释瓶颈，再推导 split/combine，最后给 workload 基准和切换规则。",
+          "detail": "围绕 Flash-Decoding 瓶颈的真实工程追问。"
+        },
+        {
+          "question": "GQA/MQA 下 split KV 要注意什么？【题库索引:p024fd2f3703320ee2603.json-0-5】",
+          "answer": "Q head 数可以多于 KV head，但必须按 head grouping 把多个 Q head 映射到同一 KV head。split 只切 sequence 维度，不能破坏 head 映射和 cache layout。测试时覆盖 Q/KV head 比例、不同 head dim 和不同 batch，检查输出与 reference。【题库索引:p024fd2f3703320ee2603.json-0-5】",
+          "interviewer_checks": "是否说清 query 维度不足、KV split、log-sum-exp combine、动态选择和数值/显存边界。",
+          "answer_route": "先解释瓶颈，再推导 split/combine，最后给 workload 基准和切换规则。",
+          "detail": "围绕 Flash-Decoding 瓶颈的真实工程追问。"
+        },
+        {
+          "question": "paged KV cache 能直接套用 split KV 吗？【题库索引:p024fd2f3703320ee2603.json-0-6】",
+          "answer": "可以，但 split 需要通过 block table 找到每条请求的物理 KV block，并在逻辑 sequence 范围内切分。要处理 block 边界、不同请求的 seqlen、已回收 block 和 cache_seqlens。直接按连续地址切会读错请求或越过有效 token。【题库索引:p024fd2f3703320ee2603.json-0-6】",
+          "interviewer_checks": "是否说清 query 维度不足、KV split、log-sum-exp combine、动态选择和数值/显存边界。",
+          "answer_route": "先解释瓶颈，再推导 split/combine，最后给 workload 基准和切换规则。",
+          "detail": "围绕 Flash-Decoding 瓶颈的真实工程追问。"
+        },
+        {
+          "question": "为什么 combine kernel 也会成为瓶颈？【题库索引:p024fd2f3703320ee2603.json-0-7】",
+          "answer": "split 数过多时，每个请求/head 产生的局部结果变多，combine 要读取和归约更多数据，还可能受 launch 和同步影响。短上下文时主 kernel 节省的时间很少，combine 占比反而上升。把主 kernel 和 combine 分开测，不能只看 split 阶段。【题库索引:p024fd2f3703320ee2603.json-0-7】",
+          "interviewer_checks": "是否说清 query 维度不足、KV split、log-sum-exp combine、动态选择和数值/显存边界。",
+          "answer_route": "先解释瓶颈，再推导 split/combine，最后给 workload 基准和切换规则。",
+          "detail": "围绕 Flash-Decoding 瓶颈的真实工程追问。"
+        },
+        {
+          "question": "如何验证 log-sum-exp 合并的数值稳定性？【题库索引:p024fd2f3703320ee2603.json-0-8】",
+          "answer": "用高精度 reference 计算完整 softmax，覆盖极大/极小 logits、强正负抵消和不同 split 顺序。比较 max absolute、relative、L2、top-k 和非有限值，检查减去全局 max 后的 exp 不溢出。FP32 统计量通常比低精度更稳。【题库索引:p024fd2f3703320ee2603.json-0-8】",
+          "interviewer_checks": "是否说清 query 维度不足、KV split、log-sum-exp combine、动态选择和数值/显存边界。",
+          "answer_route": "先解释瓶颈，再推导 split/combine，最后给 workload 基准和切换规则。",
+          "detail": "围绕 Flash-Decoding 瓶颈的真实工程追问。"
+        },
+        {
+          "question": "什么 workload 下应该关闭 Flash-Decoding？【题库索引:p024fd2f3703320ee2603.json-0-9】",
+          "answer": "大 batch、短上下文、query length 较长、split workspace 紧张或 combine 占比高时，原始 FlashAttention/其他 decode kernel 可能更快。用 batch、上下文长度和并发做二维基准，按 TPOT/P99 和显存决定动态阈值。【题库索引:p024fd2f3703320ee2603.json-0-9】",
+          "interviewer_checks": "是否说清 query 维度不足、KV split、log-sum-exp combine、动态选择和数值/显存边界。",
+          "answer_route": "先解释瓶颈，再推导 split/combine，最后给 workload 基准和切换规则。",
+          "detail": "围绕 Flash-Decoding 瓶颈的真实工程追问。"
+        }
+      ],
+      "origins": [
+        "infra:IG120-Q14"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "单 token decode 时，FlashAttention 传统的并行维度主要是 batch 和 query length。query length 通常等于 1，batch 又可能很小，导致只有少量 thread blocks 处理整段 KV，GPU 大量 SM 空闲。与此同时，attention 仍要从 KV cache 读取与上下文长度成正比的数据，成为带宽和尾延迟瓶颈。Flash-Decoding 增加 KV sequence 维度，把历史 K/V 切成多个 split 并行计算，再用 log-sum-exp 合并，既提高 GPU 占用，又避免把完整中间 attention 矩阵写回显存。"
+          },
+          {
+            "label": "原理链路",
+            "body": "解码一步的注意力是 O(L·d) 的读取和计算，query 只有一个新 token，QK^T 的行数很少。FlashAttention-2 在训练和较长 query 上能按 batch/query tile 并行，但 batch=1、长上下文时可并行实例不足。Flash-Decoding 把 K/V 序列切为若干块，每个 block 计算该块的局部 attention 输出，并额外保存该块的 log-sum-exp。\n\n局部结果不能直接平均，因为每个 split 的 softmax 分母不同。设第 s 个 split 的局部最大值为 m_s，局部归一化分母为 l_s，局部输出为 o_s，则可用 m=max_s m_s，把权重重标定为 w_s=exp(m_s-m)·l_s，最终输出为 Σ_s w_s o_s / Σ_s w_s。combine kernel 只处理 split 数量和 head 维度的较小归约，避免物化完整注意力矩阵。\n\nsplit 数并非越多越好。split 太少仍不能填满 SM，太多会增加局部 kernel、临时 workspace、combine 时间和浮点归约误差。短上下文或大 batch 时原始 FlashAttention 可能更快，实际实现通常用序列长度、batch、SM 数和 head 配置选择 split。"
+          },
+          {
+            "label": "工程落地",
+            "body": "实现上先用 cache_seqlens/block table 确定每条请求的有效 KV 范围，再按 split 生成局部输出、局部 max 和 log-sum-exp。中间 buffer 按 batch/head/split 组织，combine 只读取必要统计量。对 GQA/MQA 要正确映射 Q head 到 KV head，支持 mask、RoPE、paged cache 和不同长度 batch。"
+          },
+          {
+            "label": "性能证据",
+            "body": "测量 SM occupancy、KV 读带宽、decode kernel 时间、combine 时间、TTFT/TPOT、P50/P99、workspace、显存和输出误差。按 batch、上下文长度、KV head、head dim 和并发分桶，对比 split=1、自动 split 和不同 split 上限。"
+          },
+          {
+            "label": "故障边界",
+            "body": "短上下文、较大 batch、低并行度或 combine 占比高时 split KV 可能变慢。局部/全局 mask、paged cache、GQA head 约束和动态 seqlen 可能改变 kernel 路径。浮点加法不满足结合律，合并顺序会带来小的数值差异。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "Flash-Decoding 用额外 workspace 和一次 combine 换 GPU 利用率，适合小 batch 长上下文。系统要保留原始 FlashAttention 路径，并根据 workload 动态选择，不能对所有请求强制 split。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "inference",
+      "probe_subtype": "capacity",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "Flash-Decoding for Long-Context Inference",
+          "url": "https://pytorch.org/blog/flash-decoding/",
+          "summary": "解释 decode 中 query length=1 导致 GPU 利用不足，以及沿 KV sequence 切分、局部 log-sum-exp 和最终 combine。"
+        },
+        {
+          "title": "FlashAttention GitHub",
+          "url": "https://github.com/Dao-AILab/flash-attention",
+          "summary": "说明 iterative decoding 的 KV cache 读取瓶颈、按 thread blocks 分裂 KV 和独立 combine kernel。"
+        },
+        {
+          "title": "FlashAttention README",
+          "url": "https://github.com/Dao-AILab/flash-attention/blob/main/README.md",
+          "summary": "给出 flash_attn_with_kvcache 参数、GQA head 约束、窗口注意力和 decode 接口。"
+        }
+      ]
+    },
+    {
+      "title": "Q 外层循环与合并开销",
+      "prompt": "FlashAttention v2 为什么让查询块处于外层循环，Flash-Decoding 的 combine kernel 耗时应如何判断？",
+      "spoken": "FlashAttention v2 把一个 thread block 固定负责一块 Q，再在 block 内循环遍历 K/V tile。这样 Q 保存在寄存器或 shared memory，K/V 按 tile 载入，避免原先在 warp 间做 split-K 后反复写 shared memory。Flash-Decoding 的 split-KV 是另一层并行，它把整个历史 K/V 序列分给多个 block，并在 combine kernel 中按 log-sum-exp 合并。判断是否用 combine，核心看并行度是否不足以填满 SM，以及额外 split 和归约是否小于节省的 KV 读取时间。",
+      "detail": "FlashAttention v2 的 loop order 是外层 Q block、内层 K/V block。每个 block 负责一个 Q tile，在线维护 row-wise max、sum 和输出累加器，遍历 K/V 后得到精确 attention，减少 warp 间共享中间结果。它解决的是 block 内的工作划分和 shared memory 通信。\n\nFlash-Decoding 发生在 decode query 很短的场景，把 K/V sequence 再拆成多个独立 split。每个 split 产生局部 output、局部 max 和 log-sum-exp，combine kernel 做跨 split 的在线 softmax 合并。两者都利用在线 softmax，但作用层次不同：FA2 主要在一个 block 内沿 K/V tile 迭代，Flash-Decoding 在多个 block 间沿完整 KV 维度并行。\n\ncombine 的触发可用启发式。估计可运行 block 数 B=batch×KV heads×splits，与 SM 数和目标 occupancy 比较；再估计 split kernel 时间、combine 读写和 workspace。若 B 已经足够大或 context 很短，split=1；若 B 远小于 SM 且 context 长，增加 split。最终用实测 TPOT/P99、显存和误差校准阈值。",
+      "probes": [
+        {
+          "question": "FlashAttention v2 为什么把 Q 放在外层循环？【题库索引:p024fd2f3703320ee2603.json-1-0】",
+          "answer": "一个 Q block 在整个内层 K/V 迭代期间保持在寄存器或 shared memory 中，在线更新 max、sum 和输出。这样减少 Q 的重复加载和 warp 间中间结果通信，也避免原先 split-K 方案反复写 shared memory。【题库索引:p024fd2f3703320ee2603.json-1-0】",
+          "interviewer_checks": "是否区分 FA2 block 内循环与 Flash-Decoding 跨 block split-KV，并能说明 combine 数据和启发式。",
+          "answer_route": "先拆两层并行，再推导 combine 公式和触发条件，最后用网格基准校准。",
+          "detail": "围绕 Q 循环与 combine kernel 的真实工程追问。"
+        },
+        {
+          "question": "FlashAttention v2 的 split-K 和 Flash-Decoding 的 split-KV 是同一个概念吗？【题库索引:p024fd2f3703320ee2603.json-1-1】",
+          "answer": "不是同一层次。FA2 讨论的是一个 thread block 内如何分配 warp，v2 倾向按 Q 切分以减少 warp 间共享写入。Flash-Decoding 是 decode 阶段跨 thread block 按历史 KV sequence 切分，再用 combine kernel 合并。两者都涉及 K/V，但并行层级和中间结果不同。【题库索引:p024fd2f3703320ee2603.json-1-1】",
+          "interviewer_checks": "是否区分 FA2 block 内循环与 Flash-Decoding 跨 block split-KV，并能说明 combine 数据和启发式。",
+          "answer_route": "先拆两层并行，再推导 combine 公式和触发条件，最后用网格基准校准。",
+          "detail": "围绕 Q 循环与 combine kernel 的真实工程追问。"
+        },
+        {
+          "question": "combine kernel 需要保存哪些中间量？【题库索引:p024fd2f3703320ee2603.json-1-2】",
+          "answer": "每个 split 至少要有局部输出、局部 row max 和局部归一化分母或 log-sum-exp。combine 先求全局 max，再按 exp(local_max-global_max) 重新加权局部分母与输出，最后除以全局分母。通常用 FP32 统计量提高稳定性。【题库索引:p024fd2f3703320ee2603.json-1-2】",
+          "interviewer_checks": "是否区分 FA2 block 内循环与 Flash-Decoding 跨 block split-KV，并能说明 combine 数据和启发式。",
+          "answer_route": "先拆两层并行，再推导 combine 公式和触发条件，最后用网格基准校准。",
+          "detail": "围绕 Q 循环与 combine kernel 的真实工程追问。"
+        },
+        {
+          "question": "如何用 SM 数估计 split 数？【题库索引:p024fd2f3703320ee2603.json-1-3】",
+          "answer": "先算每个 batch/head 在 split=1 时产生的 block 数，再与 GPU SM 数和目标并发 block 数比较。如果远小于 SM，增加 split 让 block 数接近可填满的范围。还要扣除 combine 的额外工作和 workspace，最终以实测 break-even 校准。【题库索引:p024fd2f3703320ee2603.json-1-3】",
+          "interviewer_checks": "是否区分 FA2 block 内循环与 Flash-Decoding 跨 block split-KV，并能说明 combine 数据和启发式。",
+          "answer_route": "先拆两层并行，再推导 combine 公式和触发条件，最后用网格基准校准。",
+          "detail": "围绕 Q 循环与 combine kernel 的真实工程追问。"
+        },
+        {
+          "question": "为什么短上下文下 split-KV 可能更慢？【题库索引:p024fd2f3703320ee2603.json-1-4】",
+          "answer": "主 kernel 读取的 KV 很少，单个 split 已经很快，增加 split 只带来更多 kernel/block 和 combine 读写。GPU 可能已经被 batch/head 维度填满，额外并行没有收益。此时 split=1 或普通 FlashAttention 更合适。【题库索引:p024fd2f3703320ee2603.json-1-4】",
+          "interviewer_checks": "是否区分 FA2 block 内循环与 Flash-Decoding 跨 block split-KV，并能说明 combine 数据和启发式。",
+          "answer_route": "先拆两层并行，再推导 combine 公式和触发条件，最后用网格基准校准。",
+          "detail": "围绕 Q 循环与 combine kernel 的真实工程追问。"
+        },
+        {
+          "question": "动态 batch 下如何决定每个请求的 split？【题库索引:p024fd2f3703320ee2603.json-1-5】",
+          "answer": "按请求的有效 KV 长度、batch/head 并行度和共享 kernel 的调度方式估算总 block 数，不能只看最大上下文。可以按长度分桶，短请求 split 少、长请求 split 多，或者对整批使用统一上限并在 combine 中处理不同 seqlen。【题库索引:p024fd2f3703320ee2603.json-1-5】",
+          "interviewer_checks": "是否区分 FA2 block 内循环与 Flash-Decoding 跨 block split-KV，并能说明 combine 数据和启发式。",
+          "answer_route": "先拆两层并行，再推导 combine 公式和触发条件，最后用网格基准校准。",
+          "detail": "围绕 Q 循环与 combine kernel 的真实工程追问。"
+        },
+        {
+          "question": "paged KV cache 会如何影响 combine？【题库索引:p024fd2f3703320ee2603.json-1-6】",
+          "answer": "每个 split 的 K/V 可能跨多个物理 page，kernel 需要通过 block table 解析逻辑 token 范围。combine 本身只处理局部输出和统计量，但 split 阶段的访存是否合并、page 边界是否对齐会影响性能。测试不同 page size、长度和碎片率。【题库索引:p024fd2f3703320ee2603.json-1-6】",
+          "interviewer_checks": "是否区分 FA2 block 内循环与 Flash-Decoding 跨 block split-KV，并能说明 combine 数据和启发式。",
+          "answer_route": "先拆两层并行，再推导 combine 公式和触发条件，最后用网格基准校准。",
+          "detail": "围绕 Q 循环与 combine kernel 的真实工程追问。"
+        },
+        {
+          "question": "如何验证 FA2 和 Flash-Decoding 的 mask 语义一致？【题库索引:p024fd2f3703320ee2603.json-1-7】",
+          "answer": "用很小的 q/k 长度手工生成 causal、sliding-window 和 padding mask，逐元素对比 reference。特别注意 q_len≠k_len 时 causal mask 的对齐位置，以及每条请求不同 cache_seqlens 时的有效范围。再扩大到随机长度和 GQA head。【题库索引:p024fd2f3703320ee2603.json-1-7】",
+          "interviewer_checks": "是否区分 FA2 block 内循环与 Flash-Decoding 跨 block split-KV，并能说明 combine 数据和启发式。",
+          "answer_route": "先拆两层并行，再推导 combine 公式和触发条件，最后用网格基准校准。",
+          "detail": "围绕 Q 循环与 combine kernel 的真实工程追问。"
+        },
+        {
+          "question": "浮点归约差异会不会改变生成 token？【题库索引:p024fd2f3703320ee2603.json-1-8】",
+          "answer": "split 的合并顺序改变最后几位 logits，若 top-1 与第二名接近，可能改变 token。用 FP32 reference 比较 max/relative、top-k overlap、概率差和生成一致率，按温度和候选间隔分桶。若业务要求严格复现，可减少 split 或固定 combine 顺序。【题库索引:p024fd2f3703320ee2603.json-1-8】",
+          "interviewer_checks": "是否区分 FA2 block 内循环与 Flash-Decoding 跨 block split-KV，并能说明 combine 数据和启发式。",
+          "answer_route": "先拆两层并行，再推导 combine 公式和触发条件，最后用网格基准校准。",
+          "detail": "围绕 Q 循环与 combine kernel 的真实工程追问。"
+        },
+        {
+          "question": "你会怎样实现 combine 的启发式回归？【题库索引:p024fd2f3703320ee2603.json-1-9】",
+          "answer": "收集不同 GPU、batch、KV 长度、head 数、dtype 和 page 布局的基准，记录 split kernel、combine、端到端 TPOT/P99、workspace 和误差。训练一个简单阈值表或规则，在线只使用已验证区间，超出范围回退到 split=1，并把选择结果打到日志。【题库索引:p024fd2f3703320ee2603.json-1-9】",
+          "interviewer_checks": "是否区分 FA2 block 内循环与 Flash-Decoding 跨 block split-KV，并能说明 combine 数据和启发式。",
+          "answer_route": "先拆两层并行，再推导 combine 公式和触发条件，最后用网格基准校准。",
+          "detail": "围绕 Q 循环与 combine kernel 的真实工程追问。"
+        }
+      ],
+      "origins": [
+        "infra:IG003-Q02"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "FlashAttention v2 把一个 thread block 固定负责一块 Q，再在 block 内循环遍历 K/V tile。这样 Q 保存在寄存器或 shared memory，K/V 按 tile 载入，避免原先在 warp 间做 split-K 后反复写 shared memory。Flash-Decoding 的 split-KV 是另一层并行，它把整个历史 K/V 序列分给多个 block，并在 combine kernel 中按 log-sum-exp 合并。判断是否用 combine，核心看并行度是否不足以填满 SM，以及额外 split 和归约是否小于节省的 KV 读取时间。"
+          },
+          {
+            "label": "原理链路",
+            "body": "FlashAttention v2 的 loop order 是外层 Q block、内层 K/V block。每个 block 负责一个 Q tile，在线维护 row-wise max、sum 和输出累加器，遍历 K/V 后得到精确 attention，减少 warp 间共享中间结果。它解决的是 block 内的工作划分和 shared memory 通信。\n\nFlash-Decoding 发生在 decode query 很短的场景，把 K/V sequence 再拆成多个独立 split。每个 split 产生局部 output、局部 max 和 log-sum-exp，combine kernel 做跨 split 的在线 softmax 合并。两者都利用在线 softmax，但作用层次不同：FA2 主要在一个 block 内沿 K/V tile 迭代，Flash-Decoding 在多个 block 间沿完整 KV 维度并行。\n\ncombine 的触发可用启发式。估计可运行 block 数 B=batch×KV heads×splits，与 SM 数和目标 occupancy 比较；再估计 split kernel 时间、combine 读写和 workspace。若 B 已经足够大或 context 很短，split=1；若 B 远小于 SM 且 context 长，增加 split。最终用实测 TPOT/P99、显存和误差校准阈值。"
+          },
+          {
+            "label": "工程落地",
+            "body": "实现时区分两层 tiling。FA2 block 内用 online softmax 累加，Flash-Decoding 在 decode 长上下文时生成 split 输出和统计量。combine 接收 batch/head/split 指针、cache_seqlens 和 mask 语义，使用稳定的 max/sum 重标定。启发式输入要包含 SM 数、KV 长度、batch、head 和 workspace 上限。"
+          },
+          {
+            "label": "性能证据",
+            "body": "分开测 Q/KV kernel、combine kernel 和端到端 decode。记录 block 数/SM、occupancy、KV 读带宽、combine bytes、workspace、TPOT/P99 和 FP32 reference 误差。做 context×batch 网格，找出 split 的 break-even，而不是凭单一长度决定。"
+          },
+          {
+            "label": "故障边界",
+            "body": "FA2 的 loop order 和 Flash-Decoding split-KV 不是同一件事，不能把一个实现的参数直接套到另一个。split 数过高会导致 combine 变慢、workspace 爆炸和浮点归约差异。mask、GQA、paged cache、动态长度和跨请求 batch 都会改变有效工作量。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "更高并行度可以降低 decode 延迟，但增加 kernel、workspace、调度和数值复杂度。用 split=0 的自动模式或按 workload 选择通常比固定最大 split 更稳，同时保留 split=1 fallback。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "inference",
+      "probe_subtype": "framework",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "FlashAttention-2 Paper",
+          "url": "https://arxiv.org/abs/2307.08691",
+          "summary": "说明 FlashAttention-2 的 Q 外层/KV 内层循环、warp 工作划分和长序列维度并行。"
+        },
+        {
+          "title": "Flash-Decoding for Long-Context Inference",
+          "url": "https://pytorch.org/blog/flash-decoding/",
+          "summary": "说明 decode 的 KV split、局部 log-sum-exp、独立 combine kernel 和适用场景。"
+        },
+        {
+          "title": "FlashAttention Evolution Blog",
+          "url": "https://iclr-blogposts.github.io/2026/blog/2026/the-evolution-of-flashattention/",
+          "summary": "解释 split-K 与 split-Q 工作划分及 split KV 额外 reduction 的代价。"
+        }
+      ]
+    },
+    {
+      "title": "专家深挖 · FlashDecoding · 框架适配",
+      "prompt": "面试官围绕 FlashDecoding 的框架适配会怎么拷问？",
+      "spoken": "FlashDecoding 的工程难点在于它把一个看似简单的 attention 拆成“KV split kernel + combine kernel”，因此要同时保证 cache 索引、mask、log-sum-exp、GQA 映射、workspace 和动态选择都正确。专家面试时我会先说明适用场景是小 batch、query 很短、KV 很长，再说明如何用 num_splits、SM 数和有效 seqlen 做启发式，最后用 reference、数值阈值和端到端 TPOT/P99 验收。",
+      "detail": "Flash-Decoding 的局部结果必须携带足够的统计量才能精确合并。split kernel 对每个 row 计算局部 LSE 和输出，combine kernel 用全局 max 对 LSE 重标定。split 数改变会改变归约树和舍入顺序，因而最后几位可能不同。FlashAttention 仓库的 split-KV benchmark 会遍历 num_splits、比较时间，并用 max/mean diff 阈值检查与基线的偏差，这说明性能启发式和数值门禁需要一起做。\n\n调度器不能只按预分配的 max seqlen 选 split。有效 cache_seqlens、batch、Q/KV heads、head dim、SM 数、page table 和 cache stride 都会影响实际 work tiles。非连续 stride、超大偏移、page 边界或 32-bit offset 溢出还可能造成非法访问，因此输入校验和 sanitizer case 要覆盖这些边界。\n\n上线时要把 split=1 作为稳定 fallback，超过 workspace、误差或性能阈值自动回退。对于严格复现，固定 split 和 combine 顺序；对于吞吐优先，使用经过校准的动态 heuristic，并记录每次选择和实际收益。",
+      "probes": [
+        {
+          "question": "split-KV 的数值误差应该怎么设门槛？【题库索引:p024fd2f3703320ee2603.json-2-0】",
+          "answer": "先用 FP32 或更高精度 reference，比对 max absolute、mean absolute、relative、top-k 和非有限值。不同 dtype、head_dim 和长度的误差分布不同，不能只给一个绝对数。FlashAttention 的 benchmark 会同时检查 max/mean diff 并拒绝 NaN，生产还要看生成 token 或任务指标。【题库索引:p024fd2f3703320ee2603.json-2-0】",
+          "interviewer_checks": "是否能把 split heuristic、cache 映射、数值门禁、workspace 生命周期和故障注入落到实现。",
+          "answer_route": "先定义数据和索引契约，再讲启发式与数值，最后给出回退和故障演练。",
+          "detail": "围绕 FlashDecoding 工程落地的专家深挖。"
+        },
+        {
+          "question": "为什么 num_splits heuristic 不能只看 max_seqlen？【题库索引:p024fd2f3703320ee2603.json-2-1】",
+          "answer": "真实工作量由每条请求的有效 cache_seqlens、batch、Q/KV heads、head_dim 和 SM 数决定。预分配的最大长度可能远大于实际 token，按它选 split 会产生过多空工作和 combine 开销。调度器应使用有效长度或分桶统计。【题库索引:p024fd2f3703320ee2603.json-2-1】",
+          "interviewer_checks": "是否能把 split heuristic、cache 映射、数值门禁、workspace 生命周期和故障注入落到实现。",
+          "answer_route": "先定义数据和索引契约，再讲启发式与数值，最后给出回退和故障演练。",
+          "detail": "围绕 FlashDecoding 工程落地的专家深挖。"
+        },
+        {
+          "question": "page_table 和 cache_batch_idx 在 split kernel 中分别解决什么问题？【题库索引:p024fd2f3703320ee2603.json-2-2】",
+          "answer": "cache_batch_idx 把逻辑请求映射到物理 cache batch，page_table 把逻辑 token block 映射到物理 page。split kernel 按逻辑序列切分，但读取时必须通过这些映射访问正确的 K/V。任何一侧使用错 stride 或 batch id 都会得到看似合理却属于其他请求的结果。【题库索引:p024fd2f3703320ee2603.json-2-2】",
+          "interviewer_checks": "是否能把 split heuristic、cache 映射、数值门禁、workspace 生命周期和故障注入落到实现。",
+          "answer_route": "先定义数据和索引契约，再讲启发式与数值，最后给出回退和故障演练。",
+          "detail": "围绕 FlashDecoding 工程落地的专家深挖。"
+        },
+        {
+          "question": "为什么超大 stride 可能触发 illegal memory access？【题库索引:p024fd2f3703320ee2603.json-2-3】",
+          "answer": "kernel 常用固定宽度或 32-bit offset 计算地址，超大行间距可能溢出索引或超出内部假设。即使张量逻辑 shape 正确，物理 stride 仍可能让地址计算错误。要在启动前检查 stride/offset 范围，并用非连续、超大 stride 的 sanitizer case 验证。【题库索引:p024fd2f3703320ee2603.json-2-3】",
+          "interviewer_checks": "是否能把 split heuristic、cache 映射、数值门禁、workspace 生命周期和故障注入落到实现。",
+          "answer_route": "先定义数据和索引契约，再讲启发式与数值，最后给出回退和故障演练。",
+          "detail": "围绕 FlashDecoding 工程落地的专家深挖。"
+        },
+        {
+          "question": "GQA 下 num_splits 的工作量应该按 Q head 还是 KV head 估算？【题库索引:p024fd2f3703320ee2603.json-2-4】",
+          "answer": "KV 读取和 cache 存储主要按 KV head，输出结果按 Q head。估算要同时考虑 Q/KV head ratio、pack_gqa 策略、head_dim 和每个 split 的输出大小。只按 Q head 计算可能高估或低估 block 数，必须用实际 kernel 的 work tile 模型校准。【题库索引:p024fd2f3703320ee2603.json-2-4】",
+          "interviewer_checks": "是否能把 split heuristic、cache 映射、数值门禁、workspace 生命周期和故障注入落到实现。",
+          "answer_route": "先定义数据和索引契约，再讲启发式与数值，最后给出回退和故障演练。",
+          "detail": "围绕 FlashDecoding 工程落地的专家深挖。"
+        },
+        {
+          "question": "如何处理 split kernel 完成了但 combine 还没完成的调度？【题库索引:p024fd2f3703320ee2603.json-2-5】",
+          "answer": "把局部 output/LSE buffer 的生命周期绑定到 combine 完成的 event 或 stream。不能让下一次请求复用 workspace，也不能在异步 stream 间缺少依赖。多请求批处理时给每个 batch/head/split 明确偏移，必要时用 CUDA event 或 graph capture 的固定内存布局。【题库索引:p024fd2f3703320ee2603.json-2-5】",
+          "interviewer_checks": "是否能把 split heuristic、cache 映射、数值门禁、workspace 生命周期和故障注入落到实现。",
+          "answer_route": "先定义数据和索引契约，再讲启发式与数值，最后给出回退和故障演练。",
+          "detail": "围绕 FlashDecoding 工程落地的专家深挖。"
+        },
+        {
+          "question": "固定 split 和动态 split 对复现性有什么影响？【题库索引:p024fd2f3703320ee2603.json-2-6】",
+          "answer": "固定 split 让归约树和 kernel 路径稳定，便于 bitwise/容差回归。动态 split 会随 batch、长度和 SM 变化，结果可能有最后几位差异，且性能更难复现。业务通常接受容差内差异，但要记录选择参数，出现回归时能重放同一配置。【题库索引:p024fd2f3703320ee2603.json-2-6】",
+          "interviewer_checks": "是否能把 split heuristic、cache 映射、数值门禁、workspace 生命周期和故障注入落到实现。",
+          "answer_route": "先定义数据和索引契约，再讲启发式与数值，最后给出回退和故障演练。",
+          "detail": "围绕 FlashDecoding 工程落地的专家深挖。"
+        },
+        {
+          "question": "量化 KV cache 会不会改变 FlashDecoding 的 combine 逻辑？【题库索引:p024fd2f3703320ee2603.json-2-7】",
+          "answer": "combine 的 LSE 权重逻辑不变，但 split kernel 需要先按 page、head 或 block 读取 scale 并反量化 K/V。scale 的粒度、对齐和累加 dtype会影响误差与带宽。要分别验证量化读取、softmax 统计和最终输出，不能只比较 FP16 cache。【题库索引:p024fd2f3703320ee2603.json-2-7】",
+          "interviewer_checks": "是否能把 split heuristic、cache 映射、数值门禁、workspace 生命周期和故障注入落到实现。",
+          "answer_route": "先定义数据和索引契约，再讲启发式与数值，最后给出回退和故障演练。",
+          "detail": "围绕 FlashDecoding 工程落地的专家深挖。"
+        },
+        {
+          "question": "怎么判断性能收益来自 split，而不是减少了有效 token？【题库索引:p024fd2f3703320ee2603.json-2-8】",
+          "answer": "固定每条请求的真实 cache_seqlens、输出 token 和 mask，比较 split=1 与 split>1 的同一输入。记录 KV 读取字节、有效 work tile、主 kernel 和 combine 时间。若 split 版本改变了 mask 或跳过了 token，必须先修复语义再谈性能。【题库索引:p024fd2f3703320ee2603.json-2-8】",
+          "interviewer_checks": "是否能把 split heuristic、cache 映射、数值门禁、workspace 生命周期和故障注入落到实现。",
+          "answer_route": "先定义数据和索引契约，再讲启发式与数值，最后给出回退和故障演练。",
+          "detail": "围绕 FlashDecoding 工程落地的专家深挖。"
+        },
+        {
+          "question": "FlashDecoding 上线前最少要做哪些故障注入？【题库索引:p024fd2f3703320ee2603.json-2-9】",
+          "answer": "覆盖空/短/长 cache、非连续 page、不同 GQA 比例、超大 stride、cache_seqlens 不同、workspace 不足、split kernel 取消、combine stream 延迟和多请求并发。每个 case 检查结果、finite、错误码、回退路径、内存回收和后续请求是否受污染。【题库索引:p024fd2f3703320ee2603.json-2-9】",
+          "interviewer_checks": "是否能把 split heuristic、cache 映射、数值门禁、workspace 生命周期和故障注入落到实现。",
+          "answer_route": "先定义数据和索引契约，再讲启发式与数值，最后给出回退和故障演练。",
+          "detail": "围绕 FlashDecoding 工程落地的专家深挖。"
+        }
+      ],
+      "origins": [
+        "web:expert-098-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "FlashDecoding 的工程难点在于它把一个看似简单的 attention 拆成“KV split kernel + combine kernel”，因此要同时保证 cache 索引、mask、log-sum-exp、GQA 映射、workspace 和动态选择都正确。专家面试时我会先说明适用场景是小 batch、query 很短、KV 很长，再说明如何用 num_splits、SM 数和有效 seqlen 做启发式，最后用 reference、数值阈值和端到端 TPOT/P99 验收。"
+          },
+          {
+            "label": "原理链路",
+            "body": "Flash-Decoding 的局部结果必须携带足够的统计量才能精确合并。split kernel 对每个 row 计算局部 LSE 和输出，combine kernel 用全局 max 对 LSE 重标定。split 数改变会改变归约树和舍入顺序，因而最后几位可能不同。FlashAttention 仓库的 split-KV benchmark 会遍历 num_splits、比较时间，并用 max/mean diff 阈值检查与基线的偏差，这说明性能启发式和数值门禁需要一起做。\n\n调度器不能只按预分配的 max seqlen 选 split。有效 cache_seqlens、batch、Q/KV heads、head dim、SM 数、page table 和 cache stride 都会影响实际 work tiles。非连续 stride、超大偏移、page 边界或 32-bit offset 溢出还可能造成非法访问，因此输入校验和 sanitizer case 要覆盖这些边界。\n\n上线时要把 split=1 作为稳定 fallback，超过 workspace、误差或性能阈值自动回退。对于严格复现，固定 split 和 combine 顺序；对于吞吐优先，使用经过校准的动态 heuristic，并记录每次选择和实际收益。"
+          },
+          {
+            "label": "工程落地",
+            "body": "把请求元数据统一成 cache_seqlens、page_table/cache_batch_idx、Q/KV head、head_dim、dtype、mask/window 和 split 配置。split kernel 与 combine kernel 共用同一逻辑长度和 head 映射。输入 stride、offset、workspace 和 32-bit 索引范围做启动前校验，超界直接回退。"
+          },
+          {
+            "label": "性能证据",
+            "body": "运行固定 seed 的 split sweep，记录每个 num_splits 的主 kernel、combine、端到端时间、SM occupancy、读带宽、workspace 和 max/mean diff。按真实 batch/长度分布训练 heuristic，线上打点选择值、命中率、回退率和实际 TPOT/P99。"
+          },
+          {
+            "label": "故障边界",
+            "body": "split count 选错会导致性能倒退，cache page/stride 错误可能导致 silent corruption 或 illegal memory access。低精度和归约顺序会造成小误差，不能用过宽阈值掩盖错误。动态 batch、GQA、sliding window、prefix cache 和量化 KV 都要单独验证。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "动态 heuristic 提高覆盖率，但带来选择开销和难以复现。固定 split 便于审计与回归，却不适合多种上下文长度。采用自动选择时应设上下限、缓存决策和可靠 fallback，性能收益必须抵消维护复杂度。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "inference",
+      "probe_subtype": "framework",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "FlashAttention split-KV benchmark",
+          "url": "https://github.com/Dao-AILab/flash-attention/blob/main/hopper/benchmark_split_kv.py",
+          "summary": "展示遍历 num_splits、测量时间并用 max/mean diff 阈值检查数值误差的基准方法。"
+        },
+        {
+          "title": "FlashAttention KV cache interface",
+          "url": "https://github.com/Dao-AILab/flash-attention/blob/main/hopper/flash_attn_interface.py",
+          "summary": "列出 flash_attn_with_kvcache、page_table、cache_batch_idx、num_splits 和 flash_attn_combine 接口。"
+        },
+        {
+          "title": "Flash-Decoding for Long-Context Inference",
+          "url": "https://pytorch.org/blog/flash-decoding/",
+          "summary": "解释 split、局部 LSE 和最终 combine 的正确性与长上下文适用场景。"
+        },
+        {
+          "title": "FlashAttention issue on split count",
+          "url": "https://github.com/Dao-AILab/flash-attention/issues/1000",
+          "summary": "展示 num_splits heuristic 受 batch、head、head_dim、seqlen 和 SM 数影响，不能只看最大 cache 长度。"
+        }
+      ]
+    }
+  ],
+  "references": [
+    [
+      "Flash-Decoding for long-context inference",
+      "https://crfm.stanford.edu/2023/10/12/flashdecoding.html"
+    ],
+    [
+      "FlashAttention 原论文",
+      "https://arxiv.org/html/2205.14135"
+    ],
+    [
+      "FlashAttention-2 论文并行章节",
+      "https://arxiv.org/html/2307.08691#S3.2"
+    ],
+    [
+      "PyTorch · DTensor",
+      "https://docs.pytorch.org/docs/main/distributed/tensor.html"
+    ]
+  ]
+}

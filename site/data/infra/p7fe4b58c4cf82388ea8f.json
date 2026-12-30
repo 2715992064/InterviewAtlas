@@ -1,1 +1,471 @@
-@site/data/infra/p7fe4b58c4cf82388ea8f.json
+{
+  "id": "point:p7fe4b58c4cf82388ea8f",
+  "title": "推理显存与稳定性排查",
+  "questions": [
+    {
+      "prompt": "大模型推理遇到 OOM，你怎么判断显存到底被谁占了？如果考虑量化，怎么验证量化真的能解决这次问题？",
+      "title": "按推理阶段定位 OOM 与选择量化对象",
+      "probes": [
+        {
+          "question": "我在预填充前后各看一次显存，只多了 1 GiB，为什么同样长度的请求会报申请 4 GiB 失败？",
+          "answer": "前后两次读数看到的是还活着的内存。预填充中间可能短暂创建一个 4 GiB 张量，算完就释放，最后只留下 1 GiB 的缓存。可以在隔离出来的单次请求上测 PyTorch 分配器的阶段峰值，模型和输入都先放好，预热后清理上一轮输出。\n\n```python\nd = input_ids.device\ntorch.cuda.synchronize(d)\nbase = torch.cuda.memory_allocated(d)\ntorch.cuda.reset_peak_memory_stats(d)\nwith torch.inference_mode():\n    out = model(input_ids, use_cache=True)\ntorch.cuda.synchronize(d)\npeak = torch.cuda.max_memory_allocated(d)\nprint((peak - base) / 2**30, \"GiB\")\n```\n\n峰值减基线是这一段活跃分配的净增上限。失败的那笔申请没有成功占到显存，所以还得对照异常报告的申请大小。线上并发请求共享统计，不能把整卡峰值都记到某个请求头上。",
+          "research_query": "site:docs.pytorch.org torch cuda reset_peak_memory_stats max_memory_allocated memory_reserved synchronize peak inference per iteration | site:docs.pytorch.org docs stable memory max_memory_allocated reset_peak_memory_stats tensors",
+          "references": [
+            {
+              "title": "torch.cuda.memory.max_memory_allocated — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.cuda.memory.max_memory_allocated.html"
+            },
+            {
+              "title": "torch.cuda.memory.max_memory_reserved — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.cuda.memory.max_memory_reserved.html"
+            }
+          ]
+        },
+        {
+          "question": "OOM 后服务一重启，现场就没了。能不能在报错那一刻看见哪些张量还占着显存？",
+          "answer": "可以在可复现的进程里提前开启分配历史，捕获异常时把快照写下来，再让原异常向上抛出。下面按 PyTorch 提供的内存快照接口写，`run_request()` 代表那次会失败的请求。\n\n```python\nm = torch.cuda.memory\nm._record_memory_history(max_entries=100000)\ntry:\n    run_request()\nexcept torch.cuda.OutOfMemoryError:\n    m._dump_snapshot(\"oom.pickle\")\n    raise\nfinally:\n    m._record_memory_history(enabled=None)\n```\n\n在可视化工具的分配器状态历史里选中 OOM 事件，先读申请量和当时设备的空闲量，再沿活跃块的分配栈回到创建它的代码。若很多块都来自先前已完成的请求，就查谁仍持有引用。快照只能展示这套分配器管理的内存，其他库独立申请的空间还需单独核实。",
+          "research_query": "site:docs.pytorch.org torch cuda _record_memory_history _dump_snapshot OOM allocator state history stack event failed allocation snapshot max_entries",
+          "references": [
+            {
+              "title": "Understanding CUDA Memory Usage — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/torch_cuda_memory.html"
+            }
+          ]
+        },
+        {
+          "question": "`nvidia-smi` 显示用了 22 GiB，`memory_allocated()` 只有 14 GiB。差的 8 GiB 是不是全都泄漏了？",
+          "answer": "先把三种统计放到同一块卡和同一个时刻。`memory_allocated()` 主要统计当前张量占用的空间，`memory_reserved()` 是 PyTorch 缓存分配器管理的总量。假设后者为 18 GiB，其中就有约 4 GiB 属于分配器管理但没有记在当前活跃张量上的空间，可能包含缓存、块的内部余量或尚在等待复用的部分。\n\n剩下约 4 GiB 是设备总体读数和当前进程分配器统计之间的差距。先确认还有没有其他进程，再看 CUDA 上下文、NCCL 和扩展库自己申请的内存。比如在模型加载前、通信组第一次实际通信后和请求结束后分别取样，能看出是哪一步增加。只有相同工作反复结束后活跃占用还持续抬高，才值得沿持有关系继续查。",
+          "research_query": "site:docs.pytorch.org CUDA memory snapshot non PyTorch allocations NCCL device_memory_used nvidia-smi multiple processes memory_reserved",
+          "references": [
+            {
+              "title": "torch.cuda.device_memory_used — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.cuda.device_memory_used.html"
+            },
+            {
+              "title": "Understanding CUDA Memory Usage — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/torch_cuda_memory"
+            }
+          ]
+        },
+        {
+          "question": "分配器里明明还有 3 GiB 没被张量使用，申请 2 GiB 仍然失败。怎么证明真是碎片？",
+          "answer": "先看失败时最大的可用块和设备还能新分配多少空间。假设 3 GiB 分散在六个 512 MiB 的空闲块里，每一块所在的段又都夹着仍在使用的分配，不能合并或整段退回。如果驱动侧也拿不到新的 2 GiB，申请就会失败。`reserved−allocated` 只给总差额，不能单独证明是这种情况。\n\n使用 PyTorch 原生分配器时，可以对照快照中的分段图和 `inactive_split_bytes.all.current`，再把变长请求改成几档相近形状复测。如果分裂的空闲块减少，失败也消失，证据就更强。`empty_cache()` 释放不了仍被活跃块占着的整段。只有确认大量分裂块后，才考虑试 `max_split_size_mb`，它对 `cudaMallocAsync` 后端不起作用。",
+          "research_query": "site:docs.pytorch.org cuda memory management fragmentation inactive_split_bytes native backend max_split_size_mb expandable_segments empty_cache cudaMallocAsync",
+          "references": [
+            {
+              "title": "CUDA semantics — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/cuda.html"
+            }
+          ]
+        },
+        {
+          "question": "已经用了 FlashAttention，长提示词仍然在输出层突然多占 4 GiB。只生成一个 token 也会这样吗？",
+          "answer": "可能会。注意力中间矩阵省下来了，词表投影却可能对提示词的每个位置都执行。批量为 1，输入 16,384 个位置，词表 131,072 个条目，BF16 的完整 logits 就是 `16384×131072×2=4 GiB`。这跟后面打算生成几个 token 没有直接关系，第一轮前向就能把它分配出来。\n\n普通生成只用最后有效位置预测下一项，可以先选出该位置的隐藏状态，再做词表投影。模型支持时可用 `logits_to_keep=1`，上例的输出就只占 256 KiB。右侧填充的批次要根据有效长度选位置，不能一律取数组最后一列。若还要对整个 prompt 做逐位置打分，则可以分块投影并立即提取目标分数。",
+          "research_query": "site:huggingface.co transformers llama logits_to_keep huge memory long sequence inference last token logits keep",
+          "references": [
+            {
+              "title": "Mllama · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/main/model_doc/mllama"
+            }
+          ]
+        },
+        {
+          "question": "日志只保存了 `logits[:, -1].detach()`，每次留下的张量很小，怎么跑几百个请求显存还是一直涨？",
+          "answer": "基本切片返回的通常是视图，`detach()` 断开自动求导关系，却仍然共用底层存储。只要列表还持有这个小视图，整批 logits 的空间就可能一直不能释放。哪怕用了 `inference_mode()`，这条持有关系也不会自己消失。\n\n用 CPU 张量就能复现。一个形状为 `[2,1024,2048]` 的 FP64 张量占 32 MiB。取最后一列后，`view.nbytes` 只有 32 KiB，而 `view.untyped_storage().nbytes()` 仍是 32 MiB。做一次 `clone()` 后，独立存储才变成 32 KiB。实际记录日志时通常只需把选中的 token 或少量分数拷到 CPU，并限制历史条数，否则即使每项很小也会累积。",
+          "research_query": "site:docs.pytorch.org torch tensors views detach shares storage clone narrow slice underlying storage retain memory | site:docs.pytorch.org Tensor.detach result shares same storage tensor",
+          "references": [
+            {
+              "title": "Tensor Views — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/tensor_view.html"
+            },
+            {
+              "title": "torch.Tensor.detach — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.Tensor.detach.html"
+            }
+          ]
+        },
+        {
+          "question": "vLLM 权重已经加载成功，一到捕获 CUDA Graph 的进度条就 OOM。这时候还要先量化模型吗？",
+          "answer": "加载成功只说明权重和当时的常驻分配放得下。捕获时还要实际跑选中的输入形状，保留重放所需的稳定地址和相关缓冲区。某个大形状的临时峰值，或者前几组图已经保留的空间，都可能让最后一组捕获失败。第一步会固定模型、并发和缓存预算，记录是从哪个捕获尺寸开始出错。\n\n可以用 `enforce_eager=True` 做一轮对照。如果关闭图后能完成相同请求，就继续缩小捕获尺寸的集合，优先保留线上最常见的小批量。配置项要对照所用版本，较新的模型执行器会把预填充 token 数和解码请求数分开配置。最后测少捕获几档对单步生成延迟的影响，再决定是否还需要省权重空间。",
+          "research_query": "site:docs.vllm.ai CUDA graph memory overhead capture sizes enforce_eager OOM startup reduce capture memory | site:docs.vllm.ai/en/v0.10.0 conserving memory cudagraph_capture_sizes enforce_eager extra memory",
+          "references": [
+            {
+              "title": "Conserving Memory - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/configuration/conserving_memory/"
+            },
+            {
+              "title": "config - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/api/vllm/config/"
+            }
+          ]
+        },
+        {
+          "question": "日志一直提示 KV 空间不够、请求被抢占重算，进程却没有报 CUDA OOM。这两种“显存不够”要用同一种办法处理吗？",
+          "answer": "先分清是谁拒绝了分配。调度器发现当前拿不到足够的 KV 块，可以把部分请求暂时移出执行，释放它们的块，等有空间后重算。这时可能根本没有向 CUDA 发起一笔失败的申请。代价表现为重复预填充、等待变长和有效吞吐下降。CUDA OOM 则是一次实际的内存申请无法满足，可能出在激活、图或工作区。\n\n如果经常抢占，先看同时驻留的序列数和总 token 数。可以减少并发或在有真实余量时扩大缓存预算。如果 OOM 恰好发生在处理很长的输入块，应该试着减小单步预填充的 token 预算。盲目给 KV 留更多空间，反而可能让这一步更容易失败。",
+          "research_query": "site:docs.vllm.ai preemption RECOMPUTE kv cache space warning insufficient gpu_memory_utilization max_num_batched_tokens chunked prefill",
+          "references": [
+            {
+              "title": "Optimization and Tuning - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/configuration/optimization/"
+            }
+          ]
+        },
+        {
+          "question": "上面那张 24 GiB 卡只差 1 GiB，能不能保留 BF16 权重，只把 KV 换成 FP8？怎么验算？",
+          "answer": "按例子里每层都使用同一缓存格式计算，每个 K、V 元素由两字节变一字节，单 token 的有效载荷就从 128 KiB 降到 64 KiB。8 个请求各 8192 个 token，一共 65,536 个，KV 从 8 GiB 降到 4 GiB。加上 14 GiB 权重和 3 GiB 其他占用，账面是 21 GiB，还要从余量里扣掉缩放因子、块尾浪费和新的临时工作区。\n\n接着确认当前设备与注意力后端支持所选格式，并按后端要求准备缩放因子。固定相同输入、并发和生成上限，对照长上下文检索准确率、候选词分数和显存峰值。若框架预留固定大小的 KV 池，整卡用量不一定会降，应该看相同字节预算下可分配的块数、有效 token 容量和抢占次数。",
+          "research_query": "site:docs.vllm.ai fp8 kv cache quantization scaling factors accuracy throughput memory size fp8 kv_cache_dtype per head scales",
+          "references": [
+            {
+              "title": "Quantized KV Cache - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.35.0/features/quantization/quantized_kvcache/"
+            }
+          ]
+        },
+        {
+          "question": "模型从 BF16 换成了 4 bit，14 GiB 的权重怎么没有变成 3.5 GiB？你会怎样向面试官解释差额？",
+          "answer": "四分之一只适用于所有参数都从 16 bit 紧密打包成 4 bit，且没有任何额外数据的理想情况。假如 14 GiB 里只有 12 GiB 的线性层权重被量化，剩下 2 GiB 的嵌入、输出层或其他参数仍保留原精度，那么参数载荷就已经是 `12/4+2=5 GiB`。量化组的缩放因子、可能存在的零点和布局对齐还会加上额外空间。\n\n我会逐层核对实际替换的模块和存储类型，统计打包权重及量化元数据，再比较同样输入下的加载后常驻量和运行峰值。若常驻量明显下降、峰值仍高，接着查是否生成了较大的反量化临时张量，或 KV 和激活仍按原来精度增长。不能把整卡显存读数直接除以四。",
+          "research_query": "site:huggingface.co docs bitsandbytes 4bit quantization non quantized modules weights overhead transformers LLM.int8 memory footprint get_memory_footprint",
+          "references": [
+            {
+              "title": "Bitsandbytes · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/quantization/bitsandbytes"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org cuda understanding memory OOM memory snapshot allocation history PyTorch NCCL device memory used | site:docs.vllm.ai memory usage reducing memory consumption max_num_seqs max_model_len budget inference quantization cuda graph | site:huggingface.co docs transformers cache explanation memory long context quantized cache offloaded oom",
+      "references": [
+        {
+          "title": "Understanding CUDA Memory Usage — PyTorch main documentation",
+          "url": "https://docs.pytorch.org/docs/main/torch_cuda_memory"
+        },
+        {
+          "title": "Conserving Memory - vLLM",
+          "url": "https://docs.vllm.ai/en/latest/configuration/conserving_memory/"
+        },
+        {
+          "title": "Cache strategies · Hugging Face",
+          "url": "https://huggingface.co/docs/transformers/v5.15.0/kv_cache"
+        }
+      ],
+      "spoken": "我先看 OOM 出在哪一步。加载时就失败，查权重、加载副本和设备分配。长提示词一进来就失败，查预填充时的激活、注意力和输出张量。能生成一阵才失败，重点看在途序列保留的 KV 和仍被引用的输出。然后固定输入，分别改变长度和并发，对比分配记录。决定量化前，要算它能从峰值里拿掉多少。",
+      "detail": "比如一张 24 GiB 的卡，假设常驻权重 14 GiB，其他常驻和临时峰值合计 3 GiB，只剩 7 GiB 可放 KV。模型有 32 层、每层 8 个 KV 头、头维 128，K 和 V 都用两字节元素。单个 token 需要 `2×32×8×128×2=131072` 字节，即 128 KiB。8 个互不共享前缀的请求各保留 8192 个 token，光 KV 就要 8 GiB，已经超出预算。\n\n这种情况下可以先减少同时驻留的长序列，验证失败点是不是跟总 token 数一起移动。若要保留原来的并发，再比较权重量化释放的固定空间和 KV 量化减少的增量空间，回放同一批请求核实显存峰值、输出质量和生成速度。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q53668",
+        "local:Q56601"
+      ]
+    },
+    {
+      "prompt": "同一个模型训练和推理都放不下时，怎么分别省显存？检查点、混合精度、稀疏化、量化和蒸馏各能省哪一块？",
+      "title": "训练和推理的显存去向与优化选择",
+      "probes": [
+        {
+          "question": "把线性层的一半权重剪成 0，显存为什么没少？有时刚剪完还变多了，这是怎么回事？",
+          "answer": "普通稠密张量给每个位置都留了空间，数值是 0 也照样占字节。用 PyTorch 在 CPU 上建一个无偏置的 `1024×1024` FP32 线性层，权重原本是 4 MiB。做一次 50% 的 `l1_unstructured`，非零数从 1,048,576 降到 524,288，权重形状和稠密存储都没变。\n\n在这个例子里，剪枝重参数化还保留了原始权重和同形状的掩码，加上乘过掩码的权重，按底层存储去重共 12 MiB。执行 `prune.remove` 后，零值保留，相关权重存储回到 4 MiB。若目标是继续省空间，就得换稀疏格式，或真的删掉整组通道，并同步修改下一层输入维度。",
+          "research_query": "site:docs.pytorch.org pruning torch nn utils prune remove mask weight_orig pruning tutorial remove permanent memory shape",
+          "references": [
+            {
+              "title": "torch.nn.utils.prune.remove — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.utils.prune.remove.html"
+            }
+          ]
+        },
+        {
+          "question": "那换成硬件支持的 2∶4 稀疏格式，FP16 权重就能刚好省一半吗？",
+          "answer": "以 PyTorch 支持的半结构化格式为例，每四个连续位置保留两个值。原本四个 FP16 共 64 位，保留的两个值占 32 位，还要用 4 位元数据描述位置，所以压缩后是 `36/64=9/16`，节省 43.75%。原先 1 GiB 的合规矩阵，按这个比例约需 576 MiB，不能只算非零值占的 512 MiB。\n\n这一比例只针对满足格式要求且已经转换的矩阵。随机在整层剪掉 50% 的权重，可能某四个位置还剩三个非零，另四个只剩一个，不能直接按 2∶4 存。还要核对矩阵尺寸、数据类型和算子支持，并检查转换后是否依然保留稠密原件。即便存储确实缩小，整网加速也要看可用稀疏内核覆盖哪些层。",
+          "research_query": "site:docs.pytorch.org sparse semi structured 2:4 FP16 representation compression ratio 9/16 metadata 2 bits values GPU shape multiples",
+          "references": [
+            {
+              "title": "torch.sparse — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/sparse"
+            }
+          ]
+        },
+        {
+          "question": "梯度检查点到底少存了什么？你怎么确认省下的是激活，而且算出来的梯度没有变？",
+          "answer": "以 `Linear(256,1024) → GELU → Linear(1024,256)` 为例，输入是 512 行 FP32。常规反向要用到 GELU 前后的中间值，各是 `512×1024×4=2 MiB`。把整个模块包进 `checkpoint(block,x,use_reentrant=False)`，前向只需保留重算所需的输入，反向需要这些值时再进入模块计算。\n\n用 PyTorch 的 `saved_tensors_hooks` 记录前向为反向保存的张量，按底层存储去重，并排除原有输入和参数。CPU 实测额外保存量从 4 MiB 降到 0，模块进入次数从一次变为两次。用同一输入、参数和损失比较，输入和四个参数的梯度都一致。这里统计的是跨越前反向一直保留的中间量，反向重算仍需要临时空间。",
+          "research_query": "site:docs.pytorch.org checkpoint use_reentrant false saved tensors hooks activation checkpoint recompute memory pytorch early stop",
+          "references": [
+            {
+              "title": "torch.utils.checkpoint — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/utils/checkpoint.html"
+            }
+          ]
+        },
+        {
+          "question": "检查点里的层有 Dropout，重新跑一次会抽到不同的掩码吗？只比较前向输出够不够？",
+          "answer": "Dropout 在反向时需要知道前向究竟保留了哪些位置。如果重算抽到另一组掩码，梯度就可能传给前向已经被置零的元素。PyTorch 的检查点默认会保存和恢复相应的随机数状态，让重算尽量复现原来的随机操作。关闭这个行为之前，要知道它会改变什么。\n\n一个 CPU 实验用 4096 个 1，丢弃概率 0.5，随机种子 25，损失是输出之和。在普通 eager 模式下，保留随机数状态时前向和输入梯度都与无检查点版本一致。改成 `preserve_rng_state=False`，前向仍然逐项相同，反向却有 2024 个位置的梯度不同。这就是为什么测试重算时必须把输入梯度和参数梯度也列进来。",
+          "research_query": "site:docs.pytorch.org checkpoint preserve_rng_state dropout different device forward recompute determinism gradient",
+          "references": [
+            {
+              "title": "torch.utils.checkpoint — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/checkpoint"
+            }
+          ]
+        },
+        {
+          "question": "把训练包进 BF16 的 `autocast`，为什么显存离减半还差很远？",
+          "answer": "自动混合精度按算子选择计算类型。假设模型参数仍是 FP32，线性层可以用 BF16 做乘法并输出 BF16 激活，需要较大动态范围或较高精度的运算则可能继续用 FP32。原始参数、累积到 FP32 参数上的梯度和常见 Adam 实现的两份 FP32 动量，不会因为进入这个上下文就统一变成两字节。\n\n假设训练峰值有 12 GiB 来自这类固定状态，另有 8 GiB 的激活都能减半，即使先忽略转换临时量，结果也是 `12+8/2=16 GiB`，只比原来的 20 GiB 少 20%。可以分别打印参数、关键层输出、梯度和优化器状态的 dtype，再结合峰值看哪些部分实际改变。激活只占很小时，收益自然很有限。",
+          "research_query": "site:docs.pytorch.org torch amp autocast selected ops fp32 weights gradients memory BF16 optimizer state mixed precision",
+          "references": [
+            {
+              "title": "Automatic Mixed Precision package - torch.amp — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/amp.html"
+            }
+          ]
+        },
+        {
+          "question": "把原来一次算的 32 条样本拆成 4 份，为什么有人省了显存，有人累加到最后一次还是 OOM？",
+          "answer": "关键看每份样本的反向什么时候做。若每个微批跑完前向，就把这份损失按正确比例缩放并立刻反向，梯度累加到同一组参数上，这一份为反向保存的多数激活就可以释放。四个微批都结束后再更新一次权重。等大微批且每条样本权重相同时，四个均值损失各除以 4 就可以。\n\n另一种写法是把四个带计算图的 loss 加到一起，最后才调一次 `backward()`。这时四份前向的中间结果都可能一直留着。即便正确逐份反向，参数、之前积累的梯度和优化器状态也仍然占空间。变长文本若按有效 token 求均值，还应按各微批的有效 token 数加权。",
+          "research_query": "site:docs.pytorch.org training gradient accumulation effective batch microbatch scaling gradients zero_grad accumulate amp",
+          "references": [
+            {
+              "title": "Automatic Mixed Precision examples — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/notes/amp_examples.html"
+            }
+          ]
+        },
+        {
+          "question": "FSDP 已经把 16 GiB 权重分给 4 张卡了，为什么刚跑前向，单卡还会突然要一大块显存？",
+          "answer": "分片描述的是平时每个进程保管哪一部分。执行一个被包装的计算单元时，FSDP 通常要先把这个单元的完整参数聚合起来，才能交给本地算子。每卡常驻分片约 4 GiB，如果把整个模型包成唯一的单元，前向仍可能一次聚合接近 16 GiB 的完整权重，还没算激活和通信缓冲区。\n\n可以把连续的 Transformer 层划成较小的单元。比如每个单元完整权重约 1 GiB，用前聚合、用完再分片，峰值就不必同时容纳全部层的完整权重。预取下一单元时，两份完整参数可能短暂共存。拆得过细又会多出很多小通信，所以要对照聚合时刻、显存峰值和单步时间来调。",
+          "research_query": "site:docs.pytorch.org fully_shard FSDP peak memory all gather parameters units prefetch wrapping per layer reshard_after_forward",
+          "references": [
+            {
+              "title": "Getting Started with Fully Sharded Data Parallel(FSDP) — PyTorch Tutorials 2.14.0+cu130 documentation",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/FSDP1_tutorial.html"
+            }
+          ]
+        },
+        {
+          "question": "只差 2 GB 显存，能否把最后几层权重放到 CPU，等轮到它们再搬回来？对逐 token 解码有什么影响？",
+          "answer": "可以把一部分权重保存在主机内存，执行到对应层时加载到 GPU，用完后释放临时副本。不过要分清这 2 GB 是只在加载时搬一遍，还是每次前向都会重新传。如果每个解码步都要从主机传 2 GB，实际可用带宽 25 GB/s，单次传输就要约 80 毫秒。单请求逐个生成时，这个代价可能反复支付。\n\n预取可以用前面几层的计算覆盖一部分搬运，但要给正在计算和正在预取的权重都留空间。批量较大时，同一次权重加载可以服务更多序列，单个 token 分摊的开销会下降。若业务更在意单请求生成间隔，可以先比较少量权重量化能否免掉这段反复传输。",
+          "research_query": "site:huggingface.co docs transformers big model inference CPU offload disk accelerate device_map offload features layers GPU execution memory largest layer",
+          "references": [
+            {
+              "title": "Loading models · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/en/models"
+            }
+          ]
+        },
+        {
+          "question": "同样是把部署模型做小，蒸馏一个层数减半的学生，和把原模型权重量化到 8 bit，省下的东西有什么不同？",
+          "answer": "从 BF16 权重变成 8 bit，主要改变每个参数占多少字节。原来的层数、隐藏宽度和 KV 头数都可以不变，所以如果缓存精度也没改，每个 token 需要保留的 KV 大小仍然一样。蒸馏是训练另一个学生模型去学习教师的输出分布或中间表示，实际省多少由学生结构决定。\n\n拿一个解码器举例，学生从 32 层减到 16 层，每层的 KV 头数、头维和缓存精度不变，每个 token 的 KV 量就减半，重复执行的层也少了一半。但词嵌入和输出层可能原封不动，所以总参数量未必刚好减半。部署容量特别受长上下文限制时，层数改变带来的收益和单纯压低权重精度很不一样。",
+          "research_query": "site:arxiv.org DistilBERT distilled transformers reduced layers 6 hidden memory inference distillation 40% student",
+          "references": [
+            {
+              "title": "DistilBERT, a distilled version of BERT: smaller, faster, cheaper and lighter",
+              "url": "https://arxiv.org/abs/1910.01108"
+            }
+          ]
+        },
+        {
+          "question": "线上已经放不下教师模型，训练学生还要同时跑一遍教师，蒸馏阶段的峰值怎么控制？",
+          "answer": "先把教师设成评估模式，并在 `torch.no_grad()` 里做教师前向。评估模式控制 Dropout 等层的行为，关闭梯度记录才会避免为教师保留反向图。学生仍然正常训练，优化器只管理学生参数。可以先产出教师目标，释放不再需要的中间值，再做学生前向和反向，减少两个模型的临时峰值相撞。\n\n两套权重一起也放不下时，可以把教师放到另一台设备，或者提前离线生成训练目标。若原本优化的是整词表分布的蒸馏损失，离线保存完整 logits 的存储成本可能很大。只保存前 k 项要考虑其余概率质量如何处理。改为只保存教师生成的文本也能训练学生，但学到的监督信号和逐位置软分布已经不同。",
+          "research_query": "site:docs.pytorch.org knowledge distillation teacher torch.no_grad logits soft targets temperature student training inference tutorial",
+          "references": [
+            {
+              "title": "Knowledge Distillation Tutorial — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/beginner/knowledge_distillation_tutorial.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:huggingface.co docs transformers model memory anatomy training inference gradients optimizer activations memory gradient checkpointing mixed precision inference | site:pytorch.org sparsity 2:4 memory compressed representation pruning dense tensors storage metadata inference | site:huggingface.co distilled smaller student models inference distillation memory teacher student distillation | site:huggingface.co transformers kv cache memory quantized caching inference long context | site:arxiv.org Distilling the Knowledge in a Neural Network cumbersome smaller model deploy Hinton",
+      "references": [
+        {
+          "title": "GPU memory usage · Hugging Face",
+          "url": "https://huggingface.co/docs/transformers/main/model_memory_anatomy"
+        },
+        {
+          "title": "Accelerating Neural Network Training with Semi-Structured (2:4) Sparsity - PyTorch",
+          "url": "https://pytorch.org/blog/accelerating-neural-network-training/"
+        },
+        {
+          "title": "How caching works · Hugging Face",
+          "url": "https://huggingface.co/docs/transformers/main/cache_explanation"
+        },
+        {
+          "title": "Distilling the Knowledge in a Neural Network",
+          "url": "https://arxiv.org/abs/1503.02531"
+        }
+      ],
+      "spoken": "训练要给反向传播和参数更新留空间，除了权重，还有梯度、优化器状态和前向保存的激活。推理通常可以去掉这些训练状态，但自回归生成会保留历史 KV。训练时，激活放不下就减小微批、用混合精度或激活检查点。模型状态放不下就分片或卸载。推理时，常驻权重太大可以量化，长序列把缓存撑满则要控制驻留 token 或缩小 KV。",
+      "detail": "例如一层网络的中间张量是 `[4,4096,4096]`，FP32 占 256 MiB，改成 BF16 只需 128 MiB。如果反向还需要它，检查点可以只留这一段的输入，反向时再算出中间结果。推理本来就不留这些反向依赖，照搬检查点没有同样的收益。\n\n稀疏化和蒸馏还要看最终部署出来的模型。稀疏化只有真正删掉结构或换成压缩存储，才会减少相应的权重字节。蒸馏则是用大模型指导一个更小的学生模型，部署时可以同时减少权重、计算和部分运行时状态，代价是额外训练和质量验证。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG054-Q13",
+        "infra:IG167-Q09"
+      ]
+    },
+    {
+      "prompt": "长时间跑多轮推理，显存越来越高，有时 OOM，有时进程突然退出。能结合一次具体复现，讲讲你会怎样定位和验证修复吗？",
+      "title": "长轮次推理的内存增长与随机退出",
+      "probes": [
+        {
+          "question": "容器直接重启，退出码是 137，日志里没有 CUDA OOM。怎么判断是不是显存不够？",
+          "answer": "137 通常表示进程收到了 SIGKILL，不能单独用来断定显存耗尽。先查容器上一次终止的原因、信号和时间，保留上一次运行的日志。若终止原因是 `OOMKilled`，就核对同一时间主机侧的内存限制、内核记录和对应 cgroup 的 `memory.events` 中 `oom_kill` 是否有增量，排查容器或节点的内存压力。\n\n比如多进程加载模型时，每个 worker 都临时保留一份 CPU 权重，再加上页锁定缓冲区和请求队列，主机内存先超限，GPU 可能还有很多空闲。反过来，PyTorch 申请显存失败通常能看到申请字节数和设备信息。如果这些证据都没有，还应检查部署系统是否因超时或人为操作强制终止了进程。",
+          "research_query": "site:docs.kernel.org cgroup v2 memory.events oom_kill oom memory.current exit 137 Kubernetes OOMKilled host cgroup | site:kubernetes.io pod memory resource container terminated reason OOMKilled 137 logs previous",
+          "references": [
+            {
+              "title": "Control Group v2 — The Linux Kernel documentation",
+              "url": "https://docs.kernel.org/next/admin-guide/cgroup-v2.html"
+            },
+            {
+              "title": "Assign Memory Resources to Containers and Pods | Kubernetes",
+              "url": "https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/"
+            }
+          ]
+        },
+        {
+          "question": "能写一下取消时那段清理代码吗？如果用户在协程刚启动时就断开，`finally` 一定会执行吗？",
+          "answer": "如果资源在协程里面取得，应该尽量让获取和进入保护区之间没有可能挂起的操作。下面只管理本地登记，`rid` 是这次请求的唯一编号。\n\n```python\nasync def serve(rid):\n    try:\n        active[rid] = make_state()\n        return await generate(rid)\n    finally:\n        active.pop(rid, None)\n```\n\n任务已经进入 `try` 后，在等待生成期间收到取消，控制流会经过 `finally`，取消也会继续向上传播。但若外层先登记，再创建任务，任务在第一次执行前就被取消，协程里的清理代码根本没有机会运行。要么像示例一样把登记移进去，要么让外层所有者负责收尾。清除本地登记也不等于远端引擎已经停止，设备资源需要另行确认。",
+          "research_query": "site:docs.python.org asyncio Task.cancel CancelledError propagate cleanup try finally timeout context manager generator aclose",
+          "references": [
+            {
+              "title": "How asyncio works — Python 3.15.3 documentation",
+              "url": "https://docs.python.org/3/howto/asyncio.html"
+            }
+          ]
+        },
+        {
+          "question": "请求表已经清空，只有失败的请求还在占内存。我只是把最近的异常对象存进列表，里面也会藏着张量吗？",
+          "answer": "异常可以通过 `__traceback__` 引用栈帧，而栈帧中还有报错时的局部变量。比如函数里创建了一个大张量，随后抛出异常，外层把异常原样放进长期存在的列表。即使请求表没有记录了，仍然能从列表一路找到张量。对象还可达，手动触发垃圾回收也不会释放它。\n\n用 20 次失败做对照，每次在局部创建一个 1 MiB 的 CPU 张量，用弱引用检查存活。直接保存异常，垃圾回收后 20 个张量都还在，清空列表才归零。换成 `traceback.TracebackException.from_exception(e,capture_locals=False)`，20 份错误记录仍能打印，存活张量已经是零。日志本身也应限制数量。",
+          "research_query": "site:docs.python.org traceback exception object references frame clear_frames tracebackexception retain locals cycles memory leak exception list | site:docs.python.org traceback TracebackException lightweight captures later without holding reference stack frames",
+          "references": [
+            {
+              "title": "traceback — Print or retrieve a stack traceback — Python 3.12.16 documentation",
+              "url": "https://docs.python.org/3.12/library/traceback.html"
+            }
+          ]
+        },
+        {
+          "question": "显存像锯齿一样缓慢爬高，偶尔一下子掉一大截，手动 `gc.collect()` 也能让它掉。能直接定时回收吗？",
+          "answer": "这种现象提示有些对象已经失去外部引用，却还在互相引用。比如请求对象保存了回调，回调闭包又捕获了请求对象，而请求对象持有 GPU 张量。普通引用计数降不到零，只能等 Python 的循环垃圾收集器发现这一组不可达对象。它的触发时机未必能跟上 GPU 内存压力。\n\n可以在隔离回放里观察强制回收前后的活跃张量量，结合 PyTorch 的引用环检测器查看对象链。确认是回调持有时，结束请求就解除回调，或让回调只捕获必要的编号而不持有整个请求。每步强制回收会增加停顿，而且对于仍被全局列表引用的活跃对象完全无效。",
+          "research_query": "site:pytorch.org blog reference cycles GPU tensor sawtooth gc.collect warn_tensor_cycles python callback closure",
+          "references": [
+            {
+              "title": "Understanding GPU Memory 2: Finding and Removing Reference Cycles - PyTorch",
+              "url": "https://pytorch.org/blog/understanding-gpu-memory-2/"
+            }
+          ]
+        },
+        {
+          "question": "vLLM 把请求都跑完了，前缀缓存里还有很多块，显存也不降。怎么证明这些块真的能再用？",
+          "answer": "先分清缓存里能查到某个块，和某个请求仍在使用这个块。以 vLLM V1 的设计为例，一个块的引用计数降为 0 后可以进入空闲队列，同时保留前缀映射。相同前缀再来就能命中。若来了新的数据需要这块空间，分配器可以先移除旧映射，再把同一块交给新请求。底层显存池始终可能保持原来的大小。\n\n我会在请求全部结束后看仍有引用的块数和可分配块数，再连续发几批互不共享前缀的新请求，让累计使用量超过整个池子的容量。只要旧块能被替换，新批次仍能以同样规模运行，就说明旧内容可以回收。若每轮结束后可分配块都少一些，再沿请求编号查没有归还的引用。",
+          "research_query": "site:docs.vllm.ai prefix caching kv cache block reference count free queue eviction ref_cnt 0 cached blocks free reused",
+          "references": [
+            {
+              "title": "Automatic Prefix Caching — vLLM",
+              "url": "https://docs.vllm.ai/en/v0.8.0/design/v1/prefix_caching.html"
+            }
+          ]
+        },
+        {
+          "question": "每轮只增加 128 个 token，第十轮缓存长度却变成了 7040。这像是内存泄漏，还是输入拼错了？",
+          "answer": "这个数字很像把聊天历史重复追加了。假设每轮净新增 128 个 token，没有其他开销，十轮后正确长度应该是 1280。若把前一轮的 `past_key_values` 传回去，同时又把第一轮到当前轮的完整输入直接送进会追加缓存的前向函数，累计长度就变成 `128×(1+2+…+10)=7040`。模型实际保存了一份错误的更长历史。\n\n我会逐轮记录进入前向之前的缓存长度、本次真正送入的 token ID 和返回后的缓存长度。可复用前缀逐项一致时，只处理还没写入的后缀，注意力掩码则要覆盖历史和新增部分。如果聊天模板重排了旧内容，需要从首个变化位置重新计算。也要确认上层生成接口是否已经自动切过输入，避免重复切片。",
+          "research_query": "site:huggingface.co transformers cache explanation cache_position past_key_values unprocessed input ids multi turn incremental attention_mask length chat template",
+          "references": [
+            {
+              "title": "Caching · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/v4.57.0/cache_explanation"
+            }
+          ]
+        },
+        {
+          "question": "显存快照里很多块标成 `active_awaiting_free`，明明 Python 变量都删了，它们还在等什么？",
+          "answer": "这类块已经接到释放请求，但分配器知道还有其他 CUDA 流可能在用。比如主流产生一个张量，记录它会被旁边的下载流读取，然后主线程很快删除变量。若下载还没完成，立刻把同一块显存发给下一次计算，就可能让新数据覆盖旧结果。分配器需要等相关工作结束才能安全复用。\n\n可以暂时停止提交，等涉及的流完成，再让分配器处理已完成的事件，比较快照里等待释放的块是否回落。若回落明显，就去看下载或通信队列是不是越积越长，限制在途批次并缩短无关工作占用的时间。删掉 `record_stream` 可能让表面用量好看，却把性能问题变成偶发数据损坏。",
+          "research_query": "site:docs.pytorch.org cuda memory snapshot active_awaiting_free active_allocated stream record_stream allocation memory other stream free_completed",
+          "references": [
+            {
+              "title": "torch.Tensor.record_stream — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.Tensor.record_stream.html"
+            },
+            {
+              "title": "Understanding CUDA Memory Usage — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/torch_cuda_memory"
+            }
+          ]
+        },
+        {
+          "question": "错误总在把结果 `.cpu()` 时冒出来，提示 `illegal memory access`，该先改下载代码还是前面的 CUDA 算子？",
+          "answer": "先把 `.cpu()` 当作暴露错误的同步点。前面异步启动的内核可能早就访问越界，只是主机当时还没等它完成。保留失败请求的形状、实际长度和块表，在最小复现里给几段可疑内核之间加同步，找到第一处能稳定报错的边界。同步改变调度后问题若消失，还要保留原本并发的测试。\n\n对自定义内核可以加 `-lineinfo` 编译，再运行 `compute-sanitizer --tool memcheck python repro.py`，检查首次非法读写的代码行、线程和访问宽度。若每次都出在最后一个块，就重点复现块长减一、等于块长、块长加一的输入，检查向量化加载尾部和最后一页有效长度。单纯缩小并发可能只是绕开了触发条件。",
+          "research_query": "site:docs.nvidia.com compute sanitizer memcheck illegal address imprecise async CUDA_LAUNCH_BLOCKING lineinfo out of bounds CUDA kernel",
+          "references": [
+            {
+              "title": "Compute Sanitizer — Compute Sanitizer",
+              "url": "https://docs.nvidia.com/compute-sanitizer/ComputeSanitizer/index.html"
+            }
+          ]
+        },
+        {
+          "question": "服务遇到 CUDA 错误，能不能像处理普通 OOM 那样清理缓存、减小批次，再在原进程里重试？",
+          "answer": "要看具体错误。单纯的分配失败，如果当前请求能够完整撤销，其他在途工作和引擎状态仍然正常，可以释放本次请求独占的资源，减小输入批量或让请求重新排队。若一条请求独占设备也放不下，就不能原样无限重试。\n\n`cudaErrorIllegalAddress` 对应错误码 700，CUDA 运行时明确说明进程已经处于不一致状态，后续 CUDA 工作还会返回同一错误。此时应让该工作进程停止接收新请求，记录最早的错误和相关输入，终止并重新启动进程。分布式推理还要协调相关通信组，避免其他 rank 一直等它。恢复时不能把故障前未确认完整的缓存交给下一次解码。",
+          "research_query": "site:docs.nvidia.com cudaErrorIllegalAddress inconsistent state further CUDA work return same error process terminated relaunched memory allocation error",
+          "references": [
+            {
+              "title": "6.2. Data types used by CUDA Runtime — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__TYPES.html"
+            }
+          ]
+        },
+        {
+          "question": "把清理改成 `finally` 后连续跑一天都没出错，怎样再证明“取消刚好撞上请求结束”也不会漏清或重复归还？",
+          "answer": "我会在测试协程里插入可控的事件，把取消固定在三个位置。第一种是任务已创建但还没执行，第二种是已经登记、正在等结果，第三种是结果刚返回、正常清理已完成。每种都连续发两次取消，等任务实际退出后再检查登记和归还记录，不能只看 `cancel()` 的返回值。\n\n本地测试中，外层先登记再创建任务的写法，在第一次执行前就取消时会残留一条记录，清理次数是零。改成协程内部登记后，这个时点没有资源需要归还，另两个时点都只清理一次。接到真实引擎时还要按请求代次核对块的最后使用事件，确保旧请求迟到的清理动作不会释放已经转给新请求的块。",
+          "research_query": "site:docs.python.org asyncio Task cancel wait cleanup async generators aclose test debug never awaited exception tasks cancellation scheduling",
+          "references": [
+            {
+              "title": "Coroutines and tasks — Python 3.15.3 documentation",
+              "url": "https://docs.python.org/3/library/asyncio-task.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:pytorch.org blog understanding GPU memory reference cycles detect memory leaks CUDA snapshots long running inference | site:docs.python.org asyncio CancelledError subclass BaseException try finally cancellation cleanup coroutine task",
+      "references": [
+        {
+          "title": "Understanding GPU Memory 2: Finding and Removing Reference Cycles - PyTorch",
+          "url": "https://pytorch.org/blog/understanding-gpu-memory-2/"
+        },
+        {
+          "title": "Coroutines and tasks — Python 3.14.7 documentation",
+          "url": "https://docs.python.org/3/library/asyncio-task.html"
+        }
+      ],
+      "spoken": "我会先把进程退出的原因和长期内存曲线对上。显存分配失败、主机内存耗尽被系统杀掉、内核非法访问，处理方向都不同。对持续增长，我会固定请求长度和并发，定期停发并等任务结束，记录活跃分配、请求表和 KV 引用数，再把正常结束、异常和客户端取消三条路径分开复现。",
+      "detail": "一个可复现的例子是服务把每个请求的状态张量存在字典里，正常完成和 `except Exception` 都会删除记录，但协程被取消时抛出的 `asyncio.CancelledError` 没有进入这两个分支。用 CPU 张量模拟每个请求占 1 MiB，跑 400 次。没有取消时，即使有 57 次普通异常，最后仍是零残留。每 8 次取消一次留下 50 MiB，每 4 次取消一次就留下 100 MiB。增长量跟取消次数完全一致。\n\n把删除记录放进 `finally`，三种负载重跑后字典都清空了。实际 GPU 服务还要通知引擎中止，并等最后一次设备访问结束再回收缓存。如果进程仍然随机退出，就根据退出信号和第一条设备错误继续排查，不能把所有崩溃都归给这处引用。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG155-Q06",
+        "infra:IG156-Q07",
+        "infra:IG173-Q02"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "PyTorch CUDA显存管理",
+      "https://pytorch.org/docs/stable/notes/cuda.html"
+    ],
+    [
+      "PyTorch CUDA内存快照",
+      "https://pytorch.org/docs/stable/torch_cuda_memory.html"
+    ],
+    [
+      "vLLM生产指标",
+      "https://docs.vllm.ai/en/latest/usage/metrics.html"
+    ],
+    [
+      "vLLM架构概览",
+      "https://docs.vllm.ai/en/latest/design/arch_overview.html"
+    ],
+    [
+      "NVIDIA NCCL Developer Guide",
+      "https://docs.nvidia.com/deeplearning/nccl/"
+    ],
+    [
+      "vLLM · Automatic Prefix Caching",
+      "https://docs.vllm.ai/en/stable/features/automatic_prefix_caching/"
+    ]
+  ]
+}

@@ -1,1 +1,1033 @@
-@site/data/infra/pefbb7071dab483b02ed5.json
+{
+  "id": "point:pefbb7071dab483b02ed5",
+  "title": "GPU Profiling 工具与指标",
+  "questions": [
+    {
+      "prompt": "Nsight Systems 和 Nsight Compute 各能回答什么问题？假设一轮推理耗时 40 毫秒，你会怎样从系统时间线查到具体哪条 GPU 指令在等数据？",
+      "title": "从一轮推理的时间线追到内核中的等待指令",
+      "probes": [
+        {
+          "question": "只有一台没有桌面环境的 Linux 服务器，怎么先拿到一份能定位问题的时间线？能写出你会用的命令吗？",
+          "answer": "可以在服务器上用命令行采集，把 nsys-rep 文件拿到带界面的机器查看。假设 `infer.py` 会执行固定输入并在结束前等待 GPU 完成，先用下面两条命令缩小范围。\n\n```sh\nnsys profile --trace=cuda,nvtx,osrt --sample=none -o infer python infer.py\nnsys stats --report cuda_gpu_kern_sum --report cuda_api_sum infer.nsys-rep\n```\n\n第一条记录 CUDA、程序自己的 NVTX 标记和部分操作系统运行库调用，同时关掉 CPU 指令采样。第二条分别查看内核和主机 API 汇总。我会记下调用次数多、累计时间长的项目，再打开时间线找它发生在哪个请求阶段。若怀疑 CPU 在执行昂贵的分词代码，再单独启用 CPU 采样。",
+          "research_query": "site:docs.nvidia.com Nsight Systems user guide nsys profile --trace=cuda,nvtx,osrt --sample=none -o nsys stats cuda_gpu_kern_sum | site:docs.nvidia.com nsys stats cuda_gpu_kern_sum report name cuda_api_sum cuda_gpu_mem_time_sum summary kernel % time",
+          "references": [
+            {
+              "title": "User Guide — Nsight Systems",
+              "url": "https://docs.nvidia.com/nsight-systems/UserGuide/"
+            },
+            {
+              "title": "Post-Collection Analysis Guide — Nsight Systems",
+              "url": "https://docs.nvidia.com/nsight-systems/AnalysisGuide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "我用 NVTX 框住了一次 forward，时间线上这个框只有 2 毫秒，相关 GPU 内核却跑了 18 毫秒。标记写错了吗？",
+          "answer": "很可能两段时间都对。`with torch.cuda.nvtx.range(\"forward\"):` 标记的是当前主机线程进入和离开作用域的时间。CUDA 调用常常只是把工作放进流里，CPU 可能在 2 毫秒内提交整层计算，退出作用域后 GPU 还在继续执行。框的右边界不会自动等待所有内核结束。\n\n我会用 Systems 查看这段主机范围内提交的 CUDA 调用和对应的 GPU 工作，必要时看 NVTX 的 GPU 投影。若要测单条流的设备耗时，可以在同一流前后记录 CUDA 事件，在测量末尾等待结束事件。给每层都插一次全设备同步会改变原来的重叠关系。",
+          "research_query": "site:docs.pytorch.org torch.cuda.nvtx.range python async sync GPU work NVTX context range push pop forward | site:docs.nvidia.com Nsight systems NVTX GPU projection range CPU kernel launch inside range overlapping duration",
+          "references": [
+            {
+              "title": "torch.cuda.nvtx.range — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.cuda.nvtx.range.html"
+            },
+            {
+              "title": "User Guide",
+              "url": "https://docs.nvidia.com/nsight-systems/pdf/UserGuide.pdf#page=298"
+            }
+          ]
+        },
+        {
+          "question": "一个内核排队 300 微秒，自己只算了 8 微秒。能说它的启动开销有 300 微秒吗？",
+          "answer": "时间线上至少要分开看主机发射 API 的耗时、提交到开始执行之间的间隔，以及 GPU 真正执行内核的时间。假设 CPU 发射只花了 3 微秒，GPU 在同一条流上仍有 300 微秒的矩阵乘没结束，后面的小内核自然只能等。这甚至说明 CPU 已经提前把后续工作排好了。\n\n我会看这 300 微秒里设备是否在忙、该流前面有什么工作、它有没有等待另一条流的事件。如果 GPU 完全空闲，后继工作也早已具备执行条件，再去检查提交与驱动调度。若设备一直在跑关键计算，就算把小内核自身压到 4 微秒，也只直接省下 4 微秒。",
+          "research_query": "site:docs.nvidia.com Nsight Systems cuda_kern_exec_trace queue time launch time positive stream queued GPU starts API end",
+          "references": [
+            {
+              "title": "Post-Collection Analysis Guide — Nsight Systems",
+              "url": "https://docs.nvidia.com/nsight-systems/AnalysisGuide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "汇总表显示某个内核占总 GPU 内核时间的一半，把它提速一倍，是不是整个请求就能少花四分之一的时间？",
+          "answer": "只有当这“一半”同时也是请求总时间里不可重叠的一半，才可以这么算。汇总表的分母是列出来的内核耗时之和，它既可能漏掉主机等待，又可能把两条并发流上的耗时重复累计。先要弄清这个内核缩短以后，后面的工作能否随之提前。\n\n举例说，两条流同时开始，各跑一个 20 毫秒的内核，后面还有 20 毫秒必须等两条流都结束才能开始的主机处理。第一个内核恰好占内核累计时间的一半。把它优化到 10 毫秒，第二条流仍在第 20 毫秒才结束，整个请求依然要 40 毫秒。",
+          "research_query": "site:docs.nvidia.com Nsight Systems kernel summary percentage execution time vs wall clock multiple streams overlap cuda_gpu_kern_sum",
+          "references": [
+            {
+              "title": "User Guide",
+              "url": "https://docs.nvidia.com/nsight-systems/pdf/UserGuide.pdf#page=294"
+            }
+          ]
+        },
+        {
+          "question": "同一个 GEMM 内核每步都被调用上百次，怎样让 ncu 只采到预热之后那一次，而不把整个服务拖慢？",
+          "answer": "先用 Systems 在固定输入的小复现程序里数清目标调用。假设目标是函数名包含 my_gemm 的第 21 次启动，并且程序用一个进程、一块设备，顺序稳定，可以这样限制采集。\n\n```sh\nncu --kernel-name-base function --kernel-name \"regex:.*my_gemm.*\" \\\n    --launch-skip 20 --launch-count 1 -o one_gemm python infer.py\n```\n\n`--launch-skip` 只统计符合内核过滤条件的启动，`--launch-skip-before-match` 则会把其他内核也算进去。若应用的动态批处理会改变启动顺序，我会再用 NVTX 标记目标阶段，检查采到的网格大小和输入形状，避免同名内核其实是另一个请求的计算。",
+          "research_query": "site:docs.nvidia.com Nsight Compute CLI --kernel-name regex --launch-skip --launch-count matching filter --kernel-name-base demangled launch-skip-before-match",
+          "references": [
+            {
+              "title": "5. Nsight Compute CLI — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html"
+            }
+          ]
+        },
+        {
+          "question": "打开 ncu 的 Source 页只能看到 SASS。为了对应到 CUDA 源码，是否应该开 -G 重新编译？",
+          "answer": "做性能分析我会保留原来的优化级别，加 `-lineinfo` 或 `--generate-line-info` 生成行号映射。`-G` 面向设备调试，若没有另外启用相应的设备优化，它会关闭设备代码优化。拿这种二进制去看性能，循环展开、寄存器分配和指令调度都可能已经变了。\n\n还要确保分析机器能找到构建时那一版源码，必要时做路径映射。优化后的源码行和机器指令可能是多对多关系。一行乘加可能展开成很多条指令，多个表达式也可能被合并。我的做法是从热点行展开 SASS，沿寄存器的定义和使用关系回看前面几条指令。",
+          "research_query": "site:docs.nvidia.com Nsight Compute source page -lineinfo source correlation nvcc optimized -G device debug disables optimization SASS | site:docs.nvidia.com nvcc --device-debug -G optimization disabled unless --dopt lineinfo profiling",
+          "references": [
+            {
+              "title": "4. Nsight Compute — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/NsightCompute/index.html"
+            },
+            {
+              "title": "NVIDIA CUDA Compiler Driver",
+              "url": "https://docs.nvidia.com/cuda/archive/13.1.2/pdf/CUDA_Compiler_Driver_NVCC.pdf#page=31"
+            }
+          ]
+        },
+        {
+          "question": "等得最久的指令是一条 FFMA，报告却写 long scoreboard。乘加指令也会访问显存吗？",
+          "answer": "FFMA 本身使用寄存器中的操作数。考虑一个简化的依赖，前面的 LDG 要把内存中的 x 写到 R8，后面的 FFMA 需要用 R8 和权重相乘再累加。若加载结果还没有回来，warp 已经走到 FFMA，却不能发出它，于是等待样本就可能落在这一行。\n\n我会沿 Source 页的依赖关系找到生产 R8 的指令，再看那次读取的地址是否连续、有没有命中缓存、加载和使用之间是否几乎没有独立工作。若属于最后一种情况，可以提前发出下一块的加载，穿插当前块的计算。判断修改是否有效，要看可发射的 warp 和实际运行时间是否改善。",
+          "research_query": "site:docs.nvidia.com Nsight compute instruction dependency long scoreboard stall consumer producer global load L1TEX stalls sampling SASS",
+          "references": [
+            {
+              "title": "4. Nsight Compute — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/NsightCompute/"
+            }
+          ]
+        },
+        {
+          "question": "Warp State Statistics 里 Not Selected 占比很高，能不能通过减少线程数把这个等待压下去？",
+          "answer": "Not Selected 的意思是这个 warp 已经具备发射条件，但调度器这一拍选择了另一个同样准备好的 warp。如果可用的发射槽本来就一直有活干，很多 warp 在排队反而说明设备有足够的备选工作。减少线程确实可能让这个比例降低，却也可能让下一次加载等待无人可替。\n\n我会先看每个调度器平均有多少 eligible warp、发射机会有没有大量浪费。若发射充分，优先判断是否做了过多指令或打满某条计算管线。如果推测并发过高造成缓存争用，再单独改变块大小或驻留块数，比较命中率和整段执行耗时。",
+          "research_query": "site:docs.nvidia.com Nsight Compute Warp State Statistics not selected stalled not selected eligible too many waves issue utilization samples",
+          "references": [
+            {
+              "title": "3. Compute Triage Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/"
+            }
+          ]
+        },
+        {
+          "question": "我给一个只有几微秒的内核采了整套指标，某次缓存命中率居然超过 100%。这个数该怎么理解？",
+          "answer": "先检查分子、分母是不是在同一轮执行里采到的。硬件计数器数量有限，请求的指标太多时，Nsight Compute 会重放内核。假如在一次执行里采到 105 次命中，却用另一次执行里的 100 次查询作分母，组合出来就是 105%。这反映测量条件不一致，不能解释成硬件真的命中了超过请求总量的数据。\n\n短内核更容易受启动波动和其他设备活动影响。我会只保留这次问题需要的少量计数，减少重放轮数，固定输入和执行路径，尽量在空闲设备上重复测。若换成更大的输入以获得稳态，还要重新确认访存模式没有随形状改变。",
+          "research_query": "site:docs.nvidia.com Nsight Compute profiling guide multi-pass replay non deterministic metrics short kernel out of range steady state clock",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "Systems 时间线上已经有 Tensor Active 曲线，能不能用曲线上的一个低谷，指出是哪条矩阵指令让 Tensor Core 停了？",
+          "answer": "这条曲线反映一个采样时间窗口内相应硬件单元的活动。假设窗口是 100 微秒，其中一个 8 微秒的矩阵乘把 Tensor Core 用得很好，剩下时间都在做归约和拷贝，整个窗口的平均活动仍可能很低。若同一块卡还有其他流或进程，采样里还可能混入它们的工作。\n\n我会先把低谷对应到设备时间线，判断这段时间是否本来就没有矩阵乘。若有一个持续较久的目标内核覆盖低谷，再用 Compute 查该内核的 Tensor 管线使用情况、指令构成和源代码依赖。这样的证据能定位到值得修改的指令附近，无法从一条采样曲线反推每个周期的完整流水线状态。",
+          "research_query": "site:docs.nvidia.com nsight systems GPU metrics sampling frequency time interval short kernel instruction level profiling GPU metrics SM active Tensor active",
+          "references": [
+            {
+              "title": "User Guide — Nsight Systems",
+              "url": "https://docs.nvidia.com/nsight-systems/UserGuide/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:developer.nvidia.com Nsight Systems Compute profiling workflow find hot GPU kernels timeline CUDA NVTX performance Nsight compute instruction metrics | site:docs.nvidia.com nsight compute source page warp stall sampling long scoreboard dependency producer instructions source counters",
+      "references": [
+        {
+          "title": "Nsight Systems | NVIDIA Developer",
+          "url": "https://developer.nvidia.com/nsight-systems"
+        },
+        {
+          "title": "3. Compute Triage Guide — NsightCompute",
+          "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/"
+        },
+        {
+          "title": "Nsight Compute | NVIDIA Developer",
+          "url": "https://developer.nvidia.com/nsight-compute/"
+        }
+      ],
+      "spoken": "我会先用 `nsys` 看这 40 毫秒里应用在等谁。Nsight Systems 能把 CPU 线程、CUDA 调用、各条流上的内核和拷贝放在同一条时间轴上。假设前 12 毫秒 GPU 一直在等输入，随后一个矩阵乘用了 18 毫秒，其余工作串行花了 10 毫秒，我就有两个可以分别验证的方向，供数慢和矩阵乘慢。",
+      "detail": "深入矩阵乘时，再用 `ncu` 选中这个形状和调用位置的内核。先看发射槽是否经常空着、访存和计算管线用了多少，再打开 Source 页，把热点 SASS 指令与源代码对应起来。若一条乘加指令附近有很多 long scoreboard 样本，我会沿着它读的寄存器向前找是哪条加载还没返回。\n\nSystems 能显示采样到的设备活动，无法据此复原某个 warp 每拍执行的指令。Compute 给出的等待原因也常来自采样。最后要回到原请求重测，确认修改确实缩短了那 40 毫秒里的关键一段。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0852",
+        "infra:IG032-Q07",
+        "infra:IG036-Q02",
+        "infra:IG137-Q15"
+      ]
+    },
+    {
+      "prompt": "一个 PyTorch 训练任务每步越来越慢，你会先选什么工具，怎样写采样代码把取数据、前向、反向和更新分开看？",
+      "title": "用 PyTorch Profiler 拆解一次训练迭代",
+      "probes": [
+        {
+          "question": "代码明明循环了 12 次，为什么每份时间线里都只看到 3 个训练步？如果我忘记调用 p.step() 会发生什么？",
+          "answer": "调度器以 `p.step()` 标出的逻辑步为单位。上面的配置每六步一轮，前两步处于等待阶段，接着一步用于分析器预热，只有最后三步的事件被保留。用从零开始的编号查看，第一份是第 3、4、5 步，第二份是第 9、10、11 步。文件名里的 6 和 12 是窗口结束时已经推进到的步数。\n\n如果没有 p.step，Python 循环照常执行，分析器却不知道一次迭代已经结束。在这个从等待阶段开始的配置下，它会一直停在初始状态，可能连一个有效窗口都没有。若做梯度累积，还要先决定想分析每个微批还是每次优化器更新，再在对应边界调用它。",
+          "research_query": "site:docs.pytorch.org profiler recipe schedule prof.step wait warmup active repeat skip_first on_trace_ready step_num steps",
+          "references": [
+            {
+              "title": "PyTorch Profiler — PyTorch Tutorials 2.14.0+cu130 documentation",
+              "url": "https://docs.pytorch.org/tutorials/recipes/recipes/profiler_recipe.html"
+            }
+          ]
+        },
+        {
+          "question": "汇总表里 forward_loss、aten::linear、aten::addmm 都排在前面，把它们的 CPU total 相加却远超整步耗时。该优化哪一个？",
+          "answer": "先把父子调用关系展开。假设 forward_loss 一共 12 毫秒，其中 linear 花 10 毫秒，linear 内部又有 9 毫秒在执行 addmm。把三行 total 相加会得到 31 毫秒，但其中 9 毫秒被重复计算了三次。没有其他子调用时，前两行自己的开销分别只有 2 和 1 毫秒。\n\n我会先按 Self CPU 排序找真正消耗主机时间的实现，再用 Total 看它属于哪层业务调用。若算子只负责提交 GPU 工作，CPU 时间并不代表设备计算量。还要在时间线上找关联内核，核对它完成的时刻是否真的挡住了下一步。",
+          "research_query": "site:docs.pytorch.org profiler record_function self_cpu_time_total cpu total nested operators key averages self cuda time",
+          "references": [
+            {
+              "title": "PyTorch Profiler — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/recipes/recipes/profiler_recipe.html"
+            }
+          ]
+        },
+        {
+          "question": "时间线里全是 aten::mm，怎么知道是某个大矩阵特别慢，还是同一个小矩阵被调用太多次？",
+          "answer": "针对可疑窗口开启 `record_shapes=True`，然后用 `p.key_averages(group_by_input_shape=True)` 分组，按形状同时看调用次数、单次均值和累计耗时。例如一次大矩阵乘要 4 毫秒，而另一种小矩阵乘每次只有 20 微秒，重复 400 次却占到 8 毫秒。前者可以研究矩阵布局，后者可能更值得尝试合并批次。\n\n若同一形状出现在很多层，还可以短暂打开 `with_stack=True`，结合调用栈或已有的层标记定位来源。形状记录会暂时持有张量引用，甚至影响依赖引用计数的优化。找到目标后，我会关掉这些选项，再确认原来的耗时差异是否仍然存在。",
+          "research_query": "site:docs.pytorch.org profiler record_shapes group_by_input_shape with_stack group_by_stack_n retains references overhead tensor copies",
+          "references": [
+            {
+              "title": "torch.profiler — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/profiler"
+            }
+          ]
+        },
+        {
+          "question": "fetch 那一段花了 30 毫秒，主进程的分析报告里却看不到图像解码和数据增强。是不是 DataLoader 本身有问题？",
+          "answer": "如果 num_workers 大于零，数据读取、解码和部分整理工作在独立的 worker 进程执行。主进程标记的 fetch 主要显示 `next(it)` 何时开始、多久拿到下一批，里面可能都是等队列或进程间传输。仅凭这一段长，区分不了磁盘读取慢、增强慢还是某个异常样本卡住了顺序交付。\n\n我会先让模型反复使用一批已经准备好的数据，检查 GPU 空档是否消失。再把 num_workers 暂时调成零，使读取步骤回到主进程，给解码和变换分别计时。这个设置会改变并行性，所以它适合定位步骤，最终吞吐还得在原来的多进程配置下测。",
+          "research_query": "site:docs.pytorch.org DataLoader prefetch_factor persistent_workers num_workers subprocess profiling main process waiting loader PyTorch tuning",
+          "references": [
+            {
+              "title": "Performance Tuning Guide — PyTorch Tutorials 2.14.0+cu130 documentation",
+              "url": "https://docs.pytorch.org/tutorials/recipes/recipes/tuning_guide.html"
+            }
+          ]
+        },
+        {
+          "question": "代码里已经有 non_blocking=True，为什么时间线里 H2D 拷贝和前向计算仍然一个接一个？",
+          "answer": "让主机尽快从复制调用返回，并不保证设备同时搬运和计算。示例在当前流提交复制，随后在同一流用这批输入计算，既有流内顺序约束，又有真实的数据依赖。第 k 批没有拷完，前向当然无法先读第 k 批的数据。\n\n真正适合重叠的是第 k 批计算与第 k+1 批的传输。可以让 DataLoader 提供页锁定缓冲，用单独的拷贝流提前提交下一批，在计算流消费该批之前等待相应事件，并保证缓冲不会过早被改写。设备还要有可用的复制引擎。最后看两条流在时间线上是否重叠、稳态每步间隔是否缩短。",
+          "research_query": "site:docs.pytorch.org tutorial pin_memory non_blocking separate cuda stream DMA engine overlap CPU GPU benchmarks pageable pinned",
+          "references": [
+            {
+              "title": "A guide on good usage of non_blocking and pin_memory() in PyTorch — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/pinmem_nonblock.html"
+            },
+            {
+              "title": "CUDA semantics — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/cuda"
+            }
+          ]
+        },
+        {
+          "question": "只取一个标量的 loss.item() 竟然比整个前向还慢。复制四个字节怎么会用掉几毫秒？",
+          "answer": "前向在主机线程上可能只是把很多 CUDA 工作排进队列。`loss.item()` 要返回一个真正的 Python 数字，必须等产生这个数字所依赖的设备计算做完。你在这一行测到的时间，往往包含之前积累下来的等待。把它挪到别处，分析报告里最长的那一行也可能跟着换位置。\n\n若只是为了记录训练趋势，可以在 GPU 上累加 `loss.detach()`，每隔一段时间再把统计值取回主机。detach 是为了不让统计量把历史计算图一起留住。优化效果要在同步边界一致的整段循环上比较，因为少一次显式等待不意味着之前那批运算凭空消失了。",
+          "research_query": "site:docs.pytorch.org tuning guide loss.item print cuda tensor synchronizations device cpu cuda training loss item slowdown",
+          "references": [
+            {
+              "title": "Performance Tuning Guide — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/recipes/recipes/tuning_guide"
+            }
+          ]
+        },
+        {
+          "question": "torch.compile 已经过了前几十步，训练中还是隔一段时间出现一次长的 CPU 空档。怎么确认是不是重新编译？",
+          "answer": "我会把慢步编号、输入形状和触发的分支记下来，在同一段输入上启用 `TORCH_LOGS=recompiles`。如果恰好在慢步前出现形状检查失败，比如最后一批样本数从 32 变成 7，或者某个 Python 参数持续变化，编译器可能需要为新条件生成另一份程序。只预热第一种形状不能覆盖这些情况。\n\n可以做一个对照，先反复送入完全相同的批次，再交替使用那几个会触发尖峰的形状。若尖峰只在新形状第一次出现时发生，检查动态维度或按长度分桶是否合适。若没有重编译记录，就沿主机时间线继续查数据读取、检查点保存等周期性工作。",
+          "research_query": "site:docs.pytorch.org torch.compile profiler first calls compiled region dynamo recompilation TORCH_LOGS recompiles warmup profiler | site:docs.pytorch.org TORCH_LOGS=recompiles size mismatch guard torch.compile debugging recompilation",
+          "references": [
+            {
+              "title": "torch.compile Troubleshooting — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/torch.compiler_troubleshooting.html"
+            },
+            {
+              "title": "Reducing Compile Time — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.reducing_compile_time.html"
+            }
+          ]
+        },
+        {
+          "question": "已经锁定一小段张量计算，想比较两种写法相差的几微秒。继续盯 Profiler 里某一次调用靠谱吗？",
+          "answer": "几微秒的差距很容易被采样开销和调度抖动淹没。我会把两种实现拿出来，固定输入尺寸、步长、数据类型和线程数，先核对输出，再用 `torch.utils.benchmark.Timer` 把许多次执行合成一组测量。例如已经定义好 f 和输入 x 时，可以这样测。\n\n```python\nfrom torch.utils.benchmark import Timer\nt = Timer(\"f(x)\", globals={\"f\": f, \"x\": x}, num_threads=1)\nprint(t.blocked_autorange(min_run_time=1.0))\n```\n\n比较中位数和四分位距，若两版差距比自身波动还小，就需要更多重复。再把胜出的写法放回真实训练步，检查是否增加了布局转换或破坏了相邻算子的融合。",
+          "research_query": "site:docs.pytorch.org torch.utils.benchmark Timer blocked_autorange median IQR threads synchronize CUDA benchmark pytorch",
+          "references": [
+            {
+              "title": "Timer quick start — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/recipes/recipes/timer_quick_start.html"
+            }
+          ]
+        },
+        {
+          "question": "把 Profiler 表里显存分配最多的几行相加，为什么远高于这张卡的容量，训练却从没爆显存？",
+          "answer": "分配量和同时存活的张量大小是两种统计。假设循环里同一个算子调用十次，每次都申请 1 GiB 临时张量，用完就释放。若只在该算子名下累计正向分配，可能看到 10 GiB，但同一时刻这些临时结果只需要 1 GiB。释放还可能记在其他调用下面或单独列出。\n\n我会用 `profile_memory=True` 找是谁在分配，再用时间线查看哪些张量在峰值附近仍然存活。要测单步张量显存峰值，可以在步前调用 `torch.cuda.reset_peak_memory_stats()`，步后读 `torch.cuda.max_memory_allocated()`。这个值还没有包含所有框架外分配，不能直接拿来替代整卡使用量。",
+          "research_query": "site:docs.pytorch.org profiler profile_memory self cpu memory usage cuda memory peak timeline allocations reserved memory max_memory_allocated | site:docs.pytorch.org profiler profile_memory allocation deallocation memory self cpu mem amount tensors profiler recipe",
+          "references": [
+            {
+              "title": "PyTorch Profiler — PyTorch Tutorials 2.14.0+cu130 documentation",
+              "url": "https://docs.pytorch.org/tutorials/recipes/recipes/profiler_recipe.html"
+            },
+            {
+              "title": "torch.cuda.memory.max_memory_allocated — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.cuda.memory.max_memory_allocated.html"
+            }
+          ]
+        },
+        {
+          "question": "把这段采样代码放进八卡训练，只拿到了两份文件，而且 rank 0 的 NCCL 时间最长。怎样才能判断究竟是哪张卡慢？",
+          "answer": "原示例按步数命名，在多进程共用目录时，所有 rank 都会写 `train-6.json` 和 `train-12.json`，可能互相覆盖。应把全局 rank 和窗口编号一起写进文件名，各进程按同一组训练步采集。跨机分析还需对齐时间基准，不能直接把两台机器的本地时间戳当成同一时钟。\n\n对齐后先找对应的一次梯度归约，比较每个 rank 进入通信前最后一个反向内核何时结束。如果 rank 0 最先到而 rank 5 最后到，前者记录的通信区间可能最长，真正的慢步却在后者的取数或计算。可以用 Holistic Trace Analysis 比较各 rank 的计算、等待和通信重叠，再回到异常进程的时间线核实。",
+          "research_query": "site:docs.pytorch.org torch profiler distributed trace ranks straggler DDP communication wait torch distributed debug timing hooks allreduce skew | site:docs.pytorch.org distributed profiling Holistic Trace Analysis straggler identification all ranks trace file communication computation overlap",
+          "references": [
+            {
+              "title": "Introduction to Holistic Trace Analysis — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/beginner/hta_intro_tutorial.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org torch.profiler profile schedule wait warmup active step trace_ready export_chrome_trace record_function PyTorch Profiler activities",
+      "references": [
+        {
+          "title": "torch.profiler — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/profiler"
+        }
+      ],
+      "spoken": "我先用不带分析器的训练循环确认慢在哪里出现，比如第几个 epoch 开始、是否只在长样本上出现。再用 torch.profiler 各取一段正常和变慢时的时间线。把 `next(it)` 放进单独的标记，这样能看见主进程等数据的时间，再对照拷贝、前向、反向和参数更新。",
+      "detail": "下面的函数接收已放在目标设备上的模型、至少有 12 批数据的加载器、优化器和损失函数。它会分两轮采样，分别生成 `train-6.json` 和 `train-12.json`，可以在 Perfetto 中打开。\n\n```python\nimport torch\nfrom torch.profiler import profile, schedule, record_function, ProfilerActivity\n\ndef capture(net, loader, opt, loss_fn, device):\n    acts = [ProfilerActivity.CPU]\n    if torch.device(device).type == \"cuda\":\n        acts.append(ProfilerActivity.CUDA)\n    it = iter(loader)\n    def save(p):\n        p.export_chrome_trace(f\"train-{p.step_num}.json\")\n\n    with profile(activities=acts, on_trace_ready=save,\n                 schedule=schedule(wait=2, warmup=1, active=3, repeat=2)) as p:\n        for _ in range(12):\n            with record_function(\"fetch\"):\n                x, y = next(it)\n            with record_function(\"transfer\"):\n                x = x.to(device, non_blocking=True)\n                y = y.to(device, non_blocking=True)\n            opt.zero_grad(set_to_none=True)\n            with record_function(\"forward_loss\"):\n                loss = loss_fn(net(x), y)\n            with record_function(\"backward\"):\n                loss.backward()\n            with record_function(\"update\"):\n                opt.step()\n            p.step()\n```\n\n每轮前两步不记录，第三步预热分析器，随后收集三步。比较两份时间线时，我会沿着下一步开始前最后一个完成的工作往前找。若 fetch 变长但始终被上一轮 GPU 计算覆盖，就不能把全部取数时间都算成训练损失。实际故障隔了几千步才出现时，要把采样窗口挪到对应区间。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG025-Q01"
+      ]
+    },
+    {
+      "prompt": "把一批数据分到多条 CUDA 流以后，吞吐几乎没提升。怎样从时间线和硬件计数判断是拷贝没重叠、显存带宽到顶，还是内核内部有流水线空泡？",
+      "title": "用多流时间线分清流水线空档和带宽瓶颈",
+      "probes": [
+        {
+          "question": "两个流没有数据依赖，为什么把每块的上传、计算、下载挨着提交，第二块的上传还是可能等到第一块算完？",
+          "answer": "考虑只有一个拷贝引擎、引擎按入队顺序执行的设备。流 A 先提交上传 A、计算 A、下载 A，流 B 再提交同样三步。拷贝队列看到的是上传 A、下载 A、上传 B、下载 B。下载 A 必须等计算 A 完成，却排在已经具备执行条件的上传 B 前面，导致计算 A 期间拷贝引擎闲置。\n\n如果输入都已就绪，可以先把两次上传分别排进各自的流，再提交各自的计算和下载。这样计算 A 期间就有机会上传 B，流内的依赖仍然成立。双向有独立引擎、硬件能重排时，这个阻塞未必存在，我会从拷贝轨道上检查第二次上传的起点。",
+          "research_query": "site:developer.nvidia.com CUDA overlap transfers streams concurrent copy execution order interleaved H2D D2H one copy engine example",
+          "references": [
+            {
+              "title": "How to Overlap Data Transfers in CUDA C/C++ | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/?p=883"
+            }
+          ]
+        },
+        {
+          "question": "你算的 23 毫秒是怎么排出来的？四块数据同时提交，是不是 8 毫秒就能全部算完？",
+          "answer": "假定上传、计算、下载各有一套独立资源，每个阶段同一时刻只处理一块，缓冲足够，计算内核已经占满计算资源。四次上传在第 2、4、6、8 毫秒完成。第一块从第 2 毫秒算到第 7 毫秒，第二块虽然第 4 毫秒就到了，也只能在第 7 毫秒接手，后面三块依次在第 12、17、22 毫秒算完。每块再花 1 毫秒下载，交付时刻就是 8、13、18、23。\n\n对耗时固定的三级流水线，`T(n)=t₁+t₂+t₃+(n−1)max(t₁,t₂,t₃)`。8 毫秒是首块延迟。若小内核能在同一张卡上并发，或拷贝与内核互相抢带宽，就得重新估计每一级的实际服务能力。",
+          "research_query": "site:docs.nvidia.com CUDA best practices guide staged concurrent copy execute number of streams estimates execution time",
+          "references": [
+            {
+              "title": "CUDA C Best Practices Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/10.0/pdf/CUDA_C_Best_Practices_Guide.pdf#page=34"
+            }
+          ]
+        },
+        {
+          "question": "既然切块能缩短流水线开头和结尾的等待，把四块切成六十四块是不是更好？",
+          "answer": "我会固定数据总量，把每次操作的固定成本单独列出来。举个算例，整批上传、计算、下载的纯工作时间分别是 8、20、4 毫秒，切成 n 块，每个阶段每块还占用 0.02 毫秒做准备。假设计算始终是最慢一级，理想总时间就是 `20+12/n+0.02(n+2)` 毫秒。四块约 23.12 毫秒，二十四块约 21.02 毫秒，六十四块反而要 21.51 毫秒。\n\n这里把固定开销简化成阶段内不可重叠的时间。真实内核切小后还可能连一轮 SM 都铺不满，单块时间不会按比例缩短。我会在估计的最低点附近扫几种块大小，分别看连续两块的完成间隔和主机提交有没有断档。",
+          "research_query": "site:docs.nvidia.com CUDA best practices smaller transfers overhead batching small transfers kernel launch latency stream chunk size",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "做双缓冲以后，偶尔第三块会混进第一块的数据。上传、计算、下载各在一条流上，应该在哪些位置加等待？",
+          "answer": "把第 i 块放在 `s=i%2` 对应的槽里。上传流拷完记 `ready[s]`，计算流先等这个事件，算完记 `computed[s]`，下载流等计算完成再拷回，最后记 `done[s]`。这只解决了同一代数据的先后顺序。轮到第三块复用第一块的槽时，如果输入输出共用同一片设备内存，上传流还得先等上一代 `done[s]`，否则会覆盖下载正在读的结果。\n\n主机这一端也有两段寿命。CPU 要等上次上传结束才可以改写页锁定输入，等下载结束才能读输出，还得保证上次输出已经被消费才允许下一次下载覆盖它。`cudaStreamWaitEvent` 只约束设备队列，CPU 读写前要自己查询或等待相应事件。",
+          "research_query": "site:docs.nvidia.com CUDA stream wait event record synchronization buffer reuse double buffering host pinned memory copy async",
+          "references": [
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            }
+          ]
+        },
+        {
+          "question": "我只在两个异步内核中间插了一次很短的库调用，原本并行的两条流就串行了。为什么连几微秒的操作都能有这么大影响？",
+          "answer": "我会先看库调用发到了哪条流。假设 A、B 都是默认标志创建的普通流，提交顺序是 A 上启动长内核，随后库把小操作发到传统默认流，接着再往 B 提交内核。在同一 CUDA 上下文里，传统默认流会等前面的普通流，后面的普通流又要等它，结果 B 间接等了整个 A。时间线上那个小操作可能只占一条细线，影响却贯穿两个大内核。\n\n我会让库显式使用调用方传入的流，再用事件表达必要依赖。每线程默认流的行为不同，带 `cudaStreamNonBlocking` 标志的流也不参与传统默认流的这种隐式同步。切换配置前得先找到原先靠这层顺序保证的数据依赖，否则看起来快了却可能读到旧值。",
+          "research_query": "site:docs.nvidia.com CUDA default stream legacy per thread nonblocking implicit synchronization default stream flag",
+          "references": [
+            {
+              "title": "Stream synchronization behavior",
+              "url": "https://docs.nvidia.com/cuda/archive/12.3.1/cuda-runtime-api/stream-sync-behavior.html"
+            }
+          ]
+        },
+        {
+          "question": "复制一块矩阵，按元素个数算出来有 800 GB/s，分析器里 DRAM 却只有 500 GB/s。这两个数应该信谁？",
+          "answer": "先看各自数的是什么。复制一亿个 FP32 元素，逻辑上读 4 亿字节再写 4 亿字节，耗时 1 毫秒，有效带宽就是 `8×10⁸/10⁻³=800 GB/s`。它回答的是这段程序每秒完成了多少有用的数据搬运。DRAM 计数器只统计测量区间内实际穿过显存接口的字节。源数据有一部分留在 L2、脏行的写回发生在区间外，都可能让这个数更小。\n\n反过来，如果每个线程隔很远取一个数，取回的扇区里只有少量字节有用，实际流量反而可能大于逻辑流量。我要对齐计时区间、单位和缓存状态，再看 L2 命中率和一次请求用了多少扇区，不能直接拿两者相除说显存利用率是多少。",
+          "research_query": "site:docs.nvidia.com CUDA best practices effective bandwidth requested actual bandwidth matrix copy bytes read write",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "Nsight Compute 首页显示 Memory Throughput 达到 92%，你为什么还要点开明细才敢说显存带宽满了？",
+          "answer": "这个汇总百分比可能由某一条很忙的内部通路决定。比如一组共享内存访问发生严重 bank conflict，一个 warp 的请求被拆成多轮处理，负责数据搬运的管线一直很忙，DRAM 却几乎没参与。此时继续增加显存带宽，冲突依然存在。\n\n我会展开吞吐明细，分别看 DRAM、L2、L1/TEX 和处理访存请求的波次。若 DRAM 只有 30%，共享内存的实际波次比理想值多很多，就回到热点指令核对线程访问地址。以 32 位元素的转置为例，列访问步长从 32 个元素改成 33 个，跨线程的 bank 映射就变了。再看波次和内核耗时是否一起下降，才能判断这条访问是不是关键瓶颈。",
+          "research_query": "site:docs.nvidia.com nsight compute throughput maximum constituent counters memory throughput SOL L1 TEX L2 DRAM breakdown",
+          "references": [
+            {
+              "title": "3. Compute Triage Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/"
+            }
+          ]
+        },
+        {
+          "question": "实际算力只到峰值的两成，是计算流水线有大量空泡，还是这种算法本来就只能跑这么快？",
+          "answer": "可以先算 Roofline 给出的上界。假设这条计算路径峰值是 100 TFLOP/s，显存带宽上限 2 TB/s，分界点是 `100/2=50 FLOP/字节`。假如内核每从显存搬一个字节只做 10 次浮点运算，吞吐上限就是 `min(100,2×10)=20 TFLOP/s`。这时跑到 19 TFLOP/s 已经接近这条带宽上界了。\n\n如果实际只有 4 TFLOP/s，就还有很大差距，需要再查访存延迟、并行度和同步。计算时必须用匹配指令和精度的算力上限，比如普通 FP32 内核不能套用半精度 Tensor Core 峰值。分母也要认准使用哪一级的流量，缓存复用带来的收益会改变相对于 DRAM 的算术强度。",
+          "research_query": "site:docs.nvidia.com Nsight compute roofline arithmetic intensity FLOPs bytes ridge point compute memory peak bandwidth hierarchical",
+          "references": [
+            {
+              "title": "3. Compute Triage Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/"
+            }
+          ]
+        },
+        {
+          "question": "分支效率看起来很好，可热指令平均每个 warp 只有 16 个线程在干活。还能怀疑代码里的 if 吗？",
+          "answer": "可以。比如 `if (lane<16) y+=x` 很短，编译器可能把它转换成带谓词的加法。指令由整个 warp 发射，只有谓词为真的 16 个线程更新结果。机器码里可能根本没有跳转，所以统计分支目标是否一致的指标依然好看。\n\n我会在对应 SASS 行上对照每条 warp 指令的活跃线程数和谓词为真的线程数。如果前者接近 32、后者接近 16，优先看谓词掩码。若两者都在 16 左右，就往前看是否有提前退出、分支路径分离，或者最后一组任务本来只有半个 warp。一次短掩码和在长循环里反复浪费半个 warp 代价不同，要以该行动态执行次数决定是否值得重新排布数据。",
+          "research_query": "site:docs.nvidia.com Nsight Compute source counters branch efficiency predicated on threads executed warp divergence predicates active threads",
+          "references": [
+            {
+              "title": "4. Nsight Compute — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/NsightCompute/index.html"
+            }
+          ]
+        },
+        {
+          "question": "我把开始和结束事件都记在第一条流里，测到的时间比最后一块结果回到主机还早。多条流的整批耗时应该怎么量？",
+          "answer": "第一条流的结束事件只保证它前面的依赖完成，其他流可能还在计算。可以单独建一条控制流，在它上面记录带计时的 `start`，让所有工作流先 `cudaStreamWaitEvent` 等待这个起点，再分别排上传、计算、下载。每条工作流在最后一次下载之后记录自己的 `done[i]`。\n\n然后让控制流依次等待所有已经提交记录的 `done[i]`，再记录 `stop`。主机等 `cudaEventSynchronize(stop)` 返回后，用 `cudaEventElapsedTime` 取起止差。这样计入了各条路径中最晚完成的一条，重叠部分只算一次。若还关心主机准备输入和处理输出的延迟，另用单调时钟包住整次调用，并让最后一个结果确实被读到后再停表。",
+          "research_query": "site:docs.nvidia.com cudaEventRecord cudaStreamWaitEvent multiple streams elapsed time timing synchronizing events non default stream",
+          "references": [
+            {
+              "title": "6.15. Event Management — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__EVENT.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com CUDA best practices concurrent copy and execute staged transfers nStreams tE tT asyncEngineCount effective bandwidth | site:docs.nvidia.com Nsight Compute throughput memory workload speed of light active SM scheduler issue efficiency dram bandwidth",
+      "references": [
+        {
+          "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.4 documentation",
+          "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+        },
+        {
+          "title": "Kernel Profiling Guide",
+          "url": "https://docs.nvidia.com/nsight-compute/pdf/ProfilingGuide.pdf#page=9"
+        }
+      ],
+      "spoken": "我先在 Nsight Systems 里把每块输入的 H2D、计算和 D2H 连起来。假设一块分别用 2、5、1 毫秒，四块串行是 32 毫秒。若两个方向能独立搬运，还能与计算并行，第一块需要 8 毫秒，之后理想情况下每 5 毫秒完成一块，四块共约 23 毫秒。这个数可以拿来对照实测时间线。",
+      "detail": "如果接近 32 毫秒且三段完全错开，我会先查是不是每块之后都等了全设备同步，或同一个事件把本来独立的流串起来了。若时间线已经重叠，但每个内核从 5 毫秒拉长到 8 毫秒，就要比较单独运行和并发运行时的带宽，检查拷贝与计算是否在争同一条显存通路。\n\n若内核独跑就慢，再用 Nsight Compute 看 DRAM 和计算管线离可持续上限有多远。两边都不高、调度器又经常找不到能发射的 warp，就沿热点指令看是在等数据、等同步，还是执行路径分歧让有效工作减少。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG035-Q13",
+        "infra:IG087-Q01",
+        "infra:IG156-Q05",
+        "infra:IG181-Q08"
+      ]
+    },
+    {
+      "prompt": "不改模型的 forward 和算子实现，怎么记录每次算子的输入形状、类型与执行耗时，还能查到它启动了哪些 GPU 内核？",
+      "title": "从框架算子追到 GPU 内核",
+      "probes": [
+        {
+          "question": "直接给所有 nn.Module 挂上前后钩子不就行了？在哪些模型上会漏掉你关心的操作？",
+          "answer": "假设残差块写成 `return x + F.gelu(self.proj(x))`。模块钩子能看到残差块和 `proj` 各自的输入输出，但 `F.gelu` 和加法没有单独的子模块，钩子不会告诉你两者各花了多久。另一个常见错误是把父模块和子模块的时间相加，子模块执行期间父模块的计时区间并没有停下来。\n\n我会用前后钩子维护当前模块调用栈，为记录补上诸如第八层前馈网络这样的业务位置。需要看具体张量操作时，再在分派层收集事件。共享权重的同一模块可能在一次前向中被调用多次，所以每次入栈都分配新的调用编号，退出时恢复上一级，不能只拿模块对象的地址作为一次调用的标识。",
+          "research_query": "site:docs.pytorch.org torch.nn.Module register_forward_hook forward pre hooks functional operations module __call__",
+          "references": [
+            {
+              "title": "torch.nn.modules.module.register_module_forward_hook — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.modules.module.register_module_forward_hook.html"
+            }
+          ]
+        },
+        {
+          "question": "能写一个最小拦截器吗？像 torch.cat 这样把张量放在列表里、还通过关键字传 out 的调用，也要能记录。",
+          "answer": "下面是 PyTorch 2.8 下记录普通稠密张量参数的例子。在启用 CPU 采集的 profiler 里写 `with Capture() as c:`，把原来的模型调用放进这个作用域，退出后读 `c.rows`。\n\n```python\nimport torch\nfrom torch.utils._python_dispatch import TorchDispatchMode\nfrom torch.utils._pytree import tree_leaves\nfrom torch.profiler import record_function\n\nclass Capture(TorchDispatchMode):\n    def __init__(self):\n        super().__init__()\n        self.rows = []\n\n    def __torch_dispatch__(self, func, types, args=(), kwargs=None):\n        kw = kwargs or {}\n        inputs = [(tuple(x.shape), tuple(x.stride()), str(x.dtype),\n                   str(x.device)) for x in tree_leaves((args, kw))\n                  if isinstance(x, torch.Tensor) and x.layout == torch.strided]\n        label = f\"op/{len(self.rows)}/{func}\"\n        self.rows.append((label, inputs))\n        with record_function(label):\n            return func(*args, **kw)\n```\n\n`tree_leaves` 会展开位置参数和关键字参数里的容器。实测 `torch.cat([x,x], dim=1, out=dst)` 在 CPU 上记作 `aten.cat.out`，能拿到两个输入和目标缓冲的元信息。这里保留了重复出现的参数，统计读写量时还需要区分 `out` 与输入。两个带下划线的模块属于内部接口，升级版本时应用这个小例子重新跑一遍。",
+          "research_query": "site:github.com/pytorch/pytorch torch.utils._python_dispatch TorchDispatchMode __torch_dispatch__ args kwargs tree_flatten python",
+          "references": [
+            {
+              "title": "pytorch/torch/utils/_python_dispatch.py at main · pytorch/pytorch · GitHub",
+              "url": "https://github.com/pytorch/pytorch/blob/main/torch/utils/_python_dispatch.py"
+            }
+          ]
+        },
+        {
+          "question": "采集器里只写了 rows.append(args)，没有复制张量，为什么原来能跑的模型打开采集后就显存不足了？",
+          "answer": "列表里的 Python 引用足以让张量继续存活。比如一层生成的临时激活最后一个消费者已经完成，本来对应存储可以被后续层复用，保留 `args` 后它仍被采集器引用。若存的恰好是大张量的一小段视图，连背后整块存储都可能被留住。训练时带梯度历史的输出还可能把更多中间对象留在图里。\n\n我会在回调里立刻把形状、步长、类型和设备转成小的不可变值，给记录条数设上限，避免闭包暗中捕获原张量。只做 `detach()` 仍然与原张量共享存储。即使用内置 profiler，打开 `record_shapes` 也可能暂时持有引用，所以要用相同输入分别测关闭采集、只记时间和加形状时的峰值。",
+          "research_query": "site:docs.pytorch.org profiler record_shapes holds references tensors refcount further copies performance overhead",
+          "references": [
+            {
+              "title": "torch.profiler — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/profiler"
+            }
+          ]
+        },
+        {
+          "question": "两次加法的输入都是 3×4 的 FP32 张量，为什么你还坚持要把 stride 一起记下来？",
+          "answer": "形状描述逻辑坐标，步长描述坐标增加 1 时地址跨过几个元素。连续的 `3×4` 张量步长通常是 `(4,1)`。如果从 `3×8` 张量取 `x[:,::2]`，形状同样是 `3×4`，步长却是 `(8,2)`。前者第一行读偏移 0、1、2、3，后者要读 0、2、4、6。把这个模式放大到整批数据，向量化和相邻线程能否合并访问都会受影响。\n\n我会先按步长拆开两组，再看后续算子是否插入了 `contiguous` 或复制。如果考虑预先转连续，要把这次复制和后面所有使用者的时间一起算。仅为一次加法额外读写全量输入，即使加法本身更快，也可能得不偿失。",
+          "research_query": "site:docs.pytorch.org torch tensor view strides transpose contiguous original shape contiguous view copy",
+          "references": [
+            {
+              "title": "torch.Tensor.view — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/2.15/generated/torch.Tensor.view.html"
+            }
+          ]
+        },
+        {
+          "question": "算子在业务线程上返回以后，内核才在 GPU 上开始。两个请求又共用一条流，你怎么知道这个内核归谁？",
+          "answer": "不能按内核启动时刻去找当时正活跃的请求。可以在实际提交 CUDA 调用的线程上，把算子调用编号压入 CUPTI 的外部关联栈，提交结束后弹出，同时开启外部关联、运行时或驱动 API 以及内核活动的采集。外部关联记录把自己的编号连到 CUDA 调用的 `correlationId`，再用这个 ID 找到对应的设备活动。这样即使设备排队很久，提交关系仍然保留。\n\n若框架把任务交给线程池，编号也要随任务传过去，在工作线程上恢复，业务线程打的标记不会自动覆盖它。动态合批时，一个内核可能同时服务两个请求，我会把它归到批次并保存成员关系，避免把整段执行时间给每个请求各算一次。",
+          "research_query": "site:docs.nvidia.com cupti activity external correlation push external correlation id thread cuda API multiple request mapping launch kernel",
+          "references": [
+            {
+              "title": "7.31. CUpti_ActivityExternalCorrelation — Cupti",
+              "url": "https://docs.nvidia.com/cupti/13.3.1/api/structCUpti__ActivityExternalCorrelation.html"
+            },
+            {
+              "title": "2. Usage — Cupti",
+              "url": "https://docs.nvidia.com/cupti/main/main.html"
+            }
+          ]
+        },
+        {
+          "question": "打开 torch.compile 后，原来日志里有十几次逐元素操作，现在只看到一次 Triton 内核。你还怎么给每个操作报耗时？",
+          "answer": "我会把“这一组操作编译成什么”和“编译后的代码跑了多久”分别记录。比如偏置加法、激活和残差相加融合以后，中间结果可以一直留在寄存器里，机器上只执行一段联合计算。原来三次读写和启动的边界已经消失了，把融合内核的时间平均分成三份没有物理依据。\n\n我会先热身到目标形状编译完成，在稳定运行的轨迹里找到编译区域、实际启动的内核和持续时间，再结合生成代码把参与融合的图节点列出来。如果一定要估计其中一个操作的影响，可以构造有无这个操作的两个可比版本，检查生成的代码和访存有没有一起变化。差值只能解释整个变更的边际成本。",
+          "research_query": "site:docs.pytorch.org torch.compile profiling torch compiled region triton kernel fusion profiler original aten ops",
+          "references": [
+            {
+              "title": "Profiling to understand torch.compile performance — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_profiling_torch_compile.html"
+            }
+          ]
+        },
+        {
+          "question": "CUDA Graph 捕获时算子日志很全，到了循环重放却只剩一个 launch。是不是采集器从第二轮起就失效了？",
+          "answer": "图捕获会执行主机端那段调度逻辑，把设备工作和依赖记录到图里。重放时主机提交的是整张可执行图，Python 里原来逐个调用的算子不会再走一遍。因此不能把捕获阶段看到的算子调用次数直接当成每个请求真实发生的 Python 调用次数。\n\n我会给每张图的版本保留捕获时的形状和节点信息，另外给每次重放关联批次编号。先用 Nsight Systems 的 `--cuda-graph-trace=graph` 查看整图的运行间隔和耗时。如果慢在某一次重放内部，再在短窗口里切成 `node` 粒度定位具体的拷贝或内核。节点跟踪会增加开销，最终比较两版吞吐时应回到相同、较轻的采集设置。",
+          "research_query": "site:docs.nvidia.com nsight systems CUDA graph trace node graph replay CUDA kernels activity node launches graph trace overhead",
+          "references": [
+            {
+              "title": "User Guide — Nsight Systems",
+              "url": "https://docs.nvidia.com/nsight-systems/UserGuide/"
+            }
+          ]
+        },
+        {
+          "question": "压测并发越高，采集到的内核数量反而越少。怎么区分是合批效率提高了，还是采集工具自己跟不上？",
+          "answer": "我会先从业务侧独立拿到同一个窗口的完成请求数、每批大小和实际执行的批次数。合批变大时，每个请求分摊的内核数会降，但相同形状、相同执行路径下每批的内核数应该相对稳定。若连固定批大小复放时都少了很多，就要查采集链路。\n\n用 CUPTI 时可以读取 `cuptiActivityGetNumDroppedRecords` 的丢记录数，检查缓冲区申请是否及时、回调里有没有同步写磁盘，结束时是否等设备工作完成并把尾部记录刷出。可以把回调改成只移交缓冲区，让后台线程解析，或缩短采集窗口再跑一次。发生丢失的区间不能直接拿来推算单批内核数，因为最繁忙的时段恰好最容易丢记录。",
+          "research_query": "site:docs.nvidia.com CUPTI activity buffer dropped records cuptiActivityGetNumDroppedRecords overhead asynchronous buffer limit flush",
+          "references": [
+            {
+              "title": "6.1. CUPTI Activity API — Cupti",
+              "url": "https://docs.nvidia.com/cupti/api/group__CUPTI__ACTIVITY__API.html"
+            }
+          ]
+        },
+        {
+          "question": "业务代码一行没改，采集出来却显示 CPU 发射内核特别慢。你怎么证明这个瓶颈不是自己制造的？",
+          "answer": "我会先做一个受控实验，固定输入和线程数，轮换测试原始调用、只开框架计时和再加 Python 拦截器三种配置。尤其要单独测小算子，因为每次遍历参数、创建标签和写记录都要付一次固定成本，算子越短，观察成本占比越高。\n\n例如用上面的拦截器，单线程 CPU 上对 32 个元素连续做 100 次加法，用 `torch.utils.benchmark.Timer` 重复测试。两轮无拦截的中位耗时都约 0.20 毫秒，加拦截后约 2.9 和 4.1 毫秒。这只是短操作对采集敏感的例子。若 GPU 时间线的发射间隙也只在开拦截时出现，我会缩小采集窗口，用无拦截运行的整段时间报告性能。",
+          "research_query": "site:docs.pytorch.org profiling performance overhead stack tracing torch profiler record shapes benchmark timer warmups overhead measurements torch.utils.benchmark",
+          "references": [
+            {
+              "title": "torch.profiler — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/profiler"
+            }
+          ]
+        },
+        {
+          "question": "模型里有几十个同名的矩阵乘，反向传播里看到一个很慢的梯度计算，怎么找到产生它的那次前向调用？",
+          "answer": "反向执行顺序取决于梯度依赖。分叉的计算图里，按前向日志倒着数第几个矩阵乘很容易配错。PyTorch 的 `emit_nvtx` 可以给前向范围标上 `seq=N`，创建反向 Function 时会把对应序号存下来。反向执行该对象的 `apply` 时，外层范围会显示 `stashed seq=N`。在同一次迭代里结合前向线程和这个编号，就可以回到相应的前向范围。\n\n具体排查时，我会从慢内核沿启动关系找到所在的反向 Function，再到前向标签里看模块路径、这次调用的输入大小和步长。一次前向矩阵乘可能要分别计算输入梯度和权重梯度，二者形状可以不同，所以还要对照哪个输入需要梯度，不能仅按名字或形状配对。",
+          "research_query": "site:docs.pytorch.org torch autograd profiler sequence number forward backward stashed seq emit_nvtx correlation backward",
+          "references": [
+            {
+              "title": "Automatic differentiation package - torch.autograd — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/autograd.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:pytorch.org TorchDispatchMode logging operations tensors metadata dispatch mode profiler shapes cuda trace module | site:docs.pytorch.org profiler record_function labels cpu trace chrome kernels activity profiler pytorch | site:docs.nvidia.com CUPTI kernel correlationId runtime API activity tracing correlation ID",
+      "references": [
+        {
+          "title": "TorchDispatchMode for Debugging, Testing, and More - frontend API - PyTorch Developer Mailing List",
+          "url": "https://dev-discuss.pytorch.org/t/torchdispatchmode-for-debugging-testing-and-more/717"
+        },
+        {
+          "title": "record_function — PyTorch 2.16 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/generated/torch.autograd.profiler.record_function.html"
+        },
+        {
+          "title": "2. Usage — Cupti",
+          "url": "https://docs.nvidia.com/cupti/main/main.html"
+        }
+      ],
+      "spoken": "在 PyTorch 即时执行模式下，我会把采集器装在模型调用的外层。用 TorchDispatchMode 拦到实际分派的算子，给这次调用分配一个编号，只提取输入张量的形状、步长、类型和设备。再用同一个编号给 profiler 里的 CPU 区间打标签，就能从一次具体调用往下追它提交的 GPU 工作。",
+      "detail": "比如同一个线性层先处理 512 个 token，又处理 1 个 token，光按算子名汇总会把两个耗时分布混在一起。我会同时采 CPU 和 CUDA 活动，在标记区间里找实际的 CUDA 启动调用，沿时间线的关联箭头追到对应内核。自己解析底层轨迹时，可以用 CUPTI 的 `correlationId` 连接启动调用和设备活动。\n\n记录里分开保存主机区间、各内核的执行区间以及所在流。一次调用可能启动好几个内核，也可能只做视图变换，根本没有内核。最后按输入特征分组，挑出累计开销高的那组，在关闭拦截器的情况下重测，确认优化对真实请求有用。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG134-Q12"
+      ]
+    },
+    {
+      "prompt": "Nsight Compute 里的 Speed Of Light（SOL）百分比是怎么算的？拿到一份报告，你会据此先改哪部分代码？",
+      "title": "读懂 SOL 吞吐百分比",
+      "probes": [
+        {
+          "question": "同一个计数器，后缀换成 active 显示 90%，换成 elapsed 就只有 45%。哪个数字反映了这次内核的效率？",
+          "answer": "两个数各自回答一个问题。假定只有一个实例，峰值每周期 4 次，整个区间经过 1,000 个周期，其中按该指标定义只有 500 个活跃周期，共完成 1,800 次操作。按活跃周期归一化是 `1800/(500×4)=90%`，按全部经过的周期算就是 `1800/(1000×4)=45%`。\n\n如果目标是缩短整个内核，我先看 elapsed。这个例子说明资源一旦活跃就已经比较忙，更值得追的是剩下的时间为什么用不上它。可以结合各 SM 的活跃周期分布和工作波次，检查是不是网格太小，或前半段只搬数据、后半段才开始计算。多实例汇总时还要确认两个指标的作用域和聚合方式一致。",
+          "research_query": "site:docs.nvidia.com nsight compute pct_of_peak_sustained_active elapsed unit active cycles average throughput Example",
+          "references": [
+            {
+              "title": "3. Compute Triage Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/"
+            }
+          ]
+        },
+        {
+          "question": "一个半精度矩阵乘的 Compute SOL 有 88%，是否足以说明 Tensor Core 已经发挥了接近九成的算力？",
+          "answer": "还缺一层证据。SM Throughput 汇总了多项子指标，显示的是其中较高的那一项。假如大量地址计算和循环控制占住了指令发射机会，SM 吞吐可以很高，真正执行矩阵乘加的管线却还在等数据。半精度输入本身也不能保证编译器选中了矩阵乘加指令。\n\n我会先看吞吐明细里到底是哪一项接近 88%，再去 SASS 核对目标架构上的矩阵指令和它们的执行次数。如果要回答模型的有效算力，还会按矩阵逻辑形状算 `2MNK/耗时`。内核为适配分块而补零的部分也可能在硬件上做了乘加，管线很忙的同时，有效算力仍然可能偏低。",
+          "research_query": "site:docs.nvidia.com profiling guide nsight compute metric throughput maximum of constituents breakdown sm__throughput Tensor core pipeline utilization | site:docs.nvidia.com nsight compute triage compute throughput breakdown issue slots SOL tensor core peak pipes",
+          "references": [
+            {
+              "title": "3. Compute Triage Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/"
+            }
+          ]
+        },
+        {
+          "question": "服务器上只能用命令行。你会怎么查出 SM Throughput 的 88% 究竟来自哪个计数器？",
+          "answer": "先在目标机器上查当前版本和芯片支持的完整指标名，再只采目标内核的一次执行。下面假设目标内核名为 `my_kernel`，并且要跳过两次匹配的预热启动。\n\n```bash\nncu --query-metrics --query-metrics-mode suffix --metrics sm__throughput\nncu -k my_kernel --launch-skip 2 --launch-count 1 --metrics sm__throughput.avg.pct_of_peak_sustained_elapsed,breakdown:sm__throughput.avg.pct_of_peak_sustained_elapsed ./app\n```\n\n`breakdown:` 让工具展开汇总指标依赖的输入项。我会找与顶部读数相近的那项，如果它仍是一组资源的汇总，再继续拆解。实际程序中同名内核可能处理多种尺寸，报告里的网格大小和调用位置也得与目标样本对得上。",
+          "research_query": "site:docs.nvidia.com Nsight Compute CLI --metrics breakdown sm__throughput --query-metrics breakdown:sm__throughput.avg.pct_of_peak_sustained_elapsed",
+          "references": [
+            {
+              "title": "5. Nsight Compute CLI — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html"
+            }
+          ]
+        },
+        {
+          "question": "看到报告里的 `.min`、`.avg`、`.max` 差距很大，能说这次内核运行期间性能忽高忽低吗？",
+          "answer": "要先看聚合发生在哪个维度。对常见的硬件计数器，后缀表示把同类硬件实例上的数值取最小、平均或最大。以四个 SM 的执行指令数为例，假设各自是 100、100、100、900，报告就会给出最小值 100、平均值 300、最大值 900。即使每个 SM 从头到尾都以恒定速度工作，这组数字也可能成立。\n\n我会先核对计数器代表的是 SM、SM 子分区还是缓存切片。比如不规则稀疏矩阵按行分块，各行非零元数量差别很大，少数块就可能承担绝大部分工作。这时可以按非零元数量重新划分任务，再看各实例的工作量差距和整段耗时。要观察随时间的起伏，需要带时间戳的采样数据。",
+          "research_query": "site:docs.nvidia.com nsight compute metric structure max min avg rollups SM imbalance imbalance sm instances counters per instance | site:docs.nvidia.com nsight compute per instance max min avg roll up counters instances imbalance Sm throughput min max",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "计算有 85%，DRAM 也有 80%，加起来早就超过 100% 了。这两个数能拿来估算减少一半计算量能提速多少吗？",
+          "answer": "它们有各自的分母，计算和搬运还可以同时发生，两个百分比不能当成互斥的时间份额。先假设 85% 对应的那条计算管线和 DRAM 都按整个内核的时间归一化，频率不变。把原来耗时记为 T，单看工作量，计算至少需要 `0.85T`，显存搬运至少需要 `0.80T`。\n\n如果只把该计算管线的工作减半，字节数不变，两项的理想下界就变成 `max(0.425T,0.80T)=0.80T`，即使完全重叠，最多也就约 1.25 倍。真实运行里两条路径可能互相依赖，还会受到其他管线限制。这个估算能告诉我，若目标是接近两倍，还得同时设法减少显存流量。",
+          "research_query": "site:docs.nvidia.com Nsight compute speed of light both high compute memory simultaneously roofline instruction redundancy bottleneck",
+          "references": [
+            {
+              "title": "3. Compute Triage Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/"
+            }
+          ]
+        },
+        {
+          "question": "把网格从 160 个 block 加到 161 个，工作只多了一点，SOL 却几乎减半。怎么解释这种突变？",
+          "answer": "假设有 80 个 SM，这个内核受资源限制，每个 SM 同时只能驻留两个 block。160 个刚好铺满一轮，若每块耗时接近，第 161 个就要等一个位置空出来才能启动。最后全卡可能只剩这一个 block 在跑，而统计经过周期时，其余 SM 的空闲也会拉低平均值。\n\n在每块执行时间相同、独占 SM 末块也不加快的简化模型里，两轮的块槽位利用率只有 `161/(2×160)≈50.3%`。这个比例用来解释突变，并不等于精确的 SOL。我会看 `Waves Per SM` 和各 SM 的活跃周期，再尝试更小的分块，或降低每块资源占用，让末轮工作更均匀地分到整张卡上。",
+          "research_query": "site:docs.nvidia.com Nsight Compute waves per SM tail effect fractional waves grid number blocks 1.1 low throughput | site:developer.nvidia.com tail effect GPU performance block waves SM quantization blocks cuda tail",
+          "references": [
+            {
+              "title": "CUDA Pro Tip: Minimize the Tail Effect | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/cuda-pro-tip-minimize-the-tail-effect/"
+            }
+          ]
+        },
+        {
+          "question": "同一个内核在同一张卡上两次 Compute SOL 都接近 90%，为什么一次是 100 微秒，另一次却要 125 微秒？",
+          "answer": "按周期归一化的比例相同，不能保证每秒走过的周期数相同。举个只考虑 SM 时钟的例子，如果两次都花 15 万个周期，第一次频率 1.5 GHz，时间就是 100 微秒，第二次降到 1.2 GHz，就会变成 125 微秒。只要每个周期做的工作相近，计算管线的 SOL 可以几乎没变。\n\n我会在报告里同时读经过周期、SM 频率和持续时间，再检查分析器是否控制了时钟、是否有功耗或温度限制。若周期数也明显变化，就要查执行路径和缓存行为。对主要等待显存的内核还得看显存时钟，直接按 SM 频率做比例换算会错估整段耗时。",
+          "research_query": "site:docs.nvidia.com nsight compute clock control base boost clock percentage throughput cycles reproducibility duration differences",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "我给编译器加了寄存器上限，Occupancy 上去了，内存 SOL 也上去了，内核却更慢。应该查什么？",
+          "answer": "先查提高驻留量付出了多少额外访存。寄存器上限压得太低时，原本可以留在寄存器里的中间值可能被写到线程私有的 local memory，用到时再读回来。即使这些读写大部分命中缓存，也会占用加载存储管线和缓存带宽，所以更高的内存吞吐可能全花在额外指令上了。\n\n我会把两次编译的寄存器数、`ptxas` 报出的 spill loads 和 stores、运行时 local 访问量放在一起看。动态下标访问的局部数组也可能本来就在 local memory，不能看到 local 就断定溢出。若只有新版本的溢出和相关指令明显增加，就逐步放宽寄存器限制，找出能隐藏延迟又不用频繁换入换出的配置。",
+          "research_query": "site:docs.nvidia.com nsight compute Memory workload analysis local memory spills registers high throughput uncoalesced local memory source compiler spills",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "一个查表内核的计算和显存 SOL 都很低，可驻留的 warp 明明很多。为什么这些 warp 没能把访存延迟藏起来？",
+          "answer": "驻留只说明硬件为它分配了执行资源。比如每个线程反复执行 `i=next[i]`，下一次读取的地址必须等上一次的返回值。若多个 warp 差不多同时进入这段依赖链，调度器手里虽然有很多活跃 warp，却可能连一个能立即发射的都找不到。显存侧同时在途的请求不足，带宽自然也上不去。\n\n我会先确认发射槽经常空着、可发射 warp 数偏少，再看热点指令是否大量等待长记分牌依赖，回查生产数据的加载。若业务允许，可在一个线程里交错推进几条互不依赖的查询链，或先把独立请求组批。这样即使单次加载延迟没变，单位时间也能完成更多次查询。",
+          "research_query": "site:docs.nvidia.com nsight compute SOL warp schedulers eligible issue slots long scoreboard short scoreboard latency bound dependent loads",
+          "references": [
+            {
+              "title": "3. Compute Triage Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/"
+            }
+          ]
+        },
+        {
+          "question": "一个长内核的计算和显存吞吐平均都在 45% 左右，怎么判断它是全程都不够忙，还是前半段搬数据、后半段做计算？",
+          "answer": "光凭均值分不出来。假设两段等长，第一段 DRAM 有 90%、计算接近零，第二段刚好相反，那么全程平均和两条管线每时每刻都保持 45% 是一样的。前一种情况有机会把下一块的加载提前到当前块的计算里，后一种则要找两边同时用不满的原因。\n\n对足够长的内核，我会用 Nsight Compute 的 PM Sampling 采集带 GPU 时间戳的计算和显存指标，把两条曲线画在同一时间轴，优先选能在同一遍采到的指标。若两者交替出现峰值，就对照代码中的分阶段循环和同步点。采样间隔必须比要观察的阶段短得多，否则短促的交替仍会被平均掉。",
+          "research_query": "site:docs.nvidia.com nsight compute PM sampling timeline varying throughput phases kernel compute memory time series samples",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com nsight compute profiling guide throughput SOL percentage of peak sustained elapsed metrics maximum constituent counter | site:docs.nvidia.com Nsight compute throughput SOL bottleneck max throughput constituent speed of light triage 80 instruction",
+      "references": [
+        {
+          "title": "2. Profiling Guide — NsightCompute",
+          "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+        },
+        {
+          "title": "3. Compute Triage Guide — NsightCompute",
+          "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/"
+        }
+      ],
+      "spoken": "SOL 看的是某项硬件资源在测量期间达到了额定可持续吞吐的多少。以按经过周期统计的指标为例，可以理解成实际完成的工作量除以这段时间内该资源按峰值能完成的工作量。首页的计算和内存百分比是汇总值，我会先展开找到占比最高的那条具体管线，再问它做的工作有没有必要。",
+      "detail": "假设同一计数口径下，一条管线每周期能处理 4 个工作单元，经过 1,000 周期处理了 3,600 个，对应 SOL 就是 `3600/(4×1000)=90%`。如果它处理的是重复加载，消掉重复请求可能比设法让剩下的 10% 也忙起来更有效。\n\n我通常把报告和源码对在一起看。计算管线接近上限，先数有没有可消除的指令，显存接口接近上限，先算按算法最低需要读写多少字节。两边都低，就转向调度器，看是缺少可运行的线程块，还是已有的 warp 都在等前一条指令的结果。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG137-Q16"
+      ]
+    },
+    {
+      "prompt": "如果让你给线上推理服务做一个 Timing 插件，底层怎么计时？为什么不直接对每个请求都开 Nsight Systems 或 Nsight Compute？",
+      "title": "在线推理的异步计时插件",
+      "probes": [
+        {
+          "question": "同一批请求，CPU 计时 50 微秒就从推理函数返回了，事件测出 8 毫秒，用户却等了 25 毫秒。三个结果怎么对上？",
+          "answer": "可以给这三个读数各画一段区间。主机只用 50 微秒就把启动命令提交到流里，函数随即返回。假如这条流前面还有 15 毫秒的旧工作，排在旧工作之后的开始事件也要等到那时才能落下时间戳。接下来这对事件之间经过 8 毫秒，最后后处理和发送又花 2 毫秒，用户就等了约 25 毫秒。\n\n50 微秒通常和设备队列的等待重叠，不能再额外加一次。我会在日志里记录主机提交起止、输出真正可用和发出结果的时刻，并把旧工作的排队从时间线上找出来。主机发现结果完成的时间还可能晚于实际完成，尤其是插件隔一段时间才轮询一次时。",
+          "research_query": "site:docs.nvidia.com cuda C++ programming guide cudaEventRecord async stream queue elapsed time host launch work before interval difference timing",
+          "references": [
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            }
+          ]
+        },
+        {
+          "question": "事件池为了省开销反复用同一对 event，偶尔出现上一批的时间被记到下一批。你会怎么改这个池子？",
+          "answer": "`cudaEventRecord` 会覆盖这个句柄此前记录的状态。后台还没读完上一批的起止时间，提交线程就再次记录同一个结束事件，后台查询的就可能是新一批。另一个容易漏掉的情况是，从未记录过的事件代表空工作，查询它也可能立即返回成功。\n\n我会给每对事件规定唯一的当前持有者。申请时连同批次号和代次一起交出，只有两次记录都成功，才把它发布到待收集队列。收集线程看到 `cudaErrorNotReady` 就暂时保留，成功后读出耗时、写入对应批次，最后才允许复用。其他错误单独上报。如果池子已经空了，这次跳过设备采样并增加缺失计数，避免阻塞业务线程。",
+          "research_query": "site:docs.nvidia.com cudaEventQuery event never recorded returns success cudaEventRecord overwrites event state cudaErrorNotReady previous launches",
+          "references": [
+            {
+              "title": "6.15. Event Management — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__EVENT.html"
+            }
+          ]
+        },
+        {
+          "question": "既然轮询会发现得晚，能不能直接在流尾挂一个 cudaLaunchHostFunc，在回调里读取事件耗时、写日志？",
+          "answer": "流里的主机函数会等它前面的设备工作完成才执行，但这个函数内部不能调用 CUDA API，直接调 `cudaEventElapsedTime` 就违反了接口约束。更重要的是，后续排进同一条流的工作要等这个函数返回。回调里如果做磁盘写入、网络上报或等待一把繁忙的锁，短短一行日志就可能让下一批推理停下来。\n\n如果确实需要通知，我只会在回调里把已预先分配的记录索引放入一个有界队列，立即返回。真正查询事件和聚合留给普通后台线程。若只关心设备经过时间，稍晚读取并不会改变已经记录的两个时间戳，后台轮询通常就够了。",
+          "research_query": "site:docs.nvidia.com cudaLaunchHostFunc host function no CUDA API stream callback synchronization blocks work timing cuda docs | site:docs.nvidia.com cudaLaunchHostFunc cuda runtime no CUDA calls stream execution control function",
+          "references": [
+            {
+              "title": "6.17. Execution Control — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__EXECUTION.html"
+            }
+          ]
+        },
+        {
+          "question": "插件用两个事件把一次模型执行夹住，测到 12 毫秒。为什么把这一批的 GPU 内核时长都加起来只有 9 毫秒？",
+          "answer": "事件量的是两个时间戳之间经过了多少时间。比如第一个内核执行 4 毫秒，主机要根据一段结果决定下一次提交，流空等 3 毫秒，第二个内核又执行 5 毫秒，事件就会报 12 毫秒。其他流插入的工作、跨流等待和没有算进内核清单的拷贝，也可能拉开两者的差距。\n\n我会在时间线上把属于这个批次的设备活动区间合并，看看剩下的空档对应什么。若多个内核本来就在不同的流上重叠执行，直接相加甚至可能比事件区间长。在线指标可以明确命名成批次设备区间耗时，真正需要设备执行的净时长时再取相关活动区间的并集。",
+          "research_query": "site:docs.nvidia.com cudaEventElapsedTime non NULL stream asynchronous other stream operations may execute in between events timing resolution",
+          "references": [
+            {
+              "title": "Event Management",
+              "url": "https://docs.nvidia.com/cuda/archive/10.2/cuda-runtime-api/group__CUDART__EVENT.html"
+            }
+          ]
+        },
+        {
+          "question": "模型做了流水线并行，第一层在 0 号卡，最后一层在 1 号卡。能把开始和结束事件各放一张卡上吗？",
+          "answer": "两张卡上的事件能用来表达部分同步关系，但不能把它们配成一对传给 `cudaEventElapsedTime`。每个事件在创建时归属某个设备，记录时要与流所属设备匹配，计算时间差的两个事件也要属于同一设备。跨卡的 `cudaStreamWaitEvent` 可以成功，并不意味着两张卡共享一套可相减的事件时钟。\n\n我的做法是按设备管理事件池，每个流水段各有一对本地事件。用请求和微批编号把各段串起来，再在同一个主机进程用单调时钟量入口到最终输出可用的时间。这样能看出哪一段服务时间最长，也能保留通信和等待的影响。多个微批可能同时占用不同设备，不能把各卡时间全加起来充当整批延迟。",
+          "research_query": "site:docs.nvidia.com CUDA multi device event cudaEventElapsedTime different devices cudaEventRecord stream associated device cudaSetDevice",
+          "references": [
+            {
+              "title": "3.4. Programming Systems with Multiple GPUs — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/multi-gpu-systems.html"
+            }
+          ]
+        },
+        {
+          "question": "插件显示每步解码只要 10 毫秒，用户却说文字经常卡一下再一次冒出好几个字。应该给计时器补哪些点？",
+          "answer": "我会把服务端生成 token、把非空内容交给发送层、客户端收到非空内容这三个位置分别计时。举个例子，服务端每 10 毫秒产出一个 token，网关却每积满 8 个才转发。设备耗时很稳定，客户端看到的相邻两包却可能相隔 80 毫秒。给每个包记下承载的 token 数，才能把生成慢和发送缓冲区分开。\n\n假如每包恰好一个 token，收到首个和最后一个内容包的时间分别是 `t₁`、`tₙ`，平均间隔是 `(tₙ−t₁)/(n−1)`，只有一个 token 时不计算。合包后还要单独看包间隔的分布和最长停顿，平均到单个 token 会把这种卡顿抹平。",
+          "research_query": "site:docs.nvidia.com genai perf time to first token inter token latency multiple tokens response formula request latency streaming tokens",
+          "references": [
+            {
+              "title": "AIPerf Metrics Reference | NVIDIA AIPerf Documentation",
+              "url": "https://docs.nvidia.com/aiperf/v0.7.0/reference/ai-perf-metrics-reference"
+            }
+          ]
+        },
+        {
+          "question": "一次 16 个请求的动态合批在 GPU 上跑了 8 毫秒，每个请求的推理耗时该填 8 毫秒还是 0.5 毫秒？",
+          "answer": "若这 16 个请求一起进入同一次执行，并且都要等它结束才能得到结果，每个请求都实实在在经历了这 8 毫秒。把用户延迟写成 0.5 毫秒会低估等待。反过来，按执行统计设备区间时，这一批只发生了一次，不能把 16 条请求记录里的 8 毫秒相加，报告 GPU 工作了 128 毫秒。\n\n我会分别记一条批次执行记录和 16 条请求关联。`8/16=0.5` 毫秒是按请求数平均分摊的批次成本，适用于比较等长负载的单位处理成本。如果请求长度差距很大，平均分摊更不能代表各自的实际计算量，还要区分这轮参与的序列数和处理的 token 数。",
+          "research_query": "site:docs.nvidia.com triton metrics inference request duration count execution batch size inference count compute infer duration",
+          "references": [
+            {
+              "title": "Statistics Extension — NVIDIA Triton Inference Server",
+              "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/protocol/extension_statistics.html"
+            }
+          ]
+        },
+        {
+          "question": "十台机器分别报了一个 P99，监控平台按各自请求数加权平均，能得到整个服务的 P99 吗？",
+          "answer": "举一个两台机器的例子。A 收到 9,900 个请求，全部耗时 10 毫秒，B 收到 100 个请求，全部耗时 1 秒。两个 P99 按请求数加权得到 19.9 毫秒。可是把一万条样本一起排序，按最近秩取第 9,900 个值，仍然只有 10 毫秒。聚合之前只留下分位点，会丢掉恢复全局排序所需的分布信息。\n\n我会让每个实例按统一边界上报耗时直方图。使用 Prometheus 经典直方图时，先对相同统计窗口的桶计数求速率，再按 `le` 汇总，最后调用 `histogram_quantile(0.99, …)`。它在桶内做估计，因此在关心的延迟范围要设更细的桶。",
+          "research_query": "site:prometheus.io docs histograms quantiles aggregate multiple instances histogram_quantile latency summaries P99",
+          "references": [
+            {
+              "title": "Histograms and summaries | Prometheus",
+              "url": "https://prometheus.io/docs/practices/histograms/"
+            }
+          ]
+        },
+        {
+          "question": "只能保存 1% 的详细记录，又要求慢请求出现时尽量能回看。能不能等发现请求很慢，再去补采它前面的 GPU 事件？",
+          "answer": "结束时才知道慢，已经错过了记录开始事件的机会。可以事后决定保留哪些已经采到的数据，却不能让 GPU 回到过去补打时间戳。若限制主要在存储，我会给每个请求记低成本的阶段时间，把较详细的记录先放到有容量限制的缓冲里。结束后优先保留错误和高延迟样本，再用剩余预算随机留下一部分正常样本作对照。\n\n如果连记录事件的成本也只能承担 1%，则必须在批次开始前抽样，未抽中的请求只能依靠基础阶段时间定位。还要分开存全量耗时直方图和偏向慢请求的诊断样本。拿后者直接算 P99，会把采样策略制造的偏差误当成系统变慢。",
+          "research_query": "site:opentelemetry.io sampling head tail latency decision buffer traces decision_wait sampling latency",
+          "references": [
+            {
+              "title": "Tail Sampling with OpenTelemetry: Why it’s useful, how to do it, and what to consider | OpenTelemetry",
+              "url": "https://opentelemetry.io/blog/2022/tail-sampling/"
+            }
+          ]
+        },
+        {
+          "question": "用户在推理中途取消请求了，插件应该立刻结束计时并回收事件吗？这条样本算进延迟分布吗？",
+          "answer": "我会把客户端生命周期和设备工作生命周期分开。假设请求在第 40 毫秒取消，已经提交的批次到第 55 毫秒才完成。用户侧记录取消时刻和终止原因，调度器不再为它安排后续解码。已提交批次的计时仍跟随真实完成事件，尤其是批次里还有其他请求时，不能因为一个用户断开就把整批的事件放回池里。\n\n成功请求的完成延迟分布单独统计，同时保留取消率、超时率和从入队到取消的等待分布。若慢请求纷纷在超时前退出，只看成功请求的 P99 会出现越拥堵数值反而越好的假象。排队期间就取消的请求则只产生主机侧记录，不应生成一次零毫秒的 GPU 执行。",
+          "research_query": "site:docs.nvidia.com triton request cancellation inference backend already executing cancellation requests metrics client disconnect",
+          "references": [
+            {
+              "title": "Request Cancellation — NVIDIA Triton Inference Server",
+              "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/archives/triton-inference-server-2670/user-guide/docs/user_guide/request_cancellation.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com CUDA runtime event elapsed time asynchronous query event record overhead cudaEventElapsedTime cudaErrorNotReady | site:docs.nvidia.com nsight compute profiling overhead kernel replay serialization clock cache control | site:docs.nvidia.com nsight systems tracing overhead profiling duration trace size production",
+      "references": [
+        {
+          "title": "Event Management",
+          "url": "https://docs.nvidia.com/cuda/archive/10.2/cuda-runtime-api/group__CUDART__EVENT.html"
+        },
+        {
+          "title": "2. Profiling Guide — NsightCompute",
+          "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+        },
+        {
+          "title": "Release Notes — Nsight Systems",
+          "url": "https://docs.nvidia.com/nsight-systems/ReleaseNotes/index.html"
+        }
+      ],
+      "spoken": "我会让插件保留两种时间。请求进队、拿到批次、首个结果可发送和响应结束，用主机单调时钟记录。对于抽中的批次，再在实际工作流上用一对 CUDA 事件包住推理，把事件句柄交给后台线程异步读数。这样主请求线程提交完工作就能继续服务下一批。",
+      "detail": "比如一次请求从入队到首个结果用了 45 毫秒，进批次前就等了 30 毫秒，而同一批次的预填充在设备上只占 11 毫秒。此时我会先查调度侧怎么攒批。两套计时靠批次编号关联，不能把主机时间戳直接减去 GPU 事件值。\n\n常驻插件只留下少量区间和耗时分布。要追这 11 毫秒里哪里断了流，我会在问题窗口开 Nsight Systems 看跨线程时间线。若已经锁定某个慢内核，再用 Nsight Compute 查硬件计数器。完整轨迹会带来额外数据和采集开销，采多组计数器还可能触发内核重放，改变原来的并发行为。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG155-Q07"
+      ]
+    },
+    {
+      "prompt": "nvidia-smi 显示 GPU 利用率一直有 99%，模型吞吐却明显低于预期。你会怎么一步步找出速度慢在哪里？",
+      "title": "GPU 一直在忙，模型为什么还慢",
+      "probes": [
+        {
+          "question": "一张 80 GB 的卡已经占了 78 GB，可监控里的 utilization.memory 只有 15%。这个读数说明什么？",
+          "answer": "这两个数的分母不同。前者表示已有多少设备内存处于使用状态，模型权重、预留的 KV 缓存和分配器持有的内存都可能长期占着空间。后者在 NVML 的定义里是采样周期内全局设备内存发生读写的时间比例。因此即使权重一直驻留在显存里，如果只在短时间内访问，读写活跃度也可以很低。\n\n还要区分活跃时间和每秒实际搬了多少字节。一个窗口内几乎始终有少量请求，并不代表用满总线。若担心分配失败，就查容量、峰值和可复用空间。若担心带宽限制，就在目标内核上读取 DRAM 的读写字节数和运行时间，再与同类访问下可持续的带宽比较。",
+          "research_query": "site:docs.nvidia.com NVML nvidia-smi utilization.memory memory.used framebuffer memory read written percent bandwidth GPM difference | site:docs.nvidia.com nvmlUtilization memory percent time memory being read written utilization sample",
+          "references": [
+            {
+              "title": "NVIDIA System Management Interface 使用说明",
+              "url": "https://docs.nvidia.com/deploy/nvidia-smi/index.html"
+            },
+            {
+              "title": "nvmlUtilization_t — NVML API Reference Guide",
+              "url": "https://docs.nvidia.com/deploy/nvml-api/620/api/structnvmlUtilization__t.html"
+            }
+          ]
+        },
+        {
+          "question": "如果 DCGM 的 SM Active 也有 98%，是不是就可以排除并行度不足了？",
+          "answer": "还不能。SM Active 统计每个 SM 至少有一个活跃 warp 的时间占比，再对所有 SM 求平均。假设每个 SM 几乎一直只驻留一个 warp，而架构允许同时驻留 64 个。SM Active 可以非常接近 100%，按活跃 warp 数计算的占用率却只有约 `1/64=1.56%`。这一个 warp 如果在等加载返回，就没有其他工作可以接替。\n\n我会再看 SM Occupancy 和调度器每周期可发射的 warp 数。若前者低、后者也经常为零，就查每块寄存器和共享内存是否限制了驻留量。若少数 warp 已靠独立指令把目标管线喂满，单纯追求更高占用率也不会自动增加吞吐。",
+          "research_query": "site:docs.nvidia.com DCGM SM activity example all SM 50% one warp occupancy SM active warp",
+          "references": [
+            {
+              "title": "Profiling — NVIDIA DCGM Documentation",
+              "url": "https://docs.nvidia.com/datacenter/dcgm/latest/learn/modules/profiling.html"
+            }
+          ]
+        },
+        {
+          "question": "我在应用的时间线里明明看到几十毫秒的空档，为什么机器监控上看不出 GPU 有空闲？",
+          "answer": "我会先核对监控覆盖的是哪张物理卡、哪个进程和多长的采样窗口。应用只追踪了自己的 CUDA 调用，另一进程完全可能在这几十毫秒里运行内核。即使是独占卡，若一秒里只空一次 10 毫秒，按整个窗口算设备仍然有 99% 的时间处于忙碌状态。对一个原本只需 5 毫秒的请求，这段空档却足以让延迟翻好几倍。\n\n在支持的 Linux 设备上，可以先用 `nvidia-smi pmon` 观察同卡进程，再用相同时间范围的系统轨迹核实空档由谁占用。容器里显示的卡号可能已重排，我会按设备 UUID 做映射。进程指标显示短横线时也要检查设备支持情况，不能按零处理。",
+          "research_query": "site:docs.nvidia.com nvidia-smi pmon per process utilization SM memory process GPU process monitoring UUID sample MPS",
+          "references": [
+            {
+              "title": "NVIDIA SMI 进程监控与 pmon 参数",
+              "url": "https://docs.nvidia.com/deploy/nvidia-smi/"
+            }
+          ]
+        },
+        {
+          "question": "八卡都在跑 NCCL，七张卡的 AllReduce 用了 35 毫秒，最后一张只用 5 毫秒。能拿 35 毫秒直接算出互联带宽吗？",
+          "answer": "先看是不是七张卡在第 60 毫秒进入通信，最后一张在第 90 毫秒才到，而大家都在第 95 毫秒结束。这样前面七张卡的 35 毫秒里就可能包含了等同伴的时间。最后到达的卡也未必观察到了此前各卡间已经发生的传输，拿任意一张卡的时长都很难单独判断链路能力。\n\n我会在相同拓扑上按相同消息大小单独跑 `nccl-tests`。若每卡输入 100 MB，一次同步起跑的 AllReduce 实测 5 毫秒，算法带宽为 `100 MB/5 ms=20 GB/s`。按八卡 AllReduce 的口径，折算总线带宽为 `20×2×(8−1)/8=35 GB/s`。这个数适合和同拓扑基线比较，不代表某一根物理链路的实测速率。",
+          "research_query": "site:github.com NVIDIA nccl-tests perf.md allreduce busbw algbw factor 2 n-1 n bandwidth | site:docs.nvidia.com Nsight NCCL kernel duration waiting arrival straggler distributed training",
+          "references": [
+            {
+              "title": "nccl-tests/doc/PERFORMANCE.md at master · NVIDIA/nccl-tests · GitHub",
+              "url": "https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md"
+            },
+            {
+              "title": "Nsight Systems analysis pitfalls — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/nightly/skills/nemo-mbridge-perf-nsys-analysis/references/pitfalls.html"
+            }
+          ]
+        },
+        {
+          "question": "只是把长短样本混到同一个 batch 里，怎么会让 GPU 越忙、实际训练越慢？能估一下浪费多少吗？",
+          "answer": "一批里有一条长度 2,048 的样本和七条长度 256 的样本，有效 token 共 `2048+7×256=3840` 个。若都填充到 2,048 且内核按完整矩形执行，就处理了 16,384 个位置，逐位置计算中约 76.6% 花在填充上。对算满方阵的注意力，工作量还要比较 `8×2048²` 和 `2048²+7×256²`，相差约 7.2 倍。\n\n我会先按长度分桶，或者把多条样本打包并通过累计序列长度标明边界，让变长注意力只在各自样本内计算。还要检查标签移位和位置编码，防止前一条的结尾去预测下一条的开头。单纯把填充位置的损失设成零，前面的矩阵乘仍然可能照算。",
+          "research_query": "site:docs.nvidia.com Megatron bridge packed sequences training padding tokens effective throughput attention cumulative sequence lengths",
+          "references": [
+            {
+              "title": "Packed Sequences — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/0.8.0/training/packed-sequences.html"
+            }
+          ]
+        },
+        {
+          "question": "训练团队说 GPU 利用率有 99%，模型算力利用率 MFU 才 35%。MFU 怎么算？开激活重算会怎样影响它？",
+          "answer": "MFU 把每秒真正完成的模型计算与同精度硬件峰值比较。设每个有效 token 的模型前反向计算量为 F，全局吞吐为 R，使用 N 张卡，单卡峰值是 P，`MFU=F×R/(N×P)`。例如每个 token 需要 42 GFLOP，八卡合计每秒训练 2 万个 token，每卡峰值 300 TFLOP/s，结果就是 `840/2400=35%`。\n\n激活重算会让硬件再执行一部分前向操作，这部分额外计算不计入 MFU 的分子。若它只拉长训练时间，MFU 会降低。但如果节省的显存允许采用更高效的批大小，实际有效 token 吞吐反而上升，MFU 也会提高。这正是要把模型所需工作和硬件执行的全部工作分开看的原因。",
+          "research_query": "site:arxiv.org PaLM model FLOPs utilization MFU hardware FLOPs utilization rematerialization training efficiency FLOPS",
+          "references": [
+            {
+              "title": "PaLM 论文附录 B，模型与硬件浮点运算利用率",
+              "url": "https://arxiv.org/pdf/2204.02311"
+            }
+          ]
+        },
+        {
+          "question": "推理服务把 batch 从 8 调到 32，卡一直很忙，总吞吐也涨了，为什么用户反馈更慢了？",
+          "answer": "更大的批次可以让一次矩阵乘复用更多权重，单位时间完成的请求数会上升。但第一个到达的请求要等其他请求凑齐，整批执行本身也可能变长。比如每毫秒到一个请求，假定从空队列开始、只等满批，凑 8 个要让第一个等 7 毫秒，凑 32 个就要等 31 毫秒。若首包预算只有 30 毫秒，第二种配置连计算还没开始就已经超时。\n\n我会固定到达速率和长度分布，分别记录排队和执行时间，再调整最大批大小与最长等待时间。最终看在首包和后续输出延迟都达标的前提下，每秒能服务多少请求。低负载时允许小批次及时发出，高负载时队列自然可以形成大批次。",
+          "research_query": "site:docs.nvidia.com inference performance batch throughput latency tradeoff saturation dynamic batching request rate goodput",
+          "references": [
+            {
+              "title": "Deploying your trained model using Triton — NVIDIA Triton Inference Server",
+              "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/user_guide/performance_tuning.html"
+            }
+          ]
+        },
+        {
+          "question": "任务刚启动时速度正常，跑二十分钟后固定输入也慢了两成，可 GPU 利用率从头到尾都没变。你会怎样判断是不是降频？",
+          "answer": "我会把每步耗时和同一时刻的 SM 时钟、显存时钟、功耗、温度放在一起，比较刚热身完成和持续负载后的两段。再看 `nvidia-smi -q` 中时钟受限原因和设备支持的累计持续时间，区分功耗封顶、温度限制与外部供电信号。累计值要看两次读数的差，开机以来发生过限频，不能说明本次变慢就是它导致的。\n\n如果相同内核执行指令数和经过周期相近，频率却从 1.8 GHz 降到 1.5 GHz，纯计算段的耗时会放大到 `1.8/1.5=1.2` 倍。若频率稳定而迭代周期数明显上升，则要回头查输入形状、内存访问或同卡竞争。",
+          "research_query": "site:docs.nvidia.com nvidia-smi clocks event reasons sw power cap thermal slowdown enforced power limit clock throttling GPU",
+          "references": [
+            {
+              "title": "NVIDIA SMI 时钟限制原因及持续时间计数器",
+              "url": "https://docs.nvidia.com/deploy/nvidia-smi/index.html"
+            }
+          ]
+        },
+        {
+          "question": "加压时 GPU 一直在 99%，但服务每秒完成的请求数几乎不涨。怎么确定碰到了服务上限，还是压测客户端自己没发够？",
+          "answer": "先把计划发送、实际发出、服务收到和成功完成四个计数放在同一时间窗里。固定并发模式通常要求前一个完成才补发一个。若始终有 32 个在途请求，平均往返时间 80 毫秒，稳定时大约每秒只能完成 `32/0.08=400` 个。响应一变慢，客户端就会自动降低发送速率，这种模式看不出按原到达率继续灌入时会积多少队列。\n\n我会再按固定到达率逐档加压。如果目标 600、实际只发出 400，先查客户端线程、分词和连接池。若服务每秒确实收到 600 个，却只完成 400 个，没有拒绝或取消时每秒会多积压约 200 个请求。此时再看服务内部哪个阶段的队列持续增长。",
+          "research_query": "site:docs.nvidia.com Triton perf analyzer concurrency mode request rate open loop load generator request rate backend saturated inference server",
+          "references": [
+            {
+              "title": "Triton Performance Analyzer — NVIDIA Triton Inference Server",
+              "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/perf_analyzer/README.html"
+            }
+          ]
+        },
+        {
+          "question": "有人说利用率这么高，肯定跟数据加载没关系。怎样用一次对照实验验证输入管道到底有没有拖慢训练？",
+          "answer": "我会从原始数据里留出一小组有代表性的批次，保留长度、掩码和精度，依次做三种重放。第一种走原来的读取和预处理，第二种把处理好的 CPU 批次预先放入页锁定内存，仍然逐批拷到卡上，第三种把相同数据预先放到设备上。三次都先热身，测一整段稳定训练的完成时间，避免只量到异步提交。\n\n若第二种明显更快，查磁盘读取、分词和 DataLoader 工作进程。只有第三种明显更快，就检查主机到设备的传输是否挡住下一步。若三种接近，说明在这组负载下输入开销大多被覆盖。即使机器总是有别的流在工作，当前这批数据仍可能在关键位置迟到。",
+          "research_query": "site:docs.pytorch.org data performance tuning pin_memory num_workers data loader prefetch GPU starvation synthetic data | site:docs.pytorch.org torch.utils.data prefetch_factor pin_memory num_workers dataloader loading multiprocessing",
+          "references": [
+            {
+              "title": "CUDA semantics — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/notes/cuda.html"
+            },
+            {
+              "title": "torch.utils.data — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/data.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com nvidia-smi utilization gpu percent sample period at least one kernel memory utilization time | site:docs.nvidia.com dcgm profiling SM active SM occupancy tensor active DRAM active difference | site:docs.nvidia.com nsight systems nccl critical path GPU profiling timeline NCCL collective kernels trace",
+      "references": [
+        {
+          "title": "nvmlUtilization_t — NVML API Reference Guide",
+          "url": "https://docs.nvidia.com/deploy/nvml-api/620/api/structnvmlUtilization__t.html"
+        },
+        {
+          "title": "Profiling — NVIDIA DCGM Documentation",
+          "url": "https://docs.nvidia.com/datacenter/dcgm/latest/learn/modules/profiling.html"
+        },
+        {
+          "title": "User Guide — Nsight Systems",
+          "url": "https://docs.nvidia.com/nsight-systems/UserGuide/"
+        }
+      ],
+      "spoken": "`nvidia-smi` 的 GPU 利用率看的是采样窗口里有多少时间至少有一个内核在执行。即使每次只占用少量 SM，只要内核接连不断，也能接近 100%。我会先确认同一批有效输入到底花了多久，再在时间线上标出决定这批任务何时结束的那条路径，看看这些忙碌的时间花给了谁。",
+      "detail": "例如一个训练步从 100 毫秒变成 160 毫秒。我会挑输入长度和有效 token 数相近的两步对齐，先看多出的 60 毫秒落在哪。如果大部分卡都在跑集合通信内核，而一张卡还在做反向传播，就先追这张卡为什么迟到。若多出的时间集中在矩阵乘，才去查该次调用的形状、精度、实际指令和数据搬运。\n\n最后重放同样的输入，比较每秒处理的有效 token 和训练步耗时。假如减少填充以后 GPU 利用率降到 90%，每秒有效 token 却更多，说明去掉了一部分原来在做的无用工作。",
+      "format": "independent-v2",
+      "origins": [
+        "web:aiinfra-016"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "NVIDIA Nsight Systems User Guide",
+      "https://docs.nvidia.com/nsight-systems/UserGuide/index.html"
+    ],
+    [
+      "NVIDIA Nsight Compute Profiling Guide",
+      "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+    ],
+    [
+      "PyTorch Profiler 文档",
+      "https://docs.pytorch.org/docs/stable/profiler.html"
+    ],
+    [
+      "NVIDIA CUDA C++ Best Practices Guide",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+    ],
+    [
+      "AgentGuide · AI Infra 技术地图",
+      "https://github.com/adongwanai/AgentGuide/blob/main/docs/04-interview/23-frontier-interview-guides/ai-infra.md"
+    ],
+    [
+      "AI-Infra-101 · 100 Questions",
+      "https://github.com/ShengxuanQiu/AI-Infra-101/blob/main/interview/100-questions.md"
+    ],
+    [
+      "牛客 · 快手 AI Infra 一面面经",
+      "https://www.nowcoder.com/discuss/943148275572527104?sourceSSR=post"
+    ],
+    [
+      "vLLM · Automatic Prefix Caching",
+      "https://docs.vllm.ai/en/stable/features/automatic_prefix_caching/"
+    ],
+    [
+      "SGLang Documentation",
+      "https://docs.sglang.ai/"
+    ]
+  ]
+}

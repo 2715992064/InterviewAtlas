@@ -1,1 +1,305 @@
-@site/data/infra/p4506b560b43ab804855d.json
+{
+  "id": "point:p4506b560b43ab804855d",
+  "title": "Agent Rollout 训练编排",
+  "questions": [
+    {
+      "title": "Agent Rollout 训练编排",
+      "prompt": "Agent Rollout 训练编排：Agent 强化学习训练时，针对工具返回等待、批数据组织做过哪些优化？",
+      "spoken": "Agent Rollout 训练的关键是把“模型生成、环境工具调用、轨迹落盘、优势计算和参数更新”接成可控的数据流。Agent 可能因为检索、代码执行或数据库响应而长时间等待，所以 rollout 不能让 GPU 同步空转。常见设计是 agent client 负责多轮状态和工具调用，inference server 负责 token 生成，异步调度器用 session slot 和 watermark 保持足够的并发，同时用 trajectory 的 model version、logprob、tool observation 和终止原因保证训练样本可重算。",
+      "detail": "verl 的 Agentic RL 文档把 AgentLoop、LLMServerClient 和 AsyncServer 分开。客户端维护文本、工具调用和环境状态，服务器提供 token 级 generate 接口，避免 text↔token 转换破坏训练所需的 logprob 对齐。异步 co-routing 可以在某条轨迹等待工具时让其他请求使用 GPU，并通过 load balancing 减少长尾。\n\n一次 rollout 记录至少包括 prompt、每一步 observation、action/token、旧策略 logprob、tool call/return、reward、done、失败原因、模型版本和时间戳。工具返回必须经过 schema 校验、超时、重试和安全边界，不能把不可重放的外部副作用直接当作训练状态。轨迹完成后才 materialize 成 PPO/GRPO 等算法需要的样本，优势计算使用同一条轨迹的 token 对齐和 mask。\n\n异步训练要显式处理 staleness。verl V1 用 TransferQueue、watermark 和 max_off_policy_threshold 控制未消费轨迹的数量和模型版本差距。部分 rollout 被中止时，已生成 token 和 logprob 可以保留，未完成部分重试，KV cache 重建；这样一条轨迹可能跨越多个模型版本，必须监控 trajectory_spans 和 trajectory_staleness，必要时丢弃或等待过旧样本。",
+      "probes": [
+        {
+          "question": "为什么 Agent 训练不能简单地把 rollout 当成普通文本生成？【题库索引:p4506b560b43ab804855d.json-0-0】",
+          "answer": "Agent rollout 中间会插入工具调用、环境 observation、重试和多轮状态，轨迹长度和等待时间都不规则。训练需要知道每个 token 的旧策略 logprob、mask、reward 和工具返回的对应位置。只保存最终文本会丢失 token 对齐和环境状态，优势计算就可能错误。【题库索引:p4506b560b43ab804855d.json-0-0】",
+          "interviewer_checks": "是否能把 Agent 状态、token 对齐、工具副作用、异步并发和 policy lag 讲成一条数据流。",
+          "answer_route": "先画角色边界，再说明轨迹字段和调度控制，最后给出质量与性能指标。",
+          "detail": "围绕 Agent Rollout 训练主流程的真实工程追问。"
+        },
+        {
+          "question": "AgentLoop、推理服务器和 trainer 各自应该负责什么？【题库索引:p4506b560b43ab804855d.json-0-1】",
+          "answer": "AgentLoop 维护会话状态、工具调用、终止条件和轨迹拼接。推理服务器只负责高吞吐 token 生成、KV cache 和模型版本。trainer 负责把完成的轨迹做 batch、算 advantage/loss、更新参数并发布新版本。把工具逻辑塞进推理 engine 会让调度、隔离和故障排查变得困难。【题库索引:p4506b560b43ab804855d.json-0-1】",
+          "interviewer_checks": "是否能把 Agent 状态、token 对齐、工具副作用、异步并发和 policy lag 讲成一条数据流。",
+          "answer_route": "先画角色边界，再说明轨迹字段和调度控制，最后给出质量与性能指标。",
+          "detail": "围绕 Agent Rollout 训练主流程的真实工程追问。"
+        },
+        {
+          "question": "为什么要提供 token-level generate 接口？【题库索引:p4506b560b43ab804855d.json-0-2】",
+          "answer": "文本转 token 可能不可逆，特殊 token、工具标签和 tokenizer 规范化会让重新编码得到不同序列。训练必须使用推理时真实生成的 token 和对应 logprob，才能正确计算 ratio 和 advantage。token-level API 让客户端保留工具文本与模型 token 的边界。【题库索引:p4506b560b43ab804855d.json-0-2】",
+          "interviewer_checks": "是否能把 Agent 状态、token 对齐、工具副作用、异步并发和 policy lag 讲成一条数据流。",
+          "answer_route": "先画角色边界，再说明轨迹字段和调度控制，最后给出质量与性能指标。",
+          "detail": "围绕 Agent Rollout 训练主流程的真实工程追问。"
+        },
+        {
+          "question": "如何设计工具调用的超时和重试？【题库索引:p4506b560b43ab804855d.json-0-3】",
+          "answer": "每个工具定义 connect、execution 和 total timeout，返回 schema、错误码和是否幂等。幂等工具可以带 request id 重试，非幂等操作要隔离副作用或只允许模拟环境。重试次数、超时、取消和最终 failure 都写入轨迹，不能把重复调用当成正常 observation。【题库索引:p4506b560b43ab804855d.json-0-3】",
+          "interviewer_checks": "是否能把 Agent 状态、token 对齐、工具副作用、异步并发和 policy lag 讲成一条数据流。",
+          "answer_route": "先画角色边界，再说明轨迹字段和调度控制，最后给出质量与性能指标。",
+          "detail": "围绕 Agent Rollout 训练主流程的真实工程追问。"
+        },
+        {
+          "question": "同步 rollout、colocate_async 和 separate_async 怎么选？【题库索引:p4506b560b43ab804855d.json-0-4】",
+          "answer": "同步最容易保证同一版本和固定批次，适合基线。colocate_async 在 trainer 等待 sample 时利用同一 GPU 池做生成，部署简单但会争用资源。separate_async 用独立 rollout GPU 连续采样，吞吐和资源隔离更好，却需要 TransferQueue、staleness 控制和跨版本轨迹处理。【题库索引:p4506b560b43ab804855d.json-0-4】",
+          "interviewer_checks": "是否能把 Agent 状态、token 对齐、工具副作用、异步并发和 policy lag 讲成一条数据流。",
+          "answer_route": "先画角色边界，再说明轨迹字段和调度控制，最后给出质量与性能指标。",
+          "detail": "围绕 Agent Rollout 训练主流程的真实工程追问。"
+        },
+        {
+          "question": "watermark 和 pending slot 具体解决什么问题？【题库索引:p4506b560b43ab804855d.json-0-5】",
+          "answer": "watermark 维持目标数量的未完成 session，让工具长尾不会把所有 GPU 饿住。pending/running slot 反映真实并发容量，调度器只在空闲 slot 出现时补发 prompt。没有上限时，rollout 可能快过 trainer，未消费轨迹无限堆积，显存、内存和 policy lag 都会上升。【题库索引:p4506b560b43ab804855d.json-0-5】",
+          "interviewer_checks": "是否能把 Agent 状态、token 对齐、工具副作用、异步并发和 policy lag 讲成一条数据流。",
+          "answer_route": "先画角色边界，再说明轨迹字段和调度控制，最后给出质量与性能指标。",
+          "detail": "围绕 Agent Rollout 训练主流程的真实工程追问。"
+        },
+        {
+          "question": "一条轨迹跨越多个模型版本，会怎样影响 PPO？【题库索引:p4506b560b43ab804855d.json-0-6】",
+          "answer": "旧 logprob 来自不同 policy，ratio 的分母不再对应单一版本，样本更 off-policy。可以设置最大版本差，过旧样本 drop 或 wait，并监控 trajectory_spans 和 staleness。若保留跨版本轨迹，要明确算法是否有校正或只把它当近似数据。【题库索引:p4506b560b43ab804855d.json-0-6】",
+          "interviewer_checks": "是否能把 Agent 状态、token 对齐、工具副作用、异步并发和 policy lag 讲成一条数据流。",
+          "answer_route": "先画角色边界，再说明轨迹字段和调度控制，最后给出质量与性能指标。",
+          "detail": "围绕 Agent Rollout 训练主流程的真实工程追问。"
+        },
+        {
+          "question": "部分 rollout 被中断时，为什么不直接丢弃整条轨迹？【题库索引:p4506b560b43ab804855d.json-0-7】",
+          "answer": "长轨迹前半段已经消耗了工具和生成成本，保留已生成 token 可以减少浪费。客户端保存 prefix 和 logprob，重新调度未完成部分并重建 KV cache。代价是轨迹可能跨模型版本，必须记录 span 并在训练前做 staleness 检查。【题库索引:p4506b560b43ab804855d.json-0-7】",
+          "interviewer_checks": "是否能把 Agent 状态、token 对齐、工具副作用、异步并发和 policy lag 讲成一条数据流。",
+          "answer_route": "先画角色边界，再说明轨迹字段和调度控制，最后给出质量与性能指标。",
+          "detail": "围绕 Agent Rollout 训练主流程的真实工程追问。"
+        },
+        {
+          "question": "如何判断 rollout 瓶颈在模型、工具还是调度器？【题库索引:p4506b560b43ab804855d.json-0-8】",
+          "answer": "按 session 记录 token generation time、tool wait、queue wait、serialization、GPU busy 和 end-to-end latency。若 GPU 利用率低而 tool wait 高，优化工具并发和异步 co-routing。若 queue wait 高，检查 slot、watermark 和 trainer 消费。若生成时间长，检查 batch、KV cache、模型版本和推理 engine。【题库索引:p4506b560b43ab804855d.json-0-8】",
+          "interviewer_checks": "是否能把 Agent 状态、token 对齐、工具副作用、异步并发和 policy lag 讲成一条数据流。",
+          "answer_route": "先画角色边界，再说明轨迹字段和调度控制，最后给出质量与性能指标。",
+          "detail": "围绕 Agent Rollout 训练主流程的真实工程追问。"
+        },
+        {
+          "question": "Agent rollout 的训练验收要看哪些质量指标？【题库索引:p4506b560b43ab804855d.json-0-9】",
+          "answer": "除了 reward，还要看成功率、工具调用正确率、平均/尾部轮数、无效调用率、超时率、重复副作用、token/logprob 对齐、stale 样本比例和最终任务指标。把这些按工具、prompt 类型、模型版本和失败原因分桶，才能知道吞吐提升是否以样本质量为代价。【题库索引:p4506b560b43ab804855d.json-0-9】",
+          "interviewer_checks": "是否能把 Agent 状态、token 对齐、工具副作用、异步并发和 policy lag 讲成一条数据流。",
+          "answer_route": "先画角色边界，再说明轨迹字段和调度控制，最后给出质量与性能指标。",
+          "detail": "围绕 Agent Rollout 训练主流程的真实工程追问。"
+        }
+      ],
+      "origins": [
+        "local:Q54576",
+        "local:GQ0799"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "Agent Rollout 训练的关键是把“模型生成、环境工具调用、轨迹落盘、优势计算和参数更新”接成可控的数据流。Agent 可能因为检索、代码执行或数据库响应而长时间等待，所以 rollout 不能让 GPU 同步空转。常见设计是 agent client 负责多轮状态和工具调用，inference server 负责 token 生成，异步调度器用 session slot 和 watermark 保持足够的并发，同时用 trajectory 的 model version、logprob、tool observation 和终止原因保证训练样本可重算。"
+          },
+          {
+            "label": "原理链路",
+            "body": "verl 的 Agentic RL 文档把 AgentLoop、LLMServerClient 和 AsyncServer 分开。客户端维护文本、工具调用和环境状态，服务器提供 token 级 generate 接口，避免 text↔token 转换破坏训练所需的 logprob 对齐。异步 co-routing 可以在某条轨迹等待工具时让其他请求使用 GPU，并通过 load balancing 减少长尾。\n\n一次 rollout 记录至少包括 prompt、每一步 observation、action/token、旧策略 logprob、tool call/return、reward、done、失败原因、模型版本和时间戳。工具返回必须经过 schema 校验、超时、重试和安全边界，不能把不可重放的外部副作用直接当作训练状态。轨迹完成后才 materialize 成 PPO/GRPO 等算法需要的样本，优势计算使用同一条轨迹的 token 对齐和 mask。\n\n异步训练要显式处理 staleness。verl V1 用 TransferQueue、watermark 和 max_off_policy_threshold 控制未消费轨迹的数量和模型版本差距。部分 rollout 被中止时，已生成 token 和 logprob 可以保留，未完成部分重试，KV cache 重建；这样一条轨迹可能跨越多个模型版本，必须监控 trajectory_spans 和 trajectory_staleness，必要时丢弃或等待过旧样本。"
+          },
+          {
+            "label": "工程落地",
+            "body": "将系统拆成 AgentLoop、LLMServer、工具网关、TransferQueue、trainer 和 metrics。每个 session 有 uid/session_id/status，trajectory 只有在所有必要 token、tool observation 和 reward 完成后才能进入 sampleable 队列。设置 timeout、最大轮数、token budget、工具并发和取消协议，失败轨迹按原因计数并决定重试或丢弃。"
+          },
+          {
+            "label": "性能证据",
+            "body": "调度指标包括 GPU 利用率、生成吞吐、工具等待时间、队列深度、pending/running slots、watermark refill、端到端 rollout latency、P95/P99 长尾、样本丢弃率、trajectory_spans 和 staleness。比较同步、colocate_async 和 separate_async 时要固定总 token、训练 batch 和质量指标。"
+          },
+          {
+            "label": "故障边界",
+            "body": "工具调用可能返回脏数据、超时、重复副作用或不可重放结果。模型版本更新、部分 rollout 重试和多轮轨迹会造成 off-policy。logprob 与 token 不对齐会直接破坏 advantage。对 failed、stale、partial 和 cancelled 状态要分开处理。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "异步能减少 GPU 空转，但会增加队列、版本控制、轨迹持久化和调试复杂度。严格同步更容易解释，适合基线和高一致性实验。生产选择应依据工具等待比例、允许的 policy lag、GPU 成本和训练稳定性。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "training",
+      "probe_subtype": "rl",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "verl Agentic RL Training",
+          "url": "https://verl.readthedocs.io/en/latest/start/agentic_rl.html",
+          "summary": "说明 server-based asynchronous rollout、AgentLoop/AsyncServer 分层、工具调用和 token-level generate 接口。"
+        },
+        {
+          "title": "verl V1 Async Trainer",
+          "url": "https://verl.readthedocs.io/en/latest/advance/v1_async_trainer.html",
+          "summary": "说明 colocate_async/separate_async、TransferQueue、watermark、partial rollout、staleness 和 checkpoint recovery。"
+        },
+        {
+          "title": "Ray RLlib Algorithms",
+          "url": "https://docs.ray.io/en/latest/rllib/algorithms.html",
+          "summary": "说明 Rollout/EnvRunner 采样、Learner 更新和 PPO 采样—训练—同步的基本结构。"
+        },
+        {
+          "title": "Ray Glossary Rollout Worker",
+          "url": "https://docs.ray.io/en/master/ray-references/glossary.html",
+          "summary": "定义 rollout worker 并行收集 observation/action/reward/next observation 轨迹的职责。"
+        }
+      ]
+    },
+    {
+      "title": "专家深挖 · Agent Rollout 训练编排 · 多租户治理",
+      "prompt": "面试官围绕 Agent Rollout 训练编排 的多租户治理会怎么拷问？",
+      "spoken": "Agent Rollout 的多租户问题要按资源、数据和缓存三层隔离。网关先做租户认证、配额和请求标识，再把 rollout session 映射到有界的队列和 worker。每条轨迹、工具凭据、日志、checkpoint 和 cache key 都带 tenant scope。共享推理进程只能提供资源调度，不能自动提供安全边界。vLLM 文档明确指出同一 server process 的租户会共享调度和 cache，需要在架构层使用独立实例或网关隔离；prefix cache 还要用按租户或用户作用域的随机 salt 降低跨租户时序推断风险。",
+      "detail": "租户隔离先定义边界。强隔离需要每租户独立推理实例、GPU/MIG 或集群配额、独立工具凭据和日志存储。共享实例可以通过网关做认证、请求限流、cache_salt、优先级和最大并发，但不能把这些当作进程级安全隔离。vLLM 的 security 文档特别提醒，共享 server process 的请求会一起调度并共享 caches，cache_salt 只能降低 prefix cache 的特定时序侧信道。\n\n调度器应把 tenant_id、request_id、priority、deadline、token budget、tool budget、当前 in-flight session 和累计 GPU/CPU/存储用量作为 admission 输入。用 token bucket 或 weighted fair queue 控制每租户速率，给高优先级设置上限，防止一个租户占满 rollout slots。Ray placement group 可原子预留跨节点资源，PACK/SPREAD/STRICT 策略用于 locality 或故障域选择，但资源调度本身不等于数据安全隔离。\n\n训练数据要在 TransferQueue、trajectory store 和 checkpoint 中保留租户标签，查询、采样和指标聚合都按 scope 过滤。工具调用要使用租户自己的凭据、网络策略和审计 id，禁止把其他租户的 observation、prefix、logprob 或失败轨迹放入可复用缓存。",
+      "probes": [
+        {
+          "question": "为什么 cache_salt 不能被当作完整的多租户安全边界？【题库索引:p4506b560b43ab804855d.json-1-0】",
+          "answer": "salt 只影响 prefix cache 的复用键，能降低通过 TTFT 判断另一租户是否有相同前缀的风险。共享进程仍会共享 GPU、队列、日志和错误路径，资源争用与其他侧信道依然存在。高敏感租户要用独立实例、网关和凭据隔离。【题库索引:p4506b560b43ab804855d.json-1-0】",
+          "interviewer_checks": "是否把租户安全边界、admission 字段、队列公平、cache side channel 和工具凭据隔离讲清楚。",
+          "answer_route": "先定义隔离边界，再设计网关与调度器，最后用跨租户压测和权限测试验收。",
+          "detail": "围绕 Agent Rollout 多租户的真实工程追问。"
+        },
+        {
+          "question": "多租户 admission 具体要看哪些字段？【题库索引:p4506b560b43ab804855d.json-1-1】",
+          "answer": "至少看 tenant 身份和配额、当前 pending/running session、预计输入/输出 token、工具预算、deadline、优先级、GPU/KV cache 可用量、历史失败率和全局负载。把这些字段转成可解释的拒绝原因，不能只返回“系统繁忙”。【题库索引:p4506b560b43ab804855d.json-1-1】",
+          "interviewer_checks": "是否把租户安全边界、admission 字段、队列公平、cache side channel 和工具凭据隔离讲清楚。",
+          "answer_route": "先定义隔离边界，再设计网关与调度器，最后用跨租户压测和权限测试验收。",
+          "detail": "围绕 Agent Rollout 多租户的真实工程追问。"
+        },
+        {
+          "question": "如何防止一个租户把 rollout slots 占满？【题库索引:p4506b560b43ab804855d.json-1-2】",
+          "answer": "为每租户设置并发、token、工具调用和存储配额，队列用 token bucket、weighted fair queue 或 deficit round robin。调度前预留 session slot，完成、取消和超时都释放。高优先级只能在自己的上限内抢占，不能无限饿死其他租户。【题库索引:p4506b560b43ab804855d.json-1-2】",
+          "interviewer_checks": "是否把租户安全边界、admission 字段、队列公平、cache side channel 和工具凭据隔离讲清楚。",
+          "answer_route": "先定义隔离边界，再设计网关与调度器，最后用跨租户压测和权限测试验收。",
+          "detail": "围绕 Agent Rollout 多租户的真实工程追问。"
+        },
+        {
+          "question": "租户级优先级和公平性怎么兼顾？【题库索引:p4506b560b43ab804855d.json-1-3】",
+          "answer": "把 SLA deadline、优先级权重和租户预算分开建模。短请求可以做 aging 防止长期等待，长 rollout 采用时间片或可取消的 partial rollout。监控各租户排队 P95、GPU token/s、拒绝率和完成率，发现优先级配置让低优先级永久饥饿时要调权重。【题库索引:p4506b560b43ab804855d.json-1-3】",
+          "interviewer_checks": "是否把租户安全边界、admission 字段、队列公平、cache side channel 和工具凭据隔离讲清楚。",
+          "answer_route": "先定义隔离边界，再设计网关与调度器，最后用跨租户压测和权限测试验收。",
+          "detail": "围绕 Agent Rollout 多租户的真实工程追问。"
+        },
+        {
+          "question": "Ray placement group 能否直接实现安全隔离？【题库索引:p4506b560b43ab804855d.json-1-4】",
+          "answer": "placement group 解决资源原子预留和 locality，能把 actor 放到指定 GPU 或故障域，但不自动隔离文件、网络、凭据、日志或 Python 进程。安全边界仍需要容器、服务账号、网络策略、独立实例和数据命名空间。【题库索引:p4506b560b43ab804855d.json-1-4】",
+          "interviewer_checks": "是否把租户安全边界、admission 字段、队列公平、cache side channel 和工具凭据隔离讲清楚。",
+          "answer_route": "先定义隔离边界，再设计网关与调度器，最后用跨租户压测和权限测试验收。",
+          "detail": "围绕 Agent Rollout 多租户的真实工程追问。"
+        },
+        {
+          "question": "共享 prefix cache 可能泄露什么？【题库索引:p4506b560b43ab804855d.json-1-5】",
+          "answer": "命中和未命中的 TTFT 差异可能让攻击者猜测其他租户是否使用过某个 prompt 前缀。还要关注 cache key、错误日志、工具返回和 trace 是否包含敏感文本。按租户或用户使用不可预测的 salt，并限制可观测的细粒度时序。【题库索引:p4506b560b43ab804855d.json-1-5】",
+          "interviewer_checks": "是否把租户安全边界、admission 字段、队列公平、cache side channel 和工具凭据隔离讲清楚。",
+          "answer_route": "先定义隔离边界，再设计网关与调度器，最后用跨租户压测和权限测试验收。",
+          "detail": "围绕 Agent Rollout 多租户的真实工程追问。"
+        },
+        {
+          "question": "工具调用怎样做租户隔离？【题库索引:p4506b560b43ab804855d.json-1-6】",
+          "answer": "工具凭据由可信网关按 tenant 绑定，AgentLoop 只能拿到短期 scoped token。工具服务校验 tenant、request 和审计 id，限制网络地址、文件路径、并发和输出大小。失败和返回值写入同一租户的轨迹存储，禁止跨租户复用。【题库索引:p4506b560b43ab804855d.json-1-6】",
+          "interviewer_checks": "是否把租户安全边界、admission 字段、队列公平、cache side channel 和工具凭据隔离讲清楚。",
+          "answer_route": "先定义隔离边界，再设计网关与调度器，最后用跨租户压测和权限测试验收。",
+          "detail": "围绕 Agent Rollout 多租户的真实工程追问。"
+        },
+        {
+          "question": "训练数据进入共享 TransferQueue 后如何避免串租户？【题库索引:p4506b560b43ab804855d.json-1-7】",
+          "answer": "每个 session 的 key、tag 和 trajectory 都带服务端生成的 tenant scope，读取接口按授权过滤，队列监控也按租户聚合。恢复和 checkpoint manifest 要保存租户分区信息。不能信任客户端传来的 uid 或仅靠日志字段做过滤。【题库索引:p4506b560b43ab804855d.json-1-7】",
+          "interviewer_checks": "是否把租户安全边界、admission 字段、队列公平、cache side channel 和工具凭据隔离讲清楚。",
+          "answer_route": "先定义隔离边界，再设计网关与调度器，最后用跨租户压测和权限测试验收。",
+          "detail": "围绕 Agent Rollout 多租户的真实工程追问。"
+        },
+        {
+          "question": "怎样验证多租户不会互相影响？【题库索引:p4506b560b43ab804855d.json-1-8】",
+          "answer": "做并发压测，让一个租户提交长工具调用、超长 prompt 和高并发，观察其他租户的 TTFT、TPOT、P99、拒绝率和 cache 命中率。做故障注入和权限测试，确认不能读到别人的日志、轨迹、cache、对象存储或工具凭据。【题库索引:p4506b560b43ab804855d.json-1-8】",
+          "interviewer_checks": "是否把租户安全边界、admission 字段、队列公平、cache side channel 和工具凭据隔离讲清楚。",
+          "answer_route": "先定义隔离边界，再设计网关与调度器，最后用跨租户压测和权限测试验收。",
+          "detail": "围绕 Agent Rollout 多租户的真实工程追问。"
+        },
+        {
+          "question": "什么时候应该放弃共享推理池？【题库索引:p4506b560b43ab804855d.json-1-9】",
+          "answer": "当租户有合规隔离要求、缓存侧信道不可接受、SLA 需要稳定 P99，或某租户的长任务会持续污染其他租户时，应改用专用实例、GPU/MIG 或独立集群。共享池适合低敏感、流量可控且能接受资源与时序波动的租户。【题库索引:p4506b560b43ab804855d.json-1-9】",
+          "interviewer_checks": "是否把租户安全边界、admission 字段、队列公平、cache side channel 和工具凭据隔离讲清楚。",
+          "answer_route": "先定义隔离边界，再设计网关与调度器，最后用跨租户压测和权限测试验收。",
+          "detail": "围绕 Agent Rollout 多租户的真实工程追问。"
+        }
+      ],
+      "origins": [
+        "web:expert-094-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "Agent Rollout 的多租户问题要按资源、数据和缓存三层隔离。网关先做租户认证、配额和请求标识，再把 rollout session 映射到有界的队列和 worker。每条轨迹、工具凭据、日志、checkpoint 和 cache key 都带 tenant scope。共享推理进程只能提供资源调度，不能自动提供安全边界。vLLM 文档明确指出同一 server process 的租户会共享调度和 cache，需要在架构层使用独立实例或网关隔离；prefix cache 还要用按租户或用户作用域的随机 salt 降低跨租户时序推断风险。"
+          },
+          {
+            "label": "原理链路",
+            "body": "租户隔离先定义边界。强隔离需要每租户独立推理实例、GPU/MIG 或集群配额、独立工具凭据和日志存储。共享实例可以通过网关做认证、请求限流、cache_salt、优先级和最大并发，但不能把这些当作进程级安全隔离。vLLM 的 security 文档特别提醒，共享 server process 的请求会一起调度并共享 caches，cache_salt 只能降低 prefix cache 的特定时序侧信道。\n\n调度器应把 tenant_id、request_id、priority、deadline、token budget、tool budget、当前 in-flight session 和累计 GPU/CPU/存储用量作为 admission 输入。用 token bucket 或 weighted fair queue 控制每租户速率，给高优先级设置上限，防止一个租户占满 rollout slots。Ray placement group 可原子预留跨节点资源，PACK/SPREAD/STRICT 策略用于 locality 或故障域选择，但资源调度本身不等于数据安全隔离。\n\n训练数据要在 TransferQueue、trajectory store 和 checkpoint 中保留租户标签，查询、采样和指标聚合都按 scope 过滤。工具调用要使用租户自己的凭据、网络策略和审计 id，禁止把其他租户的 observation、prefix、logprob 或失败轨迹放入可复用缓存。"
+          },
+          {
+            "label": "工程落地",
+            "body": "网关为每个请求生成不可猜的 tenant-scoped request id，校验 quota、deadline、tool policy 和 cache_salt。调度器维护每租户的 pending/running/completed 计数、token bucket、weighted fair queue 和最大并发。trajectory、TransferQueue、日志、对象存储路径和指标标签都用租户命名空间。"
+          },
+          {
+            "label": "性能证据",
+            "body": "按租户看 admission reject、排队时间、TTFT、TPOT、tool wait、rollout P99、GPU token/s、KV cache 命中率、内存和 quota 使用。共享 cache 的 salt 会降低跨租户复用率，要把命中率损失与隐私风险同时测量。"
+          },
+          {
+            "label": "故障边界",
+            "body": "cache_salt 不是完整隔离，恶意租户仍可能通过资源争用、TTFT 或错误信息观察侧信道。工具凭据、对象存储路径和日志若只靠客户端传入 tenant_id 也会被伪造，必须由可信网关注入并在服务端校验。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "独立实例提供更清晰的安全边界，但会降低 GPU 利用率和 cache 复用率。共享实例提高利用率，却要求更严格的网关、队列、缓存和审计设计。高敏感租户应优先采用独立实例或专用资源，普通租户才考虑带 scope 的共享池。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "training",
+      "probe_subtype": "rl",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "vLLM Security and Multi-Tenant Deployments",
+          "url": "https://docs.vllm.ai/en/v0.32.0/usage/security/",
+          "summary": "明确说明共享 vLLM server 不提供租户隔离，建议每租户实例或在网关 scoped cache identifiers，并介绍 cache_salt。"
+        },
+        {
+          "title": "Ray Core Key Concepts",
+          "url": "https://docs.ray.io/en/latest/core/key-concepts.html",
+          "summary": "说明任务/actor 的 CPU、GPU、自定义资源请求和 placement group 的原子资源预留。"
+        },
+        {
+          "title": "Ray Placement Groups",
+          "url": "https://docs.ray.io/en/latest/ray-core/scheduling/placement-group.html",
+          "summary": "说明 PACK、SPREAD、STRICT_PACK、STRICT_SPREAD 和 actor gang scheduling 的资源布局。"
+        },
+        {
+          "title": "verl Agentic RL Training",
+          "url": "https://verl.readthedocs.io/en/latest/start/agentic_rl.html",
+          "summary": "说明 AgentLoop、AsyncServer、工具调用和异步 rollout 的角色分工。"
+        }
+      ]
+    }
+  ],
+  "references": [
+    [
+      "NVIDIA NCCL · Operations",
+      "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/operations.html"
+    ],
+    [
+      "Kubernetes · Schedule GPUs",
+      "https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/"
+    ]
+  ]
+}

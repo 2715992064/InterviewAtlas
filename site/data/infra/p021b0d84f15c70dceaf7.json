@@ -1,1 +1,571 @@
-@site/data/infra/p021b0d84f15c70dceaf7.json
+{
+  "id": "point:p021b0d84f15c70dceaf7",
+  "title": "GPU 并行归约",
+  "questions": [
+    {
+      "prompt": "A 存着 100 万个取值在 0 到 999 的整数 ID，B 存着对应的 100 万个浮点数。如何用 CUDA 求出每个 ID 的权重和，得到长度 1,000 的数组 C？",
+      "title": "按 1,000 个 ID 聚合浮点权重",
+      "probes": [
+        {
+          "question": "先不用 CUDA，给你四条带重复 ID 的输入，你会怎样写一个能检查结果的参考实现？",
+          "answer": "令 `A=[2,0,2,1]`，`B=[1.5,3,−0.5,4]`。ID 2 出现了两次，权重相加是 1，所以前几个输出是 `[3,4,1,0,…]`。我会让参考程序在 CPU 上用双精度累加，并明确指定输出至少有 1,000 个桶。\n\n```python\nimport torch\na = torch.tensor([2, 0, 2, 1], dtype=torch.long)\nb = torch.tensor([1.5, 3, -0.5, 4], dtype=torch.float64)\nref = torch.bincount(a, weights=b, minlength=1000)\n```\n\n这样即使本批最大的 ID 只有 2，后面 997 个空桶也有零值可比。`minlength` 只规定下限，不能替代范围检查。若上游混入 1,000，参考函数可能返回更长的数组，而写死 1,000 个桶的 CUDA 代码会越界。",
+          "research_query": "site:docs.pytorch.org bincount weights minlength cuda non negative integers torch.bincount scatter_add weighted histogram duplicates",
+          "references": [
+            {
+              "title": "torch.bincount — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.bincount.html"
+            }
+          ]
+        },
+        {
+          "question": "每个线程只读自己负责的 j，为什么把 atomicAdd 换成普通的 C[A[j]] += B[j] 就会算错？",
+          "answer": "输入下标互不重复，输出下标却由 ID 决定。比如两个线程分别读到 ID 7，权重是 2 和 5，桶里原来有 10。如果它们同时读取旧值，一个算出 12，另一个算出 15，最后一次写回就盖掉前一次，正确值 17 丢了。这样的冲突可能来自同一 warp，也可能来自不同的线程块。\n\n原子加把对同一地址的一次读、加、写看作不可拆分的更新，因而两个贡献都会进入结果。把普通加法前后各放一个块内屏障，仍然允许线程在两道屏障之间同时读写同一地址。如果想完全不用原子操作，就要改变工作分配，使每个阶段的每个输出位置只有一个负责写入的线程。",
+          "research_query": "site:docs.nvidia.com cuda atomicadd read modify write concurrent atomic does not enforce ordering thread fence lost updates global memory",
+          "references": [
+            {
+              "title": "CUDA C Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/10.1/cuda-c-programming-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "局部表的更新已经是原子操作了，为什么代码里两次 `__syncthreads()` 都不能简单删掉？",
+          "answer": "三段工作的负责人不同。初始化时线程 7 负责把桶 7 清零，累加时却可能是线程 170 第一个读到 ID 7。如果少了第一道屏障，线程 170 的贡献可能先写进去，随后又被线程 7 的普通清零覆盖。原子加并没有规定清零必须排在更新之前。\n\n第二道屏障保护从累加切换到读表的时刻。线程 7 自己分到的数据可能很快就处理完，此时其他 warp 仍在向桶 7 贡献权重。若它提前读走局部和，之后的贡献就留在共享内存里了。即使尾部只有少数线程还有输入，也要让其他线程参与清表、同步和扫表，所以边界判断写在读取输入的循环里。",
+          "research_query": "site:docs.nvidia.com CUDA shared memory __syncthreads visible prior memory accesses conditional code block synchronization histogram",
+          "references": [
+            {
+              "title": "CUDA C++ Programming Guide — CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.9.2/cuda-c-programming-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "你选 256 个线程块，怎么提前估计局部表到底能省掉多少次全局原子加？如果开到 4,096 个块呢？",
+          "answer": "假定 ID 独立均匀分布，权重为正。一个块处理 m 条记录，某个桶一次也没被命中的概率是 `(999/1000)^m`，所以有贡献的桶数期望是 `1000×[1−(999/1000)^m]`。开 256 个块时，每块平均约 3,906 条，预计命中约 980 个桶，全局更新约 25 万次。\n\n开到 4,096 个块后，按每块 256 个线程分配，3,906 个块各处理 256 条，一个块处理 64 条，剩余 189 个块没有输入。满块各命中约 226 个桶，全局更新反而约 88.3 万次，每块仍要清扫 1,000 个位置。共享表的固定成本就很难摊薄了。若 ID 极度集中，命中桶数会更少，块内争写却会加重。这个估算适合筛选配置，最终还得用实际 ID 分布量耗时。",
+          "research_query": "site:developer.nvidia.com histogram performance distribution entropy 100% random bins collisions shared memory atomics CUDA histograms",
+          "references": [
+            {
+              "title": "GPU Pro Tip: Fast Histograms Using Shared Atomics on Maxwell | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/gpu-pro-tip-fast-histograms-using-shared-atomics-maxwell/"
+            }
+          ]
+        },
+        {
+          "question": "如果有 90% 的记录都是同一个 ID，能不能让一个 warp 里的线程先合并，再更新共享表？",
+          "answer": "可以把当前参与的线程按 ID 分成小组。在支持的架构上，用 Cooperative Groups 的 `labeled_partition` 按 ID 划分，再对每组的 B 值做 `reduce` 求和，最后只有组内编号为零的线程执行一次 `atomicAdd`。例如 32 个线程里有 29 个都命中 7，另外 3 个分别命中不同的 ID，原本 32 次更新就可以降到 4 次。\n\n这里累加的是各自的浮点权重，直接把同组人数写进桶只能得到频次。相同 ID 的线程位置也可能交错，不能默认相邻线程属于一组。尾部要按实际参与的线程建组。若 32 个 ID 基本全不同，分组和交换数据的额外代价可能比省下的原子操作还多。",
+          "research_query": "site:developer.nvidia.com CUDA warp aggregated atomics by key labeled_partition cooperative groups reduce same key weight float | site:github.com/NVIDIA/cuda-samples warpAggregatedAtomicsMultiBuckets labeled_partition reduce CG atomicAdd",
+          "references": [
+            {
+              "title": "CUDA Pro Tip: Optimized Filtering with Warp-Aggregated Atomics | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/cuda-pro-tip-optimized-filtering-warp-aggregated-atomics/"
+            },
+            {
+              "title": "cuda-samples/CHANGELOG.md at master · NVIDIA/cuda-samples · GitHub",
+              "url": "https://github.com/NVIDIA/cuda-samples/blob/master/CHANGELOG.md"
+            }
+          ]
+        },
+        {
+          "question": "局部和算出来以后，256 个线程块还是要争写 C。愿意多给你 1 MiB 临时显存，能去掉最后这轮全局原子加吗？",
+          "answer": "可以让每个块独占中间矩阵 P 的一行，形状为 `[256,1000]`。FP32 存储需要 `256×1000×4=1,024,000` 字节，小于 1 MiB 的 1,048,576 字节。块内累加结束后，把所有桶写到 `P[blockIdx.x,k]`。这里空桶也要写零，否则上一次执行的值可能残留在矩阵里。\n\n同一条流上再启动一个内核，每个线程负责一个 k，按行号从 0 到 255 累加 `P[b,k]`，最后只写一次 `C[k]`。相邻线程同时读取同一行的相邻列，有利于合并访问。这一版省掉了全局争写，却多了一次内核启动和中间表读写。如果 1,000 个线程不够用，还可以把行分段并行求和再合并。",
+          "research_query": "site:developer.nvidia.com CUDA histogram partial global histograms second kernel final histogram merge block memory two phase",
+          "references": [
+            {
+              "title": "GPU Pro Tip: Fast Histograms Using Shared Atomics on Maxwell | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/?p=4175"
+            }
+          ]
+        },
+        {
+          "question": "ID 的取值范围从 1,000 变成十亿，但一批还是 100 万条。能直接调 CUB 的 ReduceByKey 得到每个 ID 的和吗？",
+          "answer": "`ReduceByKey` 合并的是连续的同键区间。比如键为 `[7,2,7]`，权重为 `[1,4,3]`，直接做会输出三段，两个 7 仍然分开。若输入没有按 ID 聚集，要先把 `(ID,权重)` 成对排序，得到 `[2,7,7]` 与 `[4,1,3]`，再归约成 `(2,4)` 和 `(7,4)`。\n\n十亿个 FP32 桶就要 4 GB，初始化也很贵。如果下游接受稀疏输出，可以只保留去重后的键、对应总和以及有效键数。原始 ID 顺序跨轮保持不变时，还能缓存排序置换和各段边界，每轮只重排新权重。若下游必须读稠密数组，最后的清零和散写成本仍要算进方案。",
+          "research_query": "site:nvidia.github.io cccl DeviceReduce ReduceByKey consecutive keys segment sum sorted keys GPU CUB",
+          "references": [
+            {
+              "title": "cub::DeviceReduce — CUDA Core Compute Libraries",
+              "url": "https://nvidia.github.io/cccl/unstable/cub/api/structcub_1_1DeviceReduce.html"
+            }
+          ]
+        },
+        {
+          "question": "把最后一轮原子加改成按块编号依次累加，为什么相同输入反复跑，结果最后几位还会变化？",
+          "answer": "块内那张共享表仍然由许多线程通过浮点原子加更新。原子性保证某次更新不会被别的更新盖掉，却没有固定同一个桶上各个线程的先后顺序。比如在 FP32 中，`(10⁸+1)−10⁸` 可能得到 0，`(10⁸−10⁸)+1` 却得到 1。第一阶段的局部和只要不同，第二阶段顺序再固定也挽不回来。\n\n如果要求相同环境下逐位重复，可以先按 ID 和原始下标确定唯一顺序，再为每段采用固定的线程分配和加法树，两级都避免依赖到达顺序。若只要求数值精度，就用双精度参考逐桶比对，并特别检查正负抵消后结果接近零的桶，此时绝对误差比单看相对误差更有解释力。",
+          "research_query": "site:docs.nvidia.com floating point CUDA addition non associative atomicAdd deterministic reduction results order reproducibility floats",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "真实业务最后要的是 128 维加权 embedding，而不是这 1,000 个标量。先求 C 还有价值吗？",
+          "answer": "如果所有记录属于同一个池化结果，同一个 ID 总是查到向量 `E[k,:]`，那么加权和可以改写为 `y=Σⱼ B[j]E[A[j],:]=Σₖ C[k]E[k,:]`。这样先对 100 万个标量权重分组，再对最多 1,000 个不同的向量做加权求和，就不必为每条记录都重复处理 128 个分量。是否值得还要比较标量归约的成本和直接查表的缓存复用。\n\n如果原输入其实包含多位用户，每位用户有自己的 bag，直接全局合并就会把不同用户的数据混到一起。要利用 offsets 确定每条记录属于哪一组，再按 `(bag编号,ID)` 聚合。若权重还依赖向量经过非线性变换后的结果，也要先确认能否交换这两个求和步骤。",
+          "research_query": "site:docs.pytorch.org EmbeddingBag per_sample_weights sum offsets embedding bags weights sum cuda vector pooling",
+          "references": [
+            {
+              "title": "torch.nn.functional.embedding_bag — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.functional.embedding_bag.html"
+            }
+          ]
+        },
+        {
+          "question": "如果 B 是需要学习的权重，怎么写这个分组求和的反向传播？重复 ID 会让反向也需要原子加吗？",
+          "answer": "把前向写成 `C[k]=Σⱼ 1{A[j]=k}B[j]`，设上游给出的梯度是 `g[k]=∂L/∂C[k]`。对某个 `B[j]` 来说，它只向 `A[j]` 这一桶贡献了一次且系数为 1，所以 `∂L/∂B[j]=g[A[j]]`。这是按索引读取，给每个 j 分一个线程，写自己唯一的梯度位置就行。\n\n例如 `A=[2,0,2,1]`，前三个桶的梯度为 `[10,20,30]`，那么 B 的梯度就是 `[30,10,30,20]`。两个 ID 为 2 的位置只是同时读同一个 30，不会争写。PyTorch 中可以用同形状的一维 `scatter_add` 做前向，用 `g.gather(0,A)` 对照反向。离散 ID 本身不参与这种求导。",
+          "research_query": "site:docs.pytorch.org scatter_add_ backward same shape grad gather scatter_add derivatives autograd pytorch github | site:github.com/pytorch/pytorch derivatives.yaml scatter_add src grad.gather(dim,index)",
+          "references": [
+            {
+              "title": "torch.Tensor.scatter_add_ — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.Tensor.scatter_add_.html"
+            },
+            {
+              "title": "PyTorch 2.8 的 scatter_add 自动微分规则",
+              "url": "https://raw.githubusercontent.com/pytorch/pytorch/v2.8.0/tools/autograd/derivatives.yaml"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:developer.nvidia.com CUDA histogram shared atomics two phase histogram per block bin position weighted summation | site:docs.nvidia.com CUDA C++ atomicAdd float shared memory atomicAdd global device scope 32-bit",
+      "references": [
+        {
+          "title": "GPU Pro Tip: Fast Histograms Using Shared Atomics on Maxwell | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/?p=4175"
+        },
+        {
+          "title": "CUDA C++ Programming Guide — CUDA C++ Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/archive/12.9.1/cuda-c-programming-guide/index.html"
+        }
+      ],
+      "spoken": "这是一个带权直方图。每条输入只更新一个桶，`C[k]=Σ_{j:A[j]=k} B[j]`。我先把 C 清零，让相邻线程读相邻的 ID 和权重，再用 `atomicAdd(&C[A[j]],B[j])` 做出正确的基线。如果大量线程争写同一批桶，可以让每个线程块先算自己的 1,000 个局部和，最后再合并到 C。",
+      "detail": "一份局部表只需要 `1000×4=4000` 字节共享内存。下面假定 ID 合法、输入是普通有限浮点数，启动前在同一条流里调用 `cudaMemsetAsync(C,0,1000*sizeof(float),stream)`，再用 `pool<<<256,256,0,stream>>>(A,B,C,1000000)`。\n\n```cuda\nextern \"C\" __global__\nvoid pool(const int* A, const float* B, float* C, int n) {\n    __shared__ float bins[1000];\n    int t = threadIdx.x;\n    for (int k=t; k<1000; k+=blockDim.x)\n        bins[k] = 0.f;\n    __syncthreads();\n\n    for (int j=blockIdx.x*blockDim.x+t; j<n;\n         j+=gridDim.x*blockDim.x)\n        atomicAdd(&bins[A[j]], B[j]);\n    __syncthreads();\n\n    for (int k=t; k<1000; k+=blockDim.x)\n        if (bins[k] != 0.f) atomicAdd(&C[k], bins[k]);\n}\n```\n\n每个线程块在同一个桶上最多做一次全局原子加，因此全局更新不超过 25.6 万次。代价是多做了共享内存累加、清表、扫表和两次块内同步。是不是更快取决于 ID 分布和硬件，可以和直接全局原子加逐项对照。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG003-Q13"
+      ]
+    },
+    {
+      "prompt": "给你 100 万个 FP32 数，怎样写 CUDA 内核把它们加成一个数？从一个线程到整个网格，各级怎么合并结果？",
+      "title": "100 万个浮点数的两级求和",
+      "probes": [
+        {
+          "question": "为什么 lane 编号和 1、2、4、8、16 依次做异或，最后就能拿到 32 个数的总和？会不会把同一个数重复加进去？",
+          "answer": "先看四个位置放着 1、2、3、4。第一轮异或 1，0 和 1 交换，2 和 3 交换，相加后变成 `[3,3,7,7]`。第二轮异或 2，0 读 2，1 读 3，另外两个位置也从对面读，最后四个位置都是 10。每次交换读的是该轮加法之前对方寄存器里的值。\n\n一般地，第 k 轮开始时，每个线程已经知道一个大小为 `2ᵏ` 的小组的和。翻转编号的第 k 位，恰好跳到相邻且不相交的小组。两份相加覆盖的元素数就翻倍。完整的 32 个线程经过五轮，每个线程都持有整组的和，写共享内存时只选一个代表即可。",
+          "research_query": "site:docs.nvidia.com CUDA warp shuffle xor reduction butterfly example __shfl_xor_sync all lanes sum",
+          "references": [
+            {
+              "title": "CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.9.0/pdf/CUDA_C_Programming_Guide.pdf#page=227"
+            }
+          ]
+        },
+        {
+          "question": "块里最后只有一个线程负责写结果，把 all32 换成 shfl_down 会不会更合适？后面如果还要做归一化呢？",
+          "answer": "若只需要 lane 0 的总和，可以把偏移按 16、8、4、2、1 递减，每轮执行 `v += __shfl_down_sync(0xffffffffu,v,delta)`。这样 lane 0 最终拿到完整结果。靠近末尾的线程在源编号超出范围时会读回自己的值，不能把这些线程最后的寄存器也当成总和使用。\n\n如果随后需要 warp 中的每个线程都用总和除自己的元素，比如一行恰好有 32 项，就可以在下降归约之后再从 lane 0 广播一次，或者直接使用异或归约。两种写法都需要保留每个线程原先的分子。对于只写一个结果的场景，两种树都是五轮交换，具体速度还取决于生成的指令和后续使用方式。",
+          "research_query": "site:docs.nvidia.com __shfl_down_sync source lane out of range own variable XOR compare shuffle reduction warp CUDA",
+          "references": [
+            {
+              "title": "CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/10.2/cuda-c-programming-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "Ampere 已经有 `__reduce_add_sync`，这五轮浮点加法能不能直接换成一条硬件归约？",
+          "answer": "还得核对它支持的类型。以 CUDA 12.9 的 SM80 目标为例，`__reduce_add_sync` 提供的是 32 位有符号和无符号整数加法归约。这道题读的是 FP32，不能因为位宽相同就直接把它放进去。把 1.75 和 2.75 转成整数再加只能得到 3，连原来的 4.5 都保不住，按位重解释则是在加浮点编码。\n\n如果希望同一份代码兼容多种类型，可以用 Cooperative Groups 的 `reduce` 和匹配类型的加法算子。受支持的整数类型可能映射到硬件归约，浮点类型可以走 shuffle 实现。比较时应看目标架构实际生成的机器指令，调用了高层归约函数并不意味着底层只有一条指令。",
+          "research_query": "site:docs.nvidia.com CUDA __reduce_add_sync supported types integer compute capability 8.0 warp reduction float",
+          "references": [
+            {
+              "title": "CUDA C++ Programming Guide — CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.9.1/cuda-c-programming-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "第一轮有 262,144 个线程，100 万不能被它整除。具体哪些线程会读第四项，怎么证明不会漏读或者越界？",
+          "answer": "令 `T=1024×256=262144`，全局线程号为 t，线程访问的下标是 `t,t+T,t+2T,…`。先分三整轮，一共覆盖 786,432 项，还剩 213,568 项。所以编号 0 到 213,567 的线程会再读一次，最后一次合法读取的下标是 `213567+3×262144=999999`。下一线程算出来正好是 1,000,000，被循环条件拦住。\n\n反过来，任何合法下标 j 都能唯一写成 `j=qT+t`，余数 t 决定线程，商 q 决定轮次，因而每项恰好被读取一次。同一轮里相邻线程的地址仍然连续，尾部只影响有多少线程继续读，所有线程最终都进入归约。",
+          "research_query": "site:developer.nvidia.com optimizing parallel reduction cuda sequential addressing first add during load reduce global traffic reduction bandwidth first add coalesced",
+          "references": [
+            {
+              "title": "Unlock GPU Performance: Global Memory Access in CUDA | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/unlock-gpu-performance-global-memory-access-in-cuda/"
+            }
+          ]
+        },
+        {
+          "question": "把每个线程的 `x += src[j]` 展开成四个独立累加器，会比现在更快吗？",
+          "answer": "单个累加器形成一条依赖链，下一次加法要等上一次的结果。多个独立累加器能让编译器穿插独立加载和运算，最后用 `(a+b)+(c+d)` 合并。对每个线程需要读几十个数的长循环，这有机会减少因单条依赖链产生的等待。\n\n这份配置里每个线程最多只读四项，展开后主要收益是把四个操作数尽早读出，缩短相加路径。尾部的第四个数仍要带边界判断，缺失时设为零。代价是同时存活的值变多，寄存器压力可能上升。我会对照编译器是否已经做了展开，以及内核当前是在等前一条加法，还是已经接近显存带宽上限。如果是后者，改累加器几乎不会减少要搬的字节。",
+          "research_query": "site:developer.nvidia.com Faster parallel reductions Kepler interleaving multiple reductions ILP instruction level parallelism dependency register pressure",
+          "references": [
+            {
+              "title": "Faster Parallel Reductions on Kepler | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/faster-parallel-reductions-kepler/"
+            }
+          ]
+        },
+        {
+          "question": "两轮一共要读写多少数据？能不能先算一个数量级，判断测到 20 微秒算不算合理？",
+          "answer": "按代码的逻辑全局访存算，第一轮读 `1,000,000×4` 字节、写 `1024×4` 字节，第二轮读回 `1024×4` 字节、写 4 字节，合计 4,008,196 字节。若两轮合计 20 微秒，按这个口径的有效带宽约为 `4,008,196/(20×10⁻⁶)≈200 GB/s`。有用工作约一百万次加法，每字节只有约 0.25 次有用浮点运算。\n\n若输入来自显存、可持续带宽为 1 TB/s，纯搬运量对应约 4 微秒。但第二轮只有一个块，还存在两次发射和两轮间的依赖，不能据此断言整体也能跑到 4 微秒。反复读同一份 4 MB 数据还可能命中缓存，需要把冷输入和重复输入分开测。",
+          "research_query": "site:docs.nvidia.com CUDA best practices guide effective bandwidth read bytes written bytes reduction memory bound operational intensity",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "把输入改成 1 到 100 万，输出却是 500000489472，少了 10528。你如何说服我这不一定是漏加？",
+          "answer": "精确和是 `1000000×1000001/2=500000500000`。这个数在 `2³⁸` 和 `2³⁹` 之间，标准 FP32 有 23 个显式小数位，因此相邻可表示数的间距是 `2^(38−23)=32768`。下方最近值是 500000489472，上方是 500000522240，分别相差 10528 和 22240。题里的值正好就是离精确和最近的 FP32 数。\n\n当然，一个样本碰巧舍入正确也不能证明下标一定没错。我会再用全 1 输入测试 31、32、33 和 100 万等长度，这些计数在 FP32 的精确整数范围内。再让唯一的非零元素分别落在各轮交界和最后一个位置，检查尾部读写，并用 FP64 版本核对递增序列的精确和。",
+          "research_query": "site:docs.nvidia.com cuda floating point precision binary32 23 bits significand rounding nearest representable number",
+          "references": [
+            {
+              "title": "Precision and Performance: Floating Point and IEEE 754 Compliance for NVIDIA GPUs",
+              "url": "https://docs.nvidia.com/cuda/archive/11.1.1/pdf/Floating_Point_on_NVIDIA_GPU.pdf#page=6"
+            }
+          ]
+        },
+        {
+          "question": "为了精度，只把第一轮每个线程的局部变量 x 改成 double 就够了吗？有没有哪一步会悄悄把精度丢掉？",
+          "answer": "原代码里的 `all32` 形参和返回值都是 float。只改 x，进入这个函数时就会先被转回 FP32。即使函数也改成 double，写入 `float part[8]` 和 `float* dst` 时仍要舍入。下一轮若又按 float 读取，就无法恢复前面已经丢失的低位。\n\n我会让第一轮从 FP32 读取后立刻提升到 FP64，线程局部和、warp 交换、共享数组以及中间数组都用 double，第二轮从 double 数组读入并继续用 double 归约。这样主输入仍只读 4 MB，1,024 个中间值增加到 8 KiB。最终若接口要求 FP32，就只在写最终结果时舍入一次。它能减小累积误差，但不能突破输出类型本身的精度限制。",
+          "research_query": "site:docs.nvidia.com CUDA floating point numerical accuracy dot products serial tree summation double precision accumulation FMA precision higher",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/"
+            }
+          ]
+        },
+        {
+          "question": "既然第二轮只剩一个 block，能不能让第 0 块在第一轮结束后直接读其他块的部分和，省掉第二次启动？",
+          "answer": "普通启动不会保证各个块同时运行，第 0 块执行完自己的 `__syncthreads()`，只能说明本块线程到齐了。别的块甚至可能还没调度。如果让所有已驻留的块都自旋等待全网格到齐，它们会占着资源，尚未运行的块可能永远拿不到执行位置。\n\n支持协作启动时，可以用 `cudaLaunchCooperativeKernel` 启动，在所有块写完各自局部和之后一起执行 `grid.sync()`，再让第 0 块做最后归约。网格大小必须符合协作驻留限制，需要根据该内核每个 SM 可同时驻留的块数和 SM 数重新算，不能照搬 1,024。若只能发更少的块，就让第一轮线程多迭代几次，最后比较相对两次普通启动到底省了多少。",
+          "research_query": "site:docs.nvidia.com CUDA parallel reduction __syncthreads grid sync cooperative groups occupancy cooperative launch grid synchronization cuda kernels | site:docs.nvidia.com cooperative grid synchronization co-residency blocks cudaLaunchCooperativeKernel grid.sync maximum active blocks",
+          "references": [
+            {
+              "title": "5.7. Device-Callable APIs and Intrinsics — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/device-callable-apis.html"
+            }
+          ]
+        },
+        {
+          "question": "如果面试官把需求改成求向量的 L2 范数，能不能仍然只用两次启动？两次都把输入先平方吗？",
+          "answer": "只在读原始向量时平方。第一轮把 `x += src[j]` 改成先取 `v=src[j]`，再执行 `x=fmaf(v,v,x)`，块内求和逻辑不变。第二轮读到的已经是每块的平方和，需要原样相加，最后由写出结果的线程取一次平方根。两轮都平方就会得到各块平方和的平方之和，分块方式一变答案也跟着变。\n\n例如两块分别只含 3 和 4，第一轮输出 9、16，第二轮得到 `sqrt(9+16)=5`。在读取时直接做变换，可以省掉写出再读回 100 万个平方值的约 8 MB 逻辑流量。若输入跨度很大，要先考虑平方溢出，可以提升累加和乘法精度，或采用带缩放的平方和算法。",
+          "research_query": "site:docs.nvidia.com thrust transform_reduce sum squares norm fusion temporary arrays reduction GPU",
+          "references": [
+            {
+              "title": "Thrust Quick Start Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/11.0_GA/pdf/Thrust_Quick_Start_Guide.pdf#page=13"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:developer.nvidia.com faster parallel reductions Kepler device reduce kernel grid stride warp shuffle block partial sum reduction | site:docs.nvidia.com __shfl_down_sync reduction sync mask all warp threads CUDA C++ Programming Guide",
+      "references": [
+        {
+          "title": "Faster Parallel Reductions on Kepler | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/faster-parallel-reductions-kepler/"
+        },
+        {
+          "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/archive/13.3.0/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+        }
+      ],
+      "spoken": "我会分两次启动。第一轮用 1,024 个线程块，每块 256 个线程，让每个线程按整个网格的跨度读 3 到 4 个数，在寄存器里求局部和。每个 warp 用五轮交换合并 32 个值，每块的八个 warp 各留一个结果，再交给第一个 warp 合成一个数。这样第一轮只剩 1,024 个数，第二轮用一个块就能加完。",
+      "detail": "下面用异或交换做 warp 内归约，要求一维线程块固定为 256 个线程。`src`、临时数组 `tmp` 和输出 `out` 分别预留 100 万、1,024 和 1 个浮点数。\n\n```cuda\n__device__ float all32(float x) {\n    for (int bit=1; bit<32; bit<<=1)\n        x += __shfl_xor_sync(0xffffffffu, x, bit);\n    return x;\n}\n\nextern \"C\" __global__\nvoid sum_pass(const float* src, float* dst, int n) {\n    __shared__ float part[8];\n    int t = threadIdx.x;\n    int j = blockIdx.x * 256 + t;\n    float x = 0.f;\n    for (; j < n; j += gridDim.x * 256)\n        x += src[j];\n    x = all32(x);\n    if ((t & 31) == 0) part[t >> 5] = x;\n    __syncthreads();\n    if (t < 32) {\n        float y = all32(t < 8 ? part[t] : 0.f);\n        if (t == 0) dst[blockIdx.x] = y;\n    }\n}\n```\n\n在同一条流上依次提交两轮。\n\n```cuda\nsum_pass<<<1024,256,0,stream>>>(src, tmp, 1000000);\nsum_pass<<<1,256,0,stream>>>(tmp, out, 1024);\n```\n\n第二轮每个线程正好读 4 项。两次启动之间的流内顺序保证 `tmp` 已写完。块间没有互相等待，也没有让所有线程去争同一个全局累加器。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG026-Q17",
+        "infra:IG068-Q10",
+        "infra:IG137-Q21"
+      ]
+    },
+    {
+      "prompt": "手写一个按行求和的 CUDA `reduce_sum`。如果每行的有效长度不同，既有几项的短行，又有几万项的长行，线程怎么分配？",
+      "title": "长短行混排时怎样写 reduce_sum",
+      "probes": [
+        {
+          "question": "如果绝大多数行只有 5 到 8 个元素，一个 warp 能不能同时处理四行，四组之间怎么避免串值？",
+          "answer": "把 32 个线程按连续的 8 个分成一组，`group=lane/8` 决定它处理这个 warp 的第几行，`u=lane%8` 是组内编号。每组从自己的行首加 u 开始读，超过行尾就把值设为零。随后让整个 warp 都执行偏移为 4、2、1 的 `__shfl_down_sync(0xffffffffu,v,d,8)`，最后只有 `u==0` 的四个线程各自写一行。\n\n第四个参数 8 限定了交换范围，掩码表示参与调用的线程。最后一个 warp 若只有两行有效，另外两组不能越界读行边界，可以保留零值参加交换并禁止写回。这样所有命名的线程仍执行同一组指令，前两组的结果也不会混进后两组。",
+          "research_query": "site:docs.nvidia.com CUDA warp shuffle functions width subgroups power of 2 lane id shfl_down_sync 8",
+          "references": [
+            {
+              "title": "CUDA Math API Reference Manual",
+              "url": "https://docs.nvidia.com/cuda/pdf/CUDA_Math_API.pdf#page=111"
+            }
+          ]
+        },
+        {
+          "question": "代码一开始有 `return`，后面又用全掩码做 shuffle。最后一个块不满 8 行时，这样写为什么安全？",
+          "answer": "这里的 `r` 只由块编号和 warp 编号决定，整个 warp 的 32 个线程算出的 r 相同。假设最后一个块只剩 3 行，前三个 warp 全部进入归约，其余五个 warp 整组退出。归约期间不会从另一个 warp 读寄存器，代码里又没有要求全块参与的中间交换，所以前三行都能完整计算。\n\n要是把条件改成 `if (off[r]+lane>=end) return`，一条 5 项的行就只剩五个线程。第一轮偏移 16 时，lane 0 要读取的 lane 16 已经退出，这个来源的值没有定义。保留这些线程并让局部和从零开始，就能把缺少的元素当作加法单位元处理。",
+          "research_query": "site:docs.nvidia.com cuda programming guide warp shuffle mask exited threads previous instructions warp divergence partial warp sync data threads | site:developer.nvidia.com using cuda warp level primitives shuffle active lanes ballot example safe warp sum",
+          "references": [
+            {
+              "title": "Using CUDA Warp-Level Primitives | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/using-cuda-warp-level-primitives/"
+            }
+          ]
+        },
+        {
+          "question": "同样是连续读取 32 个 float，为什么上一行长度恰好多了一个元素，下一行的读取就可能多花一次内存事务？",
+          "answer": "在按 32 字节扇区合并访问的 GPU 上，32 个 FP32 总共 128 字节。若行首落在扇区起点，访问覆盖字节 0 到 127，刚好四个扇区。上一行多一个元素，下一行起点向后移动 4 字节，读取范围变成 4 到 131，要碰到第五个扇区。即使线程间仍然连续，起始地址也会影响请求数。\n\n我会检查 `off[r]%8` 的分布，并把分析器里的每次请求扇区数和实际 DRAM 字节分开看。多读的边界扇区可能被相邻行或下一轮访问复用。如果要让每行补齐到 8 的倍数，就得同时保留真实长度，计算额外存储和预处理成本，尤其对很短的行，填充本身可能就比多读更贵。",
+          "research_query": "site:docs.nvidia.com CUDA best practices coalescing misaligned access warp float 4 5 sectors 32 bytes",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "如果输入变成普通行优先矩阵，要求 `sum(dim=0)` 按列加，你还会让一个 warp 沿着一列读吗？",
+          "answer": "设矩阵有 M 行、N 列，元素地址是 `r×N+c`。若把一个 warp 的 32 个线程沿列方向排，相邻线程就要跨 N 个元素。N 足够大时，一轮加载可能分别访问 32 个扇区，每个扇区只用 4 字节。直接套用按行归约的线程分工，会让访存效率明显下降。\n\n我会先让相邻线程固定相邻列，每个线程沿行号增加方向累加自己的列和。这样某一轮所有线程读取的是同一行里连续的列。如果列数很少、行数很多，可以再沿行方向切块，让多个块输出同一列的分段和，第二阶段按列合并。只有转置结果还会被后续操作反复使用时，才需要认真比较提前转置的成本。",
+          "research_query": "site:docs.nvidia.com CUDA best practices strided accesses warp coalescing matrix transpose shared memory columns row reduction contiguous",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/"
+            }
+          ]
+        },
+        {
+          "question": "上游只给每行长度，比如 `[3,0,2,1]`，没有 off 数组。怎么在 GPU 上生成边界？为什么代码用 long long？",
+          "answer": "把长度做前缀和即可。先写 `off[0]=0`，再把长度数组的包含式前缀和写到 `off+1`，就得到 `[0,3,3,5,6]`。第二行区间 `[3,3)` 为空，后面的行仍能照常定位。若上游保证数据已经按行紧密排列，这个过程只需要扫描行长度，无需搬动所有输入值。\n\n必须检查长度非负、最后一个偏移不超过输入总容量。即使单行长度能放进 32 位整数，所有行累加也可能越过 `2³¹−1`。例如 100 万行每行 4,096 项，总数已经超过 40 亿。生成偏移时就要让加法在 64 位类型上进行，先用 32 位算溢出再转成 `long long` 是来不及的。",
+          "research_query": "site:nvidia.github.io cccl CUB DeviceScan exclusive sum offsets variable segment length prefix sum ragged GPU lengths cuda",
+          "references": [
+            {
+              "title": "cub::DeviceScan — CUDA Core Compute Libraries",
+              "url": "https://nvidia.github.io/cccl/unstable/cub/api/structcub_1_1DeviceScan.html"
+            }
+          ]
+        },
+        {
+          "question": "按长度分桶要先复制整个 x 吗？如果每个 batch 的长度都在变，分桶还有必要吗？",
+          "answer": "可以只移动行号。先读 `off[r+1]−off[r]`，把 r 放进短行、中等行、超长行各自的索引表。内核拿到桶内位置 i 后，先做 `r=row_ids[i]`，再按原始 `off` 读取数据并写回 `y[r]`。这样既没有搬运整行的元素，也不需要输出阶段再把结果排回原顺序。\n\n分桶仍然有代价，要生成行号、分配工作量，还可能让原本相邻的行分散到不同位置。我会对比 `分桶时间+各桶内核时间` 和直接处理所有行的耗时。如果同一组边界会被多层复用，可以把分桶成本分摊掉。若每批只有几百条接近等长的行，直接用一个通用内核更合适。",
+          "research_query": "site:research.nvidia.com CSR adaptive row blocks short long rows GPU work distribution sparse matrix vector adaptive SpMV",
+          "references": [
+            {
+              "title": "Learning Sparse Matrix Row Permutations for Efficient SpMM on GPU Architectures | Research",
+              "url": "https://research.nvidia.com/publication/2021-03_learning-sparse-matrix-row-permutations-efficient-spmm-gpu-architectures"
+            }
+          ]
+        },
+        {
+          "question": "99% 的行都很短，只有一行有一百万个元素。光把这行放进“长行桶”能解决最后只有一个块在跑的问题吗？",
+          "answer": "如果长行仍然只分配到一个块，它换了桶也还是整批的尾巴。需要把分工单位从一整行变成行内的一段。比如每段最多处理 4,096 个元素，100 万这一行就能拆成 `ceil(1000000/4096)=245` 段，前 244 段各自独立求和，最后一段只剩 576 个元素。\n\n一般做法是先求每个长行需要的段数，对段数做前缀和，给每行划出连续的部分和存储区。第一轮按段并行，每个块写一个槽位，第二轮按原行的段边界把这些槽加起来。其他短行仍然可以直接写最终结果。段太小会增加临时写入和第二次归约的成本，所以只对真正拖慢尾部的长行拆分。",
+          "research_query": "site:research.nvidia.com merge based parallel sparse matrix vector multiplication dynamic segmented reduction partition single long row GPU | site:mgarland.org merge-based parallel sparse matrix vector multiplication segmented reduction carry out row partial sums",
+          "references": [
+            {
+              "title": "Michael Garland - Merge-based Parallel Sparse Matrix-vector Multiplication",
+              "url": "https://mgarland.org/papers/2016/spmv/"
+            }
+          ]
+        },
+        {
+          "question": "既然要做前缀和，干脆对所有 x 做一次扫描，再用行尾减行首得到每行和，为什么还要专门写分段归约？",
+          "answer": "在精确算术里可以这样算。定义 `P[i]=Σ_{j<i} x[j]`，那么一行的结果就是 `P[end]−P[begin]`。如果同一份数据要接受大量重叠区间的反复查询，先构造 P 很划算，每次查询只需取两个数。这里只有一组不重叠的行，存下每个位置的前缀值会多写一份与输入等长的数组。\n\n浮点数还有跨行误差。假设第一行只有 `10⁸`，第二行只有 `1`。FP32 里的两个行尾前缀都可能是 `10⁸`，做差后第二行就成了 0。独立求这一行的和却能准确得到 1。扫描整数长度来生成地址不会引入这个浮点问题，前提是整数累加不溢出。",
+          "research_query": "site:docs.nvidia.com CUDA segmented reduction prefix scan subtraction roundoff cancellation floating point loss precision GPU sum cancellation",
+          "references": [
+            {
+              "title": "Precision and Performance: Floating Point and IEEE 754 Compliance for NVIDIA GPUs",
+              "url": "https://docs.nvidia.com/cuda/archive/11.3.1/pdf/Floating_Point_on_NVIDIA_GPU.pdf#page=9"
+            }
+          ]
+        },
+        {
+          "question": "如果不手写内核，CUB 的分段求和接口要求两个偏移数组。输入只有一份 off，要不要再申请一份显存？",
+          "answer": "连续分段时，结束偏移就是下一行的起始偏移，所以可以把 `off` 和 `off+1` 分别作为两个输入。`off` 必须有 `rows+1` 项，最后一项标出最后一行的右开边界。以传统的两次调用接口为例，下面假定行数为正，数据和边界已经在设备上。\n\n```cpp\nvoid* work = nullptr;\nsize_t bytes = 0;\ncub::DeviceSegmentedReduce::Sum(work, bytes, x, y,\n                               rows, off, off + 1, stream);\ncudaMalloc(&work, bytes);\ncub::DeviceSegmentedReduce::Sum(work, bytes, x, y,\n                               rows, off, off + 1, stream);\n```\n\n第一次查询临时空间需求，第二次才真正执行。`[0,3,3,7]` 表示中间一段为空，求和初值为零。实际封装时检查返回值，临时空间要保留到流中操作结束，重复调用可以复用它。",
+          "research_query": "site:github.com/NVIDIA/cccl \"DeviceSegmentedReduce::Sum\" d_offsets empty segments adjacent boundaries CUDA",
+          "references": [
+            {
+              "title": "cub/cub/device/device_segmented_reduce.cuh at main · NVIDIA/cub · GitHub",
+              "url": "https://github.com/NVIDIA/cub/blob/main/cub/device/device_segmented_reduce.cuh"
+            }
+          ]
+        },
+        {
+          "question": "随机测了几批，结果都差不多。有没有一组手工构造的输入，能同时查出空行漏写、跨行多读和最后一块索引错误？",
+          "answer": "用九行，长度依次是 `[0,1,31,32,33,0,0,7,1000000]`，从 1 开始编号，把第 i 行的元素全部设成 i。理论结果是 `[0,2,93,128,165,0,0,56,9000000]`，都能用 FP32 精确表示。输出先填 NaN，这样空行如果被跳过而没有写零，一眼就能看到。相邻两行的数据不同，多读下一行首项也更容易定位。\n\n这组数据跨过了 32 项的循环边界，最后一个块只负责一行，还包含连续两个空行。真机上我会再用 `compute-sanitizer --tool memcheck` 排查越过整个分配区的读写。误读相邻行仍然可能落在合法显存中，工具不一定报错，所以还得逐行比对期望值。",
+          "research_query": "site:docs.nvidia.com compute sanitizer memcheck racecheck synccheck initcheck cuda kernel invalid read uninitialized tests GPU",
+          "references": [
+            {
+              "title": "Compute Sanitizer — Compute Sanitizer",
+              "url": "https://docs.nvidia.com/compute-sanitizer/ComputeSanitizer/index.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:nvidia.github.io cccl DeviceSegmentedReduce sum segments offsets begin end empty segment CUDA CUB | site:github.com/NVIDIA/cccl device_segmented_reduce.cuh d_begin_offsets d_end_offsets empty segment Sum | site:developer.nvidia.com cuda warp per row CSR vector sum shuffle double variable length threads short rows | site:research.nvidia.com efficient sparse matrix vector multiplication CUDA CSR warp per row short rows Bell Garland | site:docs.nvidia.com CUDA matrix row major row pitch width elements row index stride contiguous each row",
+      "references": [
+        {
+          "title": "cub/cub/device/device_segmented_reduce.cuh at main · NVIDIA/cub · GitHub",
+          "url": "https://github.com/NVIDIA/cub/blob/main/cub/device/device_segmented_reduce.cuh"
+        },
+        {
+          "title": "Efficient Sparse Matrix-Vector Multiplication on CUDA | Research",
+          "url": "https://research.nvidia.com/publication/2008-12_efficient-sparse-matrix-vector-multiplication-cuda"
+        },
+        {
+          "title": "NVIDIA PTX 行主序存储和行间距",
+          "url": "https://docs.nvidia.com/cuda/archive/9.0/parallel-thread-execution/"
+        }
+      ],
+      "spoken": "我会把各行紧密存进一维数组 `x`，另用 `off` 记录行边界，第 r 行的范围是 `[off[r],off[r+1])`。先写一个 warp 负责一行的版本。32 个线程并行读相邻位置，各自累加后用 shuffle 合成一个数。只让这一行的 lane 0 写结果，行之间完全独立。",
+      "detail": "下面每个一维线程块固定 256 个线程，负责 8 行。行数为正时启动 `(rows+7)/8` 个块。空行没有任何加载，归约出来的值自然是零。\n\n```cuda\nextern \"C\" __global__\nvoid row_sum(const float* x, const long long* off,\n             float* y, int rows) {\n    int t = threadIdx.x;\n    int lane = t & 31;\n    int r = blockIdx.x * 8 + (t >> 5);\n    if (r >= rows) return;\n    long long end = off[r+1];\n    float v = 0.f;\n    for (long long p=off[r]+lane; p<end; p+=32)\n        v += x[p];\n    for (int d=16; d>0; d>>=1)\n        v += __shfl_down_sync(0xffffffffu,v,d);\n    if (lane == 0) y[r] = v;\n}\n```\n\n对于紧密排列的 M×N 矩阵，直接用 `begin=(long long)r*N` 代替 `off[r]`，用 `begin+N` 代替 `off[r+1]`，就不必分配偏移表。若每行末尾有填充，行首按存储步长定位，行尾仍然是行首加上有效列数。\n\n这个版本让每行独立推进，但 4 项的短行只用上 4 个线程读数，长达 65,536 项的一行却要让一个 warp 循环 2,048 次。若长短差距大，我会让短行共享一个 warp，中等行仍按上面的方式做，少数超长行分段交给多个块，再合并属于同一行的部分和。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG008-Q21",
+        "infra:IG046-Q09",
+        "infra:IG097-Q03",
+        "infra:IG151-Q01",
+        "infra:IG101-Q04"
+      ]
+    },
+    {
+      "prompt": "只用共享内存做块内加法树，再启动多级 CUDA 内核完成大数组求和。你会怎么写代码，保证每一级都能处理不足一块的尾数？",
+      "title": "用共享内存和多级内核完成全局求和",
+      "probes": [
+        {
+          "question": "常见教材从相邻两个数开始加，每轮让下标能被 `2*s` 整除的线程动手。你的代码为什么从数组两半开始加？",
+          "answer": "看第一轮有多少 warp 需要发出加法指令。256 个线程一共八个 warp。相邻配对时，只让偶数线程工作，八个 warp 都要执行这条加法，每个 warp 却只有一半线程有用。下一轮只剩四分之一的线程有用，仍然分散在八个 warp 里。\n\n把前 128 项与后 128 项配对，第一轮恰好前四个 warp 都满员工作，后四个整个跳过加法。第二轮只需要前两个 warp。直到剩余工作少于 32 个线程，才出现一个 warp 内部的部分闲置。两种方式逻辑上都要把 256 项合成一项，变化的是有效线程的分布和访问地址。浮点数的配对顺序也会变化，结果末位未必相同。",
+          "research_query": "site:developer.download.nvidia.com optimizing parallel reduction CUDA Mark Harris interleaved addressing divergent branching sequential addressing shared memory banks",
+          "references": [
+            {
+              "title": "Optimizing Parallel Reduction in CUDA",
+              "url": "https://developer.download.nvidia.com/compute/cuda/1.1-Beta/x86_64_website/projects/reduction/doc/reduction.pdf#page=11"
+            }
+          ]
+        },
+        {
+          "question": "可 `a[t]` 和 `a[t+128]` 映射到同一个 bank，为什么这一步不会造成两路 bank conflict？",
+          "answer": "冲突要在同一个 warp 的同一次共享内存访问里判断。以 32 个 bank、每个 FP32 占一个 32 位字为例，第一次加载 `a[t]` 时，32 个线程访问的 bank 编号是 0 到 31。第二次加载 `a[t+128]` 时，编号又是 0 到 31。对同一线程来说，两次读确实落在相同 bank，但它们是两次独立的访问，各自都没有多个线程争不同地址的同一 bank。\n\n对照 `a[2*t]` 就清楚了。一次加载内，线程 0 和 16 分别读第 0 和第 32 个字，都落在 bank 0，却不是同一个地址。其他偶数 bank 也有成对请求，这才会形成两路冲突。判断时得看生成的具体访问指令和访问宽度。",
+          "research_query": "site:docs.nvidia.com cuda best practices guide 32 banks shared memory bank conflicts stride 2 addresses warp threads 32 bit words",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "为了让更多块同时驻留，我把块大小改成 192，再把起始步长改成 96。其他常量也换成对应大小，为什么最后还是会漏项？",
+          "answer": "简单的折半树要求每轮有效项数都能两两配对。192 依次减成 96、48、24、12、6、3，下一轮步长直接右移成 1，只会把位置 0 和 1 合并，位置 2 的整组贡献就消失了。用 192 个值全为 1 的局部和模拟，结果恰好只有 128。问题出在中间层的奇数长度，输入数组尾部补零并不能解决。\n\n可以先把多出最大二次幂的那部分折进去。对 192 个局部和，让前 64 个线程执行 `a[t]+=a[t+128]`，其余 64 到 127 的值原样保留。全块同步后就恰好有 128 项，再从步长 64 开始正常折半。主机计算块数和设备端的加载跨度也要一起变成每块 384 项。",
+          "research_query": "site:docs.nvidia.com CUDA block reduction non power of two arbitrary number items CUB blockreduce num_valid shared memory | site:github.com/NVIDIA/cuda-samples reduction_kernel.cu power of two block size any number of elements",
+          "references": [
+            {
+              "title": "NVIDIA CUDA Samples 12.8 归约内核与线程块大小",
+              "url": "https://raw.githubusercontent.com/NVIDIA/cuda-samples/v12.8/Samples/2_Concepts_and_Techniques/reduction/reduction_kernel.cu"
+            }
+          ]
+        },
+        {
+          "question": "最后只剩一个 warp 时，老代码常把共享数组声明成 volatile 然后去掉屏障。现在还能这样做吗？",
+          "answer": "`volatile` 并没有建立线程之间的先后关系。比如这轮线程 8 要更新 `a[8]`，下一轮线程 0 就要读它。在允许独立线程调度的架构上，不能依赖“同一个 warp 总是齐步执行”来保证写完再读。还有一种写法让每个线程都无条件更新自己的槽，可能在同一轮就覆盖了别人还没读的值。\n\n若必须继续用共享内存，我会让步长 32 那轮的跨 warp 输入先经过必要的块内屏障。接下来只让第一个完整 warp 参与，每轮仅 `lane<s` 写回，写区间和另一半读区间分离，所有 32 个线程在进入下一轮之前执行 `__syncwarp()`。若题目允许寄存器交换，最后 32 项也可直接改成 shuffle。",
+          "research_query": "site:developer.nvidia.com using cuda warp level primitives shared memory reduction read write syncwarp race volatile independent thread scheduling",
+          "references": [
+            {
+              "title": "Using CUDA Warp-Level Primitives | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/using-cuda-warp-level-primitives/"
+            }
+          ]
+        },
+        {
+          "question": "如果输入只有 513 个数，第二个块里 255 个线程都没数据，为什么不让它们直接返回？",
+          "answer": "按代码第二块的基址是 512，只有线程 0 能读到最后一个数。其他线程虽然没有输入，却各自负责给共享数组的一个槽写零。若它们一开始就返回，`a[1]` 到 `a[255]` 就没有初始化。线程 0 第一轮会读 `a[128]`，随后还要读其他位置，哪怕没有发生同步错误，也可能把上一次留下的数据算进去。\n\n保留完整的线程块后，第二块输出的就是原数组最后一项。下一轮只剩两个部分和，第一块里线程 0 和 1 各取一个，其余位置仍填零，最后才合成总和。若要专门优化这种极小尾段，可以让前面的块通过跨步循环多读一些数，但仍需保证每个共享槽都有确定的初值。",
+          "research_query": "site:docs.nvidia.com CUDA multiple kernel launches shared memory data block reduction thread synchronization input boundary checking __syncthreads conditional",
+          "references": [
+            {
+              "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+            }
+          ]
+        },
+        {
+          "question": "两块临时区都按首轮输出大小分配，看起来浪费了一半。100 万项的例子最少要给这套交替写法留多大的地方？",
+          "answer": "在输入只读、结果另放、各级读写区不重叠的这套写法下，临时区 A 第一次接收 1,954 个数，B 第一次只接收 4 个数。第三轮直接写最终结果，不再需要新的临时槽。可以给 A 留 1,954 个 float，给 B 留 4 个，合计 `1958×4=7832` 字节，不含最终输出和分配器可能的对齐开销。\n\n一般地，每一级的项数都单调减少，所以 A 的最大容量看第一级，B 看第二级。后续 A 被重新写入时，上一轮在同一条流里已经读完 A。若两次独立归约分别跑在两条流上，就不再有这条自然的先后关系，必须各用独立工作区，或等上一次占用结束后再把工作区借出去。",
+          "research_query": "site:docs.nvidia.com CUDA asynchronous programming guide stream ordered memory reuse kernel launch memory lifetime cudaMallocAsync streams tmp allocator",
+          "references": [
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            }
+          ]
+        },
+        {
+          "question": "有个优化让最后完成的线程块顺手把全局部分和都加起来。每块写完就给计数器加一，最后一个读结果，这样够吗？",
+          "answer": "关键在于计数器和部分和是不同地址。对计数器做普通的宽松原子加，只能保证计数本身不会丢更新，不能自动保证最后一个块看见其他块写出的部分和。还要注意最后完成的块是运行时决定的，和 `blockIdx.x` 的大小没有必然关系。\n\n一种实现是让每块的代表线程先写自己的部分和，再对同一设备作用域的计数器做具有获取和释放语义的原子读改写。各次操作按计数器的顺序传递此前写入，拿到旧值 `gridDim.x−1` 的线程就是最后一个。它把判断结果写入块内共享变量并做块内同步，再让本块协作读回所有部分和。每次调用要有独立且已清零的计数器，避免相邻批次互相干扰。",
+          "research_query": "site:docs.nvidia.com CUDA __threadfence reduced sum last block atomicInc counter visibility volatile partial sums reduction sample | site:docs.nvidia.com cuda atomic_ref thread_scope_device memory_order_acq_rel fetch_add counter synchronization release acquire",
+          "references": [
+            {
+              "title": "CUDA C Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/8.0/cuda-c-programming-guide/"
+            },
+            {
+              "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+            }
+          ]
+        },
+        {
+          "question": "下标最后存到 size_t 里，为什么还要在乘 512 之前先把 blockIdx.x 转成 size_t？多大的数组才会踩到这个坑？",
+          "answer": "表达式先按操作数类型计算，最后才赋给左边的变量。`blockIdx.x` 是 32 位无符号量，直接做 `blockIdx.x*512` 时，如果块号达到 `2²³=8388608`，乘积正好是 `2³²`，在 32 位无符号运算中会绕回零。即使左边用 64 位保存，那个块仍会从数组开头重复读。\n\n这对应约 16 GiB 的 FP32 数据边界，在大显存设备上并不离谱。要在乘法之前提升到足够宽的类型，主机端的元素数和字节数也得同样检查。若首轮所需块数还超过设备允许的网格维度，可以限制块数，让每块循环处理多个相距整张网格跨度的数据片段，最后按实际启动的块数分配下一轮输入。",
+          "research_query": "site:docs.nvidia.com CUDA programming guide grid dimension maximum x 2^31-1 size_t 64 bit integer dynamic grid stride loop large array",
+          "references": [
+            {
+              "title": "CUDA C++ Programming Guide — CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.9.1/cuda-c-programming-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "三次 launch 后我都查了 cudaGetLastError，返回成功，最后拷回结果却报非法地址。怎么定位是哪一级出错？",
+          "answer": "内核调用通常只把执行请求提交到流里。紧跟着的 `cudaGetLastError()` 可以发现启动配置等即时错误，但此时设备可能还没真正访问输入，所以成功并不能证明加载和写回都合法。运行中的非法访问可能到后面的同步或拷贝调用才报告，报错位置不一定是根因。\n\n调试时我会先检查此前所有 API 的返回值，再在每一级启动后检查启动状态，并临时加上 `cudaStreamSynchronize(stream)`，同时记下该级的 `n`、块数、输入输出地址和容量。定位到第一个失败的阶段后，再用行号信息和内存检查工具找具体访问。正常运行保留错误检查，在真正要消费结果的位置等待，去掉为定位问题添加的逐级同步。",
+          "research_query": "site:docs.nvidia.com CUDA error checking kernel launches cudaGetLastError cudaStreamSynchronize asynchronous errors previous launches cudaPeekAtLastError",
+          "references": [
+            {
+              "title": "2.1. Intro to CUDA C++ — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/intro-to-cuda-cpp.html"
+            }
+          ]
+        },
+        {
+          "question": "偶尔结果不对，给代码加上 printf 又正常了。怎么分清是共享内存竞争，还是多级归约本身的索引写错了？",
+          "answer": "我会先用全 1 输入，把每级结果单独留下。比如 `512²+1=262145` 项，第一轮应得到 513 项，前 512 个都是 512，最后一个是 1。第二轮应得到 `[262144,1]`，第三轮才是 262145。这些数都能由 FP32 精确表示。如果错误总在少一项或多一项的边界出现，先核对该轮的输入长度和输出容量。\n\n同样输入反复运行若错的位置会变，就要检查读写时序。带行号编译后，先用 `memcheck` 查越界，再用 `compute-sanitizer --tool racecheck` 查共享内存的读写冲突，用 `synccheck` 查同步原语的使用。打印会干扰线程调度，打印后暂时正常不代表竞争已消除。",
+          "research_query": "site:docs.nvidia.com compute sanitizer racecheck shared memory hazards synccheck synchronization error reduction racecheck report warp",
+          "references": [
+            {
+              "title": "Compute Sanitizer — Compute Sanitizer",
+              "url": "https://docs.nvidia.com/compute-sanitizer/ComputeSanitizer/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:github.com NVIDIA cuda samples reduction_kernel.cu sequential addressing reduction shared memory first add during load cuda",
+      "references": [
+        {
+          "title": "NVIDIA CUDA Samples 12.8 的逐级归约实现",
+          "url": "https://raw.githubusercontent.com/NVIDIA/cuda-samples/v12.8/Samples/2_Concepts_and_Techniques/reduction/reduction_kernel.cu"
+        }
+      ],
+      "spoken": "每块固定用 256 个线程，先让每个线程把相距 256 的两个输入在寄存器里加起来，写到共享内存的一个位置。然后每轮把有效长度减半，前半段加上对应的后半段，轮与轮之间做块内同步。一个块最多把 512 个输入压成一个部分和，下一轮只对这些部分和继续做同样的事。",
+      "detail": "每个越过尾部的输入都当成零，线程仍要参加屏障。\n\n```cuda\nextern \"C\" __global__\nvoid stage(const float* in, float* out, size_t n) {\n    __shared__ float a[256];\n    unsigned t = threadIdx.x;\n    size_t i = size_t(blockIdx.x)*512 + t;\n    float x = i < n ? in[i] : 0.f;\n    if (i+256 < n) x += in[i+256];\n    a[t] = x;\n    __syncthreads();\n    for (unsigned s=128; s; s>>=1) {\n        if (t < s) a[t] += a[t+s];\n        __syncthreads();\n    }\n    if (t == 0) out[blockIdx.x] = a[0];\n}\n```\n\n下面是主机端提交逻辑。`n` 是可更新的 `size_t`，`input`、`result` 和两个暂存区彼此独立。假设一维网格能容纳首轮所有块，两个暂存区各留 `ceil(n/512)` 个浮点数即可。\n\n```cuda\nif (n == 0) {\n    cudaMemsetAsync(result, 0, sizeof(float), stream);\n} else {\n    const float* p = input;\n    float* q = tmp0;\n    for (;;) {\n        size_t blocks = 1 + (n-1)/512;\n        if (blocks == 1) q = result;\n        stage<<<blocks,256,0,stream>>>(p, q, n);\n        if (blocks == 1) break;\n        p = q;\n        q = q == tmp0 ? tmp1 : tmp0;\n        n = blocks;\n    }\n}\n```\n\n例如 100 万项依次缩成 1,954、4、1 项。三次启动在同一条流里按顺序执行，主机不必在每一级等设备返回。调用方读取最终结果前，还要等待相应的异步操作完成。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG011-Q07",
+        "infra:IG049-Q02"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C Programming Guide",
+      "https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html"
+    ],
+    [
+      "SGLang Documentation",
+      "https://docs.sglang.ai/"
+    ],
+    [
+      "PyTorch · AOT Compilation",
+      "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_aot_compile.html"
+    ]
+  ]
+}

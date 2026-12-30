@@ -1,1 +1,708 @@
-@site/data/infra/p3d2edb351e81332a22ba.json
+{
+  "id": "point:p3d2edb351e81332a22ba",
+  "title": "GPU Softmax 实现",
+  "questions": [
+    {
+      "prompt": "给一块按行连续的浮点矩阵，怎么用 CUDA 写出每行独立归一化的 Softmax？列数不一定是线程数的整数倍。",
+      "title": "一块负责一行的 CUDA Softmax 实现",
+      "probes": [
+        {
+          "question": "一整行都是很大的负数，指数肯定不会上溢。还要专门跑一遍最大值归约吗？",
+          "answer": "也要考虑下溢。比如一行是 `[-10000,-10001]`，直接用 FP32 算两个指数都会舍入到零，归一化就成了 `0/0`。减去最大值 −10000 以后，指数变成 1 和 `e⁻¹`，最终概率约为 0.7311 和 0.2689。分子分母都乘了相同的正因子，所以在实数运算下答案没有变化。\n\n选最大值当偏移还有一个好处。对非空、全有限的一行，平移后所有输入都不大于零，而且至少有一个正好是零。因此最大指数是 1，分母落在 1 到列数之间。极小项仍可能下溢，但不会把整个分母变成零。若下游要的是很小概率的对数，可以直接计算 `(xᵢ−m)−log Σⱼ exp(xⱼ−m)`。",
+          "research_query": "site:arxiv.org accurate computation softmax log sum exp shifted numerical stability overflow Blanchard Higham",
+          "references": [
+            {
+              "title": "Accurate Computation of the Log-Sum-Exp and Softmax Functions",
+              "url": "https://arxiv.org/abs/1909.03469"
+            }
+          ]
+        },
+        {
+          "question": "最大值归约的最后一轮已经同步过，为什么读完 m=s[0] 紧接着又放了一次屏障？",
+          "answer": "两次屏障保护的访问顺序不同。前一次要保证最后写入 `s[0]` 的线程已经写好最大值，所有人才能读。后一次要保证每个线程都把这个值拿到了自己的寄存器，线程 0 才能复用同一地址写自己的指数局部和。这是共享数组从第一轮归约转交给第二轮的时刻。\n\n假设第一个 warp 先执行，线程 0 读完最大值 10，接着把局部和 1 写回 `s[0]`。如果另一个 warp 还没读最大值，它就可能拿 1 当作平移量。各组线程用了不同的偏移，归一化时无法抵消。若改用另一块共享数组存局部和，不再覆盖原位置，这个特定的读写冲突才消失。",
+          "research_query": "site:docs.nvidia.com cuda __syncthreads block synchronization write after read shared memory race synccheck racecheck",
+          "references": [
+            {
+              "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+            }
+          ]
+        },
+        {
+          "question": "一行只有 17 个数，我让编号 17 以后的线程直接 return，不让它们越界访存，这样哪里会错？",
+          "answer": "这份代码的第一轮归约仍会让线程 0 读 `s[128]`，线程 1 读 `s[129]`。提前退出的线程从未初始化这些位置，所以即使输入没有越界，归约也会把未定义的值带进结果。把无效线程的最大值随手填成零也有问题，全是负数时会把行最大值错误地抬高到零，极端情况下指数会全部下溢。\n\n我的做法是只限制全局内存的读写范围。没有列可读的线程，最大值贡献取最小有限值，求和贡献取零，与有数据的线程一起写共享数组、走完归约。每轮只有做计算的线程需要满足 `t<d`，屏障必须留在这个分支之外。这样同一段代码也能处理 255、256 和 257 列。",
+          "research_query": "site:docs.nvidia.com cuda programming guide syncthreads condition uniform across entire thread block boundary mask tail reduction",
+          "references": [
+            {
+              "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+            }
+          ]
+        },
+        {
+          "question": "如果改用 192 个线程和 CUB 的 BlockReduce，能把返回值直接塞进每个线程的 expf 吗？",
+          "answer": "不能假设所有线程的返回值都有意义。CUB 的块归约保证指定的线程 0 拿到全块结果。用 `cub::BlockReduce<float,192>` 时，各线程先按步长 192 得到局部最大值，共同调用 `Reduce`。让线程 0 把返回值写进共享标量 `row_max`，块内同步后大家才能统一计算指数。求和也按同样方式把分母广播出去。\n\n这样还能避开手写对半归约在 192 上的陷阱。有效数按 192、96、48、24、12、6、3 缩小，下一次直接右移到 1 就会漏掉第三个值。若继续用手写实现，要先把多出的 64 项折到前 64 项，再规约剩下的 128 项。两次调用若复用同一块 CUB 临时空间，也要保证前一次访问已经结束。",
+          "research_query": "site:docs.nvidia.com cuda block reduction non power of 2 CUB BlockReduce num_valid threads | site:github.com NVIDIA cccl cub block_reduce.cuh BlockReduce TempStorage reuse syncthreads thread 0 aggregate",
+          "references": [
+            {
+              "title": "cub/cub/block/block_reduce.cuh at main · NVIDIA/cub · GitHub",
+              "url": "https://github.com/NVIDIA/cub/blob/main/cub/block/block_reduce.cuh"
+            }
+          ]
+        },
+        {
+          "question": "你把指数临时写进输出数组，又读回来做除法。和重新算一遍 exp 相比，到底多搬了多少数据？",
+          "answer": "按代码发出的全局数组访问计数，求最大值读一次 x，求指数和时读一次 x、写一次 y，最后读一次 y 再写一次 y。每元素三读两写，FP32 合计 20 字节，只算一次指数。如果第二轮只累计分母，第三轮重读 x、重新算指数再直接写 y，就是三读一写，共 16 字节，多一次指数计算。\n\n能把每个线程负责的值留在寄存器时，还可以首轮读 x 后一直保留数据，得到行最大值后把寄存器里的值替换成指数，最后只写一次 y，理想值降到 8 字节。真实显存流量会受缓存命中和寄存器溢出影响。这三个数可以用来解释为什么短行适合缓存整行，极长行则需要在重算和额外读写之间选择。",
+          "research_query": "site:triton-lang.org fused softmax tutorial memory traffic bytes read writes bandwidth torch native online",
+          "references": [
+            {
+              "title": "Fused Softmax — Triton documentation",
+              "url": "https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html"
+            }
+          ]
+        },
+        {
+          "question": "这段代码要接到注意力掩码后面，某一行刚好全被挡住。把这些位置改成一个很小的有限数就够了吗？",
+          "answer": "不够。所有位置都填同一个很小的有限数，减去行最大值以后整行都是零，指数全是 1，最后得到均匀分布。它会把本来禁止读取的值平均进来。若全填负无穷，按通常写法又可能出现负无穷减负无穷或者分母为零。\n\n假设接口约定全遮挡行返回全零，我会用布尔掩码控制两次归约。有效位置才更新最大值、才求指数，其他位置直接写零并给分母贡献零。对有效值全是有限数的输入，只要有一个位置有效，分母至少为 1。因此可以让全块使用 `inv = sum>0 ? 1.0f/sum : 0.0f`。全遮挡行的反向也要让所有输入梯度为零，不把这行当作有效概率分布。",
+          "research_query": "site:docs.pytorch.org masked tensor safe softmax all masked nan negative infinity attention zero",
+          "references": [
+            {
+              "title": "Safe Softmax — MaskedTensor main documentation",
+              "url": "https://docs.pytorch.org/maskedtensor/main/notebooks/safe_softmax.html"
+            }
+          ]
+        },
+        {
+          "question": "一行 513 列，明明每个 warp 都在读连续地址，为什么第二行的访存事务还会变多？",
+          "answer": "连续访问也要看起点。假设首地址按 32 字节对齐，一个完整 warp 的 32 个线程各读一个 float，合起来覆盖 128 字节，正好落在四个 32 字节扇区。513 列的行跨度为 `513×4=2052` 字节，所以第二行起点相对扇区边界偏了 4 字节。相同的 128 字节读取就会跨五个扇区。\n\n如果自己控制矩阵分配，可以把物理行跨度补到 520 个 float，使每行重新按 32 字节对齐。此时行起点改用 `row×520`，列循环的上限仍是 513。不能让新增的七个填充元素进入归约。要不要补齐还要看相邻 warp 能否复用多读的扇区，以及上游是否需要额外付出一次重排。",
+          "research_query": "site:docs.nvidia.com cuda programming guide coalesced global memory warp offset misaligned 32 byte sectors stride accesses",
+          "references": [
+            {
+              "title": "2.2. Writing CUDA SIMT Kernels — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/13.1.1/cuda-programming-guide/02-basics/writing-cuda-kernels.html"
+            }
+          ]
+        },
+        {
+          "question": "输入用 cudaMallocPitch 分配，输出是普通连续数组。我照抄 base 那一行，第一行正确，后面全错，地址该怎么改？",
+          "answer": "基础版本用同一个 `row×cols` 偏移，因为它假设两边都紧密排列。带 pitch 的输入要把相邻行之间的物理距离作为独立参数传入，而且 CUDA 返回的 pitch 以字节为单位。可以先转成字节指针，加上整行字节偏移，再转回浮点指针。\n\n```cpp\nsize_t r = blockIdx.x;\nconst char* p = reinterpret_cast<const char*>(x);\nconst float* xr = reinterpret_cast<const float*>(p + r * pitch_x);\nfloat* yr = y + r * cols;\n```\n\n例如 513 个 float 的有效长度为 2052 字节，若实际 `pitch_x=2176`，第二行就从第 2176 字节开始。直接写 `x+r*pitch_x` 会按 float 再乘四。若输出也带填充，要另传它自己的 pitch，不能默认两边相同。",
+          "research_query": "site:docs.nvidia.com CUDA programming guide pitched allocation pitch cudaMallocPitch 2D row address casts offset",
+          "references": [
+            {
+              "title": "Memory Management",
+              "url": "https://docs.nvidia.com/cuda/archive/12.6.2/cuda-driver-api/group__CUDA__MEM.html"
+            }
+          ]
+        },
+        {
+          "question": "为了少分一个输出数组，我直接把 x 和 y 指向同一块内存。这份代码会不会把还没读的输入覆盖掉？",
+          "answer": "在这份实现里，输入输出完全同址、同布局是可行的。写第一个指数之前，整行找最大值的读操作已经经过块内同步。第二遍每列只归一个线程处理，它先读 `x[j]` 再覆盖同一位置。以后不再需要旧输入，归一化时只读已经写入的指数。各行之间也没有交叉访问。\n\n这不意味着部分重叠也安全。例如 `y=x+1` 时，线程 0 写第一个输出就可能覆盖线程 1 还没读到的输入，末列还会写到下一行。若想支持原地运行，也不要给两根指针加上互不重叠的 `__restrict__` 承诺。我用 CPU 线程模拟完全同址的版本，13 种列数均通过了与双精度参考的比较。",
+          "research_query": "site:docs.nvidia.com cuda softmax in place restrict pointers alias global memory __restrict__ compiler optimization CUDA",
+          "references": [
+            {
+              "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+            }
+          ]
+        },
+        {
+          "question": "每行输出相加都是 1，是不是就能算通过了？你会拿什么输入专门抓归约错误？",
+          "answer": "把一行的输出循环平移一列，总和照样是 1。要查漏列和错位，我会把唯一的最大值依次放到首列、线程块边界和末列。例如 257 列时只把第 256 列设成 300，其他全是零，最后一列应该几乎拿到全部概率。再测一行全相等的数，每个输出都应接近 `1/N`，分母漏项很容易显出来。\n\n我用 256 个 CPU 线程模拟这段共享数组归约，测了 13 种长度，每种各测大负数、全相等和末列独大三行。逐项与双精度参考比，最大绝对误差约 `2.1×10⁻⁸`。这能检查索引和归约逻辑。真机上还可以用 Compute Sanitizer 的 memcheck 查越界、racecheck 查共享内存冲突、synccheck 查非法同步。",
+          "research_query": "site:docs.nvidia.com compute sanitizer racecheck synccheck memcheck shared memory cuda synchronization validation",
+          "references": [
+            {
+              "title": "Compute Sanitizer — Compute Sanitizer",
+              "url": "https://docs.nvidia.com/compute-sanitizer/ComputeSanitizer/index.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:github.com pytorch pytorch aten src ATen native cuda SoftMax.cu blockReduce max sum forward softmax epilogue | site:docs.nvidia.com cuda __syncthreads memory accesses visible thread block synchronize reduction",
+      "references": [
+        {
+          "title": "pytorch/aten/src/ATen/native/cuda/SoftMax.cu at main · pytorch/pytorch · GitHub",
+          "url": "https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/native/cuda/SoftMax.cu"
+        },
+        {
+          "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+        }
+      ],
+      "spoken": "我会让一个线程块处理一行，256 个线程按列交错取数。先把各自的局部最大值归约成行最大值 m，再算 `exp(xⱼ−m)`，把局部和归约成全行分母。最后每个线程用同一个分母归一化自己负责的列。列数不足时，没拿到数据的线程仍要参加块内同步。",
+      "detail": "下面处理有限 FP32 输入，要求行优先连续，输出同形状。行列数为正时按 `row_softmax<<<rows,256>>>(x,y,cols)` 启动，空矩阵由调用方直接返回。最大值归约的初值取最小有限浮点数，求和的初值取零。临时指数写入输出数组，最后就不用再算一次。\n\n```cuda\nextern \"C\" __global__ void row_softmax(\n    const float *x, float *y, int cols) {\n    __shared__ float s[256];\n    int t = threadIdx.x;\n    long long base = (long long)blockIdx.x * cols;\n    x += base;\n    y += base;\n    float m = -3.402823466e38f;\n    for (long long j=t; j<cols; j+=256)\n        m = fmaxf(m, x[j]);\n    s[t] = m;\n    __syncthreads();\n    for (int d=128; d; d>>=1) {\n        if (t<d) s[t] = fmaxf(s[t], s[t+d]);\n        __syncthreads();\n    }\n    m = s[0];\n    __syncthreads();\n    float sum = 0;\n    for (long long j=t; j<cols; j+=256) {\n        float z = expf(x[j]-m);\n        y[j] = z;\n        sum += z;\n    }\n    s[t] = sum;\n    __syncthreads();\n    for (int d=128; d; d>>=1) {\n        if (t<d) s[t] += s[t+d];\n        __syncthreads();\n    }\n    float inv = 1.0f / s[0];\n    for (long long j=t; j<cols; j+=256)\n        y[j] *= inv;\n}\n```\n\n例如一行 513 列，线程 0 负责 0、256、512，线程 1 只负责 1、257。每轮相邻线程读相邻的列。两轮归约都只用 256 个共享浮点数，因此无须为一整行预留共享内存。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG002-Q10",
+        "infra:IG008-Q22",
+        "infra:IG104-Q02"
+      ]
+    },
+    {
+      "prompt": "先手写一个串行 Softmax，再把它改成适合大量短行的 CUDA 内核。怎样让一行数据只从全局内存读一次？",
+      "title": "从串行扫描到寄存器里的 warp Softmax",
+      "probes": [
+        {
+          "question": "这里为什么用 shfl_xor 而不用更常见的 shfl_down？能拿四个线程走一遍吗？",
+          "answer": "假设四个线程分别持有 1、2、3、4。第一轮把编号和 2 做异或，0 与 2 交换，1 与 3 交换。每人把收到的数加到自己手里的数上，得到 `[4,6,4,6]`。第二轮和 1 做异或，0 与 1、2 与 3 交换，结果四个人手里都是 10。把加法换成取最大值，就都得到 4。\n\n32 个线程对应五轮，每轮把已经汇总的元素范围扩大一倍。Softmax 的每个线程都要独立平移、归一化，所以全部拿到结果很方便。若用常见的向下归约写法，完整结果在第 0 号线程，还要用一次 `__shfl_sync(mask,result,0)` 广播。直接把各线程手上的局部和当分母，会让同一行各段用上不同的分母。",
+          "research_query": "site:docs.nvidia.com __shfl_xor_sync butterfly reduction example sum all lanes shuffle down broadcast",
+          "references": [
+            {
+              "title": "CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.6.1/pdf/CUDA_C_Programming_Guide.pdf#page=217"
+            }
+          ]
+        },
+        {
+          "question": "一行只有 19 列，为什么掩码仍是 0xffffffff？改成只包含前 19 个线程会更安全吗？",
+          "answer": "掩码描述参加这条指令的线程。数据只有 19 个，代码仍然启动了完整的 32 个线程，后面 13 个也执行每一轮交换。它们在最大值阶段贡献最小有限值，求和阶段贡献零，所以使用全掩码时，每个线程要读取的伙伴都存在。\n\n若只让前 19 个参加，第一轮 `d=16` 时，第 7 号线程需要读 `7 xor 16=23` 号线程的值。23 号已经不在参与集合中，这次读没有有效来源。仅改掩码不会自动补零。代码开头的 `r>=rows` 能直接返回，是因为同一 warp 的行号一致，要退出的是整个 warp。不能把它照搬成 `lane>=n` 时单独退出。",
+          "research_query": "site:developer.nvidia.com warp level primitives CUDA shuffle mask active threads partial warp ballot sync partial sum",
+          "references": [
+            {
+              "title": "Using CUDA Warp-Level Primitives | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/using-cuda-warp-level-primitives/"
+            }
+          ]
+        },
+        {
+          "question": "如果每行固定只有八个数，一行占满 32 个线程是不是太浪费？怎么让同一 warp 同时算四行？",
+          "answer": "每八个相邻线程负责一行，编号的低三位选列，高位选行。交换距离只取 4、2、1，异或只会改变低三位，配合 `width=8` 就能让四组分别完成归约。以下内核按每块 128 个线程启动，一块覆盖 16 行。\n\n```cuda\nextern \"C\" __global__ void sm8(\n    const float *x, float *y, int rows) {\n    int j=threadIdx.x%8;\n    long long r=16LL*blockIdx.x+threadIdx.x/8;\n    float z=(r<rows)?x[r*8+j]:0.f;\n    float m=z;\n    for(int d=4;d;d>>=1)\n        m=fmaxf(m,__shfl_xor_sync(0xffffffffu,m,d,8));\n    z=expf(z-m);\n    float s=z;\n    for(int d=4;d;d>>=1)\n        s+=__shfl_xor_sync(0xffffffffu,s,d,8);\n    if(r<rows) y[r*8+j]=z/s;\n}\n```\n\n最后不足 16 行时，空组用零走完所有交换，最后不写输出。这种安排使满组的一个 warp 正好读取 32 个连续 float。若真实行宽只有 5，仍可以分成八线程组，但每组最后三个线程要对最大值和求和分别贡献中性值。",
+          "research_query": "site:docs.nvidia.com cuda __shfl_xor_sync width subdivide warp power of two subgroups 8 warp reduce",
+          "references": [
+            {
+              "title": "1. Introduction — CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.8.2/cuda-c-programming-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "把每个线程的 v[4] 不断加大，是否就能把 8192 列也做成一次读、一次写？",
+          "answer": "代码里只读一次 x，不保证临时数据一直在寄存器。8192 列分给 32 个线程，每人光保存输入就需要 256 个 float，还没算地址、指数和与其他中间结果。一旦寄存器装不下，编译器可能把部分值放入本地内存，额外的存取就抵消了原先的收益。\n\n我保持这里的展开方式，只改变数组长度和循环次数，用 NVRTC 12.9 针对 `sm_80` 编译。128 列时每线程 18 个寄存器，512 列是 40 个，4096 列已到 167 个。8192 列时用了 255 个，编译报告还列出 1944 字节溢出写和 1976 字节溢出读。这个形状值得换成多个 warp 分摊一行，再用真机比较吞吐。",
+          "research_query": "site:docs.nvidia.com cuda local memory arrays unroll fixed register indexing local memory spill nvcc ptxas register pressure",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/"
+            }
+          ]
+        },
+        {
+          "question": "现在每人正好拿四个数，可以直接把原来的读操作强转成 float4 吗？",
+          "answer": "必须先改每个线程负责的列。原来第 t 个线程读 `t,t+32,t+64,t+96`，四个地址不连续。`float4` 一次读四个连续浮点数，应该让它负责 `4t` 到 `4t+3`，写回也按相同的映射。固定 128 列、行首满足 16 字节对齐时，每个 warp 正好覆盖一行。若输入来自偏移一列的切片，就要重新检查对齐。\n\n我把两种写法编译到 `sm_80` 后检查了机器码。原版有四条标量 `LDG.E` 和四条 `STG.E`，固定宽度的向量版各变成一条 `LDG.E.128`、`STG.E.128`。两者每行都读 512 字节、写 512 字节。减少的是指令数量，不能由此推出实际耗时缩短到四分之一。",
+          "research_query": "site:developer.nvidia.com CUDA vectorized loads float4 alignment 16 bytes instructions performance memory accesses",
+          "references": [
+            {
+              "title": "CUDA Pro Tip: Increase Performance with Vectorized Memory Access | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/cuda-pro-tip-increase-performance-with-vectorized-memory-access"
+            }
+          ]
+        },
+        {
+          "question": "既然指数输入都小于等于零，把 expf 换成 __expf，或者直接开 fast math，结果就不会变吧？",
+          "answer": "减最大值只排除了指数向正方向溢出，两种函数的近似误差和极小值处理仍可能不同。某个指数的变化既会影响它自己的分子，又会通过分母影响整行。比如两个最大值非常接近时，要关注它们之间的概率差。若下游计算对数，还要注意本来很小的非零项有没有变成零。\n\n我会先只换 `__expf`，用相同输入和相同归约树比较概率误差、行和、接近并列时的排序以及内核耗时。再单独试 `--use_fast_math`。这个开关也会影响非正规数处理、除法精度等行为，不能把两次改动混在一起归因。若性能主要受访存限制，即便指数指令变少，整段也不一定变快。",
+          "research_query": "site:docs.nvidia.com cuda __expf expf accuracy fast math floating point ulp exponent CUDA math API | site:docs.nvidia.com cuda nvcc --use_fast_math implies ftz prec-div prec-sqrt fmad",
+          "references": [
+            {
+              "title": "5.6. Floating-Point Computation — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/mathematical-functions.html"
+            },
+            {
+              "title": "1. Introduction — NVIDIA CUDA Compiler Driver 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/"
+            }
+          ]
+        },
+        {
+          "question": "前向的输出还在显存里。现在手写反向，需要把每行 128×128 的雅可比矩阵算出来吗？",
+          "answer": "不用。记前向概率为 y，上游梯度为 g。从 `∂yᵢ/∂xⱼ=yᵢ(δᵢⱼ−yⱼ)` 展开，能把整行公共部分提成一个标量 `s=Σᵢ gᵢyᵢ`。每列只需 `dxⱼ=yⱼ(gⱼ−s)`。下面针对固定 128 列、每块 128 线程，上游传入未经预乘的 g。\n\n```cuda\nextern \"C\" __global__ void bwd128(\n    const float *y, const float *g, float *dx, int rows) {\n    long long t=128LL*blockIdx.x+threadIdx.x;\n    if(t>=32LL*rows) return;\n    long long start=(t/32)*128+t%32;\n    float a[4], b[4], s=0;\n    #pragma unroll\n    for (int i=0;i<4;i++){\n        a[i]=y[start+32*i];\n        b[i]=g[start+32*i];\n        s+=a[i]*b[i];\n    }\n    for (int d=16;d;d>>=1)\n        s+=__shfl_xor_sync(0xffffffffu,s,d);\n    #pragma unroll\n    for(int i=0;i<4;i++)\n        dx[start+32*i]=a[i]*(b[i]-s);\n}\n```\n\n这样只做一次 warp 求和，也不用重算指数。我用 7 行双精度输入把公式与 PyTorch 自动求导对照，最大绝对差约 `2.8×10⁻¹⁷`。另一个快速检查是每行 `dx` 之和接近零，因为整行输入同时加一个常数不会改变概率。",
+          "research_query": "site:github.com pytorch PersistentSoftmax.cuh backward softmax backward gradient gradOutput output sum grad_input derivative",
+          "references": [
+            {
+              "title": "PyTorch · Softmax 反向的 warp 归约",
+              "url": "https://raw.githubusercontent.com/pytorch/pytorch/v2.8.0/aten/src/ATen/native/cuda/PersistentSoftmax.cuh"
+            },
+            {
+              "title": "PyTorch · 进入归约前的梯度预乘",
+              "url": "https://raw.githubusercontent.com/pytorch/pytorch/v2.8.0/aten/src/ATen/native/cuda/SoftMax.cu"
+            }
+          ]
+        },
+        {
+          "question": "输入是连续的 [B,128,512]，要沿中间的 128 做 Softmax。把后两维交换一下，前向内核还能直接用吗？",
+          "answer": "只改视图的轴顺序，物理地址仍按原来的 512 连续。要归一化的第 j 个值在 `((b×128+j)×512+k)`，相邻 j 相隔 512 个浮点数。如果把这个视图当成每行连续 128 个数交给原内核，它会把不同 k 的值归一到一起，语义就错了。\n\n一种做法是转置后真正复制成连续布局，调用原内核，再按下游要求转回。另一种是让相邻线程负责相邻的 k，沿 j 的方向循环做最大值和求和。每一轮整个 warp 仍在读连续地址。若每个线程独自保留 128 个数带来太高寄存器压力，还可以让多个线程组分担 j，用共享内存合并。选择时要把必要的转置开销也算进去。",
+          "research_query": "site:github.com pytorch SoftMax.cu spatial softmax dim inner_size outer_size contiguous reduction inner stride",
+          "references": [
+            {
+              "title": "pytorch/aten/src/ATen/native/cuda/SoftMax.cu at main · pytorch/pytorch · GitHub",
+              "url": "https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/native/cuda/SoftMax.cu"
+            }
+          ]
+        },
+        {
+          "question": "测速时我按读写各一次算出 2.5 TB/s，居然高于显存标称带宽。怎么判断是计时有问题，还是数据真的没走显存？",
+          "answer": "先写清分子。对 M 行 N 列 FP32，常报的有效带宽是 `8MN/t`，只把有用输入和最终输出各算一次。它没有说明这些字节来自哪一级缓存。若反复使用同一小块张量，输入可能已经在二级缓存，算出的有效带宽就能超过显存峰值。\n\n我会在同一 CUDA 流上用事件包住多次调用，等待结束事件完成后再除以次数，排除只计到 CPU 提交时间的可能。然后轮换一组总容量显著超过二级缓存的输入输出，固定形状重测。如果大工作集下有效带宽下降，再结合分析器记录的实际显存读写量和二级缓存命中变化，就能区分缓存复用与计时错误。",
+          "research_query": "site:triton-lang.org fused softmax benchmark gbps effective 2 rows cols do_bench torch timing",
+          "references": [
+            {
+              "title": "Fused Softmax — Triton documentation",
+              "url": "https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html"
+            }
+          ]
+        },
+        {
+          "question": "刚才这段内核遇到 129 列会慢一点，还是会直接算错？如果线上宽度经常变，你会怎么分派？",
+          "answer": "会直接算错。循环只有四轮，最大访问列号是 `31+32×3=127`，第 129 个元素既没参加最大值与求和，也没人写它的输出。即便最后一列输入恰好很小，输出里也会残留旧数据。这个限制来自代码的覆盖范围，和 GPU 支不支持该形状无关。\n\n我会在启动前给这条路径明确加 `1≤n≤128` 的条件。更宽的行可以准备每线程 8 个或 16 个元素的版本，超出已验证范围就交给能循环扫描的块级实现。各档都用实际 n 控制尾部，测试时重点覆盖 127、128、129，并把唯一最大值放在最后一列。正确性过关后，再用常见行数和精度测各条路径的交界点。",
+          "research_query": "site:developer.nvidia.com cuda performance softmax 1024 row kernel persistent selection OneFlow bandwidth dispatch | site:github.com pytorch aten src ATen native cuda SoftMax.cu 1024 dim_size dispatch_softmax_forward dim_size sizeof 4096",
+          "references": [
+            {
+              "title": "PyTorch 2.8 · 按行宽选择 warp Softmax 特化",
+              "url": "https://raw.githubusercontent.com/pytorch/pytorch/v2.8.0/aten/src/ATen/native/cuda/PersistentSoftmax.cuh"
+            },
+            {
+              "title": "PyTorch 性能讨论 · 调整分派边界前检查内核覆盖范围",
+              "url": "https://github.com/pytorch/pytorch/issues/144645"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:github.com pytorch aten cuda PersistentSoftmax.cuh warp_reduce shfl xor softmax warp iterations registers | site:docs.nvidia.com cuda __shfl_xor_sync butterfly warp reduction C++ programming guide",
+      "references": [
+        {
+          "title": "PyTorch 2.8 · PersistentSoftmax 的寄存器和 warp 归约",
+          "url": "https://raw.githubusercontent.com/pytorch/pytorch/v2.8.0/aten/src/ATen/native/cuda/PersistentSoftmax.cuh"
+        },
+        {
+          "title": "CUDA C++ Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/pdf/CUDA_C_Programming_Guide.pdf#page=224"
+        }
+      ],
+      "spoken": "先用一行的串行实现校准数值。行与行没有依赖，可以同时算。每行不超过 128 列时，我让一个 warp 的 32 个线程合作，每个线程最多拿四个数留在寄存器里。跨线程只交换最大值和指数和。两个结果都在 warp 内传给所有线程，就能直接把最终概率写回去。",
+      "detail": "下面的串行参考处理非空的一行，使用 `<cmath>` 和 `<algorithm>`。\n\n```cpp\nvoid softmax1(const double* x, double* y, int n) {\n    double m=x[0], s=0;\n    for (int j=1;j<n;++j) m=std::max(m,x[j]);\n    for (int j=0;j<n;++j) s+=(y[j]=std::exp(x[j]-m));\n    for (int j=0;j<n;++j) y[j]/=s;\n}\n```\n\n并行版处理连续、有限的 FP32 输入。每块四个完整 warp，`rows>0` 且 `1≤n≤128` 时用 `sm128<<<(rows-1)/4+1,128>>>(x,y,rows,n)` 启动。每轮取数都让相邻线程对应相邻列，缺失列不参与分母。\n\n```cuda\nextern \"C\" __global__ void sm128(\n    const float *x, float *y, int rows, int n) {\n    int lane=threadIdx.x%32;\n    long long r=(long long)blockIdx.x*4+threadIdx.x/32;\n    if (r>=rows) return;\n    float v[4], m=-3.402823466e38f;\n    #pragma unroll\n    for (int i=0;i<4;i++) {\n        int j=lane+32*i;\n        v[i]=(j<n)?x[r*n+j]:-3.402823466e38f;\n        m=fmaxf(m,v[i]);\n    }\n    for (int d=16;d;d>>=1)\n        m=fmaxf(m,__shfl_xor_sync(0xffffffffu,m,d));\n    float s=0;\n    #pragma unroll\n    for (int i=0;i<4;i++) {\n        v[i]=(lane+32*i<n)?expf(v[i]-m):0.f;\n        s+=v[i];\n    }\n    for (int d=16;d;d>>=1)\n        s+=__shfl_xor_sync(0xffffffffu,s,d);\n    float inv=1.f/s;\n    #pragma unroll\n    for (int i=0;i<4;i++) {\n        int j=lane+32*i;\n        if (j<n) y[r*n+j]=v[i]*inv;\n    }\n}\n```\n\n这里数组长度在编译时已知，循环也能展开。用 NVRTC 针对 `sm_80` 编译这版，每线程用了 18 个寄存器，没有栈帧和溢出读写。每个有效元素只需一次输入读取和一次最终写出。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG048-Q02",
+        "infra:IG161-Q13"
+      ]
+    },
+    {
+      "prompt": "CUDA Softmax 的 warp 级和 block 级实现，区别究竟在哪？八个 warp 合作算一行时，怎么让 256 个线程都拿到行最大值？",
+      "title": "跨 warp 汇总与广播行统计量",
+      "probes": [
+        {
+          "question": "我们每个 block 都开了 256 个线程，为什么同事说他的代码还是 warp 级 Softmax？",
+          "answer": "块大小和一行由谁归约是两件事。若每个 warp 处理不同的行，行号可以写成 `8×blockIdx.x+threadIdx.x/32`。256 个线程同时处理八行，各行的最大值和分母在自己的 32 个线程内产生。即使启动了大块，八个 warp 之间也不需要交换任何行统计量。\n\n若行号仅由 `blockIdx.x` 决定，八个 warp 分别负责这行的不同列，就要把局部值合起来。读代码时我会先找输出行号，再看有没有跨 warp 的共享数据。二维块也一样，`dim3(32,8)` 中同一个 y 通常构成一整个 warp，而 `dim3(16,16)` 中一个 warp 横跨两个 y，不能仅凭二维外形判断。",
+          "research_query": "site:docs.nvidia.com CUDA Programming Guide warp multiple 32 block threads linear thread rank 2D threadIdx.x threadIdx.y",
+          "references": [
+            {
+              "title": "2.3. Writing SIMT Kernels — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html"
+            }
+          ]
+        },
+        {
+          "question": "最大值和求和共用 p，第二次调用前怎么没加第三个屏障？第一个 warp 提前写入，真的不会覆盖慢线程要读的值吗？",
+          "answer": "要分别追踪两类地址。八个局部结果写在 `p[0]` 到 `p[7]`，第一个 warp 用完它们才会抵达第一次调用的第二道屏障。任何线程开始下一次归约时，旧的八个局部结果都已读完，所以可以直接覆盖。\n\n其他线程在返回前可能还没读完的是 `p[8]`。第二次调用先写的是各自的 `p[w]`，并不会动第九个位置。等到有线程能写下一轮 `p[8]` 时，全块已经通过第二次调用的第一道屏障，所有人都已经拿到上轮最大值。若为节省一个 float 把广播槽改成 `p[0]`，线程 0 就可能提前覆盖旧最大值，那时必须补上相应的读写保护。",
+          "research_query": "site:docs.nvidia.com cuda programming guide shared memory block barrier read write ordered shared reuse __syncthreads",
+          "references": [
+            {
+              "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+            }
+          ]
+        },
+        {
+          "question": "第一个 warp 读八个局部值之前，能不能用 __syncwarp 或 __threadfence_block 代替块同步？",
+          "answer": "假设第七个 warp 还没开始写，第一个 warp 的 32 个线程已经走到了读取位置。`__syncwarp()` 只让本 warp 中参与的线程互相等待，即使八个 warp 都各自调用了它，也没有把第一个和第七个 warp 约在一起。于是第一个仍可能读到上一轮的数。\n\n`__threadfence_block()` 约束调用者的内存操作顺序，也没有要求其他生产者都到达这里。这里真正需要的条件是八个局部结果全部写完，第一个 warp 才开始读。对普通线程块内的这一轮交换，`__syncthreads()` 直接表达了这个条件。若只在单个 warp 内做寄存器交换，就可以用带正确掩码的 shuffle 完成那一层。",
+          "research_query": "site:docs.nvidia.com warp shuffle __syncwarp visibility different warp shared data barrier block memory ordering __threadfence_block",
+          "references": [
+            {
+              "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/13.3.0/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+            }
+          ]
+        },
+        {
+          "question": "所有线程最后都读同一个 p[8]，这不是最严重的共享内存 bank conflict 吗？",
+          "answer": "判断冲突要看同一个 warp 的一条访存指令，是否需要从同一 bank 取多个不同的字。这里 32 个线程读的就是同一个 32 位地址，硬件可以把一个值广播给整个 warp。八个 warp 各执行自己的读取，不能把它们拼成一次 256 路冲突。\n\n再看前面的交换。各 warp 只有一个线程写自己的槽位，负责合并的 warp 只让前八个线程读连续的八个 float，也没有要求同一个 bank 同时返回不同的字。反过来，若把局部结果放在二维数组的每行第一列，行距恰好 32 个 float，前八个线程读 `p[lane×32]` 时会落在同一 bank 的八个不同地址，这才是需要调整布局的情况。",
+          "research_query": "site:docs.nvidia.com CUDA best practices guide shared memory broadcast same address multiple threads same bank 32 lanes",
+          "references": [
+            {
+              "title": "CUDA C++ Best Practices Guide",
+              "url": "https://docs.nvidia.com/cuda/pdf/CUDA_C_Best_Practices_Guide.pdf#page=49"
+            }
+          ]
+        },
+        {
+          "question": "A100 已经有 warp 归约指令，为什么还要写五轮 shuffle？把 float 传给 __reduce_max_sync 不就完了？",
+          "answer": "要同时看架构和接口支持的类型。CUDA 12.9 的这组 warp 归约接口里，最大值提供有符号和无符号整数版本。我用 NVRTC 12.9 面向 `sm_80` 直接传入 float，编译器列出的候选就是 int 和 unsigned int，无法解析这次调用。支持整数最大值并不表示同名接口能直接做浮点最大值。\n\n强转整数也会改掉问题。例如 −0.9 和 −0.1 都会被截成零，指数和更不能用整数去累加。直接按位解释为整数又会遇到负数排序方向问题。这里采用浮点的 `fmaxf` 或加法配合 shuffle，保留了原本的比较与求和语义。若用其他版本的集合运算库，可以检查其实际类型支持与生成指令。",
+          "research_query": "site:docs.nvidia.com CUDA warp reduces __reduce_max_sync float supported integer sm80 intrinsic max sync | site:docs.nvidia.com CUDA 12.9 warp reduce functions __reduce_max_sync int unsigned supported 8.x",
+          "references": [
+            {
+              "title": "1. Revision History — CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.9.0/cuda-c-programming-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "第一组只有八个局部结果，其余七个 warp 都在等。能否让每个 warp 自己算出行最大值，省掉一次广播？",
+          "answer": "可以。等八个局部结果都写进共享内存后，每个 warp 都读这八个数。比如让每个线程读 `p[lane%8]`，同一 warp 的四个八线程小组就各拿到完整的一份数据。分别按距离 4、2、1 做异或归约，所有线程都能得到相同的行最大值，无须再由一个线程写 `p[8]` 广播。\n\n这样会让各组重复做末级归约，而且不能立即复用 `p[0..7]`。慢的 warp 可能还没读完，快的已经想写下一轮局部和。可以用两套独立的八元素数组分别保存最大值和求和，或者在复用前补一次块同步。是否更快取决于重复计算、共享读取和等待时间的相对大小。",
+          "research_query": "site:developer.nvidia.com CUDA cooperative groups tiled partition 32 8 shared memory block reduction reduce final warp example",
+          "references": [
+            {
+              "title": "Cooperative Groups: Flexible CUDA Thread Programming | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/cooperative-groups"
+            }
+          ]
+        },
+        {
+          "question": "一个 256 线程的块想同时算四行，每行分两个 warp。能复用原来的九个共享槽吗？",
+          "answer": "四行有四个不同的最大值和分母，必须把局部结果按行隔开。块内线程号 t 对应 `row=t/64`、`w=(t%64)/32`。可以给每行分三个槽，前两个放两个 warp 的局部结果，第三个专门放该行合并值。总共 12 个 float。直接沿用原来的布局会把四行归成一个数。\n\n若仍使用块级屏障，四个小组都要按相同顺序参加。最后一个块可能只有一行有效，我会让另外三组提供安全的占位输入并禁止写回，确保还在执行的线程都遵守同步约定。也可以用支持相应分组的协作组接口，让小组只等待本行的参与者。无论怎样划组，普通 shuffle 都不能直接在两个 warp 间取数。",
+          "research_query": "site:docs.nvidia.com CUDA cooperative groups tiled_partition 64 128 sub block barriers shared memory reduction block tile",
+          "references": [
+            {
+              "title": "5.7. Device-Callable APIs and Intrinsics — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/device-callable-apis.html"
+            }
+          ]
+        },
+        {
+          "question": "改成块级以后占用率升高，整个算子反倒慢了。怎么看是不是同步抵消了收益？",
+          "answer": "我会先固定完全相同的行宽、行数和精度，再对照两个内核的总耗时。占用率只说明驻留了多少 warp。一个块里的七个 warp 即使全在等第一个合并，它们也仍然算驻留。要判断有没有真正利用起来，需要看调度器每周期能找到多少可发射的 warp，以及实际发射的比例。\n\n如果可发射数量很低，等待原因又集中在第二道块屏障附近，我会试减少每行参与的 warp 数，或改为各组重复合并。若局部内存读写同时大增，就要先排查寄存器溢出。最后把新版本的读写量、等待位置和实际耗时放回一起看，确认加速是否来自预期的改动。",
+          "research_query": "site:docs.nvidia.com nsight compute warp stall barrier occupancy registers shared memory metrics SM launch statistics CUDA",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/"
+            }
+          ]
+        },
+        {
+          "question": "每个 warp 都先算完自己的 Softmax，再把八段拼起来除以八，为什么还会错？",
+          "answer": "各段先归一化后，每段概率和都是 1，拼起来除以八等于强制每段拿八分之一的总权重。举个更小的例子，两段各只有一个数，分别是 10 和 0。局部 Softmax 都是 1，平均得到 `[0.5,0.5]`，全行正确结果却约为 `[0.999955,0.000045]`。\n\n要合并局部概率，需要每段保留自己的最大值 `mᵢ` 和指数和 `sᵢ=Σexp(x−mᵢ)`。取全局最大值 M，每一段对总分母的贡献为 `wᵢ=sᵢ exp(mᵢ−M)`。把该段每个局部概率乘以 `wᵢ/Σwⱼ`，才能恢复全局概率。基础代码先把 M 广播给所有线程，就是为了让第二次归约的局部和可以直接相加。",
+          "research_query": "site:arxiv.org Online normalizer calculation softmax multiple partial normalization max denominator combine tiles CUDA",
+          "references": [
+            {
+              "title": "Online normalizer calculation for softmax",
+              "url": "https://arxiv.org/abs/1805.02867"
+            }
+          ]
+        },
+        {
+          "question": "如果只有某个 warp 的局部统计量没被合进去，应该怎样构造输入，才能比随机测试更快找到它？",
+          "answer": "我会做八行，每行 256 列。普通位置都设为 −10，第 r 行把第 `32r+7` 列设成 −7，让唯一最大值依次落在八个不同 warp。这样不管它落在哪里，最大位置的正确概率始终是 `1/(1+255e⁻³)`，其余位置各为 `e⁻³/(1+255e⁻³)`。如果只有某一行偏差特别大，就可以沿着那一行对应的共享槽查下去。\n\n只漏掉最大值但仍统一使用另一个有限平移量，有时最终概率依然正确。为了区分这种情况与漏加分母，我会另把局部最大值、合并后的 m 和指数和分别输出检查，或把唯一最大值抬高到足以触发错误平移下的溢出。这八行在 CPU 多线程模拟中的最大绝对误差约 `2.83×10⁻⁹`。",
+          "research_query": "site:docs.nvidia.com CUDA programming guide floating point reduction correctness parallel addition order testing error verification",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:developer.nvidia.com faster parallel reductions Kepler blockReduceSum warp shared memory broadcast shuffle warp CUDA",
+      "references": [
+        {
+          "title": "Faster Parallel Reductions on Kepler | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/faster-parallel-reductions-kepler/"
+        }
+      ],
+      "spoken": "看一行的统计量由谁共同决定。一个 warp 独占一行时，32 个线程可以直接用 shuffle 交换寄存器里的数。多个 warp 合算一行时，shuffle 跨不过 warp 边界。可以先在各自内部求最大值，再把八个局部结果交给第一个 warp 合并，最后通过共享内存把行最大值发给整个块。",
+      "detail": "下面用固定 256 列演示。每行启动一个 256 线程的块，最大值和指数和共用同一个归约函数。`p[0..7]` 分别存八个局部结果，`p[8]` 单独存要广播的值。\n\n```cuda\ntemplate<bool Max>\n__device__ float merge32(float x) {\n    for (int d=16;d;d>>=1) {\n        float b=__shfl_xor_sync(0xffffffffu,x,d);\n        x=Max ? fmaxf(x,b) : x+b;\n    }\n    return x;\n}\n\ntemplate<bool Max>\n__device__ float row_stat(float x, float *p) {\n    int lane=threadIdx.x%32, w=threadIdx.x/32;\n    float a=merge32<Max>(x);\n    if(lane==0) p[w]=a;\n    __syncthreads();\n    if(w==0) {\n        float e=Max ? -3.402823466e38f : 0.f;\n        float b=merge32<Max>(lane<8?p[lane]:e);\n        if(lane==0) p[8]=b;\n    }\n    __syncthreads();\n    return p[8];\n}\n\nextern \"C\" __global__ void sm256b(\n    const float *x,float *y) {\n    __shared__ float p[9];\n    long long j=256LL*blockIdx.x+threadIdx.x;\n    float a=x[j];\n    float m=row_stat<true>(a,p);\n    float z=expf(a-m);\n    float s=row_stat<false>(z,p);\n    y[j]=z/s;\n}\n```\n\n第一处块同步保证八个局部结果都已写到共享内存，第二处确保所有线程读到合并结果。更长的行可以先让每个线程在本地处理多列，再把局部统计量交给同一套归约。块级方法能降低每个线程保存的数据量，代价是跨 warp 通信和等待。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG097-Q04"
+      ]
+    },
+    {
+      "prompt": "同一批 Softmax 有的行只有几十列，有的行长达几万列。固定一个 block 算一行，大部分块结束后只剩几个长行在跑，怎么办？",
+      "title": "变长 Softmax 的分桶和长行拆分",
+      "probes": [
+        {
+          "question": "同样是末尾只有几个 SM 在运行，怎么区分是行长差异，还是块数刚好没凑满最后一轮？",
+          "answer": "先估计同一时刻设备最多能驻留多少个块。假设总共有 80 个执行槽，发 161 个耗时相同的块，理想化地看前两轮各 80 个，第三轮只剩一个。即使所有行完全等长，也会有很明显的尾部空闲。这一类问题可以调整每块的工作量或驻留块数来缓解。\n\n然后做两个对照。保持块数不变，把行长改成接近平均值的统一长度，看长尾是否消失。再保持等长，分别跑 160、161、240 个块，看时间是否在越过整轮边界时跳变。如果改变行长分布后差距才特别明显，就要优先找最慢的几行，考虑拆分。真实设备上块会陆续补位，整轮模型是帮助定位原因的近似。",
+          "research_query": "site:developer.nvidia.com CUDA performance tail effect grid waves thread block last wave occupancy efficiency workload",
+          "references": [
+            {
+              "title": "CUDA Pro Tip: Minimize the Tail Effect | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/cuda-pro-tip-minimize-the-tail-effect/"
+            }
+          ]
+        },
+        {
+          "question": "数据已经按行紧密拼成一维，长度分别为 3、0、5、2。按长度重排行号后，内核怎样知道读哪里、写哪里？",
+          "answer": "在原顺序下对长度做前缀和得到 `offset=[0,3,3,8,10]`，多出来的最后一项是总元素数。任务表里只存原行号。假设最长的第 2 行先算，读取的仍然是 `[offset[2],offset[3])=[3,8)`，输出也直接写到这个区间。任务次序只影响谁先工作，不改变数据所属的行。\n\n第 1 行两个边界相等，代表它没有元素，单独算 Softmax 时跳过即可。若还要求输出逐行统计量，要为这行约定空结果，不能读取 `x[3]`，那已经是下一行的第一个数。如果行间有对齐空洞，我会把物理起点与有效长度分开传，避免把空洞当成参与归一化的输入。",
+          "research_query": "site:docs.nvidia.com transformer engine THD packed offsets variable length cu_seqlens actual padded positions",
+          "references": [
+            {
+              "title": "PyTorch — Transformer Engine 2.22.0",
+              "url": "https://docs.nvidia.com/deeplearning/transformer-engine/api/pytorch.html"
+            }
+          ]
+        },
+        {
+          "question": "如果只让三个常驻块反复取任务，手里有六行，预计耗时是 8、7、6、5、4、3，平均分成每块两行就够了吗？",
+          "answer": "按行数均分不能保证工作量相同。照列表连续分，三块分别要花 15、11、7 个时间单位，最后一个块做完还得等前面两个。一个简单办法是把任务按预计耗时从大到小排列，每次把下一行交给目前累计耗时最少的块。先分 8、7、6，再依次把 5、4、3 派给最空的块，最终得到 `8+3=7+4=6+5=11`。\n\n这组恰好达到了总工作量除以三的下界，其他分布未必也能这样均匀。实际可借鉴 FlashInfer 把任务代价累加到块上的做法。Softmax 可以先用需要遍历几轮数据估时，再对跨块合并、尾部和不同精度分别标定。若分配本身很贵，就只做粗分桶。",
+          "research_query": "site:arxiv.org FlashInfer scheduling longest processing time LPT persistent workloads heap split-KV sequence CTA",
+          "references": [
+            {
+              "title": "FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving",
+              "url": "https://arxiv.org/pdf/2501.01005"
+            }
+          ]
+        },
+        {
+          "question": "行长是运行时才知道的，想用 atomicAdd 让空闲的块抢下一行。可以让每个线程自己去取编号吗？",
+          "answer": "如果一整块协作算一行，整块必须拿到同一个行号。每个线程各取一次会让同一次最大值归约混入不同的行，还可能有一部分线程先遇到队列末尾，另一部分仍然在工作。可以由线程 0 领取，再通过共享变量发给整个块。\n\n```cuda\n__shared__ int job;\nfor (;;) {\n    if (threadIdx.x==0) job=atomicAdd(next,1);\n    __syncthreads();\n    int r=job;\n    if (r>=rows) break;\n    process_row(r);\n    __syncthreads();\n}\n```\n\n这里 `process_row` 代表全块共同执行的归约函数，`next` 在启动前归零。循环末尾的屏障保护任务编号和临时空间的复用。若每行只有几个数，原子领取反而很贵，可以一次领取一小批连续任务。",
+          "research_query": "site:docs.nvidia.com CUDA atomicAdd returns old value persistent kernel work queue thread block syncthreads",
+          "references": [
+            {
+              "title": "2.3. Writing SIMT Kernels — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html"
+            }
+          ]
+        },
+        {
+          "question": "因果注意力的矩阵明明是正方形，为什么按行均分给两个执行单元还会不均衡？",
+          "answer": "如果内核会跳过未来位置，第 i 行只处理前 i 个数。以八行下三角为例，前四行只需处理 `1+2+3+4=10` 个有效位置，后四行要 `5+6+7+8=26` 个。矩阵存储形状相同，实际执行的工作相差 2.6 倍。\n\n可以把序列先切成四段，每段两行。第一个执行单元拿首尾两段，处理 `1+2+7+8=18` 个位置，另一个拿中间两段，同样是 18。Megatron 的上下文并行也有这种首尾配对思路。若底层仍然对整行做乘法和指数，只在最后遮住上三角，这种调度就省不出多少，必须先确认内核确实跳过了无效区域。",
+          "research_query": "site:arxiv.org Flash Attention 2 causal load balancing triangular scheduling first last rows sequence lengths zig zag | site:docs.nvidia.com causal attention load balancing pairs first and last chunk context parallelism 2 CP sequence",
+          "references": [
+            {
+              "title": "core.utils — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.18.1/apidocs/core/core.utils.html"
+            }
+          ]
+        },
+        {
+          "question": "把一行切给 64 个块后，每个块写完局部结果再轮询计数器，等到 64 就一起往下算，行不行？",
+          "answer": "普通 CUDA 网格没有保证这 64 个块能同时驻留。假设现在只能驻留 32 个块，它们写完自己的局部结果后一直占着资源等计数器变成 64。后面 32 个块却拿不到资源，没法启动去增加计数器。即便计数器每次更新都是原子的，这个等待也可能永远结束不了。\n\n比较直接的做法是在同一条流里先启动分段统计内核，再按行合并各段，最后启动并行写回。前一个内核结束后，同一流里的下一个内核才能开始，不需要各块自己实现全局屏障。若想减掉一次启动，可以让后续输出块各自读取少量段统计并重复合并，先算清多做的工作值不值得。",
+          "research_query": "site:docs.nvidia.com CUDA programming guide avoiding spin wait global barrier thread block synchronization cooperative launch grid sync kernels stream | site:docs.nvidia.com CUDA thread blocks must execute independently any order parallel or series scheduling limitation",
+          "references": [
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            },
+            {
+              "title": "CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.4.0/pdf/CUDA_C_Programming_Guide.pdf#page=29"
+            }
+          ]
+        },
+        {
+          "question": "65536 列为什么切 64 段，不切成一列一个块把并行度拉满？段数能不能估一个起点？",
+          "answer": "64 只是示例。可以先看同时活跃的行数和设备上可并行工作的块数。如果此刻只有两条超长行，希望第一阶段大约有 128 个块参与，那么先试每行 64 段，65536 列分下来每段 1024 列。若同时已有几百条长行，即使一行一个块也能提供足够工作，就没必要沿用这个切法。\n\n每段至少要写回一对 FP32 的最大值和分母，64 段每行 512 字节，一列一段就要 512 KiB，已经超过原行 256 KiB 的输入大小。合并时还要重新读取这些统计量。我会围绕估出的段数试一半和两倍，计时覆盖分段、合并和归一化的全过程，避免只优化第一阶段。",
+          "research_query": "site:arxiv.org softmax flash decoding split key value length chunks number partition overhead attention GPU logsumexp | site:pytorch.org flash decoding split sequence length parallel extra step overhead chunk reduction",
+          "references": [
+            {
+              "title": "Flash-Decoding for long-context inference - PyTorch",
+              "url": "https://pytorch.org/blog/flash-decoding/"
+            }
+          ]
+        },
+        {
+          "question": "线上依赖 CUDA Graph 回放，每步的请求长度都在变。分段数和任务顺序也跟着变，难道要每步重新捕获吗？",
+          "answer": "可以把固定的执行结构和每步变化的任务内容分开。按某个容量上限预先留出行偏移、分段任务表、有效任务数和局部统计量的空间。捕获时让固定数量的块从同一地址读任务描述，回放前只更新里面的行号、起止列和任务数量。有效数量也存进设备缓冲区，避免把上一次的数字固化成内核参数。\n\n更新操作必须在本轮读取前完成，上一轮还在使用的工作区也不能提前覆盖。FlashInfer 的工作区设计就把地址稳定性考虑进了调度。若本轮任务超过容量，可以换到更大的一档图或走普通启动路径。容量差距过大时，多准备几档通常比永远按最大批量分配更合适。",
+          "research_query": "site:arxiv.org FlashInfer dynamic load balancing CUDA graph fixed grid preallocated planning metadata scheduling runtime variable lengths",
+          "references": [
+            {
+              "title": "FlashInfer 附录 D · 兼容 CUDA Graph 的工作区与任务元数据",
+              "url": "https://arxiv.org/pdf/2501.01005"
+            }
+          ]
+        },
+        {
+          "question": "某几个分段全是掩码，其他分段还有有效值。这种空段为什么会让整行出现 NaN？",
+          "answer": "有些实现用 `(−∞,0)` 表示空段的最大值和指数和。若归约树先把两个空段合并，最大值仍是负无穷。直接套缩放公式就会出现 `−∞−(−∞)`，得到 NaN，乘零也救不回来。后面即使再合入一个非空段，分母也已被污染。FlashInfer 的问题记录里有类似的空状态复现。\n\n若有效输入有限，非空段的分母至少为 1，所以可以在任何减法前判断分母。左段为空就返回右段，右段为空就返回左段，两段都空就保留空状态。最终分母仍为零时，按约定整行写零。我把有效元素只放在最后一段，再随机打乱合并顺序，验证了前面任意数量的空段都不会改变结果。",
+          "research_query": "site:github.com flashinfer-ai variable length attention chunking empty inputs logsumexp negative infinity merge states CUDA",
+          "references": [
+            {
+              "title": "FlashInfer 问题记录 #4051 · 两个空分段合并时的 NaN 复现",
+              "url": "https://github.com/flashinfer-ai/flashinfer/issues/4051"
+            }
+          ]
+        },
+        {
+          "question": "动态抢任务后，相同输入有时差最后几位。怎样判断是浮点顺序变化还是不同的块写到了同一个位置？",
+          "answer": "先把任务领取和结果合并分开。让每段按照固定的 `(行号,段号)` 写入唯一槽位，合并时严格按段号走同一棵树。这样即使每次抢到任务的块不同，数学运算的次序也固定了。若差异仍在，优先检查是否漏段、重复写、偏移计算错误或缓冲区被下一批过早复用。\n\n再单独打乱合并顺序，和双精度整行结果逐项对照。我用八种长度、四种掩码和三种分段尺寸做了 96 组 CPU 测试，双精度最大绝对误差约 `1.55×10⁻¹⁵`。这是这组输入的结果，不能直接作为 FP32 容差。要求逐位可复现时，我会保留动态领取，但固定每段的边界、局部归约顺序和最终合并顺序。",
+          "research_query": "site:docs.pytorch.org numerical accuracy non associative batched computation deterministic algorithms reduction results floating point operations",
+          "references": [
+            {
+              "title": "Numerical accuracy — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/numerical_accuracy.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org GPU irregular softmax segmented reduction variable lengths load balancing row length attention scheduling FlashInfer | site:arxiv.org FlashInfer efficient customizable attention engine dynamic load balanced scheduling variable sequence partitioning | site:arxiv.org \"Online normalizer calculation for softmax\" parallel reduction",
+      "references": [
+        {
+          "title": "FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving",
+          "url": "https://arxiv.org/abs/2501.01005"
+        },
+        {
+          "title": "Online normalizer calculation for softmax",
+          "url": "https://arxiv.org/abs/1805.02867"
+        }
+      ],
+      "spoken": "先区分块内和块之间的浪费。短行凑不满 256 个线程，可以让一个 warp 算一行，一个块装多行。中等长度仍让一块独立完成。极长的行若拖住整批，就沿列切成几个独立任务，让多个块同时算同一行的局部统计量，合并出全行分母后再并行写结果。",
+      "detail": "例如 1000 行只有 32 列，另有一行长 65536 列。把短行按八行一块分配，只需 125 块。长行按每段 1024 列切成 64 段，任务里记录原行号和列范围。每段先返回最大值 m 和局部指数和 s。同一行先取 `M=max mᵢ`，再算 `S=Σᵢsᵢ exp(mᵢ−M)`。各段拿到这两个数，才写 `exp(x−M)/S`。\n\n实际分桶时只需整理行号和偏移，不必复制全部输入。切得越细，中间结果和跨块合并越多。若已有足够多的中长行能让 GPU 一直有活干，保留一块一行往往更省事。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG126-Q06"
+      ]
+    },
+    {
+      "prompt": "还没读完整行，怎么知道 Softmax 应该减哪个最大值？Online Softmax 如何避免溢出，又能少读一遍输入？",
+      "title": "Online Softmax 的递推与数值误差",
+      "probes": [
+        {
+          "question": "更新公式每来一个数就写了两次 exp，会不会为了省访存反而多算了很多指数？",
+          "answer": "两项的指数里至少有一个恒为零。若 `x≤m`，旧项的缩放就是 1，只加 `exp(x−m)`。若 `x>m`，新元素自己贡献 1，旧和乘 `exp(m−x)`。用第一项初始化后，每次更新只需调用一次指数函数。\n\n```cpp\nfloat m = x[0], s = 1.f;\nfor (int i=1; i<n; ++i) {\n    float z=x[i];\n    if (z>m) {\n        s=s*expf(m-z)+1.f;\n        m=z;\n    } else {\n        s+=expf(z-m);\n    }\n}\n```\n\n要注意先用旧 m 算缩放系数，再覆盖 m。GPU 上不同线程更新最大值的时机不同，还可以先算 `a=expf(-fabsf(z-m))`，再根据比较结果选 `s*a+1` 或 `s+a`，看编译后的分支和吞吐。",
+          "research_query": "site:arxiv.org 1805.02867 online softmax single exponential compare max recurrence optimized branch one exponential",
+          "references": [
+            {
+              "title": "Online normalizer calculation for softmax · 算法 3",
+              "url": "https://arxiv.org/pdf/1805.02867"
+            }
+          ]
+        },
+        {
+          "question": "平移后的每个指数最大也就 1，用 FP16 或 BF16 一直累加为什么还会出问题？",
+          "answer": "一行 4096 个相同的分数，平移后指数都是 1，正确分母应为 4096。若每次相加都立即舍入到 FP16，累积到 2048 时，向上相邻的可表示数是 2050。再加 1 正落在中间，按就近舍入、平局取偶又回到 2048。BF16 的有效位更少，这个现象在 256 就可能发生。\n\n我在 PyTorch CPU 上让一个标量连续执行 4096 次 `add_(1)`，FP16、BF16 和 FP32 最终分别为 2048、256、4096。直接对整条向量调用 `sum()`，三者这次都得到 4096，说明归约方式也很重要。在线实现通常把输入转成 FP32，至少把分母、缩放系数和分段合并留在 FP32，最后才转换输出。",
+          "research_query": "site:arxiv.org softmax online normalizer numerical stability denominator bounded by V 1805.02867 FP16 summation stalls number sequence | site:docs.pytorch.org fp16 bf16 numerical accuracy accumulations reduced precision overflow float32",
+          "references": [
+            {
+              "title": "Numerical accuracy — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/notes/numerical_accuracy.html"
+            }
+          ]
+        },
+        {
+          "question": "只把最大的分数从第一列搬到最后一列，其余分数完全相同，在线计算的最大概率怎么会变？",
+          "answer": "用一个 0 和十万个 −18 就能复现。最大值在开头时，分母从 1 开始，后续每项约 `e⁻¹⁸=1.523×10⁻⁸`，小于 FP32 在 1 附近向上间距的一半。每次单独加进去都被舍掉，最终分母仍是 1。把 0 移到最后，前面十万项先在最大值 −18 的基准下逐个加 1，再整体乘 `e⁻¹⁸`，小项的总贡献就保留下来了。\n\n我用 NumPy 的 FP32 标量递推验证，两种顺序的最大概率分别为 1 和 0.9984793，双精度参考约为 0.998479318。工程上可以先做小段归约，再用平衡的树合并部分和，缩短不断往大数里加微小量的累积链。",
+          "research_query": "site:arxiv.org online softmax normalizer floating point order numerical stability online increasing max precision summation Higham softmax shift",
+          "references": [
+            {
+              "title": "Accurate Computation of the Log-Sum-Exp and Softmax Functions",
+              "url": "https://arxiv.org/abs/1909.03469"
+            }
+          ]
+        },
+        {
+          "question": "既然 logsumexp 只占一个数，我把 m 和 s 合成 L=m+log(s)，最后写 exp(x−L)，不是更省吗？",
+          "answer": "实数下完全等价，舍入之后却可能丢掉整个归一化因子。取两个完全相同的 FP32 输入 `10⁸`。此时 `m=10⁸,s=2`。在这个量级，相邻 FP32 数的间距为 8，`log 2≈0.693` 加到 m 上就被舍掉了。存下的 L 仍然只是 `10⁸`。\n\n接着算 `exp(x−L)`，两个位置都会得到 1，总和成了 2。我在 NumPy 中也复现了这个结果。若分别保留 m 和 s，先算 `x−m` 得零，再做 `exp(0)/2`，结果就是两个 0.5。若希望输出对数概率，也可以把顺序写成 `(x−m)−log(s)`，让共同的大偏移先消去。",
+          "research_query": "site:arxiv.org Higham division free softmax less accurate subtract logsumexp cancellation shifted softmax Blanchard",
+          "references": [
+            {
+              "title": "Accurate Computation of the Log-Sum-Exp and Softmax Functions",
+              "url": "https://arxiv.org/abs/1909.03469"
+            }
+          ]
+        },
+        {
+          "question": "如果一行里有两个正无穷，直接给它们各一半概率，算不算稳定 Softmax 的标准结果？",
+          "answer": "这需要单独定义接口语义。常规平移会遇到 `+∞−(+∞)`，直接做比值也会遇到无穷除无穷。例如 JAX 的 softmax 文档明确说明，输入包含正无穷时会得到 NaN。把两个正无穷均分，是额外选择的一条处理规则。\n\n从极限也能看出问题。让两个有限分数都取 t，随着 t 增大，两者各占一半。若分别取 t 和 `t+1`，它们也都趋向正无穷，概率却始终约为 0.269 和 0.731。溢出后原来的差值已经丢失。若正无穷来自上游半精度乘法，我会把那一步切到更高精度核对。若来自掩码，则应直接用布尔条件表达可见性。",
+          "research_query": "site:docs.jax.dev jax.nn.softmax plus infinity NaN -inf softmax inputs behavior mask",
+          "references": [
+            {
+              "title": "jax.nn.softmax — JAX documentation",
+              "url": "https://docs.jax.dev/en/latest/_autosummary/jax.nn.softmax.html"
+            }
+          ]
+        },
+        {
+          "question": "服务只需要概率最高的五个词和它们在整张词表中的概率。能不能只扫一次词表？",
+          "answer": "可以。因为指数严格单调，而且所有位置除以同一个正分母，原始分数的前五名就是概率的前五名。扫描时一边维护全词表的在线最大值 m 和指数和 s，一边维护五个最高分及其词号。结束时只对这五个分数计算 `exp(xᵢ−m)/s`。并行时每段各留五个候选，再从所有候选里选最终五个，分母则合并全部段。\n\n关键是不能只对五个候选重新做 Softmax。例如十个词分数都一样，每个词的全词表概率是 0.1，选出的五个加起来只有 0.5。若只在这五个里重新归一，概率会变成 0.2，那是截断后的采样分布。分数相同时还要约定以词号等方式稳定打破并列。",
+          "research_query": "site:arxiv.org 1805.02867 TopK Softmax fused single memory access topK probabilities online algorithm 4",
+          "references": [
+            {
+              "title": "Online normalizer calculation for softmax",
+              "url": "https://arxiv.org/abs/1805.02867"
+            }
+          ]
+        },
+        {
+          "question": "训练只要正确类别的交叉熵，能否省掉完整的概率矩阵？开了标签平滑以后还行吗？",
+          "answer": "对没有类别权重的单标签交叉熵，扫描时额外记住正确类别的分数 `xᵧ`。拿到最终 m 和 s，损失就是 `(m−xᵧ)+log(s)`，可以直接输出一个标量。即使正确类别的概率小到在浮点数里会变成零，也不用先得到这个零再取对数。\n\n若平滑系数为 ε，目标是独热分布和全类别均匀分布的混合。除了 `xᵧ`，再累计全体分数的平均值 μ，损失就能写成 `log(s)+(1−ε)(m−xᵧ)+ε(m−μ)`。这只多维护一个统计量。若还要回传每个类别的梯度，就要得到概率减目标分布，常用做法是保留每行统计量，在反向重读分数并按需恢复概率。",
+          "research_query": "site:docs.pytorch.org cross entropy loss log softmax logsumexp label smoothing class indices target logits",
+          "references": [
+            {
+              "title": "CrossEntropyLoss — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.modules.loss.CrossEntropyLoss.html"
+            }
+          ]
+        },
+        {
+          "question": "单独 Softmax 最后还得重读输入，FlashAttention 为什么能边看分数边算结果，不用再回来取每个旧分数？",
+          "answer": "注意力真正需要的是概率对值向量的加权和。除了 m 和 s，再维护一个和 V 同宽的未归一化向量 `u=Σexp(xᵢ−m)vᵢ`。来一个新分数 x 和对应值 v，设 `M=max(m,x)`，就更新 `u←exp(m−M)u+exp(x−M)v`。分母 s 用相同的两个系数更新，最后输出 `u/s`。\n\n例如旧分数都是 0，新来一个 3，旧数据对分子、分母的贡献同时乘 `e⁻³`。已经汇总进 u 的值不必重新读取。扩展到一块分数也一样，先在块内计算局部指数和与加权和，再统一调整基准。若接口还要返回每个位置的注意力概率，单靠这个向量就无法恢复整行，存储需求会随之改变。",
+          "research_query": "site:arxiv.org FlashAttention online softmax recurrence output matrix block weighted update running sum exponent IO complexity | site:arxiv.org FlashAttention-2 unscaled output online softmax matrix algorithm 1 Dao",
+          "references": [
+            {
+              "title": "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+              "url": "https://arxiv.org/abs/2307.08691"
+            }
+          ]
+        },
+        {
+          "question": "两个词表分片各自只返回了 logsumexp，能算出目标词在完整词表里的概率吗？还缺什么信息？",
+          "answer": "设两个分片互不重叠，返回的分别是 `L₁` 和 `L₂`。它们足以恢复全局对数分母。先取 `M=max(L₁,L₂)`，然后算 `L=M+log(exp(L₁−M)+exp(L₂−M))`。如果目标词在第一片，还需要知道它的原始分数 x，或者它在第一片里的条件概率 p。前者给出 `exp(x−L)`，后者给出 `p·exp(L₁−L)`。\n\n例如两片的未归一化总权重分别为 3 和 7，目标词占第一片的三分之二，在全局就只占 0.2。仅有两个分片的总量，无法分辨这三份权重在第一片内是怎样分配的。若分数有极大的公共偏移，可以先共同减去一个基准，减少存储对数分母时的精度损失。",
+          "research_query": "site:docs.pytorch.org torch.logsumexp numerical stabilized logaddexp log space reduction online combine | site:docs.pytorch.org torch.logaddexp log of sum exponentiations two tensors",
+          "references": [
+            {
+              "title": "torch.logsumexp — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.logsumexp.html"
+            }
+          ]
+        },
+        {
+          "question": "在线版本少扫了一遍，为什么独立 Softmax 的加速常常远不到两倍？",
+          "answer": "按放不下整行、也不临时存指数的实现来算，普通稳定算法找最大值、求分母、写概率分别要读一次输入，最后还要写一次输出，共三读一写。在线算法合并前两个阶段，变成两读一写。即使只受这部分带宽限制，按字节比值估算也是 `4/3`，因为最后一次读和写都还在。\n\n再看短行。如果本来就能把整行放进寄存器，普通两次归约也可以只从全局读一次、写一次。在线递推反而让当前结果依赖上一次的缩放，未必占优。原论文在特定硬件上报告独立 Softmax 最高约 1.3 倍，更大的收益来自与 TopK 融合后省去整行概率写回。引用加速比时要先看最终要求输出什么。",
+          "research_query": "site:docs.nvidia.com cuda efficient online softmax memory bound register reduction exponent reciprocal measured performance",
+          "references": [
+            {
+              "title": "在线归一化论文 · 独立 Softmax 和融合 TopK 的访存及实测",
+              "url": "https://arxiv.org/pdf/1805.02867"
+            },
+            {
+              "title": "Efficient Blackwell Attention: Decode Phase — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_blackwell_attention_decode.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org Online normalizer calculation for softmax recurrence memory accesses top-k Milakov algorithms | site:arxiv.org accurate computation log sum exp softmax shifted formula overflow cancellation Higham rounding",
+      "references": [
+        {
+          "title": "Online normalizer calculation for softmax",
+          "url": "https://arxiv.org/abs/1805.02867"
+        },
+        {
+          "title": "Accurate Computation of the Log-Sum-Exp and Softmax Functions",
+          "url": "https://arxiv.org/abs/1909.03469"
+        }
+      ],
+      "spoken": "普通稳定 Softmax 先扫一遍找最大值，再扫一遍求平移后的指数和。在线算法把这两件事合成一遍。每读一个数，我只保留当前最大值 m 和相对它计算的指数和 s。若新数更大，就把过去的和换到新的基准上，再加入新数。整个过程不会对很大的正数取指数。",
+      "detail": "对非空、有限的输入，读完第一个数后令 `m=x₁,s=1`。读到新值 x，先算 `M=max(m,x)`，再更新 `s←s·exp(m−M)+exp(x−M)`，最后令 `m←M`。因为旧和中的每一项都要从 `exp(xᵢ−m)` 改成 `exp(xᵢ−M)`，它们恰好都乘同一个 `exp(m−M)`。\n\n例如依次读 2、1、4，前两步得到 `m=2,s=1+e⁻¹`。读到 4，旧和乘 `e⁻²`，再加 1，结果 `s=e⁻²+e⁻³+1≈1.1851`。这和一开始就知道最大值是 4 完全一致。若要输出所有概率且整行放不下，仍要再读一次输入，写出 `exp(xᵢ−m)/s`。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG180-Q06"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C Programming Guide",
+      "https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html"
+    ],
+    [
+      "Triton Fused Softmax 教程",
+      "https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html"
+    ],
+    [
+      "vLLM · Automatic Prefix Caching",
+      "https://docs.vllm.ai/en/stable/features/automatic_prefix_caching/"
+    ],
+    [
+      "SGLang Documentation",
+      "https://docs.sglang.ai/"
+    ]
+  ]
+}

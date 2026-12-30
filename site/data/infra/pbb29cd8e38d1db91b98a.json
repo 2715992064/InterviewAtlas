@@ -1,1 +1,1118 @@
-@site/data/infra/pbb29cd8e38d1db91b98a.json
+{
+  "id": "point:pbb29cd8e38d1db91b98a",
+  "title": "训练显存估算与优化",
+  "questions": [
+    {
+      "prompt": "同一个 7B 模型，权重改成 FP16、INT8 和 INT4 各占多少显存？为什么训练占用还会大很多，AQLM 又怎样把权重压到约 2 bit？",
+      "title": "从 FP16、INT8 和 INT4 到 AQLM 码本压缩",
+      "probes": [
+        {
+          "question": "INT4 每个权重只要半个字节，为什么一个 7B 模型仅量化矩阵就可能超过 3.5 GB？",
+          "answer": "假设按 128 个权重一组做对称量化，每组的整数数据需要 64 字节，还要 2 字节保存 FP16 缩放系数。平均位宽变成 `66×8/128=4.125 bit`。即使全部 70 亿个权重都能按这套规则整齐打包，也约需 `7×4.125/8=3.609375 GB`。\n\n若每 64 个权重就配一个缩放系数，单位权重摊到的元数据还会增加。更小的分组有机会让同一组内数值范围更接近，减少极端值对量化间距的影响。选择组大小时，要在误差、实际字节数和后端支持的布局之间权衡。",
+          "research_query": "site:docs.nvidia.com tensorrt quantized types symmetric quantization int4 block scale size 128 weight FP16",
+          "references": [
+            {
+              "title": "Quantization Schemes — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/11.5.1/inference-library/quantized-types-schemes.html"
+            }
+          ]
+        },
+        {
+          "question": "一组里大多数权重在 ±0.1 以内，只有一个值是 7。为什么这个离群点会让 4 位量化特别难做？",
+          "answer": "用一个简单的对称量化器，整数范围为 `[-8,7]`，用最大正值除以 7 定步长。为了保留 7，步长只能取 1。于是 0.08、−0.06 这样的数先除以 1 再舍入，全都落到零。反量化时只知道整数是零，原来这些小权重之间的区别就找不回来了。\n\n若把这一个大数单独处理，剩下权重的步长可以降到约 `0.1/7≈0.0143`，小数就有了多个可用的量化档位。也可以尝试裁剪大值或调整分组，但要比较层输出误差，因为大权重对应的输入通道也可能很重要。",
+          "research_query": "site:docs.nvidia.com tensorrt quantization int4 symmetric nearest even rounding clamp -8 7 scale quantization dequantization",
+          "references": [
+            {
+              "title": "Quantization Schemes — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/11.5.0/inference-library/quantized-types-schemes.html"
+            }
+          ]
+        },
+        {
+          "question": "码本里存的是什么？能用一个二维例子把 AQLM 的两个索引还原成真正的权重吗？",
+          "answer": "把组长缩成 2，先忽略缩放。第一本码本有 `[1,0]` 和 `[0,1]`，第二本有 `[0.2,−0.1]` 和 `[−0.2,0.1]`。如果这一组保存的索引为 `(0,1)`，就取第一本的第 0 项和第二本的第 1 项，相加得到 `[0.8,0.1]`。对原权重 `[0.81,0.09]`，两个分量都只相差 0.01。\n\n这里两个索引各占 1 位，代表的是整组向量的组合。真实模型的码本会从权重和校准数据中学习，许多组共用同一套向量。只要共享次数足够多，保存码本的成本就能摊薄。",
+          "research_query": "site:arxiv.org AQLM additive quantization codebook sum code vectors group output channels weights 2401.06118",
+          "references": [
+            {
+              "title": "Extreme Compression of Large Language Models via Additive Quantization",
+              "url": "https://arxiv.org/pdf/2401.06118#page=4"
+            }
+          ]
+        },
+        {
+          "question": "同样给 8 个权重分配 16 位索引，为什么 `1×16` 和 `2×8` 的码本大小相差这么多？",
+          "answer": "`1×16` 用一份 16 位编号直接查 65,536 个候选向量。向量长 8、每项 FP16，一本码表就是 `65536×8×2=1 MiB`。`2×8` 用两本各 256 行的表，合计 `2×256×8×2=8 KiB`。两种方案的索引大小相同，码表本身却差了 128 倍。\n\n两本小表可以组成 65,536 对索引，但这些结果必须由共享向量相加得到，不能任意独立调整。单张大表自由度更高，小表更容易留在高速缓存里但要多一次取数和相加。哪种格式更快要看实际访问模式和可用内核。",
+          "research_query": "site:github.com Vahe1994 AQLM 1x16 2x8 codebooks 65536 size speed accuracy kernel schemes group 8",
+          "references": [
+            {
+              "title": "transformers/docs/source/en/quantization/aqlm.md at main · huggingface/transformers · GitHub",
+              "url": "https://github.com/huggingface/transformers/blob/main/docs/source/en/quantization/aqlm.md"
+            }
+          ]
+        },
+        {
+          "question": "原矩阵和量化矩阵的元素误差一样大，为什么一个几乎不影响回答，另一个却让模型明显变差？",
+          "answer": "线性层实际用的是权重与输入的乘积。把一批输入按列写成 X，量化前后的层输出误差为 `‖(W−Ŵ)X‖²_F`。如果只有一行权重，两个候选误差分别是 `[0.1,0]` 和 `[0,0.1]`，输入恰好是 `[100,1]ᵀ`，它们造成的输出偏差就分别为 10 和 0.1。\n\nAQLM 用校准激活来衡量这些差异，输入通道的大小和相关性都会影响选择。把目标展开后可以复用 `XXᵀ` 这样的统计量。校准语料若完全没有覆盖实际使用的长文本或特定语言，就可能低估某些重要方向的误差。",
+          "research_query": "site:arxiv.org AQLM squared output error activation calibration XTX weights loss matrix beam search 2401.06118",
+          "references": [
+            {
+              "title": "Extreme Compression of Large Language Models via Additive Quantization",
+              "url": "https://arxiv.org/pdf/2401.06118#page=6"
+            }
+          ]
+        },
+        {
+          "question": "给两个码本选索引，先找第一本最接近的向量，再用第二本拟合残差，不就行了吗？为什么还要用束搜索？",
+          "answer": "贪心的第一步可能限制第二步。用一维玩具例子，目标是 10，第一本可以选 9 或 6，第二本只能选 0 或 4。先选离 10 最近的 9，再怎么补都只能得到 9 或 13。若保留看起来更远的 6，下一步加上 4 就能精确得到 10。\n\n束搜索会在更新离散编码的过程中保留若干组有希望的候选，扩展并按目标误差筛选，再继续修改后面的选择。它比只留一个结果更有机会找到合适的组合，也避免对大规模权重的全部编码做穷举。束宽越大，校准时要付出的计算与临时存储也越多。",
+          "research_query": "site:arxiv.org pdf AQLM beam search codes residual k means alternating optimization discrete additive codebooks",
+          "references": [
+            {
+              "title": "Extreme Compression of Large Language Models via Additive Quantization",
+              "url": "https://arxiv.org/pdf/2401.06118#page=4"
+            }
+          ]
+        },
+        {
+          "question": "一层层量化时每个线性层的输出都对得不错，为什么还要把一个 Transformer 块放在一起微调？",
+          "answer": "层与层之间的误差会相互作用。比如 Query 投影只有一点偏差，经过与 Key 的点积和 softmax，可能让两个得分接近的位置交换权重。后面的输出投影看到的是已经变化的注意力结果。把每个线性层单独调到局部误差最小，不保证整块的最终表示也最接近原模型。\n\n可以保存原始浮点块在校准样本上的输出，固定离散索引，用梯度方法调整块内码本向量、缩放等连续参数，使量化块的输出接近参考结果。这样不同层可以共同补偿误差。最后仍要在独立样本上验证，避免只对校准材料拟合得好。",
+          "research_query": "site:arxiv.org AQLM fine tuning transformer block layer scales codebooks Adam minimize error joint optimization 2401.06118",
+          "references": [
+            {
+              "title": "Extreme Compression of Large Language Models via Additive Quantization",
+              "url": "https://arxiv.org/pdf/2401.06118#page=13"
+            }
+          ]
+        },
+        {
+          "question": "AQLM 压缩后的底座还能做 LoRA 微调吗？训练完成能把增量直接加回那两个索引吗？",
+          "answer": "可以把量化底座固定，在支持的线性层旁增加可训练的低秩分支。前向把底座近似矩阵的输出与 `B(Ax)` 乘缩放后的结果相加，反向只更新适配器参数。这样不需要为全部底座权重创建 Adam 状态，训练时仍要为激活和低秩分支预留空间。\n\n索引表示选中了哪一个码本向量，整数加一并不代表对应权重增加一个确定的数。PEFT 对 AQLM 的常规做法是把适配器单独保存。若一定要形成新的压缩底座，则需要先在数值权重上合并增量，再重新求编码并验证新增量化误差。",
+          "research_query": "site:huggingface.co docs peft aqlm finetuning lora cannot merge adapters quantized weights",
+          "references": [
+            {
+              "title": "Quantization · Hugging Face",
+              "url": "https://huggingface.co/docs/peft/developer_guides/quantization"
+            }
+          ]
+        },
+        {
+          "question": "权重从 16 位降到约 2 位，为什么解码没有直接快八倍？批量变大时还可能更慢吗？",
+          "answer": "压缩八倍针对的是索引主体的存储量。执行时仍要读索引、查码表、合成权重并完成乘加。若内核先把整块矩阵还原成 FP16 写入显存，再调用普通矩阵乘法，就多了一次完整写入和读取。专用内核尽量边取码边计算，才能保留减少访存的收益。\n\n小批量逐词解码时，一次加载权重只服务少量输入，省带宽往往更有价值。大批量预填充时，原来的 FP16 矩阵乘法本来就能高效复用权重，查表和解码操作反而可能成为额外负担。应该分别测两种输入规模。",
+          "research_query": "site:github.com Vahe1994 AQLM inference speed kernel GPU batch memory bandwidth matrix vector dequantization PyTorch",
+          "references": [
+            {
+              "title": "AQLM 与 PV-Tuning 官方实现及推理基准",
+              "url": "https://github.com/vahe1994/AQLM"
+            }
+          ]
+        },
+        {
+          "question": "客户只给了固定显存，INT4 小模型和 AQLM 大模型都能放下。你会怎样决定上线哪个？",
+          "answer": "先按线上目标的上下文长度和并发运行，给 KV 和临时张量留够空间。再用同一批没有参与校准的业务样本比较答案正确率、长文档细节检索和格式要求。对同一分词器下的原模型和量化版本，可以算 `PPL=exp(−Σlog p(xᵢ|历史)/N)`，保持滑窗、步幅和计分位置一致，量化对语言建模的影响才可比。\n\n如果两个模型使用不同分词器，就不能只按每个 token 的困惑度排高低。我会在业务质量达到要求的候选里，对比实际设备上的首字时间、输出速度和最大可持续并发，确认更大的模型是否真的带来了可用的提升。",
+          "research_query": "site:huggingface.co docs transformers perplexity fixed length sliding window causal language model quantization evaluate tokens",
+          "references": [
+            {
+              "title": "Perplexity of fixed-length models · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/main/perplexity"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org AQLM Extreme Compression Large Language Models Additive Quantization codebooks 2 bit groups weights | site:github.com Vahe1994 AQLM 2x8 1x16 8 group codebooks 2bit GPU",
+      "references": [
+        {
+          "title": "Extreme Compression of Large Language Models via Additive Quantization",
+          "url": "https://arxiv.org/abs/2401.06118"
+        },
+        {
+          "title": "AQLM 与 PV-Tuning 官方实现及推理基准",
+          "url": "https://github.com/vahe1994/AQLM"
+        }
+      ],
+      "spoken": "把 7B 近似看成 70 亿个参数，单份 FP16 权重约占 14 GB，INT8 约 7 GB，两个 INT4 共享一个字节时约 3.5 GB。这些只算权重本体。训练还要为反向传播保存中间激活、参数梯度和优化器状态，不能照着推理权重文件的大小配训练卡。",
+      "detail": "以典型混合精度 Adam 为例，若每参数还要 2 字节梯度、4 字节主权重和 8 字节的两个矩，模型状态就约为 `7×16=112 GB`，尚未加入激活。\n\nAQLM 在更低位宽下改变了表示方式。把相邻 8 个权重看成一个向量，在两本各含 256 个向量的码本里各选一项，相加来近似原向量。每组只需两个 8 位索引，平均每个权重 2 位。码本本身、缩放系数和未量化层仍占空间，实际模型平均位宽会高一些。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q45917"
+      ]
+    },
+    {
+      "prompt": "用 Adam 全参数微调一个 7B 模型，参数、梯度和优化器状态各占多少显存、比例是多少？为什么只知道参数量还不能确定一张卡够不够？",
+      "title": "7B 全参数微调的显存构成和占比",
+      "probes": [
+        {
+          "question": "Adam 说的两个“矩”究竟记了什么，为什么它们加起来就要 56 GB？",
+          "answer": "每个参数都要维护自己的梯度历史。一阶矩 `mₜ=β₁mₜ₋₁+(1−β₁)gₜ` 记录梯度方向的滑动平均，二阶原点矩 `vₜ=β₂vₜ₋₁+(1−β₂)gₜ²` 记录梯度平方的滑动平均。更新时要用经过偏差修正的两项来调节不同参数的步幅。\n\n这两份数据和权重逐元素对应，不能只给一整个矩阵存两个标量。每份若用 FP32 就有 `7×10⁹×4=28 GB`，合起来 56 GB。AdamW 将权重衰减单独施加在权重上，通常不需要为衰减再创建第三份同形状的长期历史。",
+          "research_query": "site:docs.pytorch.org AdamW exp_avg exp_avg_sq decoupled weight decay states formula second moment moving average",
+          "references": [
+            {
+              "title": "Adaptive Learning Rate Optimizers — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/cppdocs/api/optim/adaptive.html"
+            }
+          ]
+        },
+        {
+          "question": "模型加载和第一次反向都没问题，为什么执行第一次 `step()` 才突然分配一大块空间？",
+          "answer": "PyTorch 的普通 Adam 会在第一次更新有梯度的参数时创建两份矩状态。可以用一个 FP32 小矩阵观察它们出现的时刻。\n\n```python\nimport torch\np = torch.nn.Parameter(torch.ones(1024,1024))\nopt = torch.optim.Adam([p])\nprint(len(opt.state))\np.sum().backward()\nprint(len(opt.state),p.grad.nbytes)\nopt.step()\nprint({k:v.nbytes for k,v in opt.state[p].items()})\n```\n\n在 PyTorch 2.8 的 CPU 测试里，构造后和反向后的状态条目数都是 0，梯度已占 4 MiB。第一次更新后，`exp_avg`、`exp_avg_sq` 各占 4 MiB，另有 4 字节的步数标量。这个实验验证了状态的创建时机和元素数。GPU 上实际峰值还受更新实现和缓冲区影响。",
+          "research_query": "site:github.com pytorch pytorch adam.py lazy state initialization exp_avg torch.zeros_like p state step tensor cuda",
+          "references": [
+            {
+              "title": "PyTorch 2.8 · Adam 状态初始化",
+              "url": "https://raw.githubusercontent.com/pytorch/pytorch/v2.8.0/torch/optim/adam.py"
+            }
+          ]
+        },
+        {
+          "question": "更新后把梯度清零，为什么显存没明显下降？改成 `set_to_none=True` 能不能省掉完整的 14 GB？",
+          "answer": "把梯度张量里的值写成零，原缓冲仍然存在。把 `grad` 设为 `None` 则可以解除参数对这份梯度的引用。如果没有其他引用，分配器就能把相应空间用于下一轮前向的激活。分配器还可能保留这块显存，所以系统工具里的进程占用不一定立刻下降。\n\n下一轮反向仍会产生梯度，不能把这 14 GB 从所有阶段的预算里永久扣除。两种清理方式还有训练语义的区别。若某个参数本轮根本没参与计算，`None` 通常让优化器跳过它，而零梯度仍可能触发动量或权重衰减更新。",
+          "research_query": "site:docs.pytorch.org optimizer zero_grad set_to_none lower memory footprint different gradients None zero semantics",
+          "references": [
+            {
+              "title": "torch.optim.Optimizer.zero_grad — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.optim.Optimizer.zero_grad.html"
+            }
+          ]
+        },
+        {
+          "question": "DDP 已经有每个参数的 `.grad`，为什么还会多出接近一整份梯度的显存？",
+          "answer": "为了合并小通信，DDP 会把许多梯度组织成连续的归约桶。若每个参数仍有独立的梯度存储，再把它们拷贝到桶里做归约，两套空间就可能同时存在。模型越大，这项额外开销越明显，减小单个桶的容量也未必能减少所有桶的总量。\n\n可以评估 `gradient_as_bucket_view=True`。当梯度成为通信桶不同区间的视图，就能减少独立副本和拷贝。要在第一轮之后看稳定占用，并检查自定义梯度处理逻辑是否试图对这些视图做不支持的原地分离操作。",
+          "research_query": "site:docs.pytorch.org DDP gradient_as_bucket_view gradient storage equal sizes peak memory gradient bucket copy",
+          "references": [
+            {
+              "title": "DistributedDataParallel — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.parallel.DistributedDataParallel.html"
+            }
+          ]
+        },
+        {
+          "question": "换成 8 位 Adam，说能省 75% 的优化器状态，那 112 GB 会直接变成 28 GB 吗？",
+          "answer": "先看被压缩的是哪两项。假设只把 FP32 的一阶矩和二阶矩从每项 4 字节降到 1 字节，两份矩合计从 56 GB 变成 14 GB，确实少了 75%。其余低精度权重、梯度和主权重仍合计 56 GB。所以按这个简化假设，模型状态从 112 GB 变成 70 GB，节省的是 37.5%。\n\n真实实现还有分块量化信息，小张量也可能保留较高精度。若原来的峰值主要是长序列激活，压缩优化器对总峰值的改善会更小。要检查训练损失和更新稳定性，不能仅按 8 位这个名字推总量。",
+          "research_query": "site:huggingface.co docs bitsandbytes 8 bit optimizer memory saving 75% min_8bit_size Adam activations",
+          "references": [
+            {
+              "title": "8-bit optimizers · Hugging Face",
+              "url": "https://huggingface.co/docs/bitsandbytes/optimizers"
+            }
+          ]
+        },
+        {
+          "question": "梯度一算出来就更新这一层并释放，能避免最后所有参数的梯度同时挤在显存里吗？",
+          "answer": "在条件允许时可以。PyTorch 提供 `register_post_accumulate_grad_hook`，让某个叶子参数的梯度累积就绪后触发回调。若这一步已经拿到它更新所需的全部贡献，就能对它执行优化器操作，再清理梯度，缩短每份梯度的存活时间。\n\n难点是判断什么时候真的就绪。需要跨多个微批累积、等待其他卡归约或按全局范数裁剪时，本地反向回调触发并不意味着已经可以更新。若提前改变了权重，后面需要重算或共享权重的路径还可能读到不同版本。应用前要核对训练依赖。",
+          "research_query": "site:docs.pytorch.org step in backward tutorial optimizer save gradient memory post_accumulate_grad_hook gradient accumulation restrictions",
+          "references": [
+            {
+              "title": "How to save memory by fusing the optimizer step into the backward pass — PyTorch Tutorials 2.15.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/optimizer_step_in_backward_tutorial.html?highlight=transformer"
+            }
+          ]
+        },
+        {
+          "question": "如果 7B 模型的隐藏宽度是 4,096，微批两条、每条 4,096 项，一份激活能有多大？",
+          "answer": "一个形状为 `[2,4096,4096]` 的 BF16 隐藏张量需要 `2×4096×4096×2=64 MiB`。假设有 32 层，光是每层保留一份这样的张量就有 2 GiB。而实际为反向保存的内容还可能包括归一化输入、不同投影和前馈层的中间结果。\n\n例如某层升维到 11,008 维，一份相同微批长度的中间激活约为 172 MiB。具体要同时保存几份，要看门控运算、算子融合和检查点策略。参数量相近的两个模型，层数和中间宽度不同，激活峰值也能差很多。",
+          "research_query": "site:arxiv.org reducing activation recomputation transformer memory 34sbh plus attention 5as2b activations 2205.05198",
+          "references": [
+            {
+              "title": "Reducing Activation Recomputation in Large Transformer Models",
+              "url": "https://arxiv.org/abs/2205.05198"
+            }
+          ]
+        },
+        {
+          "question": "报错说申请 1 GiB 失败，可是保留显存比已分配显存多出 3 GiB。为什么这 3 GiB 不能直接用？",
+          "answer": "保留量与正在使用的张量大小之差，可能散落在许多不同的空闲块里。假设每个大分配段都还留着一部分活跃张量，剩余区域虽然加起来超过 3 GiB，却没有一块满足这次 1 GiB 的请求。分配器也未必能把含有活跃数据的整段退回设备。\n\n我会查看失败前后的内存快照和原生分配器的 `inactive_split_bytes`，判断是否有大量被切分且暂时无法合并的空间。若长短序列交替导致需求频繁变化，可以按长度分桶复测。若活跃张量本身已经逼近容量，则应直接减少同时存活的内容。",
+          "research_query": "site:docs.pytorch.org CUDA memory reserved caching allocator snapshot memory_summary stats inactive_split_bytes fragmentation",
+          "references": [
+            {
+              "title": "torch.accelerator.memory.memory_stats — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.accelerator.memory.memory_stats.html"
+            }
+          ]
+        },
+        {
+          "question": "为什么下载的 7B 权重文件只有十几 GB，训练保存的检查点却大得多？检查点大小可以用来推算训练峰值吗？",
+          "answer": "下载用于推理的权重通常只包含计算所需的参数和少量缓冲。为了恢复训练，检查点还会保存优化器的历史、更新步数及学习率进度。单是 70 亿项的两份 FP32 矩就多出约 56 GB。有些训练框架还保存主权重或按并行进程拆成多个文件。\n\n磁盘内容与显存峰值没有一一对应关系。普通更新边界保存的检查点通常不包含本轮的反向计算图、所有梯度、通信临时量和算子工作区。反过来，磁盘上某些优化器状态也可能在训练时常驻主机内存。应先看实际保存了哪些字段，再按训练执行阶段估算。",
+          "research_query": "site:docs.pytorch.org saving loading models training checkpoint optimizer state 2 3 times size model gradients buffers",
+          "references": [
+            {
+              "title": "Saving and Loading Models — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/beginner/saving_loading_models"
+            }
+          ]
+        },
+        {
+          "question": "有两张 80 GB 卡，合计超过 112 GB，直接开普通 DDP 就能做这次全参数微调吗？",
+          "answer": "普通 DDP 把完整状态复制到每张卡上，单卡仍需要约 112 GB 外加运行时空间。两张卡处理不同样本并不会自动合并成一个能任意寻址的 160 GB 显存池。要真正利用两卡总容量，就得明确让哪些张量分片或移到主机。\n\n沿用 16 字节口径，ZeRO-2 每卡保留 14 GB 低精度权重，其余 98 GB 均分，得到约 63 GB。若梯度按 FP32 算，则约 70 GB。再把最长样本的激活、通信桶和更新峰值放进剩余预算，才能判断两卡是否可行。",
+          "research_query": "site:deepspeed.readthedocs.io ZeRO-2 memory assumptions optimizer gradients model states estimates remaining GPU largest layer",
+          "references": [
+            {
+              "title": "Memory Requirements — DeepSpeed 0.20.5 documentation",
+              "url": "https://deepspeed.readthedocs.io/en/latest/memory.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:huggingface.co transformers model memory anatomy 18 bytes weights optimizer gradients training activation full precision | site:arxiv.org ZeRO 16 bytes 2 bytes parameters 2 bytes gradient 12 additional optimizer training memory 1910",
+      "references": [
+        {
+          "title": "GPU memory usage · Hugging Face",
+          "url": "https://huggingface.co/docs/transformers/main/model_memory_anatomy"
+        },
+        {
+          "title": "ZeRO: Memory Optimizations Toward Training Trillion Parameter Models",
+          "url": "https://arxiv.org/abs/1910.02054"
+        }
+      ],
+      "spoken": "按 70 亿个可训练参数、未分片的混合精度 Adam 估算。低精度计算权重约 14 GB，同精度梯度约 14 GB，FP32 主权重约 28 GB，Adam 的一阶矩和二阶矩各约 28 GB。合计 112 GB，换成二进制单位约 104.3 GiB，还没包括激活等运行时开销。",
+      "detail": "将主权重归到优化器一侧，三类占比分别为 `14/112=12.5%`、`14/112=12.5%` 和 `84/112=75%`。若把两份权重都算作参数，则参数占 37.5%，梯度仍占 12.5%，两个矩占 50%。分类不同，总量没有变化。\n\n以上假定梯度每项 2 字节。若长期使用 FP32 梯度，每参数再加 2 字节，总量变成 126 GB。实际还要看本地微批、序列长度、激活保存方式和参数更新时的临时缓冲。按上述无卸载、无分片配置，单张 80 GB 卡连完整模型状态都装不下。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q56148",
+        "infra:IG024-Q04",
+        "infra:IG111-Q08"
+      ]
+    },
+    {
+      "prompt": "大模型训练或推理报显存不足，怎么从出错时机定位根因？长文本、多图输入和连续多步训练分别该怎么处理？",
+      "title": "从 OOM 发生的时刻定位显存压力",
+      "probes": [
+        {
+          "question": "异常栈只指向最后一次申请内存的算子，怎么知道此前谁已经占掉了显存？",
+          "answer": "可以在可复现的小窗口开启分配历史，出错时留下快照。下面假设 `run_step()` 会执行触发异常的那一轮，选用支持这些调试接口的 PyTorch 版本。\n\n```python\nimport torch\nmem = torch.cuda.memory\nmem._record_memory_history(max_entries=100000)\ntry:\n    run_step()\nexcept torch.cuda.OutOfMemoryError:\n    mem._dump_snapshot(\"oom.pickle\")\n    raise\nfinally:\n    mem._record_memory_history(enabled=None)\n```\n\n先定位 OOM 事件，再回看当时仍活跃的大块分配及其创建栈。如果失败的是一个小矩阵，而之前保存的激活占了绝大部分，应回到激活的创建位置处理。快照只覆盖分配器能追踪的内容。",
+          "research_query": "site:docs.pytorch.org _record_memory_history _dump_snapshot max_entries dump snapshot OutOfMemoryError CUDA memory tracing",
+          "references": [
+            {
+              "title": "Understanding CUDA Memory Usage — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/torch_cuda_memory"
+            }
+          ]
+        },
+        {
+          "question": "训练刚开始只占 30 GiB，几百步后才爆显存。有人在每轮做 `history.append(loss)`，这行代码值得怀疑吗？",
+          "answer": "值得。带梯度的 loss 可能还引用产生它的计算图。若把每步的结果长期放进列表，至少会保留这些张量和关联的图结构。若还保存了 logits、特征或根本没执行反向，未释放的数据可能大得多。正常反向会释放许多保存的中间量，所以要看列表里实际还持有什么。\n\n只记标量时可以保存 `loss.detach().item()`。若不想每步同步到 CPU，可以在设备上用脱离计算图的标量累计，定期取值。删除可疑记录后，用相同输入比较每轮结束时的存活张量总量，确认持续增长是否消失。",
+          "research_query": "site:docs.pytorch.org faq out of memory accumulating loss total_loss detach computational graph history tensors",
+          "references": [
+            {
+              "title": "Frequently Asked Questions — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/faq.html"
+            }
+          ]
+        },
+        {
+          "question": "显存不是一直涨，而是每隔几十步突然掉下来一大截。为什么运行一次 Python 垃圾回收就能释放 GPU 内存？",
+          "answer": "一种可能是 Python 对象间存在循环引用。比如一个记录器持有回调，回调又通过闭包引用记录器，两者还保存了 CUDA 张量。外部不再使用它们时，引用计数仍不为零，要等循环垃圾回收器发现它们不可达，底层张量才有机会被释放。\n\n可以在短实验中主动调用 `gc.collect()`，看存活张量量是否明显回落，再用引用循环检测工具定位对象关系。真正的修复是去掉不必要的双向引用，或让回调仅保存需要的标量。每轮强制垃圾回收会引入停顿，也修复不了仍然被全局列表持有的张量。",
+          "research_query": "site:pytorch.org blog GPU memory reference cycles tensor leaks python garbage collector sawtooth memory torch",
+          "references": [
+            {
+              "title": "Understanding GPU Memory 2: Finding and Removing Reference Cycles - PyTorch",
+              "url": "https://pytorch.org/blog/understanding-gpu-memory-2/"
+            }
+          ]
+        },
+        {
+          "question": "多模态训练每卡都只有两条数据，文本也差不多长，为什么一批能跑，下一批放两张截图就爆了？",
+          "answer": "图片经过视觉编码和合并后会变成一串视觉 token。支持动态分辨率的模型里，一张高分辨率截图和一张缩略图产生的位置数可能差很多。除了视觉编码器自身的中间结果，这些位置进入语言模型后还会增加序列长度和注意力工作量。按文本长度组批就漏掉了主要差异。\n\n我会记录处理器输出的图像网格、每条样本的视觉位置数和填充后的总长度。可以按图文合计 token 分桶，限制每批总像素，视频则控制采样帧数。若任务需要识别小字，优先裁出相关区域并验证识别率，避免统一缩图丢掉证据。",
+          "research_query": "site:huggingface.co docs transformers Qwen2 VL max_pixels min_pixels multiple images visual tokens cost memory processing video",
+          "references": [
+            {
+              "title": "README.md · Qwen/Qwen2-VL-2B-Instruct at main",
+              "url": "https://huggingface.co/Qwen/Qwen2-VL-2B-Instruct/blob/main/README.md?code=true"
+            }
+          ]
+        },
+        {
+          "question": "训练能正常跑几个小时，一进入验证阶段就开始涨显存。代码明明已经调用了 `model.eval()`，还缺什么？",
+          "answer": "`eval()` 会改变 Dropout、BatchNorm 等模块的行为，自动求导仍然可能记录运算。纯验证前向可以配合 `torch.inference_mode()`，若结果还需要进入后续带梯度运算，则按需求使用 `torch.no_grad()`。这一步能省去构造反向图的开销。\n\n还要查指标计算是否把所有批次的 GPU logits 放进列表。即使完全关闭梯度，一个长序列乘大词表的分数张量也很大。若只算准确率，可以在每批内先取预测类别、累计正确数和总数。需要保留逐样本结果时，只把必要字段移到 CPU 或分批写出。",
+          "research_query": "site:docs.pytorch.org model.eval vs inference_mode no_grad memory autograd graph evaluation differences",
+          "references": [
+            {
+              "title": "inference_mode — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.autograd.grad_mode.inference_mode.html"
+            }
+          ]
+        },
+        {
+          "question": "模型权重只有 14 GB，24 GB 显卡却在加载阶段就失败了。为什么还没输入任何文本也会超？",
+          "answer": "先检查构造模型时的默认精度和检查点加载位置。若先在 GPU 上创建完整 FP32 模型，70 亿参数就约 28 GB。另一种情况是先建一份低精度模型，再把整份权重字典也直接读到同一张卡，复制期间两份张量可能同时存活。最终格式只占 14 GB，不能代表加载过程的峰值。\n\n可以先在 meta 设备上建立只有形状的模型结构，再按检查点分片读取和放置实际权重，并在加载时明确目标精度。若先加载到 CPU，也要给主机留足空间。对照模型构造、读取和迁移三个时间点，就能看到峰值发生在哪一步。",
+          "research_query": "site:huggingface.co transformers big model loading low_cpu_mem_usage meta device sharded checkpoint load peak parameters",
+          "references": [
+            {
+              "title": "Models · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/v4.39.3/en/main_classes/model"
+            }
+          ]
+        },
+        {
+          "question": "把一半权重剪成零以后还是 OOM，甚至更占显存。稀疏化为什么没省下这半份空间？",
+          "answer": "普通稠密张量按形状和元素类型分配，数值变成零不会改变它占的字节。PyTorch 常见的剪枝接口还会保留原始权重 `weight_orig`，再增加一个同形状的 `weight_mask`，在计算时应用掩码。这个阶段多存了一份数据，显存上升是可能的。\n\n要减少实际存储，可以做结构化裁剪，真正缩小通道数并同步修改相邻层形状，或转换为硬件和内核支持的稀疏布局。后者还要算索引、元数据和可能的稠密临时结果。即使移除剪枝钩子，若矩阵形状没变，仍然按原尺寸占空间。",
+          "research_query": "site:docs.pytorch.org pruning tutorial weight_orig weight_mask sparse representation torch structured pruning memory size",
+          "references": [
+            {
+              "title": "Pruning Tutorial — PyTorch Tutorials 2.15.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/pruning_tutorial.html?highlight=prune%2F1000"
+            }
+          ]
+        },
+        {
+          "question": "团队提议把大模型蒸馏成小模型解决显存问题，为什么蒸馏训练本身可能比普通微调还占空间？",
+          "answer": "上线时只运行学生模型，确实可以减少权重和中间计算。在线蒸馏时，教师还要为当前输入或学生生成的序列提供目标分布。如果两者放在同一张卡，就可能同时保留教师权重、学生的训练状态，以及两套大词表 logits。教师即使不求梯度，也要为前向和输出留空间。\n\n固定数据上的蒸馏可以先离线生成教师答案或保存部分高概率候选，也可以把教师放到另一台机器按需调用。若学生每轮生成新的轨迹，固定的离线标签就不能完整替代当前轨迹上的教师分布。选方案前要区分部署容量和训练峰值。",
+          "research_query": "site:huggingface.co docs knowledge distillation teacher student logits gpu memory offline distillation train loss",
+          "references": [
+            {
+              "title": "Distillation Trainer · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/v1.4.0/en/distillation_trainer"
+            }
+          ]
+        },
+        {
+          "question": "推理预填充都通过了，答到一半才 OOM。模型明明没有继续变大，新增的显存是谁在用？",
+          "answer": "在动态缓存的自回归推理里，每多处理一个生成位置，各层都会追加一组 Key 和 Value。假设每个位置合计 128 KiB，同时有 16 条序列各增长 1,024 项，仅历史缓存就会多出 `128 KiB×16×1024=2 GiB`。若还把每一步的完整词表分数留在设备上，增长会更快。\n\n我会先关掉不需要的逐步输出，按最大输入和生成长度给并发请求留空间。单个超长请求仍然放不下时，可以考虑缓存卸载或低精度 KV。前者要付出主机搬运时间，后者需要验证长文本任务上的精度。",
+          "research_query": "site:huggingface.co docs transformers KV cache offloaded cache out of memory retry context generation offloaded quantized cache",
+          "references": [
+            {
+              "title": "KV cache strategies · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/v4.56.0/kv_cache"
+            }
+          ]
+        },
+        {
+          "question": "捕获 OOM 后在 `except` 里立刻把批量减半重跑，为什么有时还是失败，重新启动却能跑？",
+          "answer": "捕获异常时，异常对象的回溯可能仍持有失败函数的栈帧，栈帧又引用了那一批数据和中间张量。此时直接在异常处理块里调用较小批量，旧张量还没释放，新一轮又开始分配。可以让失败计算在独立函数内执行，异常处理只记录失败，退出对应作用域后再决定是否重试。\n\n训练场景还要检查失败前是否已经写入部分梯度、更新了状态或触发集合通信。若无法恢复一致边界，应从完整检查点重启相关进程。单卡纯推理重试时，也要清理仍被外部缓存引用的半成品。",
+          "research_query": "site:docs.pytorch.org faq exception OOM retry scope local variables retained out memory exception traceback",
+          "references": [
+            {
+              "title": "Frequently Asked Questions — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/faq.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org understanding cuda memory usage memory snapshots oom events non pytorch allocations memory history",
+      "references": [
+        {
+          "title": "Understanding CUDA Memory Usage — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/torch_cuda_memory.html"
+        }
+      ],
+      "spoken": "先保留触发 OOM 的具体输入，记录失败的分配大小，并比较加载模型、前向、反向和优化器更新时的显存曲线。如果每一步结束后的基线一直上涨，优先查上一步的张量有没有被保留。如果只有特定长度或图片数量触发，就找随输入扩大得最快的那项。",
+      "detail": "加载模型就失败，先看是否短暂创建了两份权重，可以分片加载、量化或卸载。前向和反向峰值随长度明显增长，就检查注意力分数、中间激活与视觉 token。先试分块注意力、选择性重算和按实际长度组批。首次更新才失败，要看优化器状态什么时候初始化。\n\n推理服务如果单个请求正常，增加并发后才出错，可以按活跃请求的总历史长度估算 KV 占用。每次改动都用同一批触发样本对照，确认省下的是出错那一刻仍存活的张量，并核对速度和任务结果。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q54106",
+        "local:Q54265",
+        "local:GQ0844",
+        "infra:IG054-Q13",
+        "infra:IG167-Q09"
+      ]
+    },
+    {
+      "prompt": "除了 DeepSpeed，在现有 PyTorch 训练代码里还能用哪些方法节省显存？怎么根据实际占用选择工具，并验证修改后训练仍然正确？",
+      "title": "在 PyTorch 项目中选择显存优化方案",
+      "probes": [
+        {
+          "question": "团队已经用 Accelerate 启动了八张卡，为什么每张卡仍然保存着完整模型？是不是 `prepare()` 没生效？",
+          "answer": "Accelerate 主要负责把模型、优化器和数据加载器接入选定的执行环境。若配置选择的是普通多卡数据并行，`accelerator.prepare()` 正常工作时，每个进程也会拥有完整参数，只是分到的样本不同。启动了多少进程不能说明训练状态是否已经分片。\n\n我会先看实际分布式类型和包装后的模块，再检查每个进程持有的参数与优化器状态大小。若目标是减少完整副本，可以在相应配置中启用 FSDP，并按模型层级选择分组。数据加载和反向接口也要沿用同一套管理方式，避免重复包装。",
+          "research_query": "site:huggingface.co/docs/accelerate accelerate gradient accumulation FSDP PyTorch wrapper accelerator.prepare model optimizer dataloader backward distributed training",
+          "references": [
+            {
+              "title": "Quicktour · Hugging Face",
+              "url": "https://huggingface.co/docs/accelerate/quicktour"
+            }
+          ]
+        },
+        {
+          "question": "代码换成了 `scaled_dot_product_attention`，为什么显存没明显下降？怎么确认当前形状能不能走 FlashAttention？",
+          "answer": "SDPA 是统一入口，实际选择还取决于设备、精度、头宽和掩码形式。可以取出真正送入该层的 Q、K、V，在支持的 CUDA 环境下只允许目标后端运行一次。下面以无额外填充掩码的因果自注意力为例。\n\n```python\nfrom torch.nn.attention import SDPBackend, sdpa_kernel\nfrom torch.nn.functional import scaled_dot_product_attention\nwith sdpa_kernel(SDPBackend.FLASH_ATTENTION):\n    y = scaled_dot_product_attention(q, k, v, is_causal=True)\n```\n\n若失败，查看后端给出的不支持原因。若能跑，再用实际训练的时间线检查默认选择，同时确认峰值是否本来就来自前馈或输出层。",
+          "research_query": "site:docs.pytorch.org sdpa_kernel SDPBackend FLASH_ATTENTION fused kernel cannot run reasons warning scaled dot product attention",
+          "references": [
+            {
+              "title": "torch.nn.attention.sdpa_kernel — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.attention.sdpa_kernel.html"
+            }
+          ]
+        },
+        {
+          "question": "整层做检查点以后速度下降太多，能不能保留昂贵的矩阵乘法，只重算便宜的操作？",
+          "answer": "可以用选择性激活检查点，在指定区域内按算子决定哪些输出要留给反向。比如对耗时较高且输出不大的矩阵乘法返回 `MUST_SAVE`，对逐元素激活、缩放等便宜操作返回 `PREFER_RECOMPUTE`，通过 `create_selective_checkpoint_contexts` 把策略交给非重入检查点。\n\n选择前要看张量尺寸。如果升维矩阵乘法的输出正是最大的那份激活，把它留下来可能省不了多少。可以分别测完整重算、保留关键乘法和不重算三种配置，比较多花一次毫秒能少保留多少显存，再确定具体边界。",
+          "research_query": "site:pytorch.org blog activation checkpointing selective checkpoint policies MUST_SAVE PREFER_RECOMPUTE matmul operations",
+          "references": [
+            {
+              "title": "Current and New Activation Checkpointing Techniques in PyTorch - PyTorch",
+              "url": "https://pytorch.org/blog/activation-checkpointing-techniques/"
+            }
+          ]
+        },
+        {
+          "question": "一段计算特别贵，显存又放不下它保存的中间结果，能不能把激活先放在 CPU 上？",
+          "answer": "可以把相应前向运算放进 `torch.autograd.graph.save_on_cpu(pin_memory=True)` 的上下文，让自动求导为反向保存的中间量先转到主机，需要时再拷回原设备。这不会把整个模型移到 CPU，也不会自动处理外部列表长期持有的张量。\n\n是否划算要比较两次传输和一次重算。假设一份激活有 1 GB，两个方向实测都为 25 GB/s，完全串行的往返时间约 80 毫秒。如果重新计算只要 10 毫秒，重算可能更合适。若能提前传回并隐藏大部分等待，或者这个模块很难重算，卸载才更有价值。",
+          "research_query": "site:docs.pytorch.org torch.autograd.graph.save_on_cpu pin_memory saved tensors hooks GPU memory backwards transport",
+          "references": [
+            {
+              "title": "Automatic differentiation package - torch.autograd — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/autograd.html"
+            }
+          ]
+        },
+        {
+          "question": "FSDP2 的 CPU 卸载和刚才把反向需要的张量搬到主机，有什么实际区别？",
+          "answer": "FSDP2 的 `CPUOffloadPolicy` 主要处理分片后的参数、梯度和优化器状态。计算某一组参数前，需要把本地权重片段从主机送到设备，再由通信组收齐。反向归约后的梯度分片会回到主机，优化器可以在 CPU 上更新对应的权重。\n\n`save_on_cpu` 针对的是自动求导为反向保存的张量。若主要压力来自长期驻留的 Adam 状态，只搬走部分激活通常不够。若模型状态很小，只有超长样本才在前向中途溢出，优先搬激活更有针对性。两者一起用时还会争用同一条主机传输链路。",
+          "research_query": "site:docs.pytorch.org fully_shard CPUOffloadPolicy pin_memory gradient optimizer CPU movement FSDP2",
+          "references": [
+            {
+              "title": "torch.distributed.fsdp.fully_shard — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed/fsdp.fully_shard.html"
+            }
+          ]
+        },
+        {
+          "question": "QLoRA 配置里既写了 4 bit，又写 `bnb_4bit_compute_dtype=torch.bfloat16`。真正做乘法时用哪个精度？",
+          "answer": "四位描述的是冻结底座权重的压缩表示。以 NF4 为例，权重按组保存量化码和缩放信息。计算时，后端按需要还原相应的数值并按指定的计算类型执行线性运算。这里指定 BF16，不能据此认为所有激活、梯度和低秩适配器也都按 4 位保存。\n\n这种区分能解释加载模型很省空间、长样本训练仍可能爆显存的现象。激活数量仍随序列长度增加，LoRA 分支也要保存自己的梯度和优化器状态。检查时可以分别记录加载后的常驻量和前反向的额外峰值。",
+          "research_query": "site:huggingface.co bitsandbytes QLoRA NF4 compute dtype bfloat16 nested quantization 4bit optimizer",
+          "references": [
+            {
+              "title": "bitsandbytes · Hugging Face",
+              "url": "https://huggingface.co/docs/diffusers/en/quantization/bitsandbytes"
+            }
+          ]
+        },
+        {
+          "question": "QLoRA 的双重量化又压缩了什么？论文里每个参数大约少 0.37 bit 是怎么算的？",
+          "answer": "第一次量化把权重压到 4 位，但每一小组还得存一个缩放常数。若每 64 个权重存一个 32 位常数，每个权重还要摊 `32/64=0.5 bit`。双重量化进一步压缩这些常数，而不是把同一组权重再压一次。\n\n按论文的示例，每个一级常数改为 8 位，再给 256 个一级常数配一个 32 位二级常数。摊到原权重上就是 `8/64+32/(64×256)≈0.127 bit`，比原来少约 0.373 bit。对数十亿参数而言，这部分元数据也能占几百 MB。",
+          "research_query": "site:arxiv.org QLoRA double quantization 0.37 bits parameters block 64 scales quantization 2305.14314",
+          "references": [
+            {
+              "title": "QLoRA: Efficient Finetuning of Quantized LLMs",
+              "url": "https://arxiv.org/abs/2305.14314"
+            }
+          ]
+        },
+        {
+          "question": "模型已经用了 `torch.compile`，还需要手动加激活检查点吗？两者会不会重复做同一件事？",
+          "answer": "编译器能够联合分析前向与反向图，决定哪些结果保存下来、哪些在反向重新计算。它也可能把一串逐元素操作融合，减少中间张量写回。默认策略通常会考虑重算成本，不一定恰好满足某个模型在目标长度下的显存预算。\n\n我会先测编译后稳定运行的峰值和步时，找出仍然长期占空间的张量，再对相应模块单独加检查点。若两种方式选择重算的部分重叠，额外节省就可能很小。比较时要把第一次编译开销分开，确认不同输入形状是否触发了重新编译。",
+          "research_query": "site:docs.pytorch.org torch.compile joint graph min cut memory recompute pointwise operations activation checkpoint saving pytorch",
+          "references": [
+            {
+              "title": "Automatic differentiation package - torch.autograd — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/autograd.html"
+            }
+          ]
+        },
+        {
+          "question": "一开性能分析器就 OOM，关掉它又能训练。怎么查问题而不让采样本身改变结论？",
+          "answer": "详细分析也有成本。PyTorch Profiler 开启形状记录时可能暂时保留对张量的引用，影响依赖引用计数的优化，有时还会引入额外拷贝。若再收集完整调用栈和很长一段运行历史，原本只剩很少余量的任务就可能越过上限。\n\n我会先用分阶段的内存统计定位峰值，只在附近几个微步启用详细记录。先关闭不必要的形状与调用栈记录，找到可疑算子后再针对它打开。修改方案的最终效果要在关闭重型分析工具、相同输入和相同预热条件下复测。",
+          "research_query": "site:docs.pytorch.org profiler profile_memory record_shapes holding references tensors profiler memory usage CUDA performance overhead",
+          "references": [
+            {
+              "title": "torch.profiler — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/profiler"
+            }
+          ]
+        },
+        {
+          "question": "把原来的训练循环换成分片加重算后，损失相差千分之一。怎样判断是舍入误差，还是某个分片的梯度漏了？",
+          "answer": "先构造能在单卡运行的小模型，固定初始权重、样本顺序和掩码，关闭随机层，从 FP32 开始核对。逐层比较前向输出，再把分片梯度按原参数顺序还原，对比绝对误差和相对误差。可以用 `torch.testing.assert_close`，对接近零的元素要给合理的绝对容差。\n\n若某一分片整个为零，或从某层起梯度恰好差一个并行度倍数，应优先查切片边界和缩放。若高精度一致，切换低精度后只有分散的小偏差，再看同精度参考实现的波动以及多步更新后的任务表现。一个损失差值本身无法区分两者。",
+          "research_query": "site:docs.pytorch.org testing assert_close tolerance gradients mixed precision numerical accuracy floating point batched operations compare",
+          "references": [
+            {
+              "title": "torch.testing — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/testing.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:pytorch.org blog activation checkpointing techniques training large models selective checkpoint torch.compile memory budget | site:huggingface.co docs peft quantization QLoRA 4bit prepare_model_for_kbit_training LoraConfig",
+      "references": [
+        {
+          "title": "Maximizing Training Throughput Using PyTorch FSDP and Torch.compile - PyTorch",
+          "url": "https://pytorch.org/blog/maximizing-training-throughput/"
+        },
+        {
+          "title": "Integrations · Hugging Face",
+          "url": "https://huggingface.co/docs/bitsandbytes/integrations"
+        }
+      ],
+      "spoken": "我会先看哪些张量在峰值时占得最多。若要保留全参数训练，权重和优化器状态太大可以用原生 FSDP2 分片。若是长序列的中间结果太大，可以用 PyTorch 的高效注意力和选择性激活重算。任务允许只训练适配器时，可以用 PEFT 加载量化底座，再训练 LoRA。",
+      "detail": "比如原有模型可以放下，但训练到长文档就溢出。我会先检查注意力实际选用的内核，再对比逐模块保留的张量。若前馈层升维结果占了大头，就在这里加检查点，避免为节省很小的一段激活把整个网络反复重算。\n\n改动前后用同一批真实长度的样本，记录峰值显存和有效 token 吞吐。只是改变执行顺序或存储方式时，比较单步损失和梯度。若改变了可训练参数集合或引入量化，还要比较收敛过程和实际任务效果。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q53978"
+      ]
+    },
+    {
+      "prompt": "计划用 30 天训练一个 70B 稠密模型，处理 1,000 亿个 token。怎么根据模型结构、显存和实际算力估算需要多少张 GPU？",
+      "title": "从 70B 模型和训练期限反推 GPU 数量",
+      "probes": [
+        {
+          "question": "如果只拿到一张网络结构表，怎样快速检查它是不是真的有 700 亿左右的参数？",
+          "answer": "对门控前馈和分组查询注意力的稠密模型，记隐藏宽度 H、KV 投影宽度 K、前馈中间宽度 F、层数 L。忽略偏置和归一化小项，每层的 Q 和输出矩阵约 `2H²`，K/V 约 `2HK`，前馈有三份 `HF`，所以主体约为 `L(2H²+2HK+3HF)`。\n\n举个结构算例，令 `H=8192、K=1024、F=28672、L=80`，再给 32,000 个词分别设置输入嵌入和不共享的输出投影，补 `2×32000×8192`。合计约 689.75 亿个参数，与 70B 量级吻合。",
+          "research_query": "site:arxiv.org llama 2 70B 80 layers 8192 hidden 28672 intermediate grouped query attention heads architecture config | site:github.com meta-llama llama3 model.py ffn_dim_multiplier multiple_of feedforward w1 w3 wk wv n_kv_heads",
+          "references": [
+            {
+              "title": "llama-models/models/llama3/model.py at main · meta-llama/llama-models · GitHub",
+              "url": "https://github.com/meta-llama/llama-models/blob/main/models/llama3/model.py"
+            }
+          ]
+        },
+        {
+          "question": "`6P` 里的 6 从哪来？把一个乘加看成一条指令时，这个数字还成立吗？",
+          "answer": "考虑 `Y=XW`，W 有 P 个元素。一行输入做前向时，每个权重参与一次乘法和一次累加，按常见 FLOPs 口径约 `2P`。反向既要计算 `dX=dY Wᵀ`，也要计算 `dW=XᵀdY`，两次乘法合计又约 `4P`。因此全参数训练每个位置约 `6P`。\n\n硬件可以用一条 FMA 指令完成乘法与加法，算术操作数仍按两次统计。拿这个数字除以设备峰值时要确保双方口径一致。词嵌入查表、共享参数、冻结层和注意力分数计算都可能偏离这个近似，精算时要根据实际执行的矩阵修正。",
+          "research_query": "site:arxiv.org scaling laws neural language models 6N forward backward 2N per token 2001.08361",
+          "references": [
+            {
+              "title": "Scaling Laws for Neural Language Models",
+              "url": "https://arxiv.org/abs/2001.08361"
+            }
+          ]
+        },
+        {
+          "question": "同样一千亿个 token，从 4K 改成 32K 长度，`6P` 预测时间不变。实际多出来的计算怎么补？",
+          "answer": "`6P` 主要计算带权矩阵乘法。注意力还要做 Query 与 Key 的两两打分，再用概率加权 Value。若按完整方阵计算，每层前向约 `4S²H`，训练计入反向约 `12S²H`。除以每条序列的 S 个位置，L 层额外约 `12LSH` 次运算，H 为全部查询头的总宽度。\n\n当 L 为 80、H 为 8,192 时，序列从 4,096 增至 32,768，额外项从每位置约 322 亿增加到约 2,577 亿。若内核能跳过因果上三角，相关乘加量会下降。预算应说明实际采用的是完整方阵还是有效三角形口径。",
+          "research_query": "site:arxiv.org PaLM model flops utilization MFU attention term sequence length 12 L H Q T training dense transformer",
+          "references": [
+            {
+              "title": "PaLM 论文 · 附录中的 MFU 与注意力 FLOPs",
+              "url": "https://arxiv.org/pdf/2204.02311"
+            }
+          ]
+        },
+        {
+          "question": "开了激活重算后，硬件报告的 FLOP/s 更高，训练却更慢。应该用哪个指标推工期？",
+          "answer": "需要区分模型必须完成的运算和设备实际执行的运算。开启重算后，一些前向矩阵乘法又执行了一遍，硬件忙着多算这些结果，设备运算吞吐可能提高。它们没有为训练提供更多新样本，所以每秒处理的有效 token 反而可能变少。\n\n用相同模型计算口径时，`MFU=全局有效 token/s×每 token 模型 FLOPs÷集群峰值 FLOP/s`，通常不把额外重算计入分子。预测同样配置的工期，可以直接用目标 token 数除以持续实测吞吐。若 MFU 已经反映重算带来的下降，就不要再扣一次重算时间。",
+          "research_query": "site:arxiv.org PaLM model flops utilization hardware flops utilization recomputation HFU activation checkpointing",
+          "references": [
+            {
+              "title": "Reducing Activation Recomputation in Large Transformer Models",
+              "url": "https://arxiv.org/abs/2205.05198"
+            }
+          ]
+        },
+        {
+          "question": "试跑 128 张卡，实际每步处理 1,048,576 个有效 token，用时 30 秒。能在 30 天内跑完目标吗？",
+          "answer": "全局吞吐是 `1048576/30≈34953 token/s`。目标一千亿个 token，连续运行也要约 `10¹¹/34953/86400≈33.1` 天，已经超过 30 天。反过来，30 天至少需要每秒约 38,580 个有效 token，同样批量下步时需要压到约 27.18 秒以内。\n\n以 70B、每 token 约 `6P`、单卡峰值 300 TFLOP/s 的简化口径反推，这次 MFU 约为 `34953×420×10⁹/(128×300×10¹²)=38.2%`。这说明原先假设的 40% 略高，应先更新试算条件，再讨论扩卡或调优。",
+          "research_query": "site:docs.nvidia.com NeMo framework MFU training tokens per second global batch step time performance model flop utilization",
+          "references": [
+            {
+              "title": "Performance Tuning Guide — NVIDIA NeMo Framework User Guide",
+              "url": "https://docs.nvidia.com/nemo-framework/user-guide/25.07/performance/performance-guide.html"
+            }
+          ]
+        },
+        {
+          "question": "30 天里预计有 10% 的时间用于评估、存盘和故障恢复。把原来的 136 张卡直接加 10% 够吗？",
+          "answer": "如果主问题里的 40% 是稳定训练区间的利用率，可用于训练的时间只有 `30×0.9=27` 天。原来的连续卡数需求约为 135.03，要除以 0.9，得到约 150.03，向上取整需要 151 张。按整台八卡服务器分配时至少需要 19 台，也就是 152 张，再看并行布局是否兼容。\n\n直接多加 10% 只能得到 `1.1×0.9=0.99` 倍的原计划计算量。还有一个细节，如果试跑吞吐已经按整天统计，包含了评估和保存时间，就只需补尚未包括的额外停机损失。",
+          "research_query": "site:arxiv.org large scale training llama 3 effective training time checkpoint overhead interruptions GPU uptime training clusters",
+          "references": [
+            {
+              "title": "BootSeer: Analyzing and Mitigating Initialization Bottlenecks in Large-Scale LLM Training",
+              "url": "https://arxiv.org/abs/2507.12619"
+            }
+          ]
+        },
+        {
+          "question": "预算结果是 152 张卡，计划用八路张量并行、四段流水线。为什么实际申请时可能要到 160 张？",
+          "answer": "在这套布局下，一个完整副本需要 `8×4=32` 张卡。152 张只能组成四个完整副本，还剩 24 张，不能直接给第五个副本缺掉一个流水线阶段。要在不改布局的前提下达到至少 152 张卡的处理能力，应当按 32 的倍数向上取整，得到 160 张，也就是五个数据并行副本。\n\n接着还要检查全局批量能不能整除本地微批和副本数的乘积。比如每卡微批两条，五份副本每轮共处理十条，目标 256 条就不能靠固定整数次累积恰好达到。必要时重新选布局或调整批量计划。",
+          "research_query": "site:docs.nvidia.com megatron bridge parallelism constraint divisible world size tensor pipeline data parallel global batch micro batch",
+          "references": [
+            {
+              "title": "Parallelisms Guide — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/nightly/parallelisms.html"
+            }
+          ]
+        },
+        {
+          "question": "同一个 70B 模型转成单请求推理，估每秒生成几个词时，还能拿训练的 `6P` 和 MFU 来算吗？",
+          "answer": "生成一个新位置只做前向，稠密矩阵运算一阶近似为 `2P`。小批量下常常更受读权重限制。若 70B 模型用 BF16，单份权重约 140 GB，假设每步要读一遍，分片后全组实际可用于读权重的合计带宽为 4 TB/s，仅读权重就约需 `140/4000=35 ms`，对应约 28.6 token/s 的理想上限。\n\n长上下文还要读 KV，卡间交换也需要时间。扩大批量可以让一次读取服务多个请求，提高全局生成吞吐，但单个用户的下一个词仍然依赖上一个词。估算时要分清批次总吞吐和单条序列速度。",
+          "research_query": "site:arxiv.org efficient scaling transformer inference memory bandwidth single token decoding weight reads batch size arithmetic intensity",
+          "references": [
+            {
+              "title": "Efficiently Scaling Transformer Inference",
+              "url": "https://arxiv.org/abs/2211.05102"
+            }
+          ]
+        },
+        {
+          "question": "如果把 70B 稠密模型换成总参数 671B、每个位置激活 37B 的 MoE，计算预算和显存预算分别用哪个数字？",
+          "answer": "以 DeepSeek-V3 报告的这两个量为例，估算每个位置实际经过的主要矩阵乘法，可以先用 37B 活跃参数做近似，再补注意力、路由和其他实际执行的操作。若直接把 671B 全部乘进每个位置的计算量，会把一次路由没有访问的专家也算进去。\n\n估算全参数训练状态时，需要把所有可训练专家算进来。若假定每参数 16 字节，671B 的状态总量就约 10.736 TB，分到各卡还取决于专家和共享层的分组。最终工期还受跨卡分发与热门专家拖慢整批的影响，不能把稠密模型的实测 MFU 原样平移。",
+          "research_query": "site:arxiv.org mixture of experts activated parameters compute FLOPS total parameters training DeepSeek V3 671B 37B",
+          "references": [
+            {
+              "title": "DeepSeek-V3 Technical Report",
+              "url": "https://arxiv.org/abs/2412.19437"
+            }
+          ]
+        },
+        {
+          "question": "小规模试跑后怎样外推到 160 张卡，避免把吞吐按卡数直接线性放大？",
+          "answer": "保留目标模型的层内切分、流水线布局和真实长度分布，先比较相邻两个可行规模的稳定吞吐。比如从 64 张扩到 128 张，吞吐从每秒 20,000 项变到 35,000 项，这次翻倍扩展效率为 `35000/(2×20000)=87.5%`。同时看多出的等待发生在梯度同步、流水线空闲还是数据准备。\n\n160 张若保持 128 张时的单卡速度，估计约为每秒 43,750 项。若新增节点让单卡吞吐再降 10%，就只剩约 39,375 项。用这两种情形分别算预计完成时间，并用目标规模的短跑修正，能看出计划有没有足够余量。",
+          "research_query": "site:arxiv.org large language model training scaling throughput batch size model flops utilization GPU hours validation scaling Megatron",
+          "references": [
+            {
+              "title": "MegaScale: Scaling Large Language Model Training to More Than 10,000 GPUs",
+              "url": "https://arxiv.org/abs/2402.15627"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org PaLM training MFU 6N 12 layer attention FLOPS per token 2204.02311",
+      "references": [
+        {
+          "title": "PaLM: Scaling Language Modeling with Pathways",
+          "url": "https://arxiv.org/abs/2204.02311"
+        }
+      ],
+      "spoken": "先看能否装下，再看跑不跑得完。以每参数 16 字节的混合精度 Adam 为例，70B 全量训练的模型状态约 1.12 TB。若每卡扣除激活和临时量后有 60 GB 可用于状态，理想全分片至少需 19 张卡。这个数只回答了容量问题。",
+      "detail": "稠密模型按每个 token 约 `6P` 次浮点运算估计，训练计算量为 `6×70×10⁹×10¹¹=4.2×10²² FLOPs`。假设每卡目标精度峰值是 300 TFLOP/s，按相同计算量口径实测模型算力利用率为 40%，那么每卡每秒完成约 `1.2×10¹⁴` 次有效运算。\n\n30 天有 2,592,000 秒，计算量除以单卡有效算力和总秒数约为 135.03，向上取整 136 张。实际还需满足并行分组，扣除评估、检查点和故障时间，并在接近目标规模的集群上验证 40% 是否还能达到。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q54108",
+        "local:GQ0828",
+        "infra:IG015-Q04"
+      ]
+    },
+    {
+      "prompt": "训练、预填充和逐词解码在同一张卡上为什么会碰到不同的性能上限？怎么用访存量、算术强度和 MFU 判断该优化哪一部分？",
+      "title": "用访存量判断训练与推理各自慢在哪里",
+      "probes": [
+        {
+          "question": "拿一个 4,096 乘 4,096 的 BF16 投影层算一遍，一次只算 1 行和同时算 128 行，读进来的每个字节能做多少计算？",
+          "answer": "设输入有 M 行，权重形状为 `K×N`。理想情况下输入和权重只读一次，输出只写一次，字节数为 `2(MK+KN+MN)`，计算量约 `2MKN`。取 `K=N=4096`，比值变成 `M/(1+2M/4096)` FLOP/B。\n\nM 为 1 时几乎只有 1 FLOP/B，M 为 128 时约 120.5 FLOP/B。两次都要读相同的 32 MiB 权重，多行输入可以共用它，所以计算量增加得比总流量快。实际还可能重复加载数据或受缓存命中影响，应再用实测显存字节数修正。",
+          "research_query": "site:docs.nvidia.com matrix multiplication arithmetic intensity formula M N K 2MNK memory FP16 vector performance",
+          "references": [
+            {
+              "title": "Matrix Multiplication Background User's Guide",
+              "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html"
+            }
+          ]
+        },
+        {
+          "question": "模型权重读一次约 16 GiB，每条序列的每个历史位置占 128 KiB 的 KV。什么时候读历史的流量就能追上读权重？",
+          "answer": "先按全注意力、每步读一遍权重和每条历史的 K/V 粗算。若批量 B、平均历史长度 L，历史流量约为 `B×L×128 KiB`。令它等于 16 GiB，得到 `BL=131072`。单条序列要到 128K 左右，若同时有 16 条序列，平均每条仅 8,192 个位置就能达到同一量级。\n\n这是估算两个主要来源的相对大小。共享前缀是否真的只读一次，要看内核怎样复用数据。滑动窗口会减少可见位置，量化缓存也会改变单位字节数。实际调优时可以固定批量逐步拉长历史，观察带宽曲线斜率。",
+          "research_query": "site:arxiv.org inference scaling model weights KV cache bandwidth context length batch size multi query attention transformer KV reads",
+          "references": [
+            {
+              "title": "Reducing Transformer Key-Value Cache Size with Cross-Layer Attention",
+              "url": "https://arxiv.org/abs/2405.12981"
+            }
+          ]
+        },
+        {
+          "question": "代码里看见同一块权重读了四次，能把模型体积乘四当成 HBM 实际流量吗？",
+          "answer": "不能直接乘。线程发出的加载可能由一级缓存满足，也可能在 L2 命中，只有继续访问设备显存的部分才进入 HBM 流量。反过来，如果每个线程只用很少几个字节，访问又很分散，硬件搬过来的数据也可能大于代码真正使用的元素总量。\n\n在 Nsight Compute 中可以分开看内核的 DRAM 读写字节、L2 请求与命中情况，再结合内核耗时算有效带宽。若 DRAM 流量低而 L2 很繁忙，优化重点可能是片上复用或访问模式。不同缓存状态下重复测量时，也要留意分析工具的重放行为。",
+          "research_query": "site:docs.nvidia.com Nsight Compute memory workload analysis DRAM bytes read write L2 hit rate sectors throughput",
+          "references": [
+            {
+              "title": "3. Compute Triage Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/"
+            }
+          ]
+        },
+        {
+          "question": "把加偏置、激活和乘缩放合成一个内核，算术操作几乎没变，为什么训练可能加速？",
+          "answer": "设参与处理的主张量大小是 64 MiB，先忽略较小的偏置和缩放参数。三次独立计算若每次都读入并写回一份主张量，逻辑流量就是 `3×2×64=384 MiB`。融合后可以把中间值暂存在寄存器里，只读原始输入并写最终输出，逻辑流量降到 128 MiB。\n\n训练时还要确认反向需要哪些值。若某个激活函数必须保存中间输入，仍会多一次写入，或者要在反向花时间重算。融合还可能提高寄存器压力。最终比较前反向合计耗时与实际读写量，才能判断省下的流量有没有变成收益。",
+          "research_query": "site:pytorch.org blog torch compile pointwise fusing reduce memory traffic operator fusion bias gelu intermediate global memory",
+          "references": [
+            {
+              "title": "Current and New Activation Checkpointing Techniques in PyTorch - PyTorch",
+              "url": "https://pytorch.org/blog/activation-checkpointing-techniques/"
+            }
+          ]
+        },
+        {
+          "question": "两个张量元素数一样，转置视图送进自定义算子后却慢了好几倍。怎样判断是不是访存不合并？",
+          "answer": "先看相邻线程访问的地址差。假设 32 个线程各读一个 FP32，地址连续且对齐，128 字节可由四个 32 字节扇区覆盖。若转置后仍沿原来的索引方向取值，相邻线程跨很大的步长，可能各触及不同扇区，一次请求最多涉及 32 个扇区，而真正使用的仍只有 128 字节。\n\n可以比较原布局、显式连续化和调整线程映射三种方式。若连续化后内核变快，还要把复制成本加回来。若能让线程沿实际连续维读取，再在共享内存里转置，就有机会避免额外的全量拷贝。",
+          "research_query": "site:docs.nvidia.com CUDA best practices guide effective bandwidth requested actual bandwidth coalesced strided memory access warp",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/"
+            }
+          ]
+        },
+        {
+          "question": "模型的大矩阵都在用 Tensor Core，为什么 Adam 更新仍占了很长时间？这部分能怎样减少访存？",
+          "answer": "普通 FP32 Adam 每个参数需要读取权重、梯度和两份矩，再写回权重和两份新矩。即使忽略额外中间量，按四读三写就有 `7×4=28` 字节。对 70 亿参数，完整更新的逻辑读写量约 196 GB。这里主要是逐元素乘加、平方和除法，无法像大矩阵乘法那样反复利用同一片输入。\n\n可以比较逐张量循环、`foreach` 和融合优化器。前者在参数碎片很多时会频繁发射内核，`foreach` 把同类操作合在一起，融合实现还有机会让多步更新复用寄存器中的值。测试时应同时看更新时间和临时显存。",
+          "research_query": "site:docs.pytorch.org Adam fused foreach for loop implementations horizontal vertical fusion memory tensor intermediates",
+          "references": [
+            {
+              "title": "torch.optim — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/optim.html"
+            }
+          ]
+        },
+        {
+          "question": "FlashAttention 在反向里重新算一部分分数，做的运算更多。什么条件下反而能比直接读缓存更快？",
+          "answer": "关键是比较重新算这部分分数需要的时间，与把大矩阵写出去再读回来的时间。举个理想化例子，少搬 2 GB 数据，在有效带宽 1 TB/s 下大约能省 2 毫秒。若增加的重算只有 50 GFLOPs，而这段乘法能达到 100 TFLOP/s，额外计算约为 0.5 毫秒，仍有获益空间。\n\nFlashAttention 通过分块和归一化统计减少外部存储流量，反向读取必要输入并在片上恢复局部结果。上面的时间不能简单当作实测加速，因为原来的读写与计算可能重叠。序列很短或本来已受算力限制时，收益可能缩小。",
+          "research_query": "site:arxiv.org flashattention IO aware HBM SRAM memory traffic training attention FLOPs recomputation",
+          "references": [
+            {
+              "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+              "url": "https://arxiv.org/abs/2205.14135"
+            }
+          ]
+        },
+        {
+          "question": "单步解码里，显存带宽和矩阵算力都很低。怎样确认 GPU 是在等 CPU 发命令？",
+          "answer": "把 CPU 上的 CUDA 调用和 GPU 上实际开始执行的内核放在同一条时间线上。若前一个内核已经结束，主机还在做 Python 调度、构造下一批索引或同步读取一个标量，GPU 就会留下空档。这种情况下，用总时间平均出来的算力和带宽都会偏低。\n\n可以固定批次和形状，把输入缓冲提前准备好，对重复执行的一段尝试 CUDA Graph 重放。若内核本身耗时差不多，但相邻内核间的空白消失，说明启动路径贡献很大。若空白来自跨卡事件依赖，减少主机发射次数并不能消除等待。",
+          "research_query": "site:docs.nvidia.com nsight systems GPU gaps CUDA launches synchronization profiling CPU launch overhead cuda graphs",
+          "references": [
+            {
+              "title": "Best Practices for PyTorch CUDA Graphs — CUDA Graph Best Practices for PyTorch",
+              "url": "https://docs.nvidia.com/dl-cuda-graph/latest/torch-cuda-graph/best-practices.html"
+            }
+          ]
+        },
+        {
+          "question": "把不同长度的样本打包以后，有效吞吐上去了，面板上的 MFU 反而低了。为什么这两件事可以同时发生？",
+          "answer": "先核对面板统计的是实际有效位置还是填充后的形状。假设原来每秒执行 10 万个位置，其中 4 万个是填充。打包后每秒只执行 8 万个位置，却有 7.8 万个有效位置。按所有位置估算的矩阵运算量下降了，真正送入训练的有效数据量却增加了 30%。\n\n还要核实注意力 FLOPs 是按整条打包长度平方，还是按各段真实长度的平方之和。若使用分段注意力，跨样本的无效计算也会减少。比较两版应统一模型运算量的定义，同时报告有效 token 吞吐和参与损失的目标数。",
+          "research_query": "site:arxiv.org training MFU FLOPs utilization padding variable length effective tokens vs GPU reported throughput megatron",
+          "references": [
+            {
+              "title": "MegaScale: Scaling Large Language Model Training to More Than 10,000 GPUs",
+              "url": "https://arxiv.org/abs/2402.15627"
+            }
+          ]
+        },
+        {
+          "question": "增加解码批量后带宽利用率和整机吞吐都提高了，用户却觉得输出变慢。这个优化该怎么评价？",
+          "answer": "假设原来 8 条请求一起解码，每 20 毫秒各出一个词，合计约 400 token/s，单用户约 50 token/s。批量提高到 32 后，每轮需要 40 毫秒，合计变成 800 token/s，单用户只剩 25 token/s。权重复用改善了整机效率，但每个用户等下一次输出的时间翻倍了。\n\n若面向实时对话，我会先规定能接受的首字等待和词间隔，再找满足这些要求的最大稳定并发。若是离线批量生成，则可以更看重整个任务的完成时间。评估时还要保持输入和输出长度分布一致，才能把变化归因到批量。",
+          "research_query": "site:docs.nvidia.com genai perf metrics output token throughput inter token latency time to first token benchmark concurrency",
+          "references": [
+            {
+              "title": "AIPerf Metrics Reference | NVIDIA AIPerf Documentation",
+              "url": "https://docs.nvidia.com/aiperf/reference/ai-perf-metrics-reference"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com deep learning performance background transformer arithmetic intensity matrix vector memory bound math bound",
+      "references": [
+        {
+          "title": "Get Started With Deep Learning Performance",
+          "url": "https://docs.nvidia.com/deeplearning/performance/pdf/Getting-Started-With-Deep-Learning-Performance.pdf#page=4"
+        }
+      ],
+      "spoken": "训练和长提示预填充都能把很多位置拼成矩阵，一块权重读进来后可以服务多行输入。训练还要算梯度，保存反向所需的激活并更新优化器。单请求解码通常每步只增加一个位置，仍要读取大部分权重和可见的历史 K/V，算力经常用不满。",
+      "detail": "我会先计算算术强度 `I=浮点运算数/显存读写字节数`，再用 `min(峰值算力,I×带宽)` 估计上限。若某个内核带宽已接近可持续上限，优先减少中间写回。若主要矩阵运算很大，检查分块、对齐和低精度计算单元是否有效工作。\n\n训练用同一口径的模型 FLOPs 除以实际步时和集群峰值算 MFU。解码则要比较每输出一个 token 搬多少数据、每步延迟和批次总吞吐。若两种资源都没跑满，还要沿时间线找主机等待和通信依赖。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0828",
+        "infra:IG080-Q06",
+        "infra:IG088-Q06"
+      ]
+    },
+    {
+      "prompt": "用 7B 模型做 GRPO，显存会花在哪些地方？同一条提示要采样 8 个回答时，怎么分别估算生成阶段和更新阶段的峰值？",
+      "title": "分开估算 7B GRPO 生成和更新的显存峰值",
+      "probes": [
+        {
+          "question": "GRPO 取消了 PPO 里的价值网络，为什么同样的卡数、同样的模型，仍然可能比监督微调更早 OOM？",
+          "answer": "GRPO 在常见的结果奖励设置下，为同一问题采样一组回答，以组内奖励均值作为比较基准，常见优势为 `Aᵢ=(rᵢ−均值)/(标准差+ε)`。这样不必另训一个预测价值的模型，却需要先拿到多条候选和它们的奖励，才能判断哪条比同组其他答案表现好。\n\n监督微调通常直接读取已有答案，没有这个在线采样阶段。若一次同时展开八条很长的候选，生成时会持有大量历史 K/V，后面还可能对多条序列重新算策略和参考概率。省掉价值模型并不保证所有时刻的显存都下降。",
+          "research_query": "site:arxiv.org DeepSeekMath GRPO group relative advantages reward mean std critic model group baseline memory",
+          "references": [
+            {
+              "title": "DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models",
+              "url": "https://arxiv.org/abs/2402.03300"
+            }
+          ]
+        },
+        {
+          "question": "同样是 7B 全参训练，为什么把 GRPO 的 beta 从 0 改成 0.001，加载时就多占了十几 GB？",
+          "answer": "在 TRL 的 GRPOTrainer 里，beta 控制参考策略的 KL 惩罚。系数为零时可以跳过参考模型。只要系数非零，即使只有千分之一，也得知道参考策略对生成动作给出的概率，所需的权重规模与系数大小无关。\n\n假设本卡新增一份完整的 BF16 冻结权重，光参数就是 `7×10⁹×2≈14 GB`。它只做前向，因此不用再给它算 Adam 的两份矩。分片、卸载或者用同一个冻结基座切换适配器都可能减少常驻显存，前提是切换后得到的确实是设定的参考策略。",
+          "research_query": "site:huggingface.co docs trl GRPOTrainer beta 0 reference model disable adapter PEFT KL divergence memory",
+          "references": [
+            {
+              "title": "GRPO Trainer · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/grpo_trainer"
+            }
+          ]
+        },
+        {
+          "question": "一批回答要连续做四次策略更新。为了算新旧概率比，要把生成它们的 7B 模型一直留一份在 GPU 上吗？",
+          "answer": "如果目标只需要这批已采样动作的旧概率，可以在第一次更新之前保存每个有效位置的 `log π_old(aₜ|sₜ)`，随后用当前模型重算新概率，取 `exp(log π_new−log π_old)`。旧值要固定，不能在第二轮开始时覆盖，否则比较的基准变了。\n\n8 条各 1,024 个 token 的回答，FP32 旧对数概率只占 32 KiB。还要保留序列和掩码，但不用为这个比值保存每一步的全词表分布。若推理引擎的采样分布和训练端旧策略有差异，应另存采样概率来做相应校正。",
+          "research_query": "site:huggingface.co TRL GRPO old_per_token_logps num_iterations old policy ratio",
+          "references": [
+            {
+              "title": "TRL 源码 · GRPOTrainer 的旧策略概率与损失",
+              "url": "https://raw.githubusercontent.com/huggingface/trl/main/trl/trainer/grpo_trainer.py"
+            }
+          ]
+        },
+        {
+          "question": "只要 8,192 个已选 token 的概率，为什么在输出层还会突然申请两三个 GiB 的显存？",
+          "answer": "有些实现会先把每个位置投影到整个词表，再做 log-softmax 和 gather。词表有 152,064 项时，光 BF16 的 `[8,1024,152064]` 分数张量就要约 2.32 GiB。若再转 FP32 或者另存归一化结果，瞬时开销还会更大。\n\n所选 token 的对数概率等于它自己的分数减去全词表的 logsumexp。可以按位置分块做输出投影和损失，块内算完归一化再回收临时张量。只 gather 目标行而跳过分母会改变概率。要确认优化覆盖输出投影，否则完整 logits 仍可能先被分配出来。",
+          "research_query": "site:huggingface.co docs trl GRPO logits_to_keep memory Liger chunked lm head",
+          "references": [
+            {
+              "title": "Liger Kernel Integration · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/v1.14.1/liger_kernel_integration"
+            }
+          ]
+        },
+        {
+          "question": "一张卡一次只能生成两个回答。把同一条提示的八个回答分四次采样，算出来的优势还能和原来一样吗？",
+          "answer": "能保留原来的组内计算方式。四次采样要用同一版策略，记录每个回答所属的提示和候选编号，等八个奖励齐全再统一算组均值与标准差。若跨卡分散，只需先汇总奖励和标识，再把优势送回对应的回答，更新时仍能拆成小批。\n\n假设前两批都答错、后两批都答对，奖励依次是四个 0 和四个 1。分别在每对内部标准化，所有差值都是零。放回八个一起算，均值是 0.5，答对的获得正优势，答错的获得负优势。分批计算时丢掉这个差别，学习信号也就变了。",
+          "research_query": "site:huggingface.co docs trl GRPO rewards group normalization std num_generations distributed generation_batch_size",
+          "references": [
+            {
+              "title": "GRPO Trainer · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/v1.14.2/grpo_trainer"
+            }
+          ]
+        },
+        {
+          "question": "接入 vLLM 以后，训练到第一次反向才爆显存。把生成服务单独放到别的卡上能解决哪一部分？",
+          "answer": "同卡运行时，推理引擎的权重、KV 池和执行缓冲可能一直占着空间。生成结束后，即使活动序列数量已经归零，池子也可能留着等下一批。反向计算恰好要为梯度和算子工作区申请显存，两部分就撞在一起了。\n\n独立服务模式可以把推理的常驻开销挪到专门的设备上。训练卡仍需容纳策略分片、更新激活和优化器状态。可以先用事先生成好的同一批回答单独跑一次更新，确认这部分能放下，再比较腾出来的空间是否值得额外的推理卡和跨设备权重同步成本。",
+          "research_query": "site:huggingface.co docs trl vllm colocate server different GPUs GRPO memory utilization",
+          "references": [
+            {
+              "title": "vLLM Integration · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/main/vllm_integration"
+            }
+          ]
+        },
+        {
+          "question": "训练卡和采样卡必须共用。每轮更新前让推理引擎休眠，下一轮唤醒时会自动拿到最新策略吗？",
+          "answer": "休眠只处理引擎持有的资源，策略版本还要由训练端同步。在支持两级休眠的 vLLM 后端上，一级会把权重移到主机并丢弃 KV，恢复出来的是休眠前那版。二级连参数内容也丢弃，后面必须重新装入权重。\n\n如果每轮都要换策略，可以在更新完成后先唤醒权重存储，传入新参数，等各个分片都完成再恢复 KV 池并放行下一轮请求。这样还能把传输临时缓冲和完整 KV 池的峰值错开。用一条固定前缀比对同步后的首步分数，可以发现有的分片还在用旧版本。",
+          "research_query": "site:docs.vllm.ai sleep mode level 2 training weights wake up kv_cache reload",
+          "references": [
+            {
+              "title": "Sleep Mode - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/features/sleep_mode/"
+            }
+          ]
+        },
+        {
+          "question": "训练数学题时，一项奖励检查格式，另一项判断最终答案。两项奖励就必须常驻两份奖励模型吗？",
+          "answer": "奖励项是对回答打分的规则，可以直接用函数。格式分可以检查约定的标签是否成对、最终答案是否唯一。正确性分可以提取结果，再用任务允许的等价规则比较，例如把 1/2 和 0.5 归一到同一个值。这样的检查在 CPU 运行就够了，回到训练卡的只是每条回答的数值。\n\n如果还要评价推理过程并引入神经网络裁判，才需要给这份模型单列预算。打分无需为策略反向保留裁判的计算图，可以把长回答分小批做无梯度前向，按候选编号收齐分数后再计算组内优势。",
+          "research_query": "site:huggingface.co docs trl GRPO reward functions callable reward model strings completion reward model",
+          "references": [
+            {
+              "title": "GRPO Trainer · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/main/grpo_trainer"
+            }
+          ]
+        },
+        {
+          "question": "把最大回答长度从 4,096 砍到 1,024 就能跑了。为什么同样训练一千步，模型反而不愿意展开推理了？",
+          "answer": "先看有多少回答被长度上限截断。数学题可能在第 1,100 个 token 才给出最终结果。如果奖励只认最终答案，截断就会把一些本能答对的长推理打成零分。相同提示下短答案反而更容易拿到正优势，这个偏差会被反复强化。\n\nTRL 提供了把截断回答从损失中屏蔽的选项，但那部分生成算力已经用过，而且有效样本会减少。可以对同一批提示比较两种上限下的截断率、组内有效回答数和完整作答正确率，判断应当降低同时生成的条数，还是调整长度预算。",
+          "research_query": "site:huggingface.co docs trl GRPO mask_truncated_completions max_completion_length loss truncated",
+          "references": [
+            {
+              "title": "GRPO Trainer · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/v0.17.0/en/grpo_trainer"
+            }
+          ]
+        },
+        {
+          "question": "改用 QLoRA 时，能不能直接把前面算出的 112 GB 除以四，当成新训练预算？",
+          "answer": "要把冻结的基座和可训练部分分开。假设 7B 参数全部用四位编码，纯权重约 3.5 GB，实际还要存量化尺度和保留较高精度的层。基座不更新，大块的基座梯度和 Adam 状态也随之省去。若适配器有 4,000 万参数，按每个可训练参数 16 字节另算约 0.64 GB。\n\n反向仍要穿过冻结层，把梯度传到更早的适配器，所以中间激活不会跟着消失。若生成引擎另载一份 BF16 权重，或 KV 仍用 BF16，这两项需要按照各自的精度和部署方式单算。",
+          "research_query": "site:arxiv.org QLoRA frozen 4 bit quantized model low rank adapters gradients paged optimizers",
+          "references": [
+            {
+              "title": "QLoRA: Efficient Finetuning of Quantized LLMs",
+              "url": "https://arxiv.org/abs/2305.14314"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:huggingface.co docs trl GRPOTrainer beta reference model memory vllm sleep mode num_generations policy | site:arxiv.org DeepSeekMath group relative policy optimization critic memory reward group GRPO 2402.03300",
+      "references": [
+        {
+          "title": "GRPO Trainer · Hugging Face",
+          "url": "https://huggingface.co/docs/trl/grpo_trainer"
+        },
+        {
+          "title": "DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models",
+          "url": "https://arxiv.org/abs/2402.03300"
+        }
+      ],
+      "spoken": "我会把生成候选、打分和策略更新分开算。7B 策略若做全量混合精度 Adam 训练，按每参数 16 字节约有 112 GB 模型状态，要看其中多少分片留在本卡。GRPO 省去了独立的价值网络，但多个候选的生成缓存、奖励计算和训练激活仍然要占显存。",
+      "detail": "例如同一条 2,048 token 的提示生成 8 个各长 1,024 项的回答。若每个位置的 KV 为 128 KiB，完全独立保存约占 3 GiB。提示部分能共用一次时约为 `128 KiB×(2048+8×1024)=1.25 GiB`，还要为页对齐和调度留余量。\n\n更新时可以按微批重新计算策略的 token 对数概率。是否额外加载参考模型、奖励模型和单独的推理权重，要看具体配置。若生成和训练轮流占用同一张卡，就按每个阶段实际共存的内容取最大值，不能把互斥的峰值简单相加。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q55595"
+      ]
+    },
+    {
+      "prompt": "如果要在训练平台上让多个小作业共享一张 GPU，你会怎么设计调度和显存管理？MPS 在这个方案里解决了什么问题？",
+      "title": "小训练作业共享 GPU 时的调度和显存管理",
+      "probes": [
+        {
+          "question": "我们把一张 80 GB 的卡在 Kubernetes 里配成四个分时副本，为什么有个 Pod 申请 30 GB 显存也成功了？",
+          "answer": "副本数告诉调度器同一张物理卡可以发出去几份使用权。普通 time-slicing 配置不会把显存地址空间切成四块各 20 GB 的物理分区。只要设备还有容量，这个 Pod 就可能申请到 30 GB，等另外三个作业再来分配时才有人失败。\n\n还有一个容易忽略的地方。某个进程让出这次执行机会时，其模型权重和优化器状态通常还留在卡上。若每份作业都要 30 GB，调整时间片长短无法让四份同时驻留。应减少共驻任务数，或在切换作业时真正释放上一份状态。",
+          "research_query": "site:docs.nvidia.com GPU operator time slicing replicas memory isolation GPUs replicas 2 time sharing",
+          "references": [
+            {
+              "title": "Time-Slicing GPUs in Kubernetes — NVIDIA GPU Operator",
+              "url": "https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/25.9.2/gpu-sharing.html"
+            }
+          ]
+        },
+        {
+          "question": "给两个 MPS 客户端各配 50% 的 active thread percentage，能保证它们各自跑到独占吞吐的一半吗？",
+          "answer": "这个百分比限制客户端可用的执行线程资源，硬件还会按支持的粒度取整。两个客户端各设 50% 不代表各自固定占有互不重叠的半张卡，也没有给每个客户端预留一半的 DRAM 带宽。\n\n例如小矩阵一次只发出很少的线程块，原本就用不到半张卡，单跑时加上限可能几乎不减速。流式读取大张量的任务即使只用一部分 SM，也可能打满带宽。判断限制是否合适，可以把独占、单任务加限、加限后双任务共跑三种耗时分开测，区分上限本身的影响和邻居的影响。",
+          "research_query": "site:docs.nvidia.com MPS active thread percentage does not reserve SM partition same SM client Volta",
+          "references": [
+            {
+              "title": "Appendix: Environment Variables — Multi-Process Service",
+              "url": "https://docs.nvidia.com/deploy/mps/latest/appendix-environment-variables.html"
+            }
+          ]
+        },
+        {
+          "question": "运维给 MPS 客户端配了 20 GB 的显存限制，训练脚本只统计到 18 GB 的张量就分配失败了，应该怎么查？",
+          "answer": "先核对限制的生效对象和设备编号。`CUDA_MPS_PINNED_DEVICE_MEM_LIMIT` 在支持的 MPS 环境中约束客户端按设备分配的 GPU 内存，名字里的 pinned 在这里指设备端的额度。它和训练框架里活跃张量字节数的统计口径不同。\n\n比如 18 GB 活跃张量背后可能已经有 19.5 GB 的分配器保留块，运行时还需要内部空间。下一次申请若找不到能复用的连续块，就得再向 CUDA 申请，可能触发上限。可以在同一时刻对照 allocated、reserved、申请大小和客户端的实际限制，检查是哪笔分配失败。",
+          "research_query": "site:docs.nvidia.com CUDA_MPS_PINNED_DEVICE_MEM_LIMIT internal device memory allocation client limit MPS",
+          "references": [
+            {
+              "title": "Appendix: Environment Variables — Multi-Process Service",
+              "url": "https://docs.nvidia.com/deploy/mps/latest/appendix-environment-variables.html"
+            }
+          ]
+        },
+        {
+          "question": "让每个训练脚本都调用 PyTorch 的 set_per_process_memory_fraction(0.25)，四个作业就能安全地共用一张卡吗？",
+          "answer": "这个函数按进程可见的设备总容量给 PyTorch 缓存分配器设上限。80 GiB 的可见容量乘 0.25，得到的是单个分配器最多约 20 GiB。即使设置成功，也没有在设备上预留出一块其他进程抢不走的空间。\n\n如果一个作业启动两个使用同一卡的进程，两个分配器可能各自拿到一份额度。直接用 CUDA API 分配的通信缓冲等也可能不走这个分配器。平台要把作业展开到进程和设备的对应关系上，测出框架外的消耗，再给各进程留出余量，不能把四个比例相加等于一当成安全证明。",
+          "research_query": "site:docs.pytorch.org set_per_process_memory_fraction caching allocator available visible memory fraction NCCL",
+          "references": [
+            {
+              "title": "torch.cuda.memory.set_per_process_memory_fraction — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.cuda.memory.set_per_process_memory_fraction.html"
+            }
+          ]
+        },
+        {
+          "question": "把一个 MIG GPU Instance 再切成两个 Compute Instance，和直接分两个 GPU Instance，隔离效果一样吗？",
+          "answer": "如果争用来自显存，就要看 GPU Instance 这一层。独立的 GPU Instance 划分了显存容量以及通往显存的资源，包括相应的缓存和内存控制器。两个计算实例即便各有一组 SM，只要属于同一个 GPU Instance，就仍会共用它的显存资源。\n\n例如一个作业反复扫大表，另一个作业要求每步读取数据的时间稳定。把它们放在同一 GPU Instance 的两个计算实例中，可以减少计算单元的竞争，扫表却仍可能拖慢另一个作业。选独立 GPU Instance 前还要检查每个实例的固定显存容量能不能装下对应模型。",
+          "research_query": "site:docs.nvidia.com MIG memory controllers L2 cache DRAM isolation compute instances share memory GPU instance",
+          "references": [
+            {
+              "title": "Introduction — NVIDIA Multi-Instance GPU User Guide",
+              "url": "https://docs.nvidia.com/datacenter/tesla/mig-user-guide/latest/introduction.html"
+            },
+            {
+              "title": "Concepts — NVIDIA Multi-Instance GPU User Guide",
+              "url": "https://docs.nvidia.com/datacenter/tesla/mig-user-guide/latest/concepts.html"
+            }
+          ]
+        },
+        {
+          "question": "如果只能挑两份作业合放，一份主要做矩阵乘，另外两份分别做向量更新和大表查询，你会怎么选？",
+          "answer": "初选可以用每个主要内核的算术强度 `I=FLOPs/实际搬运字节数`，对照设备的计算峰值和持续带宽之比。若矩阵乘的分块复用好，主要受计算限制，向量更新则几乎只受流式访存限制，我会先试这两份。两个都大量读写显存的内核重叠，通常更难提高总产出。\n\n大表查询还要看随机访问造成的等待和缓存命中率。即便带宽读数不高，另一份任务挤掉它的热点缓存也会让延迟恶化。最终应比较两份作业各自单跑与合跑的每步耗时，确认算力和带宽确实可以同时用起来。",
+          "research_query": "site:docs.nvidia.com nsight compute roofline memory throughput compute performance bandwidth ridge point",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "两个不同模型合跑以后，一个还有独占速度的 90%，另一个只剩 30%。平台说总效率提高了，你会接受这个结果吗？",
+          "answer": "我会把总产出和每个用户的等待分开算。若单位时间内两个任务都一直有工作，按各自独占速度归一后相加是 `0.9+0.3=1.2`，对比轮流独占时合计约 1，确实多做了 20% 的归一化工作。直接把两种模型的样本数相加则可能偏向小模型。\n\n但第二个作业跑同样的步数要花独占时的约 3.33 倍。若约定的是两人平分时间，长期只有 30% 也达不到原来的 50%。可以让第二个作业获得一段独占时间，再按实际完成时刻和双方约定的资源份额判断是否值得。",
+          "research_query": "site:usenix.org GPU cluster sharing fairness throughput isolated job completion Gavel Themis finish time",
+          "references": [
+            {
+              "title": "Gavel · 异构集群的调度目标与公平性，OSDI 2020",
+              "url": "https://files.usenix.org/s3fs-public/cdn/osdi20-narayanan_deepak.pdf#page=7"
+            }
+          ]
+        },
+        {
+          "question": "高优先级任务来了，调度器能不能直接杀掉一个正在跑内核的 MPS 客户端，把显存让出来？",
+          "answer": "强行结束一个还有 GPU 工作在执行的客户端，可能让 MPS 服务进入未定义状态，连同一服务下的其他客户端也可能挂住。正常抢占可以在一个训练步结束时停止派发，等相关流上的工作完成，保存必要状态后让进程退出。\n\n如果客户端已失去响应，在支持该能力的 MPS 版本上，可以通过控制接口的 `terminate_client` 让服务端先终止对应的 CUDA 上下文，再清理进程。需要核对服务端看到的客户端 PID，容器里的进程号可能不同。新任务应等设备内存实际归还后再启动。",
+          "research_query": "site:docs.nvidia.com MPS terminate_client client process SIGKILL undefined behavior CUDA synchronization",
+          "references": [
+            {
+              "title": "When to Use MPS — Multi-Process Service",
+              "url": "https://docs.nvidia.com/deploy/mps/latest/when-to-use-mps.html"
+            }
+          ]
+        },
+        {
+          "question": "如果每次分时切换都要把训练状态换到 CPU，时间片多长才合算？",
+          "answer": "先算一次切换的不可重叠开销。假设两个作业各有 30 GB 状态，上一个要换出、下一个要换入，有效带宽均为 20 GB/s，串行搬运至少要 3 秒。若每次只训练 7 秒，10 秒里有三成时间在搬数据。希望切换占比压到 5% 以内，连续计算时间就要达到 57 秒。\n\n异步存盘可以把后面的写盘时间藏到计算里，但要腾出卡上的空间，必须先完成设备到主机的拷贝，并让训练进程释放相应存储。测时间片时还应包含等训练步结束、重建执行环境和恢复数据进度的时间。",
+          "research_query": "site:docs.pytorch.org distributed checkpoint async_save staging CPU memory training checkpoint optimizer state",
+          "references": [
+            {
+              "title": "Asynchronous Saving with Distributed Checkpoint (DCP) — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/recipes/distributed_async_checkpoint_recipe.html"
+            }
+          ]
+        },
+        {
+          "question": "八卡 DDP 中只有一张卡空闲较多，把一个小任务塞到这张卡上，会拖慢另外七张吗？",
+          "answer": "要看空闲出现在什么时候。如果这张卡原本提前 20 ms 算完一个梯度桶，正在等其他进程，额外任务只拖慢它 10 ms，整组可能感觉不到。若额外任务让它晚到 35 ms，原来的余量用完后，其余进程就要为这个桶多等约 15 ms，能否被后续计算覆盖还要看重叠情况。\n\n我会按同一训练步对齐各进程的反向时间线，找哪个桶最后就绪、集合通信什么时候结束。只看单卡平均空闲率，分不出它是在等同伴，还是自己已经很晚才拿到下一批数据。",
+          "research_query": "site:docs.pytorch.org distributed DDP slowest rank synchronization skewed processing speeds backward",
+          "references": [
+            {
+              "title": "Getting Started with Distributed Data Parallel — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/ddp_tutorial.html?highlight=ddp"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com MPS GPU sharing concurrent execution device memory limit active thread percentage",
+      "references": [
+        {
+          "title": "GPU Sharing | NVIDIA Dynamo Documentation",
+          "url": "https://docs.nvidia.com/dynamo/latest/gpu-sharing"
+        },
+        {
+          "title": "Appendix: Tools and Interface Reference — Multi-Process Service",
+          "url": "https://docs.nvidia.com/deploy/mps/latest/appendix-tools-and-interface-reference.html"
+        }
+      ],
+      "spoken": "我会先让每个任务单跑一轮完整的训练步骤，记录显存峰值和 GPU 空闲发生在哪个阶段。小模型有时一个算子只用到少量 SM，另一个进程却在排队。MPS 能让不同进程的内核并发执行，这时把两个任务放一起，才有机会利用空闲算力。",
+      "detail": "显存要单独算。比如一张 80 GiB 的卡给运行时和波动留 6 GiB，剩下 74 GiB。两个任务在允许的最长序列、首次优化器更新和评估阶段分别最高占 31、36 GiB，合计 67 GiB，可以试着合放。若第二个任务实测达到 46 GiB，就要缩小微批或错开驻留。\n\n我会让两个作业处理同样的样本量，对比各自的减速和总完成时间。若两者单独运行时都已接近显存带宽上限，内核重叠可能只有争用。此时可以改为分时独占。对延迟稳定性要求高、硬件也支持的任务，可以考虑用 MIG 划出独立实例。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG059-Q05"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "AQLM论文",
+      "https://arxiv.org/abs/2401.06118"
+    ],
+    [
+      "Transformers AQLM量化说明",
+      "https://huggingface.co/docs/transformers/main/en/quantization/aqlm"
+    ],
+    [
+      "DeepSpeed显存与ZeRO说明",
+      "https://deepspeed.readthedocs.io/en/latest/memory.html"
+    ],
+    [
+      "DeepSeekMath论文中的GRPO",
+      "https://arxiv.org/abs/2402.03300"
+    ],
+    [
+      "PyTorch CUDA显存管理",
+      "https://docs.pytorch.org/docs/stable/notes/cuda.html#cuda-memory-management"
+    ],
+    [
+      "PyTorch激活检查点",
+      "https://docs.pytorch.org/docs/stable/checkpoint.html"
+    ],
+    [
+      "PyTorch AMP梯度累积示例",
+      "https://docs.pytorch.org/docs/stable/notes/amp_examples.html#gradient-accumulation"
+    ],
+    [
+      "NVIDIA MPS用户指南",
+      "https://docs.nvidia.com/deploy/mps/index.html"
+    ],
+    [
+      "NVIDIA MIG用户指南",
+      "https://docs.nvidia.com/datacenter/tesla/mig-user-guide/"
+    ],
+    [
+      "vLLM · Architecture Overview",
+      "https://docs.vllm.ai/en/latest/design/arch_overview/"
+    ],
+    [
+      "PyTorch · DTensor",
+      "https://docs.pytorch.org/docs/main/distributed/tensor.html"
+    ]
+  ]
+}

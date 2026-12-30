@@ -1,1 +1,1257 @@
-@site/data/infra/pd36c123cff122891c27f.json
+{
+  "id": "point:pd36c123cff122891c27f",
+  "title": "GEMM 实现与优化",
+  "questions": [
+    {
+      "prompt": "GEMM 一定会把 GPU 的算力用满吗？拿到 `C=AB` 的 CUDA 实现，你怎样判断它卡在计算、访存还是并行度，再选择优化方法？",
+      "title": "用矩阵形状判断 GEMM 瓶颈并选择优化方法",
+      "probes": [
+        {
+          "question": "库函数经常写成 `C=αAB+βC`。把 β 从 0 改成 1，对算术强度估算有什么影响？",
+          "answer": "β 为 0 时，旧 C 的数值不影响结果，理想情况下只需要写一次新 C。β 为 1 时必须先读取原值，再把乘积加上去并写回。若三种矩阵都用相同的 s 字节元素，最低数据量就从 `s(MK+KN+MN)` 变成 `s(MK+KN+2MN)`。矩阵乘主项仍是 `2MNK`，输出端还多了逐元素处理。\n\n例如 M、N 很大而 K 只有 8，读写输出在总流量中占很大比例，多读一次 C 会很明显。若 K 很大，输出端的额外流量相对较小。还要分清旧 C 来自显存还是已经在缓存里，以及结果是否以更宽的精度存储。",
+          "research_query": "site:docs.nvidia.com cublas GEMM alpha beta if beta zero C not valid input matrix D epilogue",
+          "references": [
+            {
+              "title": "1. Introduction — cuBLAS 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cublas/index.html?highlight=fp4"
+            }
+          ]
+        },
+        {
+          "question": "手算强度很高，实测 DRAM 带宽占用也不大，为什么还可能是数据搬运拖慢了 GEMM？",
+          "answer": "手算通常假设 A 和 B 各从显存读一次，但 GPU 还有 L2、共享内存和寄存器等层次。比如不同线程块重复读同一块 B，L2 命中很好，DRAM 流量不大，L2 到各个 SM 的传输量却可能很高。进入 SM 后，若共享内存访问冲突严重，矩阵单元也会因为操作数不能及时到位而停顿。\n\n要在同一层级比较工作量和带宽。可以分别用实际 DRAM 字节和 L2 字节作分母，放到分层 Roofline 上看哪一级接近上限。若 L2 流量突出，再检查线程块排列与重复加载。如果各级带宽都低，还得区分延迟没有被隐藏和可调度任务本来就很少。",
+          "research_query": "site:docs.nvidia.com roofline charts Nsight Compute hierarchical rooflines DRAM L2 L1 performance arithmetic intensity memory bandwidth",
+          "references": [
+            {
+              "title": "4. Nsight Compute — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/NsightCompute/"
+            }
+          ]
+        },
+        {
+          "question": "矩阵只从 128 行变到 129 行，耗时却突然跳了一截。多出来的一行为什么这么贵？",
+          "answer": "假设固定使用高度为 128 的输出块，N 方向有 32 个块。M 为 128 时需要 32 个线程块，M 为 129 时就需要 64 个。新增的第二排块每个只写一行有效结果，但仍可能执行接近完整的矩阵指令和数据加载。按覆盖面积计算，有效比例从 100% 降到 `129/256≈50.4%`。\n\n还可能同时遇到调度尾部问题，原先刚好能在一轮完成，现在得额外启动一轮。可以换高度为 64 或 32 的计算块、给窄尾部单设实现，或让库重新选择算法。不能直接断言耗时一定翻倍，实际还取决于空闲 SM 能否吸收新增任务以及边界处理方式。",
+          "research_query": "site:docs.nvidia.com GEMM tile quantization dimensions 128 129 tile size utilization wave quantization GPU matrix multiplication performance",
+          "references": [
+            {
+              "title": "Matrix Multiplication Background User's Guide",
+              "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html"
+            }
+          ]
+        },
+        {
+          "question": "M 和 N 都只有 128，K 却有 65536，缩小输出块和拆 K 哪个更合适？",
+          "answer": "若一个线程块计算 `128×128` 的输出，整张 GPU 只有一个块在沿 K 做很长的循环。改成 `32×32` 可以得到 16 个独立块，不需要额外归约，但每块对输入的复用变少，也可能偏离高效的矩阵指令布局。另一种选择是保留大块，把 K 切成多段，让每段都算一个 `128×128` 的部分和。\n\n例如分 16 段，每段写一份 FP32 结果时，暂存总量是 `16×128×128×4=1 MiB`，之后还要读回并相加。K 足够长时，增加的并行度可能值得这笔代价。若输出已经能铺满设备，额外归约往往就成了负担。比较时应把归约内核也算进总时间。",
+          "research_query": "site:docs.nvidia.com cutlass efficient gemm parallelizing reduction split K small M N large K workspace",
+          "references": [
+            {
+              "title": "Efficient GEMM in CUDA — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/4.3.4/media/docs/cpp/efficient_gemm.html"
+            }
+          ]
+        },
+        {
+          "question": "有一万次彼此独立的 `16×16` 矩阵乘，该先花时间写更快的单次 GEMM 吗？",
+          "answer": "每次只做 `2×16³=8192` 次浮点运算，单独启动内核时，固定调度开销和太少的线程块都可能比乘法本身更突出。先看时间线上是不是一串很短的内核和空隙。若矩阵尺寸和布局相同，且相邻矩阵的首地址间隔固定，可以用 strided batched GEMM，让一次调用提交整批独立工作。\n\n若地址不规则，可以传设备端指针数组，形状也不同则考虑按尺寸分组。还要算上整理输入和构建指针数组的时间。若所有小乘法其实共享同一个右矩阵，且左矩阵能沿行维直接连起来，就有机会把它们改写成一次较高的矩阵乘，进一步增加右矩阵复用。",
+          "research_query": "site:docs.nvidia.com CUDA performance GEMM batch small matrices strided batched launch overhead CUDA graphs cublas",
+          "references": [
+            {
+              "title": "1. Introduction — cuBLAS 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cublas/?linkId=100000394194093"
+            }
+          ]
+        },
+        {
+          "question": "K 不是 8 的倍数，FP16 矩阵乘就一定用不了 Tensor Core 吗？要不要手动填充？",
+          "answer": "要区分底层矩阵指令支持的片段形状、库对输入的限制和最佳性能条件。较新的 cuBLAS 路径能处理许多不整除的维度，通过尾部掩码、补齐或选择其他内核完成。FP16 的 8 个连续元素对应 16 字节，是常见的对齐参考，实际还受数据类型、架构、主序、起始地址和行跨度影响。\n\n若 K 从 1023 补到 1024，只多算约千分之一，且上游本来就能写到对齐布局，可能值得尝试。若从 9 补到 16，增加的计算和显式拷贝就很可观。要对比完整路径，并查看实际执行的矩阵指令。只凭一个维度的余数无法判断内核走了哪条路径。",
+          "research_query": "site:docs.nvidia.com tensor core GEMM alignment fastest varying dimension 8 16 bytes A100 cuBLAS Tensor Cores arbitrary dimensions",
+          "references": [
+            {
+              "title": "Matrix Multiplication Background User's Guide",
+              "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html"
+            }
+          ]
+        },
+        {
+          "question": "`Y=GELU(AB+b)` 中的偏置和激活都很便宜，为什么还要融合？最多能省掉哪几次读写？",
+          "answer": "假设矩阵乘、加偏置和 GELU 分三个内核执行。每个输出先写一次乘积，再被偏置内核读写一次，最后被激活内核读写一次，总共是五次大矩阵元素传递。若在 GEMM 的输出阶段直接对寄存器中的累加结果加偏置、算激活、写最终值，理想情况下只剩一次写回，少了两次中间写和两次中间读。\n\n以 `4096×4096` 的半精度中间结果为例，一份约 32 MiB，四次约 128 MiB 的逻辑流量。若原来偏置和激活已经融合，能省的就更少。训练反向可能还要保存激活前的值，融合还可能提高寄存器占用，计算实际收益时要把这些需求算进去。",
+          "research_query": "site:docs.nvidia.com cutlass epilogue bias relu gemm fused operation global memory bandwidth output elements",
+          "references": [
+            {
+              "title": "Custom epilogue fusions for GEMMs — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/latest/media/docs/operators/tutorials/001_gemm_with_fused_epilogue.html"
+            }
+          ]
+        },
+        {
+          "question": "某个快内核的 occupancy 只有 25%，我限制每个线程的寄存器用量，把它提到 50%，为什么速度反而下降？",
+          "answer": "GEMM 线程会同时保留一组输出累加器和下一轮要用的输入片段。多用一些寄存器可以减少重复载入，让若干条独立乘加交错发射。即使驻留的 warp 较少，只要当前这些 warp 能持续喂饱矩阵单元，低占用率也不一定拖慢执行。\n\n强行收紧寄存器预算，编译器可能把一部分变量溢写到本地内存，或者缩减可并行展开的工作。结果是驻留线程更多，每个线程却多出访存与依赖等待。可以对比编译器的溢写报告、局部内存流量、可发射 warp 数和矩阵单元活跃程度。占用率是分析延迟能否被隐藏的线索，最终还要看相同工作量的耗时。",
+          "research_query": "site:docs.nvidia.com CUTLASS GEMM occupancy low accumulators registers pipelining thread level parallelism register spilling",
+          "references": [
+            {
+              "title": "Efficient GEMM in CUDA — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/4.3.3/media/docs/cpp/efficient_gemm.html"
+            }
+          ]
+        },
+        {
+          "question": "两个实现都标注 FP32 输入输出，其中一个快了好几倍，怎样排除它实际降低了乘法精度？",
+          "answer": "浮点张量的存储类型无法完全说明矩阵乘内部的运算方式。比如允许 TF32 的路径可以把 FP32 输入按较少的有效位参与乘法，再用 FP32 累加并写回 FP32。若另一组严格用 FP32 计算，两个实现面临的吞吐上限和舍入误差都不同。\n\n我会先对齐 cuBLAS 的计算类型、框架的矩阵乘精度选项以及是否允许低精度归约，再看实际内核。用一组含大数相消和长 K 累加的输入，与双精度参考比较，既看绝对误差也看整体范数误差。若业务允许较低乘法精度，可以单独列出这种模式的性能与误差，避免把精度差异归因于分块技巧。",
+          "research_query": "site:docs.nvidia.com cuBLAS TF32 computing accuracy FP32 accumulation math modes CUBLAS_COMPUTE_32F_FAST_TF32 precision different",
+          "references": [
+            {
+              "title": "1. Introduction — cuBLAS 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cublas/"
+            }
+          ]
+        },
+        {
+          "question": "手写内核测出来比 cuBLAS 快好几倍，你会先做哪几项检查再相信这个结果？",
+          "answer": "先用相同的矩阵、转置方式、精度和 α、β 检查结果，尤其用非整除尺寸确认没有漏算边缘。计时前预热，把分配、首次库初始化和算法搜索从稳态测量中分开。CUDA 调用通常异步，若只用 CPU 时间包住发射函数，很可能测到排队时间。可以在同一条执行流中记录起止事件，等待结束事件后读取多次重复的平均时间。\n\n再按 `2MNK/t` 换算有效吞吐，检查它与对应精度的硬件上限是否相容。反复读取一组能放进 L2 的权重，结果与生产环境轮换大矩阵可能很不同。若手写路径还要求预先转置或打包，要说明这笔开销能被多少次调用分摊。",
+          "research_query": "site:docs.nvidia.com CUDA best practices timing events GPU kernel execution time warmup stream asynchronous measurements",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com matrix multiplication background performance arithmetic intensity memory limited GEMV GEMM 8192 128 shapes | site:docs.nvidia.com cutlass efficient gemm pipelining threadblock tile shape reuse shared memory register occupancy",
+      "references": [
+        {
+          "title": "Matrix Multiplication Background",
+          "url": "https://docs.nvidia.com/deeplearning/performance/pdf/Matrix-Multiplication-Background-User-Guide.pdf#page=6"
+        },
+        {
+          "title": "Efficient GEMM in CUDA — NVIDIA CUTLASS Documentation",
+          "url": "https://docs.nvidia.com/cutlass/4.3.3/media/docs/cpp/efficient_gemm.html"
+        }
+      ],
+      "spoken": "GEMM 有很强的数据复用潜力，但矩阵形状决定能不能用上它。设 A 为 `M×K`、B 为 `K×N`，一次乘加算两个浮点操作，工作量约 `2MNK`。假设输入输出每个元素 s 字节，各读写一次，理想算术强度为 `I=2MNK/[s(MK+KN+MN)]`。先把它和目标设备同精度下的算力带宽比比较。",
+      "detail": "比如半精度输入输出，三个维度都是 4096 时，理想强度约为 1365 FLOP/字节。只把 M 改为 1，B 里的每个权重只用一次，强度就降到约 1 FLOP/字节。两次调用都叫矩阵乘，优化方向却可能正好相反。\n\n我会先用相同布局和精度的库实现做基线，再看实际读写量、矩阵单元利用率和输出块数。重复读得多就改善分块复用与访存布局。算术强度高但任务数少，就尝试缩小输出块或切 K。任务充足而乘法指令间有空档，再去查数据准备、同步和流水衔接。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG001-Q03",
+        "infra:IG021-Q02",
+        "infra:IG046-Q10",
+        "infra:IG079-Q05",
+        "infra:IG110-Q02"
+      ]
+    },
+    {
+      "prompt": "用 CUDA 写一个最基础的行主序矩阵乘法内核，支持 M、N、K 不整除线程块尺寸。怎样挑线程块、判断访存效率并继续优化？",
+      "title": "从零写行主序 CUDA GEMM 内核",
+      "probes": [
+        {
+          "question": "单个线程读 B 时每次跨 N 个元素，为什么你还说 B 的访问有机会完全合并？",
+          "answer": "判断全局内存能否合并，要看同一个 warp 在同一条加载指令上访问哪些地址。固定 k 和输出行，32 个线程的列号依次递增，它们读的是 `B[k*N+c]` 到 `B[k*N+c+31]`。32 个连续 FP32 元素共 128 字节，起点对齐时正好覆盖四个 32 字节扇区。每个线程下轮 k 走到哪里是另一个问题。\n\n同时这 32 个线程读 A 的地址完全相同，硬件可以把同一个值分发给多个线程，无需真的发出 32 笔独立显存读取。不过这次加载只用到扇区里的一小部分数据，余下元素能否被后续迭代及时复用，还取决于缓存行为。",
+          "research_query": "site:docs.nvidia.com CUDA warp same address A matrix multiplication B consecutive threads 32 bytes transaction bandwidth wasted",
+          "references": [
+            {
+              "title": "CUDA C++ Best Practices Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/10.2/pdf/CUDA_C_Best_Practices_Guide.pdf#page=44"
+            }
+          ]
+        },
+        {
+          "question": "同样是 256 个线程，换成 `16×16` 后，一个 warp 还对应 C 的一整行吗？",
+          "answer": "二维线程块的线性编号是 `threadIdx.x+blockDim.x×threadIdx.y`。当 x 方向只有 16 个线程时，前 32 个线程跨了两行。前 16 个负责第一行的 16 个相邻列，后 16 个负责第二行同样的 16 列。固定 k 时，A 有两个不同读地址，B 的同一段 16 个值被两组线程共同读取。\n\n这也改变了同一块里横向和纵向的数据复用。`32×8` 写回 C 时通常是一整段连续地址，`16×16` 对应两段各 16 个元素，若都对齐仍可能高效。比较时要同时考虑矩阵长宽、行跨度、边界浪费以及每块能复用多少输入，不能只看线程总数。",
+          "research_query": "site:docs.nvidia.com CUDA programming guide blockDim.x thread xyz linear thread ID warp order 2D thread block",
+          "references": [
+            {
+              "title": "2.1. Intro to CUDA C++ — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/intro-to-cuda-cpp.html"
+            }
+          ]
+        },
+        {
+          "question": "A、B 是从更大的张量里切下来的子矩阵，形状都没错，为什么这段内核只有第一行结果正确？",
+          "answer": "代码把逻辑列数直接当成了相邻两行起点的距离。若原矩阵每行 1024 个元素，截取其中连续 128 列使用，子矩阵的逻辑宽度是 128，但下一行仍要跨 1024 个元素。基地址对准第一个有效元素只能保证第一行起点正确。\n\n列方向连续时，可额外传入以元素计的 `lda、ldb、ldc`，按 `A[row*lda+k]`、`B[k*ldb+col]` 和 `C[row*ldc+col]` 寻址。若由带 pitch 的接口分配，返回的 pitch 常以字节计，先转换单位。对转置视图或隔列采样的张量，还需要单独传列步长，或者先把它们整理成连续布局。",
+          "research_query": "site:docs.nvidia.com CUDA cudaMallocPitch 2D arrays pitch bytes row stride size_t addressing",
+          "references": [
+            {
+              "title": "6.27. Memory Management — CUDA Driver API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MEM.html"
+            }
+          ]
+        },
+        {
+          "question": "M 非常大、N 只有几十列时，按 `ceil(M/8)` 启动网格超过 y 方向的设备上限，怎么改？",
+          "answer": "主机端可以先查询设备的 `maxGridSize`，把网格 y 方向限制在允许范围内，再让每个线程处理多行。先像主实现一样确定起始行 r 和列 c。若 c 有效，就用 `for (size_t i=r; i<size_t(M); i+=size_t(gridDim.y)*blockDim.y)` 逐行计算。每处理一行都要重新将累加器清零。\n\n这个步长等于整个网格一轮能覆盖的行数，各线程的行号序列互不重叠，也不会越过中间某一行。warp 内的线程依然以相邻列访问 B 和写 C。还可以把二维输出块编号压成一维，再从编号恢复行块和列块，但要用足够宽的类型计算网格总量。",
+          "research_query": "site:docs.nvidia.com CUDA C programming guide grid dimension limits y 65535 grid stride loop thread indexing | site:developer.nvidia.com CUDA grid stride loops gridDim scalable parallel for",
+          "references": [
+            {
+              "title": "2.1. Intro to CUDA C++ — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/intro-to-cuda-cpp.html"
+            },
+            {
+              "title": "CUDA Pro Tip: Write Flexible Kernels with Grid-Stride Loops | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/cuda-pro-tip-write-flexible-kernels-grid-stride-loops"
+            }
+          ]
+        },
+        {
+          "question": "朴素版本的边缘线程可以直接退出，改成共享内存分块后为什么常把 `return` 去掉？",
+          "answer": "朴素版本的线程只为自己的输出读数据，输出越界就没有工作。协作分块后，一个线程虽然没有要写的 C 元素，却可能负责搬入其他线程要用的 A 或 B。比如最后一个输出块只剩 3 列，负责第 4 列的线程本来还要搬入 A 这一行的第 4 个 K 元素，提前退出会让有效线程读到未填好的共享内存。\n\n常用做法是所有线程按相同轮次参与加载，分别根据 A、B 各自的下标判断是否有效，越界处补零。全块同步后使用这块数据，再同步后覆盖下一块，最终只让有效输出线程写 C。加载是否有效、输出是否有效和线程是否参与协作是三件事。",
+          "research_query": "site:docs.nvidia.com cuda programming matrix multiplication thread synchronization __syncthreads shared memory conditional bounds tile partial",
+          "references": [
+            {
+              "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+            }
+          ]
+        },
+        {
+          "question": "循环里为什么显式写 `fmaf`？它和先乘再加能给出不同的数吗？",
+          "answer": "`fmaf(a,b,c)` 对乘积与加数的精确组合只做一次目标精度舍入。若先把乘积写成 FP32，再单独相加，就有两次舍入机会。取 `a=b=4097`、`c=−16785408`，精确乘积是 16785409。这个量级的相邻 FP32 数相差 2，按最近偶数舍入后乘积成为 16785408，再加 c 得到 0。融合乘加在相消后才舍入，结果是 1。\n\n这解释了为什么浮点参考结果不应一律要求逐位相同。编译器也可能把源代码里的 `a*b+c` 自动合并成 FMA，实验时要核对实际生成的指令。显式写出 `fmaf` 能表明这里需要融合乘加语义。",
+          "research_query": "site:docs.nvidia.com cuda math fmaf fused multiply add accuracy cancellation FP32 floating point GPU CPU FMA rounding",
+          "references": [
+            {
+              "title": "5.6. Floating-Point Computation — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/mathematical-functions.html"
+            }
+          ]
+        },
+        {
+          "question": "如果 C 和 A 大小相同，可以让 C 直接覆盖 A 来节省一个输出缓冲区吗？加 `__restrict__` 能保证安全吗？",
+          "answer": "这个内核不支持这样的原地覆盖。计算 `C[i,0]` 的线程可能先写回，恰好覆盖 `A[i,0]`。计算 `C[i,1]` 的线程也要读这份输入，它可能还没执行到对应加载，尤其当两列属于不同线程块时，执行先后没有保证。结果会依赖调度，某次小样例正常也不能证明安全。\n\n`__restrict__` 是给编译器的别名承诺，并不会复制旧数据或添加同步。错误地承诺互不重叠反而让编译器可以做与实际访问不相容的优化。要保留通用语义，使用独立输出缓冲区，计算完成后交换指针。只有针对特殊矩阵结构重新设计读写顺序时才考虑原地算法。",
+          "research_query": "site:docs.nvidia.com cuda programming guide __restrict__ pointers aliasing optimization register pressure matrix",
+          "references": [
+            {
+              "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+            }
+          ]
+        },
+        {
+          "question": "方阵测得都对，换成长方形偶尔越界。你会用什么输入和工具找出错的下标？",
+          "answer": "我会先用 `M=13,N=35,K=7`，让三个维度都不相同，又让 32×8 的线程块在两个方向都有尾部。A、B 用随行列变化的小整数，避免全 1 或单位阵让错误下标碰巧读到同一个值。把 C 初始化为不可能的哨兵值，再逐元素和 CPU 结果比较，第一处错的行列能提示是步长错误还是边界漏写。\n\n设备端可以先跑 `compute-sanitizer --tool memcheck` 查非法地址，再用 `initcheck` 查未初始化的全局内存读取。若改成共享内存分块，进一步用 `racecheck` 和 `synccheck` 查共享数据冲突与同步错误。纯粹把两个有效下标写反仍可能完全不越界，所以数值对照也得保留。",
+          "research_query": "site:docs.nvidia.com cuda compute sanitizer memcheck initcheck racecheck sync errors out of bounds gemm CUDA",
+          "references": [
+            {
+              "title": "Compute Sanitizer — Compute Sanitizer",
+              "url": "https://docs.nvidia.com/compute-sanitizer/ComputeSanitizer/"
+            }
+          ]
+        },
+        {
+          "question": "内核调用后马上查 `cudaGetLastError()` 是成功的，下一次拷贝却报非法访问，能认定拷贝出错了吗？",
+          "answer": "CUDA 内核通常异步启动。主机发射后立刻检查，能够抓到无效启动配置等错误，但设备上的线程可能还没来得及执行越界访存。等主机下一次调用需要等待设备的 API 时，之前的执行错误就可能在这里才被报告。报错位置和真正产生错误的位置可以不同。\n\n调试时先确保前面的 CUDA 调用返回正常，发射后检查 `cudaGetLastError()`，再对实际提交内核的流做 `cudaStreamSynchronize(stream)` 并检查返回码。这样可以把故障范围收窄到这段工作，结合带行号信息的内存检查定位具体加载。定位结束后应移除逐次调试同步，否则会改变正常的并行执行时序。",
+          "research_query": "site:docs.nvidia.com cuda runtime cudaGetLastError kernel launch error cudaStreamSynchronize asynchronous illegal memory access",
+          "references": [
+            {
+              "title": "2.1. Intro to CUDA C++ — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/intro-to-cuda-cpp.html"
+            }
+          ]
+        },
+        {
+          "question": "面试官追问“最佳线程块到底是多少”，除了说要实测，你会怎样缩小候选范围？",
+          "answer": "先按实现的映射关系选。一个线程写一个元素时，可以从 `32×4、32×8、16×16、32×16` 试起。宽矩阵优先让 x 连续覆盖一行，N 很小时则检查一排线程有多少根本写不到输出。对每个候选计算 `ceil(M/by)×ceil(N/bx)` 个块和边缘有效比例，排除严重浪费或超出设备资源限制的形状。\n\n再用编译得到的寄存器数、动态共享内存和占用率 API 估算每个 SM 能驻留多少块。API 建议的是潜在活跃线程数，无法替你选择 x、y 两个方向的排列。最终对代表性矩阵逐个测时间和正确性，若几组形状差异很大，就按矩阵范围选不同配置。",
+          "research_query": "site:docs.nvidia.com cuda occupancy calculator cudaOccupancyMaxPotentialBlockSize runtime heuristics block size higher occupancy performance",
+          "references": [
+            {
+              "title": "6.1. C++ API Routines — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__HIGHLEVEL.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com CUDA programming guide matrix multiplication matrix multiplication without shared memory MatMulKernel row col threadIdx | site:docs.nvidia.com cuda best practices matrix multiplication warps read same element A coalesced B shared memory optimization",
+      "references": [
+        {
+          "title": "CUDA C++ Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/archive/12.3.2/pdf/CUDA_C_Programming_Guide.pdf#page=50"
+        },
+        {
+          "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.4 documentation",
+          "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+        }
+      ],
+      "spoken": "一个线程算 C 的一个元素。x 方向依次覆盖同一行的不同列，y 方向选择输出行。线程沿 K 顺序累加 A 的一行与 B 的一列的点积，只在最后向全局内存写一次结果。边缘线程先检查行列是否有效，这个版本没有块内同步，可以直接返回。",
+      "detail": "假设三个矩阵按行紧密排列，设备缓冲区互不重叠，维度非负，网格尺寸在设备限制内。地址乘法用 `size_t`，避免大矩阵的元素偏移在 32 位有符号整数中溢出。\n\n```cuda\nextern \"C\" __global__ void gemm_naive(\n    const float* A, const float* B, float* C,\n    int M, int N, int K) {\n    size_t row = size_t(blockIdx.y) * blockDim.y + threadIdx.y;\n    size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x;\n    if (row >= size_t(M) || col >= size_t(N)) return;\n    float sum = 0.0f;\n    for (int k = 0; k < K; ++k)\n        sum = fmaf(A[row * K + k], B[size_t(k) * N + col], sum);\n    C[row * N + col] = sum;\n}\n```\n\n主机端按输出矩阵向上取整启动。\n\n```cuda\nif (M > 0 && N > 0) {\n    dim3 block(32, 8);\n    dim3 grid((unsigned(N) + 31) / 32, (unsigned(M) + 7) / 8);\n    gemm_naive<<<grid, block>>>(A, B, C, M, N, K);\n}\n```\n\n`32×8` 让一个 warp 对应同一输出行的相邻列。它是起点，待优化的是跨行和跨列反复使用的数据。下一步可协作加载 A、B 子块到共享内存，再让线程在寄存器中同时累计几个输出。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG002-Q09",
+        "infra:IG058-Q02",
+        "infra:IG135-Q09",
+        "infra:IG161-Q06"
+      ]
+    },
+    {
+      "prompt": "GEMM 为什么要把矩阵一层层切块？给定 M、N、K 和一张 GPU，如何从输入复用、寄存器、共享内存与并行度推导合适的 tile 大小？",
+      "title": "GEMM 的分块层次与 tile 尺寸推导",
+      "probes": [
+        {
+          "question": "你说每个线程块负责 `128×128` 的输出，这不是需要 16384 个线程吗？一个块怎么装得下？",
+          "answer": "输出元素数量不等于线程数量。用一个 256 线程的块做例子，平均每个线程负责 64 个累加元素。对普通 CUDA Core 实现，可以让每个线程保留一个 `8×8` 的寄存器小块，一次从 A 取 8 个数，从 B 取 8 个数，做外积更新这 64 个结果。这样相同输入可以被反复使用。\n\n换到 Tensor Core，指令由一组线程协作发出，矩阵片段按硬件规定分布在各个线程里。平均仍是 64 个输出元素，但某个线程拥有的未必是连续的 `8×8`。要根据指令布局组织读写，尤其在最终写回时把分散在不同线程中的元素重新排列。",
+          "research_query": "site:developer.nvidia.com cutlass linear algebra CUDA threadblock warp thread tile register 2D reuse outer products CUDA",
+          "references": [
+            {
+              "title": "CUTLASS: Fast Linear Algebra in CUDA C++ | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/cutlass-linear-algebra-cuda/"
+            }
+          ]
+        },
+        {
+          "question": "`128×128` 和 `64×256` 的输出元素一样多，为什么一般说方块的数据复用更好？",
+          "answer": "固定 BK 和输出面积，二者的乘加量相同。第一种每轮读 `BK×(128+128)` 个输入元素，第二种却要读 `BK×(64+256)` 个，多出 25%。原因是 A 的每个元素被 BN 列复用，B 的每个元素被 BM 行复用。固定乘积时，`BM+BN` 在两条边相等时最小，所以同精度下方块的理想输入强度更高。\n\n不过如果真实矩阵只有 64 行，方块可能有一半行无效，`64×256` 反而能贴合形状。若 A 和 B 的元素字节数不同，要最小化的是 `sA·BM+sB·BN`，最优比例也会移动。方块是从对称条件推出的起点，设备和实际形状会改变选择。",
+          "research_query": "site:docs.nvidia.com CUTLASS GEMM tile shape threadblock square rectangular arithmetic intensity data reuse M N threadblock sizes",
+          "references": [
+            {
+              "title": "CuTe dense matrix-matrix multiply tutorial — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/latest/media/docs/cpp/cute/0x_gemm_tutorial.html"
+            }
+          ]
+        },
+        {
+          "question": "输入复用公式把 BK 约掉了，为什么调参时把 BK 从 16 换成 64 还是可能明显变快或变慢？",
+          "answer": "BK 改变每轮的工作粒度。假设 K 为 1024，BK 为 16 时要走 64 轮，BK 为 64 时只走 16 轮。若每轮都要更新指针、做边界判断、提交拷贝并等待同步，较大的 BK 有机会分摊这些固定成本，也能容纳更多连续的矩阵乘指令。\n\n另一方面，同样 BM、BN 下，单级输入缓冲也扩大四倍，可能让多级流水装不下，或让每个 SM 同时驻留的块变少。若 K 只有 65，BK 为 64 的第二轮只有一个有效位置，尾部还会浪费很多工作。所以公式只说明理想输入字节与乘加量的比例，不决定循环控制、流水深度和尾块效率。",
+          "research_query": "site:docs.nvidia.com cutlass k tile size pipeline stages shared memory GEMM threadblock K tile latency pipeline",
+          "references": [
+            {
+              "title": "CUTLASS GEMM API — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/latest/media/docs/cpp/gemm_api.html"
+            }
+          ]
+        },
+        {
+          "question": "半精度输入，`128×128×32` 的块开三级缓冲，需要多少共享内存？一张卡说每个 SM 有 96 KiB，就能同时放两块吗？",
+          "answer": "每一级 A 块占 `128×32×2=8192` 字节，B 块也是 8192 字节，合计 16 KiB。三级轮转一共需要 48 KiB。只看这两组数组，96 KiB 除以 48 KiB 恰好是 2，但这只是按可用容量得到的理论上限。\n\n还要算布局填充、同步对象、写回暂存和分配粒度。若写回与主循环的缓冲区生命周期不重叠，有机会共用同一段空间。除此之外，单块共享内存上限、动态内存配置、每块寄存器和最大活跃线程数都可能先限制驻留。实际应核对编译后的资源报告和目标设备允许的并发块数。",
+          "research_query": "site:docs.nvidia.com CUDA GEMM shared memory block stages 128x128x32 fp16 pipeline per SM dynamic shared memory cudaFuncSetAttribute",
+          "references": [
+            {
+              "title": "3.2. Advanced Kernel Programming — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html"
+            }
+          ]
+        },
+        {
+          "question": "只看输出累加器，能不能提前排除一个看起来复用很高、实际却放不下的 tile？",
+          "answer": "可以先算寄存器下界。假设输出常驻普通线程寄存器，每个 FP32 累加元素占一个 32 位寄存器，`256×256` 就需要 65536 个。若由 256 个线程均分，平均每线程光结果就要 256 个寄存器，还没留输入片段、循环变量和地址空间。对每线程最多 255 个通用寄存器的目标，这种直接布局显然装不下。\n\n可行方向包括减小输出块、增加参与计算的线程，或分阶段完成输出并接受额外搬运。具体还要看编译器分配和架构，有专用张量内存参与累加的路径不能直接套这个假设。对于接近上限的候选，检查是否发生溢写比只看理论寄存器数更可靠。",
+          "research_query": "site:docs.nvidia.com CUDA compiler register usage occupancy rounding allocation granularity 65536 registers 256 threads block active SM",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html?highlight=bank+conflict"
+            }
+          ]
+        },
+        {
+          "question": "如果一块数据从显存到共享内存的延迟大约 300 个周期，处理一块要 100 个周期，双缓冲能完全盖住等待吗？",
+          "answer": "只看这个理想模型，双缓冲让当前块在计算时预取下一块，最多给下一块约 100 个周期的提前量，仍缺约 200 个周期。若可以同时挂起多轮拷贝，需要大约 `ceil(300/100)=3` 轮提前量。按一份正在消费、三份提前准备的思路，可以试四级轮转缓冲。\n\n这个推导隐含拷贝通道能稳定地每 100 个周期交付一块。若带宽本来就只能每 150 个周期交付一块，增加缓冲也无法改变长期速率。还要扣除启动填充与结束排空的时间。K 很短时，根本没有足够多的循环轮次把四级流水填满，额外缓冲反而挤占其他任务的资源。",
+          "research_query": "site:docs.nvidia.com CUDA asynchronous copy global shared memory pipeline stages prefetch GEMM latency overlap double buffering waits",
+          "references": [
+            {
+              "title": "4.13. Asynchronous Data Copies — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html"
+            }
+          ]
+        },
+        {
+          "question": "每个线程块内部的 tile 完全不变，只改它们拿到输出坐标的次序，为什么 L2 命中率会变？",
+          "answer": "固定某一轮 K，假设同时活跃的 8 个任务都在输出网格的同一行。它们共享一块 A，却要读 8 块不同的 B，共涉及 9 块输入。若把这 8 个任务排成两行四列，只需要两块 A 和四块 B，共 6 块。输入块大小相同时，更小的工作集更容易在被逐出 L2 之前得到复用。\n\nTriton 的矩阵乘示例会把若干输出行分成一组，在组内调整程序编号到行列的映射。这样能让可能在相近时间运行的线程块有更多共享数据。GPU 并不保证按编号严格依次执行，所以这种排列只能改善局部性机会，不能依赖它完成跨块同步或保证某条数据一定命中。",
+          "research_query": "site:triton-lang.org tutorial matmul grouped order 9 blocks 90 54 L2 reuse program id",
+          "references": [
+            {
+              "title": "Matrix Multiplication — Triton documentation",
+              "url": "https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html"
+            }
+          ]
+        },
+        {
+          "question": "明明 tile 的复用很好，最后一轮却只剩几个线程块在干活。Stream-K 能不能不用改 tile 就缓解这个问题？",
+          "answer": "传统划分把一个完整输出块的所有 K 轮次交给一个任务。假设 8 个工作单元处理 9 个输出块，每个块有 80 轮内积。前 8 块结束后，最后一个块还要独占一整段 80 轮的时间。Stream-K 把总共 720 轮内积看作连续工作，理想情况下给每个单元分约 90 轮，让最后一轮的闲置时间缩短。\n\n切分边界有机会落在某个输出块内部，多个工作单元就需要合并它们的局部累加器。相较于把所有输出块统一切成相同份数，这种方法把额外协作集中在跨界处。若原本任务数恰好整齐覆盖设备、K 又很短，归并和调度反而可能抵消负载均衡的收益。",
+          "research_query": "site:research.nvidia.com stream k work centric parallel decomposition GEMM tile quantization reduction CUTLASS | site:arxiv.org Stream-K Work-centric Parallel Decomposition Dense Matrix Matrix Multiplication iterations aggregate",
+          "references": [
+            {
+              "title": "Stream-K: Work-centric Parallel Decomposition for Dense Matrix-Matrix Multiplication on the GPU",
+              "url": "https://arxiv.org/abs/2301.03598"
+            }
+          ]
+        },
+        {
+          "question": "一个 `128×128×32` 的线程块，若每个 warp 算 `64×32×32`，底层用 `m16n8k16`，每轮要发出多少条矩阵指令？",
+          "answer": "假设 warp 之间只切分 M 和 N，K 方向各自做满 32，那么要排 `128/64×128/32=8` 个 warp。一个 warp 的输出要沿 M 切成 4 片、沿 N 切成 4 片，K 每 16 个元素更新一次，因此一轮需要 `4×4×2=32` 条这样的 warp 级矩阵乘加指令。整个线程块合计 256 条。\n\n可以用总 FLOPs 反查。每条完成 `2×16×8×16=4096` 次浮点运算，乘 256 恰好等于 `2×128×128×32`。这里的指令数按给定的 PTX 逻辑形状计，不能再乘 32 个线程，也不能把它直接等同于最终机器指令条数或时钟周期。",
+          "research_query": "site:docs.nvidia.com CUTLASS profiler gemm cluster CTA shape warp shape instruction shape tensor op m16n8k16 SM80 threadblock warp | site:docs.nvidia.com PTX ISA mma.sync.aligned.m16n8k16 f32 f16 f16 f32 matrix instruction warp",
+          "references": [
+            {
+              "title": "CUTLASS Profiler — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/latest/media/docs/cpp/profiler.html"
+            },
+            {
+              "title": "PTX ISA",
+              "url": "https://docs.nvidia.com/cuda/pdf/ptx_isa_8.7.pdf#page=453"
+            }
+          ]
+        },
+        {
+          "question": "用 Triton 自动挑 tile，为什么第一次跑 `C+=AB` 后结果多累加了好几遍？怎么设计调优过程才可靠？",
+          "answer": "自动调优要让同一组输入试跑多个配置，还可能多次预热和计时。如果内核直接修改 C，而每次调用都读入上一次的结果，那测完候选后 C 早已偏离原始状态。`C=AB` 覆盖写往往不暴露这个问题，累加写和原子更新就会暴露。\n\n若语义要求初值为零，可以让调优器在试跑之间通过 `reset_to_zero` 清零。若 C 原本有业务数据，则要用 `restore_value` 或独立副本恢复相同的初值。把 M、N、K 以及会改变访存方式的布局信息纳入调优区分条件，并单独检查每个候选在边缘尺寸上的结果，避免选到靠漏算获得高速度的配置。",
+          "research_query": "site:triton-lang.org autotune key reset_to_zero restore_value benchmark configurations runtime kwargs",
+          "references": [
+            {
+              "title": "triton.autotune — Triton documentation",
+              "url": "https://triton-lang.org/main/python-api/generated/triton.autotune.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com cutlass efficient GEMM hierarchical structure threadblock warp tile thread matrix dimensions reuse GEMM | site:triton-lang.org matrix multiplication kernel configs BLOCK_SIZE_M BLOCK_SIZE_N BLOCK_SIZE_K grouped ordering L2 reuse",
+      "references": [
+        {
+          "title": "Efficient GEMM in CUDA — NVIDIA CUTLASS Documentation",
+          "url": "https://docs.nvidia.com/cutlass/4.8.0/media/docs/cpp/efficient_gemm.html"
+        },
+        {
+          "title": "Matrix Multiplication — Triton documentation",
+          "url": "https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html"
+        }
+      ],
+      "spoken": "先按输出矩阵的两条边分任务，每个线程块负责 `BM×BN` 的 C 子矩阵。沿归约轴 K，每次只搬入 `BM×BK` 的 A 块和 `BK×BN` 的 B 块，在片上反复使用，直到这一块输出累计完成。线程块内部再由 warp 或 warp group 处理较小片段，最终映射到寄存器中的累加元素和实际乘加指令。",
+      "detail": "一轮主循环做 `2BM·BN·BK` 次浮点运算，若两边元素同为 s 字节，输入量是 `s·BK(BM+BN)`。所以仅考虑这层输入复用，强度为 `2BM·BN/[s(BM+BN)]`。增大 BM 或 BN 能提高复用，但也会增加输出累加器数量，减少整个网格的块数。\n\n我会从目标矩阵指令允许的形状出发，先算每个候选的累加器和多级输入缓冲占用，再用真实 M、N 检查边缘浪费与并行任务数。BK 则结合 K 的余数、每轮加载粒度和流水级数来选。最后只在资源能装下、任务能铺开的候选中比较运行时间。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG029-Q15",
+        "infra:IG087-Q02",
+        "infra:IG101-Q02",
+        "infra:IG144-Q04"
+      ]
+    },
+    {
+      "prompt": "怎样把一个线程只算一个元素的 CUDA GEMM 改成共享内存分块和寄存器累加版本？请给出具体实现，解释共享内存大小的选择和下一步该测什么。",
+      "title": "把朴素 GEMM 改成共享内存与寄存器分块",
+      "probes": [
+        {
+          "question": "加载 A 时为什么要先把线程编号拍平，再用 `tid/8` 和 `tid%8`？直接用 `[y][x]` 不行吗？",
+          "answer": "线程块的物理形状是 x 方向 32、y 方向 8，刚好匹配 `b[8][32]`，所以 B 可以直接写 `b[y][x]`。A 块却有 32 行、每行 8 列，直接拿 x 当列号，后面 24 个线程会越过一行的边界，y 也只能覆盖前 8 行。\n\n把线程编号写成 `tid=32y+x`，就得到 0 到 255 的完整区间。用 8 作除数，商覆盖 0 到 31 行，余数覆盖 0 到 7 列，每对坐标恰好出现一次。同一个 warp 的 32 个线程会各取四行里的 8 个连续元素。若 K 方向较宽，还可以重新设计向量加载，让单个线程一次搬多项。",
+          "research_query": "site:docs.nvidia.com cuda shared memory threads cooperative loading linear thread indexing tile cuda matmul 2d block",
+          "references": [
+            {
+              "title": "CUDA C++ Best Practices Guide",
+              "url": "https://docs.nvidia.com/cuda/pdf/CUDA_C_Best_Practices_Guide.pdf#page=50"
+            }
+          ]
+        },
+        {
+          "question": "循环内两次 `__syncthreads()` 看着很重，能不能删掉第二次，或者换成 `__syncwarp()`？",
+          "answer": "第一次同步保证输入已经写好。比如第 0 个 warp 要读 `b[7][x]`，而这一行由第 7 个 warp 加载。仅在本 warp 内同步无法保证另一个 warp 已经写完。第二次同步保护的是旧内容的生命周期。若第 7 个 warp 先算完本轮，可能开始覆盖 `b[7][x]`，第 0 个 warp 却还在读取上一轮的值。\n\n单缓冲版要同时防住“没写完就读”和“没读完就覆盖”。最后一轮结束后确实不会再复用这块存储，可以用全块一致的条件省去最后一次屏障。若采用双缓冲或异步生产消费，则要用相应的完成通知和槽位回收机制来保证这两种顺序。",
+          "research_query": "site:docs.nvidia.com cuda programming guide shared memory __syncthreads syncwarp race hazards warps shared data producer consumer RAW WAR",
+          "references": [
+            {
+              "title": "2.3. Writing SIMT Kernels — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html"
+            }
+          ]
+        },
+        {
+          "question": "A 的共享数组第二维是 8，B 的第二维是 32，为什么这里没有照常见转置教程那样多补一列？",
+          "answer": "先看一个 warp 在同一条指令上到底读哪里。这里一个 warp 里 y 相同，x 从 0 到 31。固定 r 和 k 读取 `a[y+8*r][k]` 时，所有线程要的是同一个 FP32 字，可以广播。读取 `b[k][x]` 则是连续 32 个字，在常见的 32 个 bank 布局上分别落到不同 bank。\n\n转置示例经常读 `b[x][k]`，若行跨度为 32 个字，各线程会读同一个 bank 的不同地址，这才是补成 33 列能缓解的冲突。这里把第二维机械地加一，既占更多空间，也未必减少任何冲突。改动线程到元素的映射后，需要重新按实际加载指令检查。",
+          "research_query": "site:docs.nvidia.com CUDA shared memory bank conflict broadcast same address 32 banks consecutive float conflict transpose",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html?highlight=bank+conflict"
+            }
+          ]
+        },
+        {
+          "question": "源码写成 `float acc[4]` 就一定放在寄存器里吗？怎样确认它没有偷偷变成对局部内存的读写？",
+          "answer": "编译器看到固定长度的小数组，加上能完全展开的 4 次循环，通常可以把 `acc[0]` 到 `acc[3]` 变成四个独立标量。若下标只能在运行时决定，或者活跃变量太多，就可能需要局部内存。`#pragma unroll` 是帮助编译器看清索引的手段，最终还要看编译产物。\n\n以本题代码、NVRTC 12.9.86、目标 `sm_80` 为例，PTX 中展开出了 32 条 `fma.rn.f32`，没有 `ld.local` 或 `st.local`。继续编译设备二进制，汇编器报告每线程 40 个寄存器、每块 2048 字节共享内存，溢写读写均为零。换编译选项或目标架构应重新查看，这些数字只反映编译资源。",
+          "research_query": "site:docs.nvidia.com CUDA C++ register arrays local memory indexing not constant unroll loops register allocation #pragma unroll",
+          "references": [
+            {
+              "title": "CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/pdf/CUDA_C_Programming_Guide.pdf#page=292"
+            }
+          ]
+        },
+        {
+          "question": "就这一块 `32×32` 输出、8 个 K 元素，换成共享内存以后究竟少请求了多少个全局输入元素？",
+          "answer": "按每个输出单独做点积的朴素代码计算，1024 个输出，每个读 8 个 A 和 8 个 B，总共提出 16384 次标量读取。协作版本只需要从全局载入 `32×8+8×32=512` 个输入元素，再从共享内存与寄存器复用。以这个逻辑请求口径看，每轮的全局标量读取数降到原来的三十二分之一。\n\n但原版同一 warp 读 A 时会出现相同地址，B 也可能被不同 warp 从缓存中命中。硬件实际向 DRAM 发出的流量原本就小于朴素请求数乘元素字节数。新版本还加入共享内存读写、加载分工和两次同步，所以不能把三十二分之一直接换成 32 倍速度。",
+          "research_query": "site:docs.nvidia.com CUDA shared memory matrix multiplication redundant reads bandwidth reuse data global loads shared memory GEMM",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html?highlight=local+memory"
+            }
+          ]
+        },
+        {
+          "question": "想把全局加载改成 `float4`，能直接在这段代码里把指针强转一下吗？",
+          "answer": "一个 `float4` 覆盖四个相邻 FP32 元素，需要满足 16 字节对齐。主实现现在每线程只负责一个标量，如果仍把每个 `tid` 当成起始元素，邻近线程会读重叠区间，许多起点也没有对齐。应改成一个线程领取四个连续元素。以 256 个 A 元素为例，64 个线程就能完成一次这种向量搬运。\n\n除了起始指针，A 的行距 K、B 的行距 N、子矩阵起点也要逐一检查。K 为 7 时，第二行 A 的首地址相对第一行只偏移 28 字节，不能默认仍满足 16 字节对齐。尾部只剩一两个有效元素时应使用标量路径或安全的补齐布局，不能先越界读四个再丢弃多余值。",
+          "research_query": "site:docs.nvidia.com CUDA vectorized loads float4 natural memory alignment 16 bytes size alignment global memory",
+          "references": [
+            {
+              "title": "CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.3.1/pdf/CUDA_C_Programming_Guide.pdf#page=162"
+            }
+          ]
+        },
+        {
+          "question": "把这份单缓冲实现改成异步双缓冲，第一轮和最后一轮该怎样安排才不会错读？",
+          "answer": "给 a、b 各准备两个槽位，单看输入数组共享内存从 2 KiB 增至 4 KiB。进入主循环之前先提交第 0 块到槽 0。每轮确定当前槽 `p=t%2`，这里 t 按块编号计。若下一块存在且另一个槽已经可写，就提前提交下一块。确认当前拷贝完成、块内消费者都能看到数据以后，再读当前槽做乘加。\n\n消费完必须发出释放信号，后续生产者才能覆盖同一个槽。最后一轮没有下一块，只要等待最后一次真实提交并完成计算，不能再等待不存在的预取。若 K 为零就跳过整条流水。异步拷贝的完成等待与线程之间的协作同步要按所用 API 分别落实。",
+          "research_query": "site:docs.nvidia.com CUDA cp.async alignment shared CUDA pipeline memcpy_async double buffering synchronization wait_prior",
+          "references": [
+            {
+              "title": "5.7. Device-Callable APIs and Intrinsics — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/device-callable-apis.html"
+            }
+          ]
+        },
+        {
+          "question": "把 tile 放大后内核启动报共享内存超限，可设备信息显示每个 SM 的容量够用。还要查什么？",
+          "answer": "先确认检查的是单个线程块的可用上限。设备可能允许一个 SM 上驻留的多个块合用很大的共享内存，却对单块默认申请量另有限制。主实现里的固定数组属于静态分配。若要在启动时灵活改变大小，可以改用 `extern __shared__`，自己算好 A、B 区域的偏移与对齐，在启动参数中传入动态字节数。\n\n对于需要显式申请更大上限的设备，用 `cudaFuncSetAttribute` 配置 `cudaFuncAttributeMaxDynamicSharedMemorySize`。它设置可申请上限，实际启动仍需指定字节数。静态与动态两部分相加也不能超过 `cudaDevAttrMaxSharedMemoryPerBlockOptin`。超过硬上限时，要缩减块尺寸或流水级数。",
+          "research_query": "site:docs.nvidia.com cuda devices maximum sharedMemPerBlockOptin cudaFuncAttributeMaxDynamicSharedMemorySize extern __shared__ static limit launch | site:docs.nvidia.com cudaFuncAttributeMaxDynamicSharedMemorySize sharedSizeBytes optin limit per block",
+          "references": [
+            {
+              "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+            },
+            {
+              "title": "6.1. C++ API Routines — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__HIGHLEVEL.html"
+            }
+          ]
+        },
+        {
+          "question": "每线程拿了四个输出，为什么不直接一次 `float4` 写回 C？写回阶段还需要重排吗？",
+          "answer": "这四个值属于同一列的四行，行号分别是 `y、y+8、y+16、y+24` 加上块起点。在行主序下，相邻两个累加器对应的地址相差 `8N` 个元素，直接一次连续写四个数会覆盖错误的列。当前做法依次写四轮，每轮同一 warp 的线程列号相邻，可以合并访问，所以并不要求单个线程也连续写出四个数。\n\n如果改成让每线程持有四个连续列，并满足对齐和边界条件，就能考虑向量写。Tensor Core 的累加器布局还可能和目标存储顺序不一致，常在输出阶段经共享内存交换后再合并写回。是否值得重排，要比较减少的访存指令与新增同步的代价。",
+          "research_query": "site:docs.nvidia.com CUTLASS epilogue store row major coalesced output register fragment matrix transpose vectorized stores",
+          "references": [
+            {
+              "title": "CUTLASS GEMM API — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/4.5.1/media/docs/cpp/gemm_api.html"
+            }
+          ]
+        },
+        {
+          "question": "这版同时改了共享内存和每线程输出数。就算测到提速，怎样知道主要是哪一处起了作用？",
+          "answer": "加一个中间版本，仍用 `32×8` 个线程负责 `32×32` 输出，每个线程保留四个累加器，但让 A、B 仍然直接从全局内存读取。它与朴素版的差别主要是每线程多算几行、复用同一份 B 和改变任务映射。再把这个中间版与主实现比较，就能更清楚地看到协作加载和同步的净效果。\n\n在相同精度、相同矩阵形状下，分别看运行时间、实际读取的扇区、共享内存冲突、屏障等待和寄存器用量。如果中间版本已经利用好缓存，协作加载减少的外层流量不多，新增屏障就可能让它变慢。换成长 K 或不同的输出形状再测，能看到哪一种优化在哪些输入上成立。",
+          "research_query": "site:docs.nvidia.com Nsight Compute metrics memory workload analysis shared load bank conflicts stall barrier eligible warps speed of light GEMM",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html?highlight=cu+da+ProfilerStart"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com cuda best practices GEMM shared memory matrix multiplication contiguous loading A B avoid redundant shared memory CUDA | site:developer.nvidia.com CUTLASS thread tile shared memory accumulator outer product linear algebra CUDA",
+      "references": [
+        {
+          "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.4 documentation",
+          "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html?highlight=local+memory"
+        },
+        {
+          "title": "CUTLASS: Fast Linear Algebra in CUDA C++ | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/cutlass-linear-algebra-cuda/"
+        }
+      ],
+      "spoken": "我先固定 FP32 行主序和同一组测试矩阵，把一个线程块的输出扩到 `32×32`，沿 K 每轮走 8。`32×8` 个线程合作把两块输入各搬一次，再让每个线程把同一列的四个结果留在寄存器中。这样同一份 B 元素能直接参与四次乘加，整个块也能通过共享内存复用输入。",
+      "detail": "下面是教学用的单缓冲实现。每块 256 个线程，正好一人加载一个 A 和一个 B。两块共享内存合计 `(32×8+8×32)×4=2048` 字节。主机用 `block=(32,8)`，网格 x、y 分别按 N、M 向上除以 32，任一输出维为空就跳过启动。\n\n```cuda\nextern \"C\" __global__ void gemm_tile(\n    const float* A, const float* B, float* C,\n    int M, int N, int K) {\n    __shared__ float a[32][8], b[8][32];\n    int x = threadIdx.x, y = threadIdx.y;\n    int tid = 32*y+x, ar = tid/8, ak = tid%8;\n    size_t row = size_t(blockIdx.y)*32;\n    size_t col = size_t(blockIdx.x)*32+x;\n    float acc[4] = {};\n    for (size_t t=0; t<size_t(K); t+=8) {\n        a[ar][ak] = row+ar<size_t(M) && t+ak<size_t(K)\n            ? A[(row+ar)*K+t+ak] : 0.0f;\n        b[y][x] = t+y<size_t(K) && col<size_t(N)\n            ? B[(t+y)*N+col] : 0.0f;\n        __syncthreads();\n        #pragma unroll\n        for (int k=0; k<8; ++k) {\n            float bv = b[k][x];\n            #pragma unroll\n            for (int r=0; r<4; ++r)\n                acc[r] = fmaf(a[y+8*r][k], bv, acc[r]);\n        }\n        __syncthreads();\n    }\n    #pragma unroll\n    for (int r=0; r<4; ++r) {\n        size_t i = row+y+8*r;\n        if (i<size_t(M) && col<size_t(N)) C[i*N+col] = acc[r];\n    }\n}\n```\n\n先与朴素版本核对边界和结果，再比较实际载入量、同步等待与寄存器使用。若输入等待仍然突出，再试异步预取。若矩阵运算占主导且精度允许，再考虑 Tensor Core。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG041-Q01",
+        "infra:IG083-Q04"
+      ]
+    },
+    {
+      "prompt": "很多手写 CUDA GEMM 让一个线程负责 C 的 `8×8` 个输出。这样算的 64 个数有什么联系，为什么有时比 `4×4` 快，有时反而慢？",
+      "title": "一个线程计算 8×8 个输出值得吗",
+      "probes": [
+        {
+          "question": "能不能把“外积更新”写成最内层几行代码？为什么 64 个累加器不能在每轮 k 开头清零？",
+          "answer": "设当前线程领取的行号保存在 rows，列号保存在 cols，`a`、`b` 指向这一轮已就绪的共享子块。略去边界处理，寄存器里的更新可以这样写。\n\n```cuda\nfloat c[8][8] = {};\nfor (int k=0; k<K; ++k) {\n    float av[8], bv[8];\n    #pragma unroll\n    for (int t=0; t<8; ++t) {\n        av[t] = a[rows[t]][k];\n        bv[t] = b[k][cols[t]];\n    }\n    #pragma unroll\n    for (int i=0; i<8; ++i) {\n        #pragma unroll\n        for (int j=0; j<8; ++j)\n            c[i][j] = fmaf(av[i], bv[j], c[i][j]);\n    }\n}\n```\n\n这里示意完整 K 可见时的更新。若沿 K 再分片，`c` 要放在所有片段循环之外。每一轮只贡献 64 个点积中的各一项，重复清零会使输出只剩最后一个外积。",
+          "research_query": "site:docs.nvidia.com CUTLASS CuTe tutorial GEMM register accumulators outer product fragment register tiling K loop",
+          "references": [
+            {
+              "title": "CuTe dense matrix-matrix multiply tutorial — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/latest/media/docs/cpp/cute/0x_gemm_tutorial.html"
+            }
+          ]
+        },
+        {
+          "question": "同样给一个线程 64 个结果，什么时候会宁可选 `4×16`，也不用 `8×8`？",
+          "answer": "`4×16` 每轮需要 4 个 A、16 个 B，比方形的 16 个输入多 4 个。不过这些读取的成本未必相同。假设 A 的读取需要跨多个共享内存地址，而 B 能沿列成组读取，减少 A 的行数、增大连续的 B 片段就可能有利。若矩阵只有四个有效输出行，`8×8` 还会浪费一半行方向的计算。\n\n可以把加载一个 A 和一个 B 的平均成本分别记成 a 和 b。仅看这一项，`4a+16b<8a+8b` 等价于 `a>2b`。这个小模型解释了长方形何时有机会取胜。真实成本还会随线程映射和向量宽度变化，要把写回方式和填充比例一起检查。",
+          "research_query": "site:developer.nvidia.com cuda matrix multiplication tiling thread tile 2 dimensional reuse area outer product CUTLASS shapes",
+          "references": [
+            {
+              "title": "CUTLASS: Fast Linear Algebra in CUDA C++ | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/cutlass-linear-algebra-cuda/"
+            }
+          ]
+        },
+        {
+          "question": "每个输出的点积都要依次累加，8×8 又是怎样增加指令级并行的？这和多驻留几个 warp 是一回事吗？",
+          "answer": "固定一个 `c[i][j]`，第 k+1 次更新需要第 k 次的结果，确实是一条依赖链。但 `c[i][j+1]` 用的是另一个累加器，可以在上一条链的结果尚未就绪时先做。多个输出让同一个 warp 有更多互不依赖的指令可供调度，这就是线程内部的指令级并行。\n\n多驻留几个 warp 则是让调度器在一个 warp 等待时，改发另一个 warp 的指令。两者都能隐藏延迟，消耗的资源却有取舍。若 `4×4` 已经提供足够多独立累加链，增加到 64 条未必还有收益，反而可能因为寄存器分配太多，减少同时能覆盖长访存延迟的 warp 数量。",
+          "research_query": "site:docs.nvidia.com CUDA instruction level parallelism independent instructions warp latency hiding throughput FMA register dependency",
+          "references": [
+            {
+              "title": "CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/11.7.0/cuda-c-programming-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "如果编译报告从每线程 64 个寄存器涨到了 96 个，放在 A100 上能少驻留多少个线程块？",
+          "answer": "用 256 线程一块来算，A100 每个 SM 有 65536 个 32 位寄存器。每线程 64 个时，一块用 16384 个，按寄存器上限可以容纳 4 块。每线程 96 个时，一块就用 24576 个，只能容纳 2 块，因为第三块需要的总量会超过 65536。寄存器增加五成，能够同时驻留的块数却可能减半。\n\n每块 8 个 warp，对应的上限从 32 个 warp 降到 16 个。以该架构每个 SM 最多 64 个 warp 计，分别是 50% 和 25%。这是单独按寄存器数计算的上限，编译器分配粒度、共享内存和其他资源也会限制最终驻留数，不能用这个比值预测速度。",
+          "research_query": "site:docs.nvidia.com register file 65536 registers multiprocessor block warp occupancy compute capability 8.0 Ampere CUDA guide | site:docs.nvidia.com ampere tuning guide 64K registers SM maximum number active warps compute capability 8.0",
+          "references": [
+            {
+              "title": "1. NVIDIA Ampere GPU Architecture Tuning Guide — Ampere Tuning Guide 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/ampere-tuning-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "每个线程计算连续八列，看起来很规整。为什么用标量指令写回时一个 warp 可能只用到每个扇区的八分之一？",
+          "answer": "设第 t 个线程负责从 `8t` 开始的八个 FP32 列。大家同时写自己的第一列时，地址依次相隔 8 个浮点数，即 32 字节。同一条标量写指令会触及 32 个不同的 32 字节扇区，每个扇区只写 4 字节。单线程的地址是连续的，单条 warp 指令的地址却很分散。\n\n一种替代映射是让第 t 个线程负责 `t+32j`，j 从 0 到 7。这样每次固定 j，warp 都写连续的 32 个值。若必须保留连续八列的线程片段，可以尝试对齐的向量写回或共享内存重排。实际指令也可能被编译器向量化，要先确认生成的是哪种访问。",
+          "research_query": "site:docs.nvidia.com CUDA global memory strided access 32byte sectors threads consecutive output row stores coalesced shared",
+          "references": [
+            {
+              "title": "2.3. Writing SIMT Kernels — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html"
+            }
+          ]
+        },
+        {
+          "question": "线程从共享内存取自己的八个 B 元素时，为什么有时改了行宽、加了 padding，八路冲突还是存在？",
+          "answer": "先假设 warp 的 32 个线程在同一行读标量，第 t 个线程这次读 `B[k][8t+j]`，j 固定。在 32 个 bank、每个 FP32 字连续映射的模型里，bank 号是 `(行起点+8t+j) mod 32`。它只会取四个不同的值，每个 bank 同时服务八个不同地址，形成八路冲突。\n\n给行尾多加一列，只会把这一整行的起点移动一个固定偏移，线程之间依然相差 8 个字，所以冲突程度不变。可以重排共享数组，让固定 j 时相邻线程访问相邻位置，或改变每个线程领取的逻辑列。向量加载则要按硬件拆出的实际事务重新推算。",
+          "research_query": "site:docs.nvidia.com CUDA shared memory bank conflict same bank stride 8 32-bit broadcast scalar memory coalescing addresses",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html?highlight=bank+conflict"
+            }
+          ]
+        },
+        {
+          "question": "如果 K 只有 1 或 2，线程做 8×8 外积的输入复用仍然很好，为什么提速可能很小？",
+          "answer": "因为前面比较的是每轮读取 A、B 的成本，最终输出的写入还没算进来。K 为 1 时，64 个结果只做 64 次 FMA，却要写 64 个 FP32 数。即使每一份输入都能无限复用，单看写回就有 256 字节，相对 128 次浮点运算只有 0.5 FLOP/字节。如果旧 C 也要读，强度还会更低。\n\nK 很大时，这 64 个值能在寄存器里累计很多轮，写回成本被充分分摊。K 极小时，放大线程片段反而可能让独立线程数偏少，加载与写回的固定安排也更显眼。这类形状应优先看输出连续性、能否和下一步融合，以及是否有足够任务并行执行。",
+          "research_query": "site:docs.nvidia.com CUDA matrix multiply multi thread 1D 2D thread level hierarchical register blocking outer product shared memory throughput small K",
+          "references": [
+            {
+              "title": "CUDA C++ Best Practices Guide",
+              "url": "https://docs.nvidia.com/cuda/pdf/CUDA_C_Best_Practices_Guide.pdf#page=50"
+            }
+          ]
+        },
+        {
+          "question": "把这份 8×8 的 CUDA Core 实现换成 Tensor Core，能让每个线程独自发一条 8×8 的矩阵乘指令吗？",
+          "answer": "以常见的 warp 级 WMMA 为例，一组线程共同持有输入和累加片段，按相同参数协作执行整块矩阵乘加。拿 `16×16` 的输出片段看，总共有 256 个元素，由 32 个线程共同持有时平均每线程 8 个输出元素。这与每个线程自行控制一个连续 8×8 子矩阵的约定不同。\n\n迁移时应先选目标架构支持的指令形状与类型，然后安排 warp 覆盖哪些输出片段、数据如何载入以及怎样写回。WMMA 的片段内部元素与逻辑坐标的对应关系还可能依赖架构。若要按特定行列加偏置，不能直接把线程本地数组下标当作全局坐标使用。",
+          "research_query": "site:docs.nvidia.com CUDA C++ warp matrix functions WMMA fragment distributed across threads layout unspecified stores tensor cores",
+          "references": [
+            {
+              "title": "Parallel Thread Execution ISA Version 6.5",
+              "url": "https://docs.nvidia.com/cuda/archive/10.2/parallel-thread-execution/index.html"
+            }
+          ]
+        },
+        {
+          "question": "能用同一份代码编译出 4×4、8×8 和 16×16 三个版本，直接看寄存器和溢写有什么变化吗？",
+          "answer": "可以用下面的单 warp 实验隔离外积累加。只启动一个 32 线程块，A 按 K 行、R 列存，B 按 K 行、`32R` 列存，各线程负责 R 行与间隔 32 的 R 列，输出按代码中的打包次序排列。\n\n```cuda\ntemplate<int R>\n__global__ void micro(const float* a, const float* b,\n                      float* out, int klen) {\n    int lane = threadIdx.x;\n    float c[R][R] = {};\n    for (int k=0; k<klen; ++k) {\n        float av[R], bv[R];\n        #pragma unroll\n        for (int i=0; i<R; ++i) {\n            av[i] = a[k*R+i];\n            bv[i] = b[(k*R+i)*32+lane];\n        }\n        #pragma unroll\n        for (int i=0; i<R; ++i) {\n            #pragma unroll\n            for (int j=0; j<R; ++j)\n                c[i][j] = fmaf(av[i], bv[j], c[i][j]);\n        }\n    }\n    #pragma unroll\n    for (int i=0; i<R; ++i) {\n        #pragma unroll\n        for (int j=0; j<R; ++j)\n            out[(i*R+j)*32+lane] = c[i][j];\n    }\n}\ntemplate __global__ void micro<4>(const float*, const float*, float*, int);\ntemplate __global__ void micro<8>(const float*, const float*, float*, int);\ntemplate __global__ void micro<16>(const float*, const float*, float*, int);\n```\n\n用 NVRTC 12.9.86、`--gpu-architecture=sm_80` 和 `--ptxas-options=-v` 编译，三个版本分别用了 40、96、255 个寄存器。前两版溢写为零，16×16 版报告 spill stores 和 spill loads 各 288 字节。这是这个小实验的静态编译报告，循环真实执行产生的流量还取决于 K 和动态路径。",
+          "research_query": "site:docs.nvidia.com CUDA compiler nvrtc ptxas options verbose registers spill reports array unrolling local memory optimization",
+          "references": [
+            {
+              "title": "1. Introduction — NVRTC 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/nvrtc/"
+            }
+          ]
+        },
+        {
+          "question": "我把每线程 4×4 改成 8×8，运行快了一倍。这能证明单纯增加寄存器复用就值一倍吗？",
+          "answer": "先看实验还改变了什么。若每块仍为 256 个线程，线程排列是 `16×16`，那么输出块从 `64×64` 扩大到 `128×128`。每块会读不同大小的输入，整个输出网格的任务数也可能变为原来的四分之一。复用、块间重复读取、调度次数和边缘效率一起变了，无法只把收益归给寄存器。\n\n我会再做一组固定输出块的比较。比如同样覆盖 `64×64`，分别用 256 个线程配 4×4 和 64 个线程配 8×8。结合两组实验观察每个有效输出需要的共享加载、独立乘加数、寄存器占用和活跃 warp 数。第二组也改变了线程数，只有把这些共同变化说明白，结论才有适用范围。",
+          "research_query": "site:docs.nvidia.com CUDA GEMM performance threadblock tile shapes benchmark changing same number output warp tuning profiler throughput best practices",
+          "references": [
+            {
+              "title": "Achieving High Performance — cuBLASDx",
+              "url": "https://docs.nvidia.com/cuda/cublasdx/performance.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:developer.nvidia.com CUTLASS thread level GEMM outer product register tile 2D thread register reuse arithmetic intensity | site:docs.nvidia.com cutlass thread level GEMM 2D register reuse independent instructions large accumulator tile tradeoffs",
+      "references": [
+        {
+          "title": "CUTLASS: Fast Linear Algebra in CUDA C++ | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/?p=8708"
+        },
+        {
+          "title": "Efficient GEMM in CUDA — NVIDIA CUTLASS Documentation",
+          "url": "https://docs.nvidia.com/cutlass/4.8.0/media/docs/cpp/efficient_gemm.html"
+        }
+      ],
+      "spoken": "在普通 CUDA Core 的分块 GEMM 中，一个线程可以用一小块输出做外积累加。固定 k，从 A 取 8 行在这一列的数，从 B 取这一行的 8 个数。每个 A 都能和每个 B 配对，于是 16 个输入标量可以更新 64 个结果。只要这 64 个累加器留在寄存器里，跑完 K 才写回，就能反复利用输入。",
+      "detail": "`4×4` 每轮取 8 个标量、做 16 次 FMA，平均每个输入对应 2 次 FMA。`8×8` 每轮取 16 个、做 64 次，平均变成 4 次。更多相互独立的累加链还给编译器留出了交错发射指令的空间。这里衡量的是寄存器入口处的复用，不能直接换算成显存带宽或运行时间。\n\n代价是 FP32 输出部分就从 16 个累加器增加到 64 个，还要保存操作数、指针和循环状态。若活跃线程数下降、出现溢写，或者矩阵边缘装不满这块输出，收益就可能反转。8 是一个可测试的选择，具体取值还取决于线程布局和硬件。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG041-Q02",
+        "infra:IG063-Q01"
+      ]
+    },
+    {
+      "prompt": "一个 GEMM tile 里面究竟做了多少次计算？如果给你 `BM=128、BN=64、BK=32`，请分别算一轮 K 分块、整个输出块和完整矩阵乘的工作量。",
+      "title": "从一个 tile 推到整个 GEMM 的运算量",
+      "probes": [
+        {
+          "question": "长度为 32 的点积明明只要 32 次乘法和 31 次加法，为什么刚才按 64 次算？",
+          "answer": "若把第一项乘积直接赋给结果，再把剩下 31 项加进去，数学表达式确实可以用 63 次标量运算完成。高性能 GEMM 常从零累加器开始，每步做 `acc=fma(a,b,acc)`，32 次 FMA 按每次两项工作计为 64 FLOPs。若这是第二个 K 分块，第一项还需要和上一块留下的部分和相加。\n\n所以整条点积从表达式数最少标量乘加可以写成 `2K−1`，而库性能通常统一用 `2K` 对应硬件乘加口径。K 等于 1 时两种计数差得很明显。报告吞吐时必须统一分子和比较对象的约定，不能把更换计数口径说成算法提速。",
+          "research_query": "site:docs.nvidia.com FMA FLOPs GEMM multiply add count two operations dot product K - 1 additions first initialize zero",
+          "references": [
+            {
+              "title": "Matrix Multiplication Background User's Guide",
+              "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html"
+            }
+          ]
+        },
+        {
+          "question": "若 `M=130、N=70、K=33`，仍然使用题中的块，最右下角最后一轮到底有多少有效乘加？",
+          "answer": "行方向先覆盖 128 行，只剩 2 行。列方向先覆盖 64 列，只剩 6 列。归约方向第一轮处理完 32 项，最后一轮只剩 1 项。因此最右下角的最后一轮实际上只需要 `2×6×1=12` 次有效乘加。若内核坚持把这一轮按完整的 `128×64×32` 算完，就会产生大量乘零或结果被忽略的操作。\n\n整题有效量是 `2×130×70×33=600600` FLOPs。假设三个方向都按整块补齐，执行规模变成 `2×256×128×64=4194304` FLOPs，有效比例约 14.3%。若实现有专门尾部路径或按更小指令片段跳过无效项，实际浪费会更少。",
+          "research_query": "site:docs.nvidia.com GEMM matrix multiplication quantization tile 4096 4097 useful FLOPS wasted computation padding dimensions example",
+          "references": [
+            {
+              "title": "Matrix Multiplication Background",
+              "url": "https://docs.nvidia.com/deeplearning/performance/pdf/Matrix-Multiplication-Background-User-Guide.pdf#page=14"
+            }
+          ]
+        },
+        {
+          "question": "把完整 K 切成 8 份并行算同一个输出块，原来的乘加量变成八倍了吗？最后归约又加了多少工作？",
+          "answer": "每份只负责原来八分之一的 K，假设可以整除，所有分片的点积工作加起来还是 `2BM·BN·K`。多出来的是同一个输出位置会有 8 个局部和。要把它们合成一个数，最少额外做 7 次标量加法。`128×64` 的输出块对应 `7×8192=57344` 次额外加法。\n\n以 K 为 1024 为例，这些加法只相当于原来 16777216 FLOPs 的约 0.34%。但各片段若先把 FP32 部分和写出，8 份就占 `8×8192×4=256 KiB`，后续还要读回。归约看似算量很小，真正拖慢速度的可能是临时存储、同步和额外启动。",
+          "research_query": "site:docs.nvidia.com CUTLASS split K reduction extra addition partial accumulators separate reduction kernel parallel K GEMM workspace",
+          "references": [
+            {
+              "title": "Efficient GEMM in CUDA — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/4.3.1/media/docs/cpp/efficient_gemm.html"
+            }
+          ]
+        },
+        {
+          "question": "如果 A、B、C 都是复数矩阵，`2MNK` 还能直接拿来报实数 FLOPs 吗？",
+          "answer": "把一次复数乘加展开就能看到差别。设两个输入是 `a+bi` 和 `c+di`，乘积实部是 `ac−bd`，虚部是 `ad+bc`。传统展开包含四次实数乘法、两次实数加减。再把实部和虚部分别加进已存在的累加器，还要两次加法，一共约 8 次实数操作。\n\n因此常规复数 GEMM 用实数 FLOPs 报告时，主项通常写成 `8MNK`，题中一轮就是 `8×128×64×32=2097152`。这属于等效工作量。某些复数乘法会用更多加法换较少乘法，实际指令组合可以不同，比较时要注明是复数乘加次数还是折算后的实数操作数。",
+          "research_query": "site:docs.nvidia.com cublas complex GEMM 8 FLOPs complex multiplication real imaginary operations cgemm 3m",
+          "references": [
+            {
+              "title": "cuBLAS Library",
+              "url": "https://docs.nvidia.com/cuda/archive/8.0/pdf/CUBLAS_Library.pdf#page=68"
+            }
+          ]
+        },
+        {
+          "question": "换成 INT8 后，一条 `dp4a` 能做四个乘法。一个 tile 的指令数和运算数该怎样分开报？",
+          "answer": "`dp4a` 的一个线程实例把两组各四个 8 位整数对应相乘，再把内积累加到一个 32 位整数里。K 为 32 时，每个输出位置需要 8 次这样的四路点积操作。8192 个输出总计需要 `8192×8=65536` 个线程级 `dp4a` 实例，前提是四个元素都有效，打包也已经准备好。\n\n若按一次整数乘和一次整数加各计一个操作，等效工作量仍是 524288 个整数操作，应使用 OPS 或 TOPS 的口径。指令实例数、warp 发射条数和标量等效操作数是不同指标。额外的打包、尺度恢复和输出转换若要计入，也应该分别说明。",
+          "research_query": "site:docs.nvidia.com cuda __dp4a four element dot product signed 8 bit accumulator int32 instruction four products",
+          "references": [
+            {
+              "title": "13. Integer Intrinsics — CUDA Math API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-math-api/cuda_math_api/group__CUDA__MATH__INTRINSIC__INT.html"
+            }
+          ]
+        },
+        {
+          "question": "用了 2:4 结构化稀疏，一半权重已经是零，为什么性能表仍然可能按稠密矩阵的 `2MNK` 计算吞吐？",
+          "answer": "有些性能表要回答的是“在相同时间里完成了多大规模的原始矩阵乘任务”，于是用稠密等效工作量作分子。若满足指定方向上每四个值只需保留两个的结构，并按硬件要求压缩，稀疏矩阵指令可以跳过一部分零乘法。题中一轮按稠密口径是 262144 次乘加，按实际保留的一半非零位置算约为 131072 次。\n\n两种分子对应同一次运行，等效吞吐自然能相差两倍。要和设备峰值对比，必须说明用的是稀疏等效峰值还是稠密峰值。普通稠密内核输入碰巧有一半零并不会自动跳算，而且稀疏路径还要读取位置元数据，模型质量也取决于权重如何稀疏化。",
+          "research_query": "site:developer.nvidia.com structured sparsity tensor cores 2:4 twice compute throughput effective TOPS sparse GEMM values metadata",
+          "references": [
+            {
+              "title": "Accelerating Inference with Sparsity Using the NVIDIA Ampere Architecture and NVIDIA TensorRT | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/?p=34218"
+            }
+          ]
+        },
+        {
+          "question": "MoE 的几个专家收到的词元数不同，做 grouped GEMM 时能用专家数乘最大矩阵的 FLOPs 吗？",
+          "answer": "对第 e 个专家，实际矩阵形状是 `Mₑ×Kₑ` 和 `Kₑ×Nₑ`，有效量应当逐组求和 `Σₑ2MₑNₑKₑ`。如果各专家的 N、K 相同，就只需累加实际路由到各专家的行数。比如三个专家分别收到 100、20、8 行，总量按 128 行计算。按三倍最大值会把工作量报成 300 行。\n\n若实现真把所有组补到 100 行再做普通批量矩阵乘，300 行可以描述这部分执行规模。分组内核往往按各自形状分配 tile，仍有局部尾块开销。另一个容易混淆的是 top-k 路由，同一个输入词元送到两个专家，就会贡献两次实际计算，不能只数去重后的词元。",
+          "research_query": "site:docs.nvidia.com CUTLASS grouped GEMM scheduling different M N K tile problem size groups persistent performance",
+          "references": [
+            {
+              "title": "Grouped Kernel Schedulers — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/latest/media/docs/cpp/grouped_scheduler.html"
+            }
+          ]
+        },
+        {
+          "question": "把一个 3×3 卷积改写成隐式 GEMM，原来的 K 和输出块里的一行分别代表什么？",
+          "answer": "对普通非分组前向卷积，虚拟矩阵的一行对应一个样本的一个输出空间位置，一列对应一个输出通道。沿 K 聚合的是这个位置的所有卷积核偏移和输入通道。若批量为 B，输出空间为 `P×Q`，输入输出通道为 Cin、Cout，则 `M=B·P·Q`、`N=Cout`、`K=9Cin`。\n\n例如 Cin 为 64，K 就是 576。一个覆盖 128 个输出位置、64 个输出通道的完整块，需要 `128×64×576` 次乘加。隐式实现按需从原特征图取对应的输入片段，不必把展开后的大矩阵真实写入显存。边界填零与卷积步幅会影响寻址和实际有效项。",
+          "research_query": "site:docs.nvidia.com deep learning performance convolution implicit GEMM forward virtual matrix dimensions NPQ K CRS FLOPs",
+          "references": [
+            {
+              "title": "Convolutional Layers User's Guide",
+              "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-convolutional/index.html"
+            }
+          ]
+        },
+        {
+          "question": "知道整次 GEMM 有 268435456 FLOPs 和设备峰值，就能估出最快几微秒吗？",
+          "answer": "假设对应精度的峰值为 100 TFLOP/s，算力给出的时间下界是 `268435456/10¹⁴≈2.68 μs`。题中 `512×1024` 的 A、`1024×256` 的 B 和 `512×256` 的 C 若均为半精度，输入各读一次、输出写一次，共 1835008 字节。按 1 TB/s 的带宽，最低搬运时间约 1.84 微秒。\n\n在这些假设下，计算与访存可以重叠，理想下界取较大的 2.68 微秒。它不能当作实测预测。整个网格只有 16 个输出块，很可能根本占不满设备。若输入已经驻留在缓存中，还要替换掉原先假设的显存流量，重新估计各层传输。",
+          "research_query": "site:docs.nvidia.com deep learning performance roofline arithmetic intensity lower bound bandwidth peak compute GEMM math memory time",
+          "references": [
+            {
+              "title": "Get Started With Deep Learning Performance",
+              "url": "https://docs.nvidia.com/deeplearning/performance/pdf/Getting-Started-With-Deep-Learning-Performance.pdf#page=4"
+            }
+          ]
+        },
+        {
+          "question": "训练一个线性层，前向是 `C=AB`。把对 A、B 的反向梯度也算进去，是不是刚好前向的三倍？",
+          "answer": "令上游梯度 `G=∂L/∂C`，形状与 C 相同。若两边都需要梯度，`dA=GBᵀ` 的输出形状是 `M×K`，归约长度为 N。`dB=AᵀG` 的输出是 `K×N`，归约长度为 M。两次各约 `2MNK` FLOPs，连同前向合计约 `6MNK`，所以只看这三次稠密矩阵乘，确实是三倍。\n\n耗时未必是三倍。三次乘法的输出块数、归约长度、访存布局和对齐情况不同，可能各自适合不同内核。若某一侧被冻结且不需要求导，就能省掉对应的那次乘法。偏置梯度、激活函数、分布式归约和检查点重算则另行计入。",
+          "research_query": "site:docs.nvidia.com fully connected layers forward backward activation gradient weight gradient GEMM dimensions same work performance deep learning",
+          "references": [
+            {
+              "title": "Linear/Fully-Connected Layers User's Guide",
+              "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-fully-connected/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com matrix multiplication math operations two floating point operations per multiply-add 2 M N K CUDA performance",
+      "references": [
+        {
+          "title": "Matrix Multiplication Background",
+          "url": "https://docs.nvidia.com/deeplearning/performance/pdf/Matrix-Multiplication-Background-User-Guide.pdf#page=6"
+        }
+      ],
+      "spoken": "先说清 tile 指的是一次沿 K 的更新，还是一块最终写回的输出。`128×64` 共有 8192 个输出位置，每个位置在本轮都要做长度为 32 的点积累加。因此一轮是 `8192×32=262144` 次乘加。一次乘法加一次加法按两个浮点操作算，就是 524288 FLOPs。",
+      "detail": "若完整 K 为 1024，一块输出还要连续更新 `1024/32=32` 轮，所以整个输出块是 `2×128×64×1024=16777216` FLOPs。K 没有因为分块而被重复计算，每轮只负责不同的一段。\n\n举例把 M、N 取成 512、256，网格共有 `4×4=16` 个完整输出块。相乘得到 268435456 FLOPs，恰好与 `2MNK` 一致。以上是无额外输出处理的稠密实数 GEMM 的常用计数。若最后一块补零，硬件可能多算一些填充项，统计时要区分有效工作和实际发出的指令。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG041-Q06"
+      ]
+    },
+    {
+      "prompt": "当 GEMM 的 K 远大于 M 或 N 时，内层循环会发生什么变化？寄存器会随 K 增长吗，哪些情况下值得沿 K 并行？",
+      "title": "长 K 循环的寄存器压力与归约并行",
+      "probes": [
+        {
+          "question": "能不能设计一个编译实验，把 K 变长和同时使用多个部分和对寄存器的影响区分开？",
+          "answer": "让 K 作为运行时参数，U 作为编译时独立累加链数。这里用一个 32 线程块，每个线程计算一列点积，两个输入都是 `[K,32]` 的小型实验矩阵。为简化尾部，只传能被 16 整除且下标在 int 范围内的 K。\n\n```cuda\ntemplate<int U>\n__global__ void dot(const float* a, const float* b,\n                    float* out, int K) {\n    int x = threadIdx.x;\n    float acc[U] = {};\n    #pragma unroll 1\n    for (int i=0; i<K; i+=U) {\n        #pragma unroll\n        for (int j=0; j<U; ++j) {\n            int p = (i+j)*32+x;\n            acc[j] = fmaf(a[p], b[p], acc[j]);\n        }\n    }\n    float sum = 0.f;\n    #pragma unroll\n    for (int j=0; j<U; ++j) sum += acc[j];\n    out[x] = sum;\n}\ntemplate __global__ void dot<1>(const float*,const float*,float*,int);\ntemplate __global__ void dot<4>(const float*,const float*,float*,int);\ntemplate __global__ void dot<16>(const float*,const float*,float*,int);\n```\n\n以 NVRTC 12.9.86、`sm_80`、`--ptxas-options=-v` 编译，U 为 1、4、16 的版本分别使用每线程 12、22、32 个寄存器。同一版本无论传 K 为 1024 还是 65536，用的是同一份编译资源报告。改变 U 时，活跃的部分和、加载与地址指令都可能变化，所以寄存器差值不用恰好等于新增累加器数。",
+          "research_query": "site:docs.nvidia.com NVRTC cuda ptxas compiler --ptxas-options num registers per thread resource usage dynamic loop",
+          "references": [
+            {
+              "title": "NVRTC - CUDA Runtime Compilation",
+              "url": "https://docs.nvidia.com/cuda/archive/12.2.0/pdf/NVRTC_User_Guide.pdf#page=25"
+            }
+          ]
+        },
+        {
+          "question": "Sliced-K 和 Split-K 都沿 K 拆，哪一个能让原来只跑在一个 SM 上的输出块分给多块 SM？",
+          "answer": "通常说的 Sliced-K 是在同一线程块内部，让不同 warp 负责 K 方向的不同部分。它们计算同一输出范围的局部和，再在块内通过共享内存和同步完成归约。这样能让一个块里的更多 warp 有活干，但这个普通线程块仍调度到一个 SM 上，无法仅靠内部切片把它散到其他 SM。\n\n跨线程块的 Split-K 则会把多段 K 分配给不同 CTA，给调度器更多独立任务，因此有机会使用多个 SM。代价是不同 CTA 的累加器无法直接互读，需要额外归约、原子更新或有序写回。判断问题是块内参与线程太少，还是全网格块数不足，决定优先选哪种。",
+          "research_query": "site:docs.nvidia.com CUTLASS sliced-K vs split-K partitions warps reduction within threadblock shared memory inter CTA",
+          "references": [
+            {
+              "title": "Efficient GEMM in CUDA — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/4.8.0/media/docs/cpp/efficient_gemm.html"
+            }
+          ]
+        },
+        {
+          "question": "完整点积的结果明明能放进 FP16，为什么切成几份、每份都用 FP32 乘加后，最后还可能溢出？",
+          "answer": "要看每份部分和在什么时刻被转成输出类型。例如点积前半段得到 80000，后半段得到 −79999，最终结果只有 1。若两段都在 FP32 中合并，再把 1 转为 FP16，可以正常表示。若各自先写为 FP16，两个中间值会超出范围，一正一负的无穷再相加就可能出现 NaN。\n\n部分和的存储精度和最终归约精度，与乘法内部的累加精度同样重要。可以让工作区与部分和归约都保持 FP32，只在全部分片合并之后转成目标类型。代价是中间结果更大。定位这类问题时，用含大幅相消的输入，比较关闭和开启 K 切分后的结果，比只测小幅随机数更有效。",
+          "research_query": "site:docs.nvidia.com cublas split-K GEMM reduction scheme in-place compute type output type accumulation precision splitk num",
+          "references": [
+            {
+              "title": "cuBLAS",
+              "url": "https://docs.nvidia.com/cuda/archive/10.2/cublas/"
+            }
+          ]
+        },
+        {
+          "question": "如果原算子是 `Y=ReLU(αAB+βC+b)`，各段做完自己的部分和就顺手加偏置、做激活，再相加可以吗？",
+          "answer": "把每段的矩阵乘结果记成 `Pᵣ`，原式要求 `ReLU(αΣPᵣ+βC+b)`。线性缩放 α 在实数计算下可以分配到每段，但每段都加一次偏置和旧 C，就会把这两项重复加上分片数次。非线性激活更不能分配到各个加数上。\n\n只看一个位置，令 α 为 1、其余附加项为零，两段分别给出 3 和 −5。先合并再激活得到 0，逐段激活再合并却得到 3。通常把旧 C、偏置和激活留给最终归约的输出阶段，确保只执行一次。若用原子累加，还要保证所有段完成后才启动依赖完整结果的激活。",
+          "research_query": "site:docs.nvidia.com CUTLASS split K parallel reduction epilogue alpha beta nonlinear activation apply after accumulation partial results gemm",
+          "references": [
+            {
+              "title": "Custom epilogue fusions for GEMMs — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/latest/media/docs/operators/tutorials/001_gemm_with_fused_epilogue.html"
+            }
+          ]
+        },
+        {
+          "question": "直接让每个分片 `atomicAdd` 到输出，看起来比单独开归约内核简单。什么时候你还会选额外的工作区？",
+          "answer": "原子加法能保证同一位置的更新不会互相丢失。分片数少、输出量适中、写入冲突不严重时，直接加到事先清零的 FP32 缓冲区可以省掉一份较大的部分和存储。不过大量线程块争用少数地址时，更新需要依次完成，增加并行反而可能堵在写回处。\n\n另外，原子更新不保证各个浮点部分和按固定顺序到达，结果末位可能随调度变化。若需要固定归约顺序、较高精度累加，或者要在最后一次性融合偏置和激活，我会让每段写独立槽位，再由一个归约内核按明确顺序读取。比较时应把清零、工作区读写和最后的转换一起计时。",
+          "research_query": "site:docs.nvidia.com cuda atomicAdd floating point atomic operations read add write serialization memory nondeterministic order threads",
+          "references": [
+            {
+              "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+            }
+          ]
+        },
+        {
+          "question": "K 都是 65536，`M=1,N=65536` 和 `M=N=32` 会因为 K 很长就选同样的分片数吗？",
+          "answer": "不会。先按列方向每块负责 128 列估算，第一个问题可以自然产生 512 组列任务。M 只有 1，更接近矩阵向量乘，大矩阵里的权重很难沿行复用。若这些任务已经提供足够并行度并接近可用带宽，继续拆 K 只会增加部分和读写。\n\n第二个问题的输出总共 1024 个元素，常规矩阵乘的输出块可能只有一个。即便一块内已经让多个 warp 合作，也无法给其他 SM 足够多任务。这里可用跨块归约把长 K 摊开，再比较新增并行和合并成本。K 决定可拆分的工作长度，M、N 决定不用额外归约就有多少任务。",
+          "research_query": "site:docs.nvidia.com CUDA GEMV memory bound one dimension equal 1 M N tall skinny K arithmetic intensity matrix multiplication",
+          "references": [
+            {
+              "title": "Matrix Multiplication Background",
+              "url": "https://docs.nvidia.com/deeplearning/performance/pdf/Matrix-Multiplication-Background-User-Guide.pdf#page=6"
+            }
+          ]
+        },
+        {
+          "question": "如果只有一个非常长的点积，先让一个 warp 合作算，K 又不能被 32 整除，怎样保证尾部和归约都正确？",
+          "answer": "可以让每个 lane 从自己的编号起步，每次跨 32 个元素，先在寄存器里累计自己的部分和。下面假设恰好一个完整 warp 处理两条连续向量，所有线程都参加归约。没有领到输入的线程也保留初始值零。\n\n```cuda\nextern \"C\" __global__ void warp_dot(const float* a,\n    const float* b, float* out, int K) {\n    int lane = threadIdx.x;\n    float z = 0.f;\n    for (size_t k=lane; k<size_t(K); k+=32)\n        z = fmaf(a[k], b[k], z);\n    for (int d=16; d>0; d/=2)\n        z += __shfl_down_sync(0xffffffffu, z, d);\n    if (lane==0) out[0] = z;\n}\n```\n\n以 `<<<1,32>>>` 启动，K 为 35 时只有前 3 个线程多读一次。不能让没数据的 lane 提前返回后，仍让其他线程把它们当作有效来源。最终只有 lane 0 持有这里需要写出的完整和。",
+          "research_query": "site:docs.nvidia.com CUDA warp reduce shuffle down sync dot product all active mask lane predication long K | site:developer.nvidia.com using CUDA warp level primitives __shfl_down_sync full mask reduction",
+          "references": [
+            {
+              "title": "Using CUDA Warp-Level Primitives | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/using-cuda-warp-level-primitives/"
+            }
+          ]
+        },
+        {
+          "question": "把上面的 warp 点积套到行主序 GEMM，让每个 lane 处理一个 k，会不会把原本连续的加载打散？",
+          "answer": "看同一条指令中 lane 的下标。固定输出 `C[i,j]` 后，lane t 读取 `A[i*K+k+t]`，这组 A 是连续的。但对应的 B 是 `B[(k+t)*N+j]`，相邻 lane 跨 N 个元素。N 很大时，一次加载可能要访问许多分散的内存扇区。向量点积里的两个输入都连续，在这里不一定成立。\n\n若 B 会被反复使用，可以预先把它按 K 连续的形式打包，把打包时间摊到多次调用。也可以先让线程沿 N 协作读取一块连续的 B，写到适合归约的共享布局后再分工。K 切分虽然增加了计算并行度，却要同时为两边输入设计加载路径。",
+          "research_query": "site:docs.nvidia.com CUDA GEMM transpose B column access dot product warp stride coalesced shared memory transpose optimized",
+          "references": [
+            {
+              "title": "2.3. Writing SIMT Kernels — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html"
+            }
+          ]
+        },
+        {
+          "question": "长点积切成树形归约以后，精度一定比从头顺序加更差吗？",
+          "answer": "不一定。顺序累加时，后面的小量可能加到一个已经很大的部分和上，低位在每次舍入时逐渐丢失。平衡的树形归约让每个输入到最终结果的加法路径从约 K 次缩短到约 `log₂K` 次，有时反而能保留更多小量。另一方面，正负项的配对顺序也会改变相消发生的时刻。\n\n用 FP32 看 `[10⁸,1,−10⁸,1]`，从左到右累加可能得到 1。先合并相邻两对再相加可能得到 0。若先让两个大数相消、再加两个 1，则能得到真实值 2。应针对输入分布与高精度结果比较，尤其在真实值接近零时看绝对误差。固定归约顺序能改善复现性，却不自动保证误差最小。",
+          "research_query": "site:docs.nvidia.com cuBLAS numerical behavior split k reduction floating point non associative reproducibility results accumulate compute type",
+          "references": [
+            {
+              "title": "cuBLAS",
+              "url": "https://docs.nvidia.com/cuda/archive/10.2/cublas/"
+            }
+          ]
+        },
+        {
+          "question": "现在有一个 8 MiB 的临时空间上限。对 `M=N=256` 的长 K 矩阵乘，你会怎样筛选并行切分数？",
+          "answer": "按一种最简单的工作区布局，每个分片保存完整的 FP32 局部输出，单份占 `256×256×4=262144` 字节，即 256 KiB。8 MiB 理论上能放 32 份。实际还要给对齐、其他临时状态留空间，并检查所选算法是否支持对应的归约方式，不能只凭这道除法认定 32 份可用。\n\n接着看不切分时有多少输出块，K 方向又有多少个完整的计算块。把切分数从 1、2、4 逐步增加，优先试能显著减少空闲且每段仍有多轮计算的方案。cuBLASLt 可以检查具体算法的切分和归约配置，最后按完整乘法加归并的时间挑选，同时核对误差与分配上限。",
+          "research_query": "site:docs.nvidia.com cublasLt CUBLASLT_ALGO_CONFIG_SPLITK_NUM reduction scheme workspace heuristic check size",
+          "references": [
+            {
+              "title": "cuBLAS",
+              "url": "https://docs.nvidia.com/cuda/pdf/CUBLAS_Library.pdf#page=211"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com cutlass efficient gemm sliced k split k reduction low threadblock parallelization accumulator registers occupancy | site:docs.nvidia.com cuda loop unrolling registers compiler ptxas live variables instructions compile time",
+      "references": [
+        {
+          "title": "Efficient GEMM in CUDA — NVIDIA CUTLASS Documentation",
+          "url": "https://docs.nvidia.com/cutlass/4.3.1/media/docs/cpp/efficient_gemm.html"
+        },
+        {
+          "title": "5.5. Improving CUDA Compilation Time — CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/archive/13.5.0/cuda-programming-guide/05-appendices/compile-time.html"
+        }
+      ],
+      "spoken": "K 是每个输出点积的长度。固定 `BM、BN、BK` 时，K 增大会让主循环多跑 `ceil(K/BK)` 轮，累加器活得更久，但它本身的个数仍由每个线程负责多少输出决定。相同的已编译内核用运行时参数传入不同 K，每线程静态寄存器分配通常不变。",
+      "detail": "例如 `M=N=128、BK=32`，K 从 1024 增长到 65536，循环从 32 轮变成 2048 轮。若每块负责整个 `128×128` 输出，始终只有一个块可供调度。每个累加结果要等上一轮，其他 SM 却可能一直空闲。这比单纯担心寄存器数更直接。\n\n为了隐藏依赖，手动引入多个部分和、更深预取或激进展开，才可能让更多操作数同时存活并造成溢写。先看另外一个输出维能否提供足够多块。任务不够时可用块内分 K 的归约，或让多个线程块分别算部分和再合并。选择取决于新增并行能否抵消归约和中间读写。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG043-Q03"
+      ]
+    },
+    {
+      "prompt": "同一个大模型的线性层，为什么在预填充和逐词解码时常要选不同的矩阵乘内核？请从矩阵形状、权重复用和实际并发量来说明。",
+      "title": "预填充和解码怎样选择矩阵乘内核",
+      "probes": [
+        {
+          "question": "一个 `4096×4096` 的半精度权重矩阵，单词元解码和一次处理 64 个词元，按理想读写量算能差多少？",
+          "answer": "这份权重有 `4096²` 个元素，半精度占 32 MiB。只处理一行时，约做 3355 万次浮点运算，输入和输出各占 8 KiB。若权重从显存完整读取一次，算术强度接近 1 FLOP/字节。一次处理 64 行时，矩阵乘工作量增至 64 倍，但理想情况下仍然只加载同一份 32 MiB 权重。\n\n此时输入和输出各为 512 KiB，总流量约 33 MiB，强度约 `64×32/33≈62.1` FLOP/字节。它说明把 64 行放进一次矩阵乘有机会显著提高吞吐。实际权重能否只从显存加载一次，取决于分块、缓存和执行次序，不能由此推出每个请求的延迟降低 64 倍。",
+          "research_query": "site:docs.nvidia.com transformer matrix multiply fully connected linear layers FLOPs bytes batch size FP16 arithmetic intensity bandwidth batch",
+          "references": [
+            {
+              "title": "Get Started With Deep Learning Performance",
+              "url": "https://docs.nvidia.com/deeplearning/performance/pdf/Getting-Started-With-Deep-Learning-Performance.pdf#page=4"
+            }
+          ]
+        },
+        {
+          "question": "不同请求已经生成的长度完全不一样，它们的新词还能放进同一次矩阵乘吗？这样会不会让请求互相看到内容？",
+          "answer": "可以把本轮每条请求的新隐藏状态堆成 `[B,D]`，一起乘同一个投影矩阵。第 i 行的结果就是 `xᵢW`，线性变换不沿批量维相互求和，所以行与行之间不会混合。只要它们使用同一套权重和兼容的计算方式，历史长短不影响这次投影。\n\n真正要区分请求的是注意力阶段。每个查询要按自己的序列编号、位置和缓存范围读取 K、V，不能对所有请求拼起来的历史无条件做一次共同归一化。调度器可以在一轮结束后移走完成的请求，再补入新请求，让下一轮投影矩阵继续保持足够多的有效行。",
+          "research_query": "site:arxiv.org continuous batching Orca iteration level scheduling generative transformer models selective batching prefill decode ORCA USENIX | site:usenix.org Orca Distributed Serving System iteration level scheduling selective batching transformer yu",
+          "references": [
+            {
+              "title": "Orca: A Distributed Serving System for {Transformer-Based} Generative Models",
+              "url": "https://www.usenix.org/conference/osdi22/presentation/yu"
+            }
+          ]
+        },
+        {
+          "question": "当前有 16 个请求在逐词生成，又来了一条 4096 词的提示。把它分成每块 256 个词，能给线性层带来什么变化？",
+          "answer": "若把这一轮的 256 个预填充词元和 16 个新生成词元送入同一个投影层，就可以组成 M 为 272 的矩阵乘。权重读入后能同时处理两类输入，避免为了 16 个解码词单独再跑一遍整套小矩阵投影。注意力仍需使用各自的历史长度和可见范围，分块提示词还要读取前面块的缓存。\n\n相比一次处理全部 4096 个提示词，分块能让已经开始返回文字的请求更早得到下一次执行机会。块太小会让预填充本身反复启动小矩阵乘，块太大又会拉长单轮时间。选择时可以先给相邻输出词之间的等待设目标，再找满足目标时吞吐较好的分块长度。",
+          "research_query": "site:arxiv.org Sarathi chunked prefill piggyback decodes batched linear layers attention mixed tokens latency GPU chunk size",
+          "references": [
+            {
+              "title": "SARATHI: Efficient LLM Inference by Piggybacking Decodes with Chunked Prefills",
+              "url": "https://arxiv.org/abs/2308.16369"
+            }
+          ]
+        },
+        {
+          "question": "单用户解码时 M 只有 1。投机解码为什么有机会把它变成几行一起算，又为什么并发高了优势会变小？",
+          "answer": "草稿模型先提出一串候选，目标模型在验证时已经知道这些候选的内容，可以按因果顺序一次处理多个位置，为每个候选给出目标概率。线性层就有多行输入共同使用同一份权重。若单步原本主要在等权重读取，多处理几行的时间可能只增加一点，而一次验证能推进多个词元。\n\n真正的收益取决于接受了多少前缀以及草稿、验证、回退共花了多久。高并发时，普通逐词解码已经能把不同请求合成较大的矩阵乘，额外候选更可能增加实际计算和缓存压力。应比较每个最终接受词元分摊到的总时间，而非只看验证内核的吞吐。",
+          "research_query": "site:arxiv.org speculative decoding parallel verification target model multiple tokens latency weight memory bandwidth Leviathan",
+          "references": [
+            {
+              "title": "An Interpretable Latency Model for Speculative Decoding in LLM Serving",
+              "url": "https://arxiv.org/abs/2605.15051"
+            }
+          ]
+        },
+        {
+          "question": "把 Q、K、V 的三个投影拼成一次大 GEMM，解码时能把权重读取减少到三分之一吗？",
+          "answer": "三组投影共享输入 X，可以把输出方向拼起来，计算 `X[Wq|Wk|Wv]`，再按宽度切开。权重矩阵拥有的元素总数没有变化，所以原本需要读入的三套权重都还在。能省的是部分输入重复读取、两次内核启动以及中间调度，也有机会让更宽的输出产生更多可并行的块。\n\n若有 32 个查询头、8 个 KV 头且头宽为 128，拼接输出宽度分别为 4096、1024、1024，总计 6144。按三等份切会直接把通道读错。张量并行时还要对齐本卡实际负责的头数。投影合并后如果又要做很重的布局转换，需要把这段代价也算进去。",
+          "research_query": "site:docs.vllm.ai fused QKVParallelLinear mergedcolumnparallellinear gate up projection tensor parallel GQA weights | site:github.com vllm-project vllm linear.py QKVParallelLinear num_kv_heads replicate",
+          "references": [
+            {
+              "title": "column_parallel_linear - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/api/vllm/lora/layers/column_parallel_linear/"
+            },
+            {
+              "title": "vllm/vllm/model_executor/models/llama.py at main · vllm-project/vllm · GitHub",
+              "url": "https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/llama.py"
+            }
+          ]
+        },
+        {
+          "question": "把线性层从两卡张量并行扩到八卡，单卡权重只剩四分之一，为什么解码延迟可能几乎不降？",
+          "answer": "以列并行再接行并行的一对投影为例，更多卡确实让每卡只保存更小的权重片段。但列并行的本地 N 或行并行的本地 K 也会缩短。原来 M 就小，进一步切窄后，每张卡可调度的输出块可能不足，实际矩阵效率会降低。行并行产生的部分输出还需要跨卡合并。\n\n小 M 时通信数据量不一定大，但一次集合操作的启动、协调、传输延迟仍然存在，且下一层可能直接依赖结果。可以先固定全局请求数，分别比较本地矩阵乘耗时和归约结束到下一层启动的关键路径。若算子省下的时间被更多卡之间的等待吃掉，继续提高并行度就未必有利。",
+          "research_query": "site:docs.nvidia.com Megatron column parallel linear row parallel input reduce scatter all reduce tensor parallel GEMM forward communication",
+          "references": [
+            {
+              "title": "core.tensor_parallel.layers — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.15.0/apidocs/core/core.tensor_parallel.layers.html"
+            }
+          ]
+        },
+        {
+          "question": "只有 9 条活跃请求，却把矩阵补到 16 行来回放 CUDA Graph，这七行额外工作什么时候值得？",
+          "answer": "如果 9 行与 16 行恰好落在同一种小矩阵内核的输出块里，设备执行的主要矩阵指令可能相近，回放图又能省掉主机逐个发射许多短内核的开销。这时明面上多算七行，单步总延迟仍可能下降。若补齐跨过了分块边界，或注意力路径也为虚拟请求做了大量真实读取，代价就会变大。\n\n我会对比精确 9 行的普通执行、补 16 行的普通执行和 16 行图回放。前两项给出补齐代价，后两项给出回放收益。虚拟行的写缓存和采样必须隔离，不能为了填充批次改坏真实请求。常见实际批量附近可以多设几个捕获尺寸来减少填充。",
+          "research_query": "site:docs.vllm.ai CUDA graphs decode batch size padding capture overhead launch small kernels inference | site:docs.vllm.ai/en/stable/design/cuda_graphs uniform decode padded capture batch size",
+          "references": [
+            {
+              "title": "CUDA Graphs - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/design/cuda_graphs/"
+            }
+          ]
+        },
+        {
+          "question": "既然预填充一次处理所有词，为什么有的模型在最后一个词表投影上仍只跑一两行小矩阵乘？",
+          "answer": "生成首个回答词只需要每条提示最后一个有效位置的词表分布。前面 Transformer 层仍然要处理完整前缀来构造各层历史缓存，但在最终的词表投影之前，可以先选出需要采样的几行隐藏状态，再乘 `[D,Vocab]` 的大权重。此时 M 就从提示总词数降到需要预测的位置数。\n\n例如单条长度 4096 的提示，词表 131072 项，若输出半精度的完整 logits 就要 1 GiB，只有最后一行则只要 256 KiB。若用户还要每个提示词的对数概率，或要对一整段候选做评分，就必须保留相应位置的结果。右补齐批次也要按真实末词取行。",
+          "research_query": "site:docs.vllm.ai logits processor selected token indices prompt logprobs only last token prefill lm head pruning hidden states | site:huggingface.co/docs transformers llama logits_to_keep last token long sequence memory lm_head prefill",
+          "references": [
+            {
+              "title": "Llama · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/model_doc/llama"
+            }
+          ]
+        },
+        {
+          "question": "同一层的 K、N 都固定，只有 M 随请求数变。cuBLASLt 的算法可以在启动时挑一次，以后所有 M 都复用吗？",
+          "answer": "同一组操作描述、布局和设备条件下，缓存算法选择能减少每步重新做启发式查询的主机开销。可是 M 从 1 变成 1024 时，最适合的块形状、K 切分方式和可用工作区可能都变了。某个算法在大 M 下能跑满设备，在单行时可能大部分输出都落在无效区域。\n\n可以按真实请求分布选一组常见 M，为每个形状预先找出合适的候选。缓存键除了维度，还应包含数据与计算类型、主序和跨度、对齐、融合操作及工作区约束。若把几个小 M 放入同一档，要确认实际传入的布局满足该算法的要求，并比较补齐到档位上限的额外成本。",
+          "research_query": "site:docs.nvidia.com cublasLt heuristics cache matmul geometries layout search latency repeated cuda gemm shapes",
+          "references": [
+            {
+              "title": "1. Introduction — cuBLAS 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cublas/index.html?highlight=64%2520bit"
+            }
+          ]
+        },
+        {
+          "question": "解码批量已经有 128，为什么换成 MoE 后，专家线性层仍像在跑一堆很小的矩阵向量乘？",
+          "answer": "稠密层的 128 个词元共享同一套权重，通常能合成 M 为 128 的投影。若有 64 个专家，每个词元选两个专家，一共 256 次分派，均匀分配也只有每个专家 4 行。实际路由还可能十分偏斜，少数专家处理几十行，许多专家只接到一两行或完全没有任务。\n\n这里真正决定权重复用的是每个专家收到多少行。可以按专家重排词元，把不规则的小矩阵用分组计算一起调度，对极少行的专家选更窄的块或专用路径。若专家分布在不同设备，分派和返回的通信也要计入。只看全局批量，很容易错误地选到适合稠密预填充的大块内核。",
+          "research_query": "site:arxiv.org grouped GEMM MoE small batch matrix multiplication tokens per expert decode prefill expert parallel inference MegaBlocks",
+          "references": [
+            {
+              "title": "MonoMoE: An Efficient Fused Mega-kernel for Quantized MoE Decoding",
+              "url": "https://arxiv.org/abs/2609.04244"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org LLM decoding prefill GEMM GEMV arithmetic intensity weight bandwidth batch size Sarathi decode attention linear layers | site:docs.nvidia.com TensorRT LLM matrix multiply kernel generation small batch sizes GEMM prefill decode memory bandwidth multiblock",
+      "references": [
+        {
+          "title": "SARATHI: Efficient LLM Inference by Piggybacking Decodes with Chunked Prefills",
+          "url": "https://arxiv.org/abs/2308.16369"
+        },
+        {
+          "title": "Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve",
+          "url": "https://arxiv.org/abs/2403.02310"
+        },
+        {
+          "title": "Optimizing TensorRT Performance — NVIDIA TensorRT",
+          "url": "https://docs.nvidia.com/deeplearning/tensorrt/10.x.x/performance/optimization.html"
+        }
+      ],
+      "spoken": "把线性层写成 `X[M,K]W[K,N]`，模型权重固定，两个阶段主要改变的是 M，也就是这次一共有多少行新隐藏状态要投影。预填充可以一次处理很多词元，读入一块 W 后能为许多行 X 服务。普通解码每条活跃序列本轮只处理一个新词，小批量时更接近矩阵向量乘，读入的权重很快就用完了。",
+      "detail": "例如 8 条请求各有 512 个新提示词，合在一起预填充时 M 为 4096。进入逐词生成后，即使历史都增长到上万词，只要同一轮有 8 条请求，线性层通常仍只有 8 行输入。长历史主要改变的是注意力读缓存的长度。\n\n预填充优先选能复用权重、充分使用 Tensor Core 的分块，让多个投影或输出处理共享数据。解码时要试小 M 专用内核、权重打包与低位宽路径，并通过连续组批让不同请求共用一次权重读取。并发足够高时，解码也能形成较大的 GEMM，所以分界应根据本轮实际形状确定。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG147-Q02"
+      ]
+    },
+    {
+      "prompt": "权重按组压成 INT4、激活是 FP16 时，怎样把反量化和 GEMM 融合，才能真的减少显存读写？需要为这种融合付出哪些代价？",
+      "title": "INT4 反量化与 GEMM 融合的内存优化",
+      "probes": [
+        {
+          "question": "从显存读到字节 `0xE3`，怎样还原两个有符号的 4 位权重？为什么同一份模型换内核后数值会完全反过来？",
+          "answer": "先约定按 ONNX 的相邻元素顺序打包，第一个元素在低四位。对无符号字节 u，`u&15` 得到 3，`u>>4` 得到 14。若量化码采用四位有符号补码，最高位为 1 的四位数要减 16，所以这两个值实际是 3 和 −2。尺度为 0.25、零点为 0 时，恢复为 0.75 和 −0.5。\n\n若内核却把它当作无符号码再统一减 8，就会得到 −5 和 6。若加载阶段已经按专用指令顺序重排，低四位和高四位也未必还是同一行里相邻的元素。接入时要核对符号编码、半字节顺序、预排布局与零点含义，单看文件标有 INT4 不够。",
+          "research_query": "site:docs.nvidia.com tensorrt int4 packing signed two elements per byte low high four bits -8 7 | site:onnx.ai int4 technical details packing two four bit tensor low nibble first two complement",
+          "references": [
+            {
+              "title": "4 bit integer types - ONNX 1.25.0 documentation",
+              "url": "https://onnx.ai/onnx/technical/int4.html"
+            }
+          ]
+        },
+        {
+          "question": "为什么按输出通道量化能把尺度乘法放到最后一次做，按 K 分组量化却通常不行？",
+          "answer": "先取对称量化。若某个输出通道 n 整列都用 `sₙ`，则 `yₙ=Σₖxₖsₙqₖₙ=sₙΣₖxₖqₖₙ`，只要在完整点积之后乘一次尺度。若每段 K 都有不同尺度，表达式变成 `yₙ=Σ_g s[g,n]·Σₖ∈g xₖqₖₙ`，这里 s[g,n] 表示第 g 组、第 n 列的尺度。每组贡献必须按自己的比例进入总和。\n\n例如两组整数点积分别是 10 和 −10，合并为零后乘任何尺度都是零。但两组的尺度若为 0.1 和 0.2，正确结果是 −1。可以在解包权重时直接缩放，也可以先累加组内结果、到组边界再缩放，不能把组信息提前丢掉。",
+          "research_query": "site:arxiv.org marlin mixed precision weight quantization group scales K dimension post processing matrix multiply partial group sums",
+          "references": [
+            {
+              "title": "MARLIN: Mixed-Precision Auto-Regressive Parallel Inference on Large Language Models",
+              "url": "https://arxiv.org/abs/2408.11743"
+            }
+          ]
+        },
+        {
+          "question": "非对称量化每组有零点，是不是每个权重解包后都得单独做一次减法？",
+          "answer": "同组尺度 s 和零点 z 不变时，可以先展开这一组的贡献 `Σxₖs(qₖ−z)=s(Σxₖqₖ−zΣxₖ)`。后一项只需要这段激活的和。若很多输出通道使用相同的 K 分组边界，`Σxₖ` 可以算一次，在这些列之间复用，再分别乘上各自的零点和尺度。\n\n这种写法减少了逐权重的零点修正，却引入激活归约、额外累加器和广播。若原来的解码指令已经能在转换时顺带减去零点，单独做这一项未必划算。补齐尾部也要按同一个公式处理，实数零对应的整数码通常是 z，不能随手把编码全部清成零就当作真实零。",
+          "research_query": "site:arxiv.org quantization inference integer arithmetic affine zero points matrix multiplication row sum correction term Jacob",
+          "references": [
+            {
+              "title": "Quantization and Training of Neural Networks for Efficient Integer-Arithmetic-Only Inference",
+              "url": "https://arxiv.org/abs/1712.05877"
+            }
+          ]
+        },
+        {
+          "question": "量化组长 128，GEMM 沿 K 每次处理 96 个元素，可以只按 tile 起点取一套尺度吗？",
+          "answer": "第一块覆盖 `[0,96)`，全部属于第 0 组，所以看起来正常。第二块是 `[96,192)`，前 32 个属于第 0 组，后 64 个已经属于第 1 组。只按起点取尺度，会把这 64 个权重全部按错误比例还原。若测试数据的各组尺度恰好一样，这个错误甚至不会被发现。\n\n可以让加载逻辑根据实际 k 用 `k//128` 找尺度，或把跨边界的片段分两段处理。更规整的选择是让 BK 整除组长，且初始 K 偏移也对齐。若 BK 是组长的多倍，一个 tile 反而包含多组，仍需分别缩放。Split-K 划分后的起始偏移也必须一起考虑。",
+          "research_query": "site:docs.nvidia.com tensorrt quantization block scales last dimension int4 64 128 grouping tile partial dims quantize scale",
+          "references": [
+            {
+              "title": "Quantization Schemes — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/11.5.1/inference-library/quantized-types-schemes.html"
+            }
+          ]
+        },
+        {
+          "question": "权重已经是连续的 INT4 数组，为什么 Marlin 还要在加载模型时重新排列，连尺度也跟着换位置？",
+          "answer": "连续存储只说明按原矩阵顺序读取很方便。矩阵指令却要求某个 lane 的寄存器里同时出现特定几行几列的值，而这些值在原始行主序文件中可能相隔很远。若每轮 K 都先读取、再跨线程交换和重排，解包还没结束就要做许多额外操作。\n\n权重长期不变，可以离线把同一组线程需要的码字按消费次序放在一起，让连续加载后解出的元素直接接近矩阵指令的片段布局。尺度也要按相同的逻辑组、列映射到使用它的线程。验证预排时应先还原为标准逻辑矩阵逐项核对，尤其用不同组尺度和不对称元素检测错位。",
+          "research_query": "site:github.com IST-DASLab marlin weight reshuffling scales offline tensorcore layout dequantization fp16 interleaved",
+          "references": [
+            {
+              "title": "Marlin · 低位权重和组尺度的离线重排",
+              "url": "https://raw.githubusercontent.com/IST-DASLab/marlin/master/README.md"
+            }
+          ]
+        },
+        {
+          "question": "Marlin 内核里反复出现 `0x6400`，把四位整数塞到这个常量里，为什么就能当半精度浮点数算？",
+          "answer": "FP16 位模式 `0x6400` 表示 1024，在这个指数区间内相邻可表示数正好相差 1。给定 0 到 15 的码 q，把它放进低四位，按 FP16 解释就得到 `1024+q`。Marlin 这里采用减 8 的偏移编码，因此再减去 1032 就得到 `q−8`。若码留在高半字节，得到的是 `1024+16q`，乘 `1/16` 再减 72 也能得到相同结果。\n\n这让一个寄存器里的两路半精度数可以用打包的减法或乘加一起处理，减少逐个整数转换。它依赖输入预排时采用的码值定义。原始四位补码若没先转换到相应偏移编码，不能直接套这组常量。",
+          "research_query": "site:github.com IST-DASLab marlin dequantize FP16 lop3 half2 magic numbers 0x64006400 sub scale convert int4 weight",
+          "references": [
+            {
+              "title": "Marlin CUDA 源码 · dequant 的位运算与 half2 转换",
+              "url": "https://raw.githubusercontent.com/IST-DASLab/marlin/master/marlin/marlin_cuda_kernel.cu"
+            }
+          ]
+        },
+        {
+          "question": "推理时每一步都用同一份权重，为什么有的内核反而给权重加载设置优先逐出的缓存策略？",
+          "answer": "要区分跨生成步的逻辑复用和缓存真正能覆盖的时间间隔。模型所有层的权重加起来远大于 L2 时，一块权重从这一步被使用到下一步再次被使用，中间已经扫过了大量其他权重。它即使保留在缓存里，也很难等到下次命中。小批量时这次调用中还可能只需读它一次。\n\n同一层的激活却会被不同输出列块反复使用，紧邻的任务更可能再次读取。Marlin 因此给流式读取的权重采用较易逐出的策略，把缓存空间让给复用更快的数据。若批量变大、多个行块会很快再读同一份权重，就需要重新评估这项选择。",
+          "research_query": "site:github.com IST-DASLab marlin cache evict first async copy weight reuse activation L2 registers pipeline",
+          "references": [
+            {
+              "title": "Marlin · 权重异步加载与 L2 缓存策略",
+              "url": "https://raw.githubusercontent.com/IST-DASLab/marlin/master/README.md"
+            }
+          ]
+        },
+        {
+          "question": "只算权重搬运，能从设备的算力带宽比估出 W4A16 大概在哪个批量以后难以接近四倍加速吗？",
+          "answer": "当 K、N 足够大、权重流量主导时，`2MKN` 次运算除以 `KN×(0.5+2/128)` 字节，得到约 `3.88M` FLOP/字节。这里每组有 128 个码和一个半精度尺度，激活与输出先忽略。假设可持续矩阵吞吐和带宽的比值为 160 FLOP/字节，理论交点约在 `M=160/3.88≈41` 行。\n\n低于这个规模时，单看权重字节，理论压缩收益上限约为 `2/0.515625≈3.88` 倍。超过交点以后，矩阵计算本身可能已经占满时间，继续减少权重字节也难以按比例加速。解包、非理想权重复用和其他张量读写都会让真实交点移动。",
+          "research_query": "site:arxiv.org Marlin weight only quantization memory bandwidth group size scale theoretical maximum speedup batch compute to bandwidth ratio",
+          "references": [
+            {
+              "title": "MARLIN: Mixed-Precision Auto-Regressive Parallel Inference on Large Language Models",
+              "url": "https://arxiv.org/abs/2408.11743"
+            }
+          ]
+        },
+        {
+          "question": "融合结果误差很大，怎样区分模型自身的量化误差和内核把某组尺度读错了？",
+          "answer": "保留三个结果。浮点权重算 `Y₀=XW`。把同一份已打包权重按格式独立解包、反量化为 `Ŵ`，再用高精度乘法得到 `Y₁=XŴ`。最后用融合内核得到 `Y₂`。`Y₁−Y₀` 反映模型量化引入的变化，`Y₂−Y₁` 才主要包含融合路径的布局、缩放及计算精度差异。\n\n定位组号时让 X 的某一行只有第 k 项为 1，其余全零。该行输出就应等于 Ŵ 的第 k 行。把 k 依次取成 0、1、127、128 和最后一项，各组各列安排不同尺度，能分别检查半字节次序、跨组索引和尾组。测试这些边界时不必等到整个模型生成出错。",
+          "research_query": "site:docs.nvidia.com TensorRT INT4 dequantize block scales quantization test axis dequantization definition compare accuracy",
+          "references": [
+            {
+              "title": "Dequantize - NVIDIA TensorRT for RTX Python API Documentation 1.8.2",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/operators/Dequantize.html"
+            }
+          ]
+        },
+        {
+          "question": "已经把反量化写进 GEMM，为什么还会看到 Tensor Core 一阵忙、一阵闲？怎样把两条计算路径排得更紧？",
+          "answer": "把两个操作写进同一个内核只省掉了中间落地。若循环体先集中解开整块权重，再集中做矩阵乘，矩阵单元在解包时仍会等数据。可以把权重按实际消费的片段拆小，用两套寄存器轮换，在当前片段参与矩阵乘时，穿插下一片的掩码提取、类型转换和尺度乘法，同时预取后续的压缩块。\n\n这几段工作需要独立的指令和足够的在途数据。若一次准备太多片段，活跃寄存器会增多，可能发生溢写。要对照反汇编和时间线，看矩阵指令之间主要是等待共享加载，还是等待解码的长依赖链，再决定改变预取距离、布局或解包顺序。",
+          "research_query": "site:github.com IST-DASLab marlin kernels double buffer registers computation dequantization tensor cores instructions overlap async shared",
+          "references": [
+            {
+              "title": "Marlin · 双缓冲与解码指令调度",
+              "url": "https://raw.githubusercontent.com/IST-DASLab/marlin/master/README.md"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org Marlin FP16xINT4 weight only quantization dequantization reshuffling l2 scale pipeline quantized weights | site:github.com IST-DASLab marlin optimized fp16 int4 weight scales shared memory registers instructions pipeline | site:docs.nvidia.com tensorrt weight only quantization high precision inputs int4 dequantize weights GEMM kernel",
+      "references": [
+        {
+          "title": "GitHub - IST-DASLab/marlin_artifact · GitHub",
+          "url": "https://github.com/IST-DASLab/marlin_artifact"
+        },
+        {
+          "title": "Working with Quantized Types — NVIDIA TensorRT",
+          "url": "https://docs.nvidia.com/deeplearning/tensorrt/10.x.x/inference-library/work-quantized-types.html"
+        }
+      ],
+      "spoken": "我会让显存只保存打包的低位权重和每组的尺度。GEMM 每次沿 K 取一个权重子块，在片上解出每个 4 位整数，按所属组恢复 `w≈s(q−z)`，把它直接送入这一轮矩阵乘。用完后复用缓冲区，整个过程中不把完整的 FP16 权重矩阵写回显存。",
+      "detail": "以 `W[K,N]` 为例，先单独反量化再做 GEMM，理想情况下每个权重要读 0.5 字节、写 2 字节、再读 2 字节。融合可以去掉中间那 4 字节的逻辑读写。若每 128 个值共享一个 FP16 尺度、没有额外零点，压缩输入平均为 `0.5+2/128` 字节。激活和输出的流量另算。\n\n真要提速，还要根据矩阵指令的片段顺序预排权重与尺度，在下一块搬运、当前块解包和上一块乘加之间安排流水。解包指令、额外的寄存器与边界分支都会消耗资源。尤其大批量时，权重本来就被多行复用，融合省下的时间可能小于转换开销。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG180-Q07"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C++ Programming Guide：Warp Matrix Functions",
+      "https://docs.nvidia.com/cuda/archive/12.8.1/cuda-c-programming-guide/index.html#wmma"
+    ],
+    [
+      "CUTLASS Efficient GEMM：分层GEMM与流水",
+      "https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_gemm.html"
+    ],
+    [
+      "NVIDIA cuBLAS Library User Guide：GEMM APIs",
+      "https://docs.nvidia.com/cuda/cublas/index.html#cublasltmatmul"
+    ],
+    [
+      "NVIDIA CUDA C++ Best Practices Guide：Shared Memory",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#shared-memory-and-memory-banks"
+    ],
+    [
+      "vLLM · Automatic Prefix Caching",
+      "https://docs.vllm.ai/en/stable/features/automatic_prefix_caching/"
+    ],
+    [
+      "SGLang Documentation",
+      "https://docs.sglang.ai/"
+    ]
+  ]
+}

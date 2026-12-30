@@ -1,1 +1,324 @@
-@site/data/infra/p7388da1bba533df70eb6.json
+{
+  "id": "point:p7388da1bba533df70eb6",
+  "title": "vLLM 运行时",
+  "questions": [
+    {
+      "prompt": "用 LoRA 微调一个模型再接入 vLLM，与全量微调有什么区别？从请求进来到逐词输出，vLLM 怎样让多个用户高效共用一张卡？",
+      "title": "从 LoRA 微调到 vLLM 多请求推理",
+      "probes": [
+        {
+          "question": "一个 4,096 进、4,096 出的投影层，用秩 8 的 LoRA 到底少训练多少参数？推理时还要多做两次乘法吗？",
+          "answer": "原矩阵有 `4096²=16777216` 个权重。A 把 4,096 维输入投到 8 维，B 再投回 4,096 维，合计 `2×4096×8=65536` 个可训练参数，约为原来的 0.39%。冻结底座减少了需要优化器持续维护的状态，原矩阵的前向乘法仍然要做。\n\n如果只部署一种固定任务，可以离线计算 `W′=W+(α/8)BA`，把增量并回原矩阵，在线仍做一次普通投影。若一台机器要随请求更换适配器，就保留独立分支，计算 `B(Ax)` 再加到基础输出上，免去每换一种任务就重建整份模型。",
+          "research_query": "site:huggingface.co docs peft LoRA lora_alpha rank scaling r target modules weights adapters merge_and_unload",
+          "references": [
+            {
+              "title": "LoRA · Hugging Face",
+              "url": "https://huggingface.co/docs/peft/main/conceptual_guides/lora"
+            }
+          ]
+        },
+        {
+          "question": "客服和代码助手各用一个 LoRA，同时进到一个批次里。底座只加载了一份，怎么保证每行都用对增量？",
+          "answer": "进入批次前先把请求绑定到对应的适配器，再把这种对应关系展开到本轮实际参与计算的 token 行。共享底座可以对整批输入做一次大矩阵乘法。计算低秩分支时，属于客服的行使用客服的 A、B，属于代码助手的行使用另一组矩阵，按原来的行号把增量加回去。\n\n以常见稠密模型为例，`max_loras` 限制一批可同时使用的适配器种数，和请求数是两个不同概念。几十条客服请求可能只用一个适配器槽。若本轮所需种类超过上限，调度器就得分轮处理，不能为凑满批次让请求临时借用其他任务的权重。",
+          "research_query": "site:docs.vllm.ai lora adapters serving concurrent LoRARequest max_loras max_cpu_loras max_lora_rank",
+          "references": [
+            {
+              "title": "LoRA Adapters - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/features/lora/"
+            }
+          ]
+        },
+        {
+          "question": "本轮预算只有 512 个 token，已经有 32 条对话在生成，又来了一条 2,000 token 的提示。调度器能让它马上开始吗？",
+          "answer": "在启用分块预填充、先安排正在解码的请求时，假设每条对话本轮只算一个位置，32 个位置用掉后还剩 480。若并发序列数、适配器和缓存页都允许，新请求可以先处理 480 项，把这部分 K/V 写好，下一轮从已计算的位置继续。它不用等到某一轮能一口气装下 2,000 项。\n\n这一轮结束，旧请求可以各自产生新的输出。新请求只完成了部分提示的编码，要等最后一个输入位置算完才得到回答的首个词。若新请求已有可复用前缀，调度器要按真正需要新计算的位置扣预算。",
+          "research_query": "site:docs.vllm.ai v1 scheduler num_computed_tokens num_new_tokens waiting running max_num_batched_tokens chunked prefill",
+          "references": [
+            {
+              "title": "scheduler - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/api/vllm/v1/core/sched/scheduler/"
+            }
+          ]
+        },
+        {
+          "question": "一条请求的 KV 分散在 7、2、19 号物理块。算注意力之前，要把它们搬回一段连续的显存吗？",
+          "answer": "不需要整段搬回。假设每块 16 个位置，请求的块表是 `[7,2,19]`。读取从零开始编号的位置 34，先算逻辑块 `34//16=2`，再从表里取物理块 19，块内偏移为 `34%16=2`。内核结合层号、KV 头和实际张量布局，就能读到对应向量。\n\n计算时仍按照请求的逻辑位置确定哪些历史可见，物理块号的大小不表示时间顺序。请求增长到第 49 个 token 时，只需再分配一块并把编号追加到表尾。原来三块都可以留在原处，既少了一次拷贝，也不必一开始就为最大生成长度留空位。",
+          "research_query": "site:docs.vllm.ai PagedAttention logical to physical block table mapping vllm kernel contiguous memory pages block_idx",
+          "references": [
+            {
+              "title": "Paged Attention - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/design/paged_attention/"
+            }
+          ]
+        },
+        {
+          "question": "一个请求已经流式发出了 80 个词，突然因为显存不足被抢占。恢复时会把那 80 个词重新采样一遍吗？",
+          "answer": "走重算路径时，服务保留提示和已经确定的输出 token，把可释放的 KV 页还给其他请求。等资源足够，调度器用这段确定的序列重新做前向，把后续解码需要的历史状态补回来。已经发给客户端的部分相当于已知输入，不能重新随机选择 80 个词再发一次。\n\n如果前面仍有能命中的完整块，就从可复用位置之后开始补算。用户更容易观察到的是输出中间出现一次较长停顿。若同一批长请求反复被抢占，GPU 会多次编码同样的历史，这时降低同时驻留的序列数可能反而提高有效输出吞吐。",
+          "research_query": "site:docs.vllm.ai performance tuning preemption recompute v1 scheduler RECOMPUTE swapped KV cache waiting queue",
+          "references": [
+            {
+              "title": "Optimization and Tuning - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/configuration/optimization/"
+            }
+          ]
+        },
+        {
+          "question": "连续批处理时，每一轮请求的行号都可能变化。模型算完一个批次，服务怎么知道哪个 token 要发给哪个客户端？",
+          "answer": "调度时就要保留请求 ID 和本轮计算位置之间的对应关系。比如 A、B、C 这轮排在前三行，B 完成后，下一轮为了紧凑存储可能把 C 移到 B 的位置。若还按第一轮的行号解释输出，就会把 C 的结果串给 B。请求 ID 在任务存续期间保持稳定，批次下标只在当前映射下有效。\n\n执行端返回采样结果及其索引，调度器用对应的请求信息找到各自的输出，追加 token 并检查停止条件。前端再按请求分别做增量解码和流式发送。遇到已经取消的请求，还要忽略它已在执行中的那一轮迟到结果。",
+          "research_query": "site:docs.vllm.ai v1 engine core scheduler worker gpu model runner output sampler detokenize token IDs requests streaming",
+          "references": [
+            {
+              "title": "vllm.v1.core.sched.scheduler - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.10.0/api/vllm/v1/core/sched/scheduler.html"
+            }
+          ]
+        },
+        {
+          "question": "自研模型在 Transformers 里能正确产生答案，要接进 vLLM 的原生执行路径，最容易在哪些地方接错？",
+          "answer": "先让框架能根据配置识别模型类，再适配执行接口。原实现可能默认输入是规整的批次和序列两维，而运行时会把不同请求本轮要计算的位置拼起来。需要传对位置编号，使用能读取运行时 KV 页和注意力元数据的实现，避免模型内部又维护另一份独立历史。\n\n权重加载也要按真实布局转换。比如检查点分别保存 Q、K、V，而执行层做融合投影，分组查询下三段宽度还不同。先用单卡固定输入核对首个位置的 logits，再校验连续解码、异长混批和张量并行，能较快区分是权重拼错还是历史读取出错。",
+          "research_query": "site:docs.vllm.ai contributing adding new model vllm model registration load_weights QKVParallelLinear supportslora attention | site:docs.vllm.ai/en/stable contributing model registration adding new model implementation supports transformers backend vLLM",
+          "references": [
+            {
+              "title": "Basic Model - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/contributing/model/basic/"
+            },
+            {
+              "title": "Adding a New Model — vLLM",
+              "url": "https://docs.vllm.ai/en/v0.6.4/models/adding_model.html"
+            }
+          ]
+        },
+        {
+          "question": "模型权重已经压成 4 位了，为什么并发一多，长对话还是会把缓存挤满？",
+          "answer": "权重量化减少的是加载模型时那一笔相对固定的开销。每条请求新增一个位置，就要为各注意力层保存新的 Key 和 Value，缓存精度可以独立于权重精度设置。假设有 32 层、8 个 KV 头、头宽 128，BF16 下每个位置就要 `2×32×8×128×2=128 KiB`。一条 8,192 项的完整历史约占 1 GiB。\n\n若部署后端支持 FP8 KV，主体数据约可减半，另有比例因子和组织开销。这样空出的空间有助于容纳更多历史。实际采用前要用长上下文中的关键细节检索和连续生成对照原精度，并测试所用内核的转换开销。",
+          "research_query": "site:docs.vllm.ai quantized kv cache fp8 scale dynamic calibration weight kv cache memory capacity latency | site:docs.vllm.ai/en/stable features quantization quantized KV cache doubles number tokens FP8",
+          "references": [
+            {
+              "title": "Quantized KV Cache - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.35.0/features/quantization/quantized_kvcache/"
+            }
+          ]
+        },
+        {
+          "question": "上线后偶尔出现客服回答里夹着另一个任务的内容，怎么判断是聊天记录串了，还是 KV 复用出了问题？",
+          "answer": "先给两个任务准备完全独立的测试会话和可辨认的虚构标记，记录服务最终送入模型的 token、适配器标识和输出所属的请求 ID。若进入模型之前就有另一条会话的标记，应该查历史拼接或检索范围。如果生成结果正确，客户端收到的流却不对，就回查输出分发。\n\n对输入干净的样本，再固定模型和采样配置，比较单独运行、交替运行、关闭前缀复用三种情况下的分布。只在复用开启时出现差异，才重点检查缓存命名空间、权重版本和块回收时序。涉及不同客户的测试始终使用隔离的合成数据。",
+          "research_query": "site:docs.vllm.ai automatic prefix caching cache_salt first block LoRA ids cache isolation multi tenant contamination",
+          "references": [
+            {
+              "title": "Security - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/usage/security/"
+            }
+          ]
+        },
+        {
+          "question": "vLLM 做异步调度时，上一个词还没回到 CPU，下一轮怎么就能开始准备？自回归依赖去哪了？",
+          "answer": "可以先准备不依赖词值的工作。常规单步解码时，调度器知道哪些请求还在运行、预计每条要追加几个位置，就能先安排下一轮预算、整理批次映射和缓存槽位。上一步采样得到的实际 token 仍要在下一次前向消费它之前就绪，只是没必要让整个主机线程为此停下来。\n\n例如需要历史词序列的 logits 处理器，在读到上一轮结果前要等对应的复制完成事件，并更新占位记录。若上一轮恰好产生停止词，也必须处理已经准备好的后续工作，不能把多余结果发送给用户。异步带来的收益主要是缩小两次 GPU 工作之间的空隙。",
+          "research_query": "site:docs.vllm.ai V1 design new features unified scheduler asynchronous scheduling CPU GPU overlap speculative decoding vllm | site:docs.vllm.ai async scheduling placeholder previous sampled token ids GPU output tokens v1 scheduler",
+          "references": [
+            {
+              "title": "vLLM V1 - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/usage/v1_guide/"
+            },
+            {
+              "title": "gpu_input_batch - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.18.2/api/vllm/v1/worker/gpu_input_batch/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org LoRA low rank adaptation frozen weights rank decomposition 2106.09685 | site:docs.vllm.ai design architecture v1 EngineCore scheduler process KV cache manager workers model runner",
+      "references": [
+        {
+          "title": "LoRA: Low-Rank Adaptation of Large Language Models",
+          "url": "https://arxiv.org/abs/2106.09685"
+        },
+        {
+          "title": "Architecture Overview - vLLM",
+          "url": "https://docs.vllm.ai/en/latest/design/arch_overview/"
+        }
+      ],
+      "spoken": "全量微调直接更新模型全部可训练权重。LoRA 冻结底座，在选定的线性层上学习低秩增量 `ΔW=(α/r)BA`。不同任务可以只保存各自的 A、B，推理时在同一底座上选用相应的适配器。vLLM 负责把这些用户请求组织成 GPU 能高效执行的一轮轮计算。",
+      "detail": "以聊天服务为例，前端把消息转成模型所需的 token。引擎核心根据本轮计算预算和 KV 页余量选择请求，分配缓存块。GPU 上的执行进程把不同长度的输入组织到一起，按各自的位置和块表读取历史，按各自的适配器计算，最后按请求采样并返回生成的词元。\n\n短请求一结束，它占用的缓存页便可以交还给分配器。长请求继续生成的同时，新到请求就能加入后续轮次。分页管理减少了按最大长度预留显存的浪费，连续批处理则减少了整批请求互相等待的时间。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q34728",
+        "local:Q54628",
+        "local:Q55101",
+        "local:Q56469",
+        "infra:IG018-Q05",
+        "infra:IG018-Q09",
+        "infra:IG050-Q04",
+        "infra:IG066-Q01",
+        "infra:IG066-Q02",
+        "infra:IG080-Q03",
+        "infra:IG092-Q03",
+        "infra:IG093-Q01",
+        "infra:IG141-Q08",
+        "infra:IG154-Q01",
+        "infra:IG154-Q02",
+        "infra:IG155-Q05",
+        "infra:IG172-Q03",
+        "infra:IG174-Q01",
+        "infra:IG176-Q05"
+      ]
+    },
+    {
+      "prompt": "一次 vLLM 调度怎样决定各请求本轮算几个位置？正在生成的请求申请不到 KV 页时，调度器怎样选择抢占对象并让它恢复？",
+      "title": "从一次调度看 vLLM 的抢占和恢复",
+      "probes": [
+        {
+          "question": "调度器怎么用同一个计数处理一条还在读提示的请求和一条已经在逐词生成的请求？",
+          "answer": "可以把任务理解为追上目标序列长度。先忽略推测解码和异步占位。一个 1,000 项的提示已有 768 项完成前向，还欠 `1000−768=232` 项。另一条请求已经确定了 300 项，其中 299 项有对应的计算结果，只欠最后刚采样出的那一项。两条请求都用目标长度减已计算长度得到需求。\n\n源码还会把推测候选和输出占位纳入目标，再受长提示单轮上限、剩余预算和最大序列长度限制。因此本轮给某条请求安排 232 项计算，不代表它要生成 232 个词，可能只是把输入提示补齐。",
+          "research_query": "vLLM 0.10.0 V1 Scheduler source num_tokens_with_spec",
+          "references": [
+            {
+              "title": "vLLM v0.10.0 · V1 Scheduler 源码",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/v1/core/sched/scheduler.py"
+            }
+          ]
+        },
+        {
+          "question": "这轮发生过一次抢占，后来还剩一百多个 token 的预算。为什么一个很短的新请求也没有进来？",
+          "answer": "在这个版本的 `schedule()` 中，进入等待队列调度之前会先判断 `if not preempted_reqs`。只要处理运行队列时已经发生抢占，这一轮就不会再从等待队列接入新请求。剩下的计算预算只说明本轮还有位置可算，不能说明已经有足够的缓存页去承载另一条序列。\n\n如果刚让一个旧请求释放页面，紧接着又把等待中的请求拉回来，可能立即回到相同的资源压力。分析这种空余预算时，我会对照该轮的抢占记录和运行序列数上限。仅把 `max_num_batched_tokens` 调大，不会改变这条进入条件。",
+          "research_query": "vLLM 0.10.0 V1 Scheduler source if not preempted_reqs",
+          "references": [
+            {
+              "title": "vLLM v0.10.0 · V1 Scheduler 源码",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/v1/core/sched/scheduler.py"
+            }
+          ]
+        },
+        {
+          "question": "三个请求的优先级字段分别是 0、5、5，最后那条刚进来。开了优先级调度后，谁先让位？",
+          "answer": "这版代码在需要腾页时，对运行请求取 `(priority, arrival_time)` 最大的那一条。数值更小代表优先级更高，0 会优先保留。两个 5 相比，到达时刻更晚的那条先被移出。判断时要读具体的比较方向，不能按数字越大越重要来推断。\n\n若使用默认先来先服务策略，走的是弹出运行列表最后一个元素的分支，未必与按业务优先级选出的对象相同。两条路径都没有在这里比较谁占的页最多。若被选中的请求只能释放少量空间，一次分配失败可能引出多次抢占。",
+          "research_query": "vLLM 0.10.0 V1 Scheduler source preempted_req = max(",
+          "references": [
+            {
+              "title": "vLLM v0.10.0 · V1 Scheduler 源码",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/v1/core/sched/scheduler.py"
+            }
+          ]
+        },
+        {
+          "question": "被抢占的请求块表里明明有 100 页，释放后空闲页只多了 4 页。剩下 96 页去哪了？",
+          "answer": "如果前 96 页是多个请求共同引用的长前缀，后 4 页才是这条请求独有的回答，那么释放整张块表只是让每一页的引用计数减一。前 96 页仍然有人在用，分配器不能覆盖它们。只有独占的 4 页计数归零，进入可重新分配的队列。\n\n这也解释了为什么按请求总长度选择抢占对象未必能迅速腾出空间。若要为一个新任务补足 8 页，释放这条请求后还差 4 页，调度器仍需继续尝试。估算回收收益应该看最后一个引用会消失的物理页数，还要考虑稍后恢复需要补算多少历史。",
+          "research_query": "site:docs.vllm.ai prefix cache block pool free_blocks reference count 0 shared blocks free queue",
+          "references": [
+            {
+              "title": "block_pool - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/api/vllm/v1/core/block_pool/"
+            }
+          ]
+        },
+        {
+          "question": "排在最前面的请求还在等远端 KV，后面那些本地就能运行的请求也要跟着等吗？",
+          "answer": "在这版等待队列逻辑里，调度器会先检查远端传输是否完成。状态仍是 `WAITING_FOR_REMOTE_KVS` 且数据没准备好，就把它暂时移到本轮跳过的队列，继续尝试后面的请求。等这一轮选择结束，再把跳过的请求放回去，下一轮重新检查就绪状态。\n\n这能让网络传输和其他请求的计算同时进行。注意这里跳过的是依赖尚未满足的请求，它仍然持有自己的请求身份和传输状态。排查首字慢时要区分等待远端数据和等本地 GPU 空位，前一种情况增加调度预算也不会让数据更早到达。",
+          "research_query": "vLLM 0.10.0 V1 Scheduler source WAITING_FOR_REMOTE_KVS:",
+          "references": [
+            {
+              "title": "vLLM v0.10.0 · V1 Scheduler 源码",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/v1/core/sched/scheduler.py"
+            }
+          ]
+        },
+        {
+          "question": "长提示排在短提示前面，却总是短的先开始。关掉分块预填充后，这件事为什么更容易发生？",
+          "answer": "假设长请求还需预填充 1,500 个位置，这轮安排完已有请求只剩 400 个位置。在不允许切块、也没有其他截断条件时，调度器无法只执行这条提示的开头，就可能暂时跳过它。后面有条只需要 100 个位置的请求，反而能马上进入执行。\n\n如果每轮都被活跃对话占去大部分预算，长请求就可能连续多轮找不到足够大的空档。开启分块后可以按剩余预算逐轮推进，或调整同时活跃的请求数量，让调度器周期性留出较大的预算。要观察的是长请求首次得到计算的等待时间。",
+          "research_query": "vLLM 0.10.0 V1 Scheduler source if not self.scheduler_config.chunked_prefill_enabled",
+          "references": [
+            {
+              "title": "vLLM v0.10.0 · V1 Scheduler 源码",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/v1/core/sched/scheduler.py"
+            }
+          ]
+        },
+        {
+          "question": "打开推测解码后，只是多试几个候选词，为什么空闲的 KV 页数会突然降一截？",
+          "answer": "候选位置在被验证之前也可能需要临时写入 K/V。调度器申请槽位时会把额外的前瞻需求传给缓存管理器。若一页 16 项，当前页已写了 15 项，普通解码追加一个位置正好写满。若还需要给后面四个候选预留位置，就可能再占用一整页。\n\n这种额外占用会随同时验证的请求数累积。最后即使只接受一个词，分配器也得先保证验证过程有空间。调大候选长度时，除了每轮接受多少个词，还要看额外页需求是否挤出其他正在生成的序列，引发补算。",
+          "research_query": "vLLM 0.10.0 V1 Scheduler source num_lookahead_tokens=self.num_lookahead_tokens",
+          "references": [
+            {
+              "title": "vLLM v0.10.0 · V1 Scheduler 源码",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/v1/core/sched/scheduler.py"
+            }
+          ]
+        },
+        {
+          "question": "请求被抢占时已计算长度被清成零，恢复日志却只补算了 160 项。这个数字怎么对得上？",
+          "answer": "清零表示原来那张活跃块表已不能直接使用，重新进入调度时要从头确认还有多少内容可用。假设输入和已确定的输出合计 1,024 项，块长 16，前 54 块仍然能连续命中，那么调度器先恢复 `54×16=864` 项，剩下的 `1024−864=160` 项才需要重新执行。\n\n之前释放的页面可能一直被其他会话引用，也可能只是回到空闲队列、暂时还没被覆盖。若等了很久才恢复，其中一些页已经改作他用，同一个长度的请求就可能需要补算更多。因此清零记录不能直接当作实际重算的 token 数。",
+          "research_query": "vLLM 0.10.0 V1 Scheduler source get_computed_blocks(request)",
+          "references": [
+            {
+              "title": "vLLM v0.10.0 · V1 Scheduler 源码",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/v1/core/sched/scheduler.py"
+            }
+          ]
+        },
+        {
+          "question": "一条看图问答在图片占位符前停住了，解码器预算和 KV 空间都还有。还可能卡在哪一步？",
+          "answer": "视觉模型要先把图片编码成能进入语言模型的特征。调度器除了维护文字位置预算，还需要考虑视觉编码器本轮能处理多少输入，以及编码结果有没有可用的存储位置。前面的纯文字可以先算，到了需要引用图片向量的位置，如果特征尚未就绪，就不能把占位符当作正常文本继续执行。\n\n我会检查这张图是否已经有可复用的编码结果、同一轮其他图片是否用完编码预算，以及当前模型允许怎样切分多模态输入。若主要瓶颈是编码资源，单独扩大语言模型的 KV 池无法缩短这段等待。",
+          "research_query": "vLLM 0.10.0 V1 Scheduler source if request.has_encoder_inputs",
+          "references": [
+            {
+              "title": "vLLM v0.10.0 · V1 Scheduler 源码",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/v1/core/sched/scheduler.py"
+            }
+          ]
+        },
+        {
+          "question": "一条 8,000 token 的长对话一秒内被反复抢占，服务还有输出，怎么判断它是不是在做大量无用功？",
+          "answer": "我会跟踪这条请求每次恢复时实际重建的位置数，以及相邻两次抢占之间新增的有效输出。比如为了向前生成 8 个词，却反复补算了 6,000 个历史位置，GPU 看起来很忙，用户得到的新内容却很少。全局吞吐还可能被其他短请求掩盖。\n\n在同一组到达记录下，逐步降低 `max_num_seqs`，观察长请求的补算量和输出间隔是否下降，同时检查新请求排队是否恶化。若可用显存确实有余量，再考虑增大缓存池。抢占次数降到零也可能只是因为把过多用户挡在队列外，所以还要看最终完成时间。",
+          "research_query": "site:docs.vllm.ai Optimization tuning preemption num_preemptions_total max_num_seqs gpu_memory_utilization throughput",
+          "references": [
+            {
+              "title": "Optimization and Tuning - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/configuration/optimization/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.vllm.ai/en/v0.10.0 vllm scheduler preempted_req num_computed_tokens waiting appendleft token_budget policy priority",
+      "references": [
+        {
+          "title": "vllm.v1.core.sched.scheduler - vLLM",
+          "url": "https://docs.vllm.ai/en/v0.10.0/api/vllm/v1/core/sched/scheduler.html"
+        },
+        {
+          "title": "vLLM v0.10.0 · V1 Scheduler 源码",
+          "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/v1/core/sched/scheduler.py"
+        }
+      ],
+      "spoken": "以 vLLM 0.10.0 的 V1 调度器为例，它先安排运行中的请求，根据每条请求还有几个位置没算完、本轮还剩多少 token 预算，向 KV 管理器申请槽位。申请失败时从运行队列中选出要让位的请求，释放其页引用，然后重试分配。",
+      "detail": "默认先来先服务的路径从运行列表末尾取出请求。优先级策略则按优先级和到达时间选出让位者。被抢占请求标成 `PREEMPTED`，已计算位置数清零，再放回等待队列。若连当前请求自己都被移出，本次就停止替它申请。\n\n恢复时，调度器用保留下来的输入和已生成 token 重新查找可复用块，补算缺失的部分，再继续原来的生成。这里清零的是引擎对已完成计算的记账，用户已经收到的内容和请求身份仍保留。",
+      "format": "independent-v2",
+      "origins": [
+        "web:aiinfra-008"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "vLLM Documentation",
+      "https://docs.vllm.ai/en/stable/"
+    ],
+    [
+      "面栈 · AI Infra vLLM 面经",
+      "https://mianstack.com/interview/mj-nc-2026-1345/?view=questions"
+    ],
+    [
+      "Jacen · AI Infra 高频考点题库",
+      "https://jacenhu.github.io/program/interview/aiinfra_interview_questions.html"
+    ],
+    [
+      "System Design Academy · vLLM interview questions",
+      "https://systemdesignacademy.medium.com/vllm-interview-questions-answered-with-numbers-from-a-real-gpu-5c666bf27328"
+    ],
+    [
+      "AIInfraGuide · 综合面经题库",
+      "https://caomaolufei.github.io/AIInfraGuide/interview/ai-infra-%E7%BB%BC%E5%90%88%E9%9D%A2%E7%BB%8F%E9%A2%98%E5%BA%93-1/"
+    ],
+    [
+      "AI-Infra-101 · 100 Questions",
+      "https://github.com/ShengxuanQiu/AI-Infra-101/blob/main/interview/100-questions.md"
+    ]
+  ]
+}

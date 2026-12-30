@@ -1,1 +1,284 @@
-@site/data/infra/pbd8ff286a4e5aa3aca6a.json
+{
+  "id": "point:pbd8ff286a4e5aa3aca6a",
+  "title": "向量外积",
+  "questions": [
+    {
+      "title": "向量外积",
+      "prompt": "向量外积：实现向量外积运算？",
+      "spoken": "给定 a∈R^m 和 b∈R^n，向量外积输出 C∈R^{m×n}，元素定义为 C[i,j]=a[i]×b[j]。它没有像点积那样沿某个维度求和，因此总共有 m·n 个独立输出。CPU 参考实现是双重循环，GPU 可让二维 grid 的线程或线程块覆盖输出矩阵。实现重点是 j 方向连续写入、b 的合并读取、a 的复用、尾部边界和 dtype。",
+      "detail": "最直接的伪代码是 for i in [0,m), for j in [0,n): C[i,j]=a[i]*b[j]。若 C 采用 row-major，线程 x 映射 j、线程 y 映射 i，可以让同一行的写入连续，b[j] 读取也容易合并。a[i] 在一行内被重复使用，短向量可依靠 cache，较大 tile 可以把 b 的片段或 a 的广播值放进 shared/register。\n\n外积的计算量是 m·n 次乘法，输出也有 m·n 个元素，通常是内存和写回主导的逐元素 kernel。不能把它当成点积，因为没有 reduction，也不能随意用矩阵乘调用替代而忽略布局与临时矩阵。大尺寸时按二维 tile 划分 block，每个 block 负责 C 的子矩阵，加载 a/b 片段，处理越界 predicate，再写回。\n\n验证要比较 torch.outer 或 CPU reference，覆盖空/单元素、负值、非对齐长度、非连续输入和不同 dtype。性能上记录 global load/store 合并、HBM 带宽、L2 命中、occupancy、kernel launch 和实际写回量。若后续只需要 C 的归约或低秩表达，应考虑融合，避免物化完整 m×n 矩阵。",
+      "probes": [
+        {
+          "question": "外积和点积到底差在哪里？【题库索引:pbd8ff286a4e5aa3aca6a.json-0-0】",
+          "answer": "点积把两个同长度向量逐元素相乘后求和，输出一个标量。外积保留两个向量的独立索引，C[i,j]=a[i]b[j]，输出 m×n 矩阵，不存在最终归约。两者的输出形状、内存写回和并行映射完全不同。【题库索引:pbd8ff286a4e5aa3aca6a.json-0-0】",
+          "interviewer_checks": "检查外积公式、二维映射、stride、边界、dtype、带宽和融合机会。",
+          "answer_route": "先写 C[i,j]，再说明线程映射、访存与验证。",
+          "detail": "围绕向量外积的实现细节展开。"
+        },
+        {
+          "question": "如何把二维输出映射到 GPU 线程？【题库索引:pbd8ff286a4e5aa3aca6a.json-0-1】",
+          "answer": "让 global id 的两个维度分别对应 i 和 j，线程计算一个 C[i,j]。对 row-major 输出，j 维放在连续线程方向，保证写回和 b 的读取尽量合并。大矩阵可让一个 block 覆盖一个 tile，线程循环处理多个元素以平衡寄存器和并行度。【题库索引:pbd8ff286a4e5aa3aca6a.json-0-1】",
+          "interviewer_checks": "检查外积公式、二维映射、stride、边界、dtype、带宽和融合机会。",
+          "answer_route": "先写 C[i,j]，再说明线程映射、访存与验证。",
+          "detail": "围绕向量外积的实现细节展开。"
+        },
+        {
+          "question": "a 和 b 怎样减少重复读取？【题库索引:pbd8ff286a4e5aa3aca6a.json-0-2】",
+          "answer": "同一 block 内，a[i] 会被多个 j 使用，b[j] 会被多个 i 使用。可以把对应片段加载到 shared memory 或让线程持有寄存器值，再在 tile 内复用。复用必须抵消同步、shared memory 占用和额外加载，否则简单 cache 读取可能更快。【题库索引:pbd8ff286a4e5aa3aca6a.json-0-2】",
+          "interviewer_checks": "检查外积公式、二维映射、stride、边界、dtype、带宽和融合机会。",
+          "answer_route": "先写 C[i,j]，再说明线程映射、访存与验证。",
+          "detail": "围绕向量外积的实现细节展开。"
+        },
+        {
+          "question": "边界线程如何安全处理？【题库索引:pbd8ff286a4e5aa3aca6a.json-0-3】",
+          "answer": "计算 i<m 和 j<n 的 predicate，只有有效线程读取 a/b 并写 C。若 block 内有 shared memory 或 barrier，无效线程不能提前 return，要参与加载阶段的同步并写入中性值。最后的 store 再由 predicate 保护，避免越界。【题库索引:pbd8ff286a4e5aa3aca6a.json-0-3】",
+          "interviewer_checks": "检查外积公式、二维映射、stride、边界、dtype、带宽和融合机会。",
+          "answer_route": "先写 C[i,j]，再说明线程映射、访存与验证。",
+          "detail": "围绕向量外积的实现细节展开。"
+        },
+        {
+          "question": "外积的复杂度和显存占用是多少？【题库索引:pbd8ff286a4e5aa3aca6a.json-0-4】",
+          "answer": "计算和输出元素数量都是 m·n，时间复杂度 O(mn)，若物化结果空间也是 O(mn)。输入只占 O(m+n)。当后续操作可以融合时，可避免完整 C 的显存和写回，但要重新设计消费者 kernel。【题库索引:pbd8ff286a4e5aa3aca6a.json-0-4】",
+          "interviewer_checks": "检查外积公式、二维映射、stride、边界、dtype、带宽和融合机会。",
+          "answer_route": "先写 C[i,j]，再说明线程映射、访存与验证。",
+          "detail": "围绕向量外积的实现细节展开。"
+        },
+        {
+          "question": "非连续输入能直接按一维索引读取吗？【题库索引:pbd8ff286a4e5aa3aca6a.json-0-5】",
+          "answer": "只有在 stride=1 且起始偏移正确时才可以。一般 Tensor 需要按 stride 计算 a_offset=i*stride_a、b_offset=j*stride_b，输出也可能有 stride。为了性能，可先把非连续输入 contiguous，但要把 copy 的时间和额外显存纳入比较。【题库索引:pbd8ff286a4e5aa3aca6a.json-0-5】",
+          "interviewer_checks": "检查外积公式、二维映射、stride、边界、dtype、带宽和融合机会。",
+          "answer_route": "先写 C[i,j]，再说明线程映射、访存与验证。",
+          "detail": "围绕向量外积的实现细节展开。"
+        },
+        {
+          "question": "不同 dtype 下乘法和输出应该怎样处理？【题库索引:pbd8ff286a4e5aa3aca6a.json-0-6】",
+          "answer": "遵循框架的 dtype 规则，例如输入 FP16/BF16 时可以在更高精度中乘法或累加，输出按约定转换。INT8 外积需要明确 scale、zero-point 和输出累加宽度。不能只改 kernel 类型而不做数值误差和溢出测试。【题库索引:pbd8ff286a4e5aa3aca6a.json-0-6】",
+          "interviewer_checks": "检查外积公式、二维映射、stride、边界、dtype、带宽和融合机会。",
+          "answer_route": "先写 C[i,j]，再说明线程映射、访存与验证。",
+          "detail": "围绕向量外积的实现细节展开。"
+        },
+        {
+          "question": "什么时候应该用 GEMM 代替手写外积？【题库索引:pbd8ff286a4e5aa3aca6a.json-0-7】",
+          "answer": "如果多个外积要批量组合成矩阵乘，GEMM 的 tile、Tensor Core 和库优化可能更好。单个向量外积的 M/N 较小或形状不规则时，GEMM 的准备和通用开销可能不划算。用真实 m、n、batch 和后续算子测量，而不是凭算子名字选择。【题库索引:pbd8ff286a4e5aa3aca6a.json-0-7】",
+          "interviewer_checks": "检查外积公式、二维映射、stride、边界、dtype、带宽和融合机会。",
+          "answer_route": "先写 C[i,j]，再说明线程映射、访存与验证。",
+          "detail": "围绕向量外积的实现细节展开。"
+        },
+        {
+          "question": "如何验证外积 kernel 没有写错布局？【题库索引:pbd8ff286a4e5aa3aca6a.json-0-8】",
+          "answer": "用小矩阵打印 C[i,j] 和参考结果，专门测试 m/n 交换、row-major/column-major、非连续 stride 和 transpose 输入。检查写回地址公式和 host 侧 shape 解释，避免数值正确但下游按另一布局读取。【题库索引:pbd8ff286a4e5aa3aca6a.json-0-8】",
+          "interviewer_checks": "检查外积公式、二维映射、stride、边界、dtype、带宽和融合机会。",
+          "answer_route": "先写 C[i,j]，再说明线程映射、访存与验证。",
+          "detail": "围绕向量外积的实现细节展开。"
+        },
+        {
+          "question": "性能瓶颈通常看哪些证据？【题库索引:pbd8ff286a4e5aa3aca6a.json-0-9】",
+          "answer": "记录有效 global load/store 字节、HBM 带宽、L2 命中、occupancy、指令数、launch 时间和端到端占比。若带宽已接近上限，继续增加算术优化意义很小。若小尺寸 kernel 受 launch/latency 主导，可考虑批量融合或在消费者中直接计算外积项。【题库索引:pbd8ff286a4e5aa3aca6a.json-0-9】",
+          "interviewer_checks": "检查外积公式、二维映射、stride、边界、dtype、带宽和融合机会。",
+          "answer_route": "先写 C[i,j]，再说明线程映射、访存与验证。",
+          "detail": "围绕向量外积的实现细节展开。"
+        }
+      ],
+      "origins": [
+        "infra:IG144-Q11"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "给定 a∈R^m 和 b∈R^n，向量外积输出 C∈R^{m×n}，元素定义为 C[i,j]=a[i]×b[j]。它没有像点积那样沿某个维度求和，因此总共有 m·n 个独立输出。CPU 参考实现是双重循环，GPU 可让二维 grid 的线程或线程块覆盖输出矩阵。实现重点是 j 方向连续写入、b 的合并读取、a 的复用、尾部边界和 dtype。"
+          },
+          {
+            "label": "原理链路",
+            "body": "最直接的伪代码是 for i in [0,m), for j in [0,n): C[i,j]=a[i]*b[j]。若 C 采用 row-major，线程 x 映射 j、线程 y 映射 i，可以让同一行的写入连续，b[j] 读取也容易合并。a[i] 在一行内被重复使用，短向量可依靠 cache，较大 tile 可以把 b 的片段或 a 的广播值放进 shared/register。\n\n外积的计算量是 m·n 次乘法，输出也有 m·n 个元素，通常是内存和写回主导的逐元素 kernel。不能把它当成点积，因为没有 reduction，也不能随意用矩阵乘调用替代而忽略布局与临时矩阵。大尺寸时按二维 tile 划分 block，每个 block 负责 C 的子矩阵，加载 a/b 片段，处理越界 predicate，再写回。\n\n验证要比较 torch.outer 或 CPU reference，覆盖空/单元素、负值、非对齐长度、非连续输入和不同 dtype。性能上记录 global load/store 合并、HBM 带宽、L2 命中、occupancy、kernel launch 和实际写回量。若后续只需要 C 的归约或低秩表达，应考虑融合，避免物化完整 m×n 矩阵。"
+          },
+          {
+            "label": "工程落地",
+            "body": "用二维 grid/tile 映射 i/j，按 stride 读取输入，保护尾部 predicate，必要时在 shared/register 复用向量片段。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录写回字节、HBM/L2、合并访问、occupancy、launch 时间和端到端占比。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖空/单元素、非对齐、非连续 stride、布局、dtype、越界和大矩阵显存。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "小外积适合简单 kernel，批量或融合场景可用 GEMM/消费者融合，最终按真实形状测量。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "kernel",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "torch.outer — PyTorch",
+          "url": "https://docs.pytorch.org/docs/2.15/generated/torch.outer.html",
+          "summary": "定义一维向量外积输出 m×n 矩阵且不做 broadcasting。"
+        },
+        {
+          "title": "Matrix Multiplication Background User’s Guide — NVIDIA",
+          "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html",
+          "summary": "说明 GPU tile、内存访问、算术强度与矩阵运算的性能权衡。"
+        }
+      ]
+    },
+    {
+      "title": "专家深挖 · 向量外积 · 故障排查",
+      "prompt": "面试官围绕 向量外积 的故障排查会怎么拷问？",
+      "spoken": "排查向量外积 kernel，先用 C[i,j]=a[i]b[j] 的 CPU/torch.outer 参考实现定位错误类型。结果错通常是 i/j 映射、row/column-major、stride、dtype 或尾部 predicate 出问题。越界和卡死要查无效线程是否提前 return、shared memory barrier 是否一致。性能异常则分别看 global load/store 合并、重复读取、带宽、occupancy、launch 开销和是否错误地物化了本可融合的矩阵。",
+      "detail": "用最小 m、n 复现，固定输入包含正负值、零、极值和非连续 stride。逐个比较 C[i,j]，同时打印 host 侧 shape、stride、device offset 和 kernel 参数。若只有转置或奇数尺寸错，优先查地址公式和尾部线程。若所有值按固定模式错位，检查输出布局解释，而不是先怀疑乘法。\n\n越界检查关注无效 lane 的 load/store 和同步。使用二维 predicate 保护 a/b/C 访问，shared memory tile 需要让无效线程写中性值并继续到 barrier，不能在 barrier 前 return。对 dtype 问题，比较高精度 reference、设备结果和转换前后数值，确认输入类型、乘法类型和输出类型一致。\n\n性能排查固定 m、n 和工作量，分别跑简单一线程一元素、tile/shared、向量化和 GEMM 基线。记录 kernel event 时间、有效内存字节、带宽、L2 命中、occupancy、寄存器/共享内存和 launch gap。若外积只是中间结果，检查是否可以把乘法直接融合进消费者，避免不必要的 m×n 写回。",
+      "probes": [
+        {
+          "question": "只有 m 或 n 不是 block size 倍数时出错，先查哪里？【题库索引:pbd8ff286a4e5aa3aca6a.json-1-0】",
+          "answer": "检查 i<m、j<n 的两个 predicate、尾部 tile 的 shared memory 填充和 store 地址。无效线程不能读越界，也不能在 barrier 前退出。用 m=block±1、n=block±1 的小例子逐元素对比。【题库索引:pbd8ff286a4e5aa3aca6a.json-1-0】",
+          "interviewer_checks": "检查布局/stride、尾部 tile、barrier、dtype、带宽和融合回归。",
+          "answer_route": "先分类错误，再给最小复现、计数器和修复验证。",
+          "detail": "围绕向量外积的故障排查展开。"
+        },
+        {
+          "question": "结果像是转置了，如何确认？【题库索引:pbd8ff286a4e5aa3aca6a.json-1-1】",
+          "answer": "打印少量 C 的行列和 host 侧 stride，比较 C[i,j] 是否等于 a[i]b[j] 还是写成了 a[j]b[i]。检查 kernel 中 global id 到输出 offset 的映射，以及后续代码把 row-major 还是 column-major 当作输入。【题库索引:pbd8ff286a4e5aa3aca6a.json-1-1】",
+          "interviewer_checks": "检查布局/stride、尾部 tile、barrier、dtype、带宽和融合回归。",
+          "answer_route": "先分类错误，再给最小复现、计数器和修复验证。",
+          "detail": "围绕向量外积的故障排查展开。"
+        },
+        {
+          "question": "非连续输入下结果错，为什么？【题库索引:pbd8ff286a4e5aa3aca6a.json-1-2】",
+          "answer": "若 kernel 把 i/j 当作连续位置，就会忽略 tensor stride。应按 base+index*stride 读取，或者在 host 侧明确做 contiguous copy。比较 copy 成本和正确性，不要只修一个连续布局样例。【题库索引:pbd8ff286a4e5aa3aca6a.json-1-2】",
+          "interviewer_checks": "检查布局/stride、尾部 tile、barrier、dtype、带宽和融合回归。",
+          "answer_route": "先分类错误，再给最小复现、计数器和修复验证。",
+          "detail": "围绕向量外积的故障排查展开。"
+        },
+        {
+          "question": "kernel 偶尔卡住，外积这么简单也会死锁吗？【题库索引:pbd8ff286a4e5aa3aca6a.json-1-3】",
+          "answer": "会。tile 实现中若越界线程提前 return，而其他线程进入 barrier，work-group 会永远等待。把 return 移到所有 barrier 之后，或让无效线程参与同步并写中性值。【题库索引:pbd8ff286a4e5aa3aca6a.json-1-3】",
+          "interviewer_checks": "检查布局/stride、尾部 tile、barrier、dtype、带宽和融合回归。",
+          "answer_route": "先分类错误，再给最小复现、计数器和修复验证。",
+          "detail": "围绕向量外积的故障排查展开。"
+        },
+        {
+          "question": "使用 shared memory 后反而变慢，怎么判断是否值得？【题库索引:pbd8ff286a4e5aa3aca6a.json-1-4】",
+          "answer": "比较 global load 重复量、shared load/store、同步次数、bank conflict、occupancy 和寄存器压力。若输入很小且 cache 已命中，shared 的搬运和 barrier 可能超过节省的读取。以端到端 kernel 时间而不是理论复用率决定。【题库索引:pbd8ff286a4e5aa3aca6a.json-1-4】",
+          "interviewer_checks": "检查布局/stride、尾部 tile、barrier、dtype、带宽和融合回归。",
+          "answer_route": "先分类错误，再给最小复现、计数器和修复验证。",
+          "detail": "围绕向量外积的故障排查展开。"
+        },
+        {
+          "question": "FP16 外积出现误差很大，下一步怎么做？【题库索引:pbd8ff286a4e5aa3aca6a.json-1-5】",
+          "answer": "用 FP32 reference 和 FP32 乘法版本对比，检查输入范围、转换位置和是否发生溢出/下溢。若模型允许，使用 FP16/BF16 输入、FP32 乘法或输出转换，并记录最大绝对/相对误差和极值样例。【题库索引:pbd8ff286a4e5aa3aca6a.json-1-5】",
+          "interviewer_checks": "检查布局/stride、尾部 tile、barrier、dtype、带宽和融合回归。",
+          "answer_route": "先分类错误，再给最小复现、计数器和修复验证。",
+          "detail": "围绕向量外积的故障排查展开。"
+        },
+        {
+          "question": "稀疏向量优化后结果正确但性能下降，可能为什么？【题库索引:pbd8ff286a4e5aa3aca6a.json-1-6】",
+          "answer": "非零索引带来的间接寻址、分支和输出写回可能破坏合并访问，稀疏度不足时还会增加管理成本。测量非零比例、索引读取、分支效率和有效 FLOPs，再决定用稀疏格式、分桶还是保持 dense kernel。【题库索引:pbd8ff286a4e5aa3aca6a.json-1-6】",
+          "interviewer_checks": "检查布局/stride、尾部 tile、barrier、dtype、带宽和融合回归。",
+          "answer_route": "先分类错误，再给最小复现、计数器和修复验证。",
+          "detail": "围绕向量外积的故障排查展开。"
+        },
+        {
+          "question": "怎样证明 kernel 没有额外的全局中间写回？【题库索引:pbd8ff286a4e5aa3aca6a.json-1-7】",
+          "answer": "看生成代码和 profiler 的 global store/load 字节，比较外积单独物化与和消费者融合的版本。确认输出 C 的写回次数只发生一次，且后续算子没有再次完整读取。【题库索引:pbd8ff286a4e5aa3aca6a.json-1-7】",
+          "interviewer_checks": "检查布局/stride、尾部 tile、barrier、dtype、带宽和融合回归。",
+          "answer_route": "先分类错误，再给最小复现、计数器和修复验证。",
+          "detail": "围绕向量外积的故障排查展开。"
+        },
+        {
+          "question": "小尺寸外积延迟高，优化方向是什么？【题库索引:pbd8ff286a4e5aa3aca6a.json-1-8】",
+          "answer": "此时 launch 和同步固定成本可能超过乘法，occupancy 也未必能填满 GPU。考虑批量融合多个外积、把计算并入上游/下游 kernel、使用 batched GEMM 或在 CPU/vectorized path 处理很小尺寸。【题库索引:pbd8ff286a4e5aa3aca6a.json-1-8】",
+          "interviewer_checks": "检查布局/stride、尾部 tile、barrier、dtype、带宽和融合回归。",
+          "answer_route": "先分类错误，再给最小复现、计数器和修复验证。",
+          "detail": "围绕向量外积的故障排查展开。"
+        },
+        {
+          "question": "故障修复后如何建立回归？【题库索引:pbd8ff286a4e5aa3aca6a.json-1-9】",
+          "answer": "测试连续/非连续、转置、奇偶尺寸、空/单元素、不同 dtype、负值/极值和多设备。每个样例比较参考输出和误差，性能样例记录 kernel 时间、带宽和显存，并把最小复现输入固定进 CI。【题库索引:pbd8ff286a4e5aa3aca6a.json-1-9】",
+          "interviewer_checks": "检查布局/stride、尾部 tile、barrier、dtype、带宽和融合回归。",
+          "answer_route": "先分类错误，再给最小复现、计数器和修复验证。",
+          "detail": "围绕向量外积的故障排查展开。"
+        }
+      ],
+      "origins": [
+        "web:expert-173-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "排查向量外积 kernel，先用 C[i,j]=a[i]b[j] 的 CPU/torch.outer 参考实现定位错误类型。结果错通常是 i/j 映射、row/column-major、stride、dtype 或尾部 predicate 出问题。越界和卡死要查无效线程是否提前 return、shared memory barrier 是否一致。性能异常则分别看 global load/store 合并、重复读取、带宽、occupancy、launch 开销和是否错误地物化了本可融合的矩阵。"
+          },
+          {
+            "label": "原理链路",
+            "body": "用最小 m、n 复现，固定输入包含正负值、零、极值和非连续 stride。逐个比较 C[i,j]，同时打印 host 侧 shape、stride、device offset 和 kernel 参数。若只有转置或奇数尺寸错，优先查地址公式和尾部线程。若所有值按固定模式错位，检查输出布局解释，而不是先怀疑乘法。\n\n越界检查关注无效 lane 的 load/store 和同步。使用二维 predicate 保护 a/b/C 访问，shared memory tile 需要让无效线程写中性值并继续到 barrier，不能在 barrier 前 return。对 dtype 问题，比较高精度 reference、设备结果和转换前后数值，确认输入类型、乘法类型和输出类型一致。\n\n性能排查固定 m、n 和工作量，分别跑简单一线程一元素、tile/shared、向量化和 GEMM 基线。记录 kernel event 时间、有效内存字节、带宽、L2 命中、occupancy、寄存器/共享内存和 launch gap。若外积只是中间结果，检查是否可以把乘法直接融合进消费者，避免不必要的 m×n 写回。"
+          },
+          {
+            "label": "工程落地",
+            "body": "保留最小输入和 stride/布局信息，先与 reference 逐元素对齐，再分离越界、同步、dtype、访存和融合问题。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录 event 时间、global bytes、带宽、L2、occupancy、shared bank conflict、寄存器和 launch gap。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖非整 tile、barrier、非连续输入、转置、极值 dtype、稀疏和小尺寸。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "shared/tile/向量化只在实际复用和带宽收益超过同步与资源成本时采用，消费者融合优先避免无谓写回。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "kernel",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "torch.outer — PyTorch",
+          "url": "https://docs.pytorch.org/docs/2.15/generated/torch.outer.html",
+          "summary": "提供外积语义、输入是一维向量且不广播的参考。"
+        },
+        {
+          "title": "Matrix Multiplication Background User’s Guide — NVIDIA",
+          "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html",
+          "summary": "说明 GPU tiling、访存合并、算术强度和 tile 资源权衡。"
+        }
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C Programming Guide",
+      "https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html"
+    ],
+    [
+      "NVIDIA NCCL Developer Guide",
+      "https://docs.nvidia.com/deeplearning/nccl/"
+    ]
+  ]
+}

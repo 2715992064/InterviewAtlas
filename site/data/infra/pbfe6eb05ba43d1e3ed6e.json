@@ -1,1 +1,311 @@
-@site/data/infra/pbfe6eb05ba43d1e3ed6e.json
+{
+  "id": "point:pbfe6eb05ba43d1e3ed6e",
+  "title": "Attention 端到端占比",
+  "questions": [
+    {
+      "title": "Attention 端到端占比",
+      "prompt": "Attention 模块在整个系统端到端延迟中占多少，怎样测量和判断优化空间？",
+      "spoken": "Attention 的端到端占比必须按真实请求路径测，不能用单个 attention kernel 时间代替。对每个请求拆分排队、tokenize、prefill、decode、attention、MLP、通信、采样和客户端消费，计算 attention_time/端到端_time，并按 prompt 长度、生成长度、batch 和并发分桶。优化空间受 Amdahl 定律约束，若 attention 只占总时间 p，理论加速上限是 1/(1−p+p/s)。因此先用 profiler 找到实际占比和瓶颈阶段，再决定 FlashAttention、KV 布局、缓存复用或调度优化。",
+      "detail": "测量时固定模型、dtype、硬件、版本、采样参数和输入分布，使用 torch.profiler 或 Nsight Systems 采集 CPU/CUDA 时间线。给 attention 相关算子加 NVTX range，区分 QK、softmax、PV、KV load、kernel launch 和同步。服务层同时记录 TTFT、TPOT、tokens/s、P50/P99、队列时间与端到端耗时。\n\n按场景分桶。prefill 的 attention 处理整段 prompt，可能受矩阵乘和 O(S²) 计算影响。decode 的 attention 每步读取历史 KV，常受 HBM 带宽、cache layout、分页/碎片和调度延迟影响。短 prompt、长生成、长 prompt、混合 batch 得到的占比不同。若 attention 占比为 p，单独把它加速 s 倍后的端到端上限由 1/(1−p+p/s) 给出，其他阶段不变。\n\n判断优化空间要看绝对时间、占比和可替代性。若 attention kernel 只占 10%，即使加速 2 倍，端到端上限也约 1.05 倍。若占比高且 HBM/中间矩阵写回明显，FlashAttention、融合 softmax、KV 量化或布局优化可能有效。优化后必须回归输出误差、显存、TTFT、TPOT、P99 和混合负载，避免单 kernel 变快却让调度或通信变差。",
+      "probes": [
+        {
+          "question": "Attention 占比应该用哪个分母？【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-0】",
+          "answer": "用同一请求或同一批次的端到端服务时间作分母，包含排队、prefill/decode、采样和必要的客户端等待。也可以另报 GPU compute span 中的 attention 占比，但必须标明口径。不同分母不能直接比较。【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-0】",
+          "interviewer_checks": "检查端到端分母、Amdahl 上限、prefill/decode、profiler 证据和瓶颈转移。",
+          "answer_route": "先定义测量口径，再给占比公式、场景分桶和优化判断。",
+          "detail": "围绕 Attention 端到端占比展开。"
+        },
+        {
+          "question": "Amdahl 定律怎样估算 attention 优化上限？【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-1】",
+          "answer": "若 attention 占端到端比例 p，attention 加速 s 倍，整体加速上限是 1/(1−p+p/s)。例如 p=0.5、s=2，整体最多约 1.33 倍。这个上限提醒我们先测占比，不能凭 kernel 加速倍数承诺端到端收益。【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-1】",
+          "interviewer_checks": "检查端到端分母、Amdahl 上限、prefill/decode、profiler 证据和瓶颈转移。",
+          "answer_route": "先定义测量口径，再给占比公式、场景分桶和优化判断。",
+          "detail": "围绕 Attention 端到端占比展开。"
+        },
+        {
+          "question": "prefill 和 decode 的 attention 占比为什么不同？【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-2】",
+          "answer": "prefill 有较大的 query token 数，QKᵀ/PV 计算并行度高，attention 可能受计算或矩阵乘影响。decode 每步只有新 token，却读取历史 KV，访存和调度占比更高。应分别按 prompt 长度、已生成长度和 batch 分桶。【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-2】",
+          "interviewer_checks": "检查端到端分母、Amdahl 上限、prefill/decode、profiler 证据和瓶颈转移。",
+          "answer_route": "先定义测量口径，再给占比公式、场景分桶和优化判断。",
+          "detail": "围绕 Attention 端到端占比展开。"
+        },
+        {
+          "question": "怎样在 profiler 里准确圈出 attention？【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-3】",
+          "answer": "在模型模块或 kernel launch 前后加入 NVTX range/record_function，标注 layer、prefill/decode、batch 和序列长度。torch.profiler 采集 CPU/CUDA 活动，Nsight Systems 展示 API、kernel、通信和线程时间线，再把 attention range 的时间与服务 trace 对齐。【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-3】",
+          "interviewer_checks": "检查端到端分母、Amdahl 上限、prefill/decode、profiler 证据和瓶颈转移。",
+          "answer_route": "先定义测量口径，再给占比公式、场景分桶和优化判断。",
+          "detail": "围绕 Attention 端到端占比展开。"
+        },
+        {
+          "question": "为什么只看 attention kernel 时间会高估优化收益？【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-4】",
+          "answer": "端到端还包含 MLP、norm、通信、采样、排队和客户端消费。kernel 变快可能增加同步、显存或调度开销，甚至没有改变服务瓶颈。必须比较完整请求的 TTFT/TPOT/P99 和资源指标。【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-4】",
+          "interviewer_checks": "检查端到端分母、Amdahl 上限、prefill/decode、profiler 证据和瓶颈转移。",
+          "answer_route": "先定义测量口径，再给占比公式、场景分桶和优化判断。",
+          "detail": "围绕 Attention 端到端占比展开。"
+        },
+        {
+          "question": "如何判断 attention 是计算瓶颈还是带宽瓶颈？【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-5】",
+          "answer": "计算算术强度、FLOPs、HBM bytes、L2 命中、Tensor Core/SM active 和 kernel 时间。prefill 大矩阵可能更偏计算，decode 小矩阵和 KV 读取通常更偏带宽。用 roofline 与 profiler 共同判断，而不是只看 GPU utilization。【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-5】",
+          "interviewer_checks": "检查端到端分母、Amdahl 上限、prefill/decode、profiler 证据和瓶颈转移。",
+          "answer_route": "先定义测量口径，再给占比公式、场景分桶和优化判断。",
+          "detail": "围绕 Attention 端到端占比展开。"
+        },
+        {
+          "question": "FlashAttention 适合所有 attention shape 吗？【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-6】",
+          "answer": "长序列和中大 batch 中，避免 N×N 中间矩阵写回的收益更明显。短序列、小 head_dim 或形状不规则时，tile 初始化、同步和专用 kernel 开销可能抵消收益。按真实 shape 做基准并保留通用 fallback。【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-6】",
+          "interviewer_checks": "检查端到端分母、Amdahl 上限、prefill/decode、profiler 证据和瓶颈转移。",
+          "answer_route": "先定义测量口径，再给占比公式、场景分桶和优化判断。",
+          "detail": "围绕 Attention 端到端占比展开。"
+        },
+        {
+          "question": "KV Cache 布局优化怎样影响端到端占比？【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-7】",
+          "answer": "连续、分页、量化或 prefix reuse 会改变 K/V 的读取字节、地址计算和 cache hit。decode attention 的 kernel 时间可能下降，但分配、调度和碎片管理也会增加。应按上下文长度和并发观察 TPOT、HBM bytes、显存峰值和回收抖动。【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-7】",
+          "interviewer_checks": "检查端到端分母、Amdahl 上限、prefill/decode、profiler 证据和瓶颈转移。",
+          "answer_route": "先定义测量口径，再给占比公式、场景分桶和优化判断。",
+          "detail": "围绕 Attention 端到端占比展开。"
+        },
+        {
+          "question": "attention 优化如何做正确性回归？【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-8】",
+          "answer": "比较标准 attention 与优化 kernel 的输出、logits、梯度或生成结果，覆盖 causal/padding mask、长短序列、极值、不同 dtype、分页 KV 和非整 tile。设定误差阈值并在性能基准前先通过语义回归。【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-8】",
+          "interviewer_checks": "检查端到端分母、Amdahl 上限、prefill/decode、profiler 证据和瓶颈转移。",
+          "answer_route": "先定义测量口径，再给占比公式、场景分桶和优化判断。",
+          "detail": "围绕 Attention 端到端占比展开。"
+        },
+        {
+          "question": "怎样确认优化没有把瓶颈转移到别处？【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-9】",
+          "answer": "优化前后都采集完整时间线和资源指标，比较 attention、MLP、通信、排队、采样、HBM、显存和 P99。若 attention 占比下降但总延迟不变，检查新主瓶颈和额外开销，再决定是否继续投入。【题库索引:pbfe6eb05ba43d1e3ed6e.json-0-9】",
+          "interviewer_checks": "检查端到端分母、Amdahl 上限、prefill/decode、profiler 证据和瓶颈转移。",
+          "answer_route": "先定义测量口径，再给占比公式、场景分桶和优化判断。",
+          "detail": "围绕 Attention 端到端占比展开。"
+        }
+      ],
+      "origins": [
+        "infra:IG162-Q11"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "Attention 的端到端占比必须按真实请求路径测，不能用单个 attention kernel 时间代替。对每个请求拆分排队、tokenize、prefill、decode、attention、MLP、通信、采样和客户端消费，计算 attention_time/端到端_time，并按 prompt 长度、生成长度、batch 和并发分桶。优化空间受 Amdahl 定律约束，若 attention 只占总时间 p，理论加速上限是 1/(1−p+p/s)。因此先用 profiler 找到实际占比和瓶颈阶段，再决定 FlashAttention、KV 布局、缓存复用或调度优化。"
+          },
+          {
+            "label": "原理链路",
+            "body": "测量时固定模型、dtype、硬件、版本、采样参数和输入分布，使用 torch.profiler 或 Nsight Systems 采集 CPU/CUDA 时间线。给 attention 相关算子加 NVTX range，区分 QK、softmax、PV、KV load、kernel launch 和同步。服务层同时记录 TTFT、TPOT、tokens/s、P50/P99、队列时间与端到端耗时。\n\n按场景分桶。prefill 的 attention 处理整段 prompt，可能受矩阵乘和 O(S²) 计算影响。decode 的 attention 每步读取历史 KV，常受 HBM 带宽、cache layout、分页/碎片和调度延迟影响。短 prompt、长生成、长 prompt、混合 batch 得到的占比不同。若 attention 占比为 p，单独把它加速 s 倍后的端到端上限由 1/(1−p+p/s) 给出，其他阶段不变。\n\n判断优化空间要看绝对时间、占比和可替代性。若 attention kernel 只占 10%，即使加速 2 倍，端到端上限也约 1.05 倍。若占比高且 HBM/中间矩阵写回明显，FlashAttention、融合 softmax、KV 量化或布局优化可能有效。优化后必须回归输出误差、显存、TTFT、TPOT、P99 和混合负载，避免单 kernel 变快却让调度或通信变差。"
+          },
+          {
+            "label": "工程落地",
+            "body": "拆分排队、prefill/decode、attention 子算子、通信和采样，使用 NVTX 与 profiler 对齐 kernel 和服务指标。"
+          },
+          {
+            "label": "性能证据",
+            "body": "报告 attention 占比、Amdahl 上限、TTFT、TPOT、P99、HBM bytes、显存和端到端吞吐。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖短/长 prompt、生成长度、混合 batch、mask、分页 KV、不同 dtype 和瓶颈转移。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "只有当 attention 占比和可优化空间足够大时才投入专用 kernel，最终以端到端收益验收。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "torch.profiler — PyTorch",
+          "url": "https://docs.pytorch.org/docs/main/profiler",
+          "summary": "官方文档说明如何采集 CPU/CUDA 活动、输入 shape、stack trace 和执行 trace。"
+        },
+        {
+          "title": "Profiling your PyTorch Module",
+          "url": "https://docs.pytorch.org/tutorials/beginner/profiler.html",
+          "summary": "说明 profiler 用于识别 operator 的时间和内存成本。"
+        },
+        {
+          "title": "Nsight Systems Installation Guide",
+          "url": "https://docs.nvidia.com/nsight-systems/InstallationGuide/",
+          "summary": "说明 CUDA API、GPU workload、采样和 NVTX 时间线能力。"
+        },
+        {
+          "title": "FlashAttention paper",
+          "url": "https://arxiv.org/abs/2205.14135",
+          "summary": "说明通过 IO-aware tiling 减少 attention 的 HBM 读写。"
+        }
+      ]
+    },
+    {
+      "title": "专家深挖 · Attention 端到端占比 · 故障排查",
+      "prompt": "面试官围绕 Attention 端到端占比 的故障排查会怎么拷问？",
+      "spoken": "排查 Attention 端到端占比异常，先确认测量口径和请求阶段。常见问题是把 kernel 时间当作端到端时间、把 prefill 和 decode 混在一起，或 profiler 采样到了 warmup/缓存未命中。固定输入与版本，用完整时间线拆分排队、模型计算、通信、采样和客户端等待，再检查 attention 的 NVTX range、CUDA event 和服务指标是否对齐。",
+      "detail": "第一步用请求 ID 关联服务 trace、CPU/CUDA profiler 和 GPU kernel。记录 prompt token、completion token、batch、并发、dtype、KV 状态和是否命中 prefix cache。第二步分别测 cold/warm、prefill-only、decode-only 和混合 workload，避免把一次长 prompt 的 TTFT 与 steady-state TPOT 直接平均。\n\n如果 attention 占比突然升高，检查 MLP/通信是否变慢、KV cache 是否失效、序列长度是否增长、batch 是否变小以及 kernel 是否回退到通用实现。如果占比降低但端到端没变，检查瓶颈是否转移到排队、采样、客户端消费、内存分配或同步。Profiler 采样要跳过 warmup，并确认 CUDA 活动可见，第三方/异步 kernel 需要用时间线而非 Python wall time 推断。\n\n修复后固定同一组请求做 A/B，比较 attention absolute time、端到端 time、TTFT、TPOT、P99、HBM bytes、显存和输出误差。保留失败输入、版本、shape 和回退原因，避免只凭一条平均曲线下结论。",
+      "probes": [
+        {
+          "question": "attention 占比突然升高，先排查哪些变化？【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-0】",
+          "answer": "先对比 prompt/completion 长度、batch、并发、dtype、KV 命中和 kernel 选择。再看 MLP、通信、排队是否同时变化，以及 attention 是否回退到非 fused 或非 FlashAttention 路径。用同一请求重放排除输入分布变化。【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-0】",
+          "interviewer_checks": "检查测量口径、phase 分离、warmup、cache、回退、长尾和完整 trace。",
+          "answer_route": "先校准观测，再定位阶段/路径变化，最后做 A/B 回归。",
+          "detail": "围绕 Attention 端到端占比的故障排查展开。"
+        },
+        {
+          "question": "attention 占比降低但 P99 没变，说明什么？【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-1】",
+          "answer": "瓶颈可能转移到排队、采样、通信、显存分配或客户端消费，或者优化只改善了平均值。查看完整时间线和 P99 分桶，确认长尾请求是否走了不同 shape、回退或 cache miss。【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-1】",
+          "interviewer_checks": "检查测量口径、phase 分离、warmup、cache、回退、长尾和完整 trace。",
+          "answer_route": "先校准观测，再定位阶段/路径变化，最后做 A/B 回归。",
+          "detail": "围绕 Attention 端到端占比的故障排查展开。"
+        },
+        {
+          "question": "如何确认 profiler 统计没有包含 warmup？【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-2】",
+          "answer": "使用 profiler schedule 的 wait/warmup/active 阶段，固定跳过编译、模型加载和缓存建立。记录每个 active window 的 shape、KV 状态和请求类型，对比多次重复结果。【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-2】",
+          "interviewer_checks": "检查测量口径、phase 分离、warmup、cache、回退、长尾和完整 trace。",
+          "answer_route": "先校准观测，再定位阶段/路径变化，最后做 A/B 回归。",
+          "detail": "围绕 Attention 端到端占比的故障排查展开。"
+        },
+        {
+          "question": "Python 计时与 CUDA kernel 时间为什么不一致？【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-3】",
+          "answer": "CUDA kernel 异步执行，Python wall time 可能包含排队或未同步的时间。用 CUDA event 或 profiler 时间线测 GPU 区间，并在需要时显式 synchronize。服务端还要单独计入 CPU、通信和客户端等待。【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-3】",
+          "interviewer_checks": "检查测量口径、phase 分离、warmup、cache、回退、长尾和完整 trace。",
+          "answer_route": "先校准观测，再定位阶段/路径变化，最后做 A/B 回归。",
+          "detail": "围绕 Attention 端到端占比的故障排查展开。"
+        },
+        {
+          "question": "如何确认 prefill 和 decode 没有混在一个统计里？【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-4】",
+          "answer": "在请求 trace 中标注阶段和 token 范围，分别记录 prefill Q 长度、decode step、KV 长度和 batch。把 TTFT 与 TPOT 分开报，attention kernel 名称或 NVTX range 也要带 phase 标签。【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-4】",
+          "interviewer_checks": "检查测量口径、phase 分离、warmup、cache、回退、长尾和完整 trace。",
+          "answer_route": "先校准观测，再定位阶段/路径变化，最后做 A/B 回归。",
+          "detail": "围绕 Attention 端到端占比的故障排查展开。"
+        },
+        {
+          "question": "prefix cache 命中率下降会怎样影响 attention 占比？【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-5】",
+          "answer": "命中率下降会让更多 prompt token 重新做 prefill，TTFT 和 attention 计算增加。按命中/未命中分桶比较 prompt 处理 token、attention 时间、显存和端到端延迟，不能把混合平均值当作 kernel 退化。【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-5】",
+          "interviewer_checks": "检查测量口径、phase 分离、warmup、cache、回退、长尾和完整 trace。",
+          "answer_route": "先校准观测，再定位阶段/路径变化，最后做 A/B 回归。",
+          "detail": "围绕 Attention 端到端占比的故障排查展开。"
+        },
+        {
+          "question": "attention kernel 发生回退，如何定位原因？【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-6】",
+          "answer": "记录 shape、head_dim、dtype、mask、设备能力、编译版本和回退日志，检查是否不支持的布局、序列长度或 mask 触发了通用实现。用同一输入强制指定 kernel 做 A/B，确认性能差异来自路径选择。【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-6】",
+          "interviewer_checks": "检查测量口径、phase 分离、warmup、cache、回退、长尾和完整 trace。",
+          "answer_route": "先校准观测，再定位阶段/路径变化，最后做 A/B 回归。",
+          "detail": "围绕 Attention 端到端占比的故障排查展开。"
+        },
+        {
+          "question": "通信或同步会把 attention 时间算进去吗？【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-7】",
+          "answer": "取决于时间区间定义。kernel self time 只含算子执行，端到端 attention range 可能包含前后同步和通信。报告时分别给纯 kernel、GPU span 和请求端到端三个口径，并解释如何对齐。【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-7】",
+          "interviewer_checks": "检查测量口径、phase 分离、warmup、cache、回退、长尾和完整 trace。",
+          "answer_route": "先校准观测，再定位阶段/路径变化，最后做 A/B 回归。",
+          "detail": "围绕 Attention 端到端占比的故障排查展开。"
+        },
+        {
+          "question": "怎样排查长尾请求才不会被平均值掩盖？【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-8】",
+          "answer": "按 prompt 长度、completion 长度、batch、租户、cache 命中、kernel 版本和并发分桶，查看 P50/P95/P99。对最慢请求保存完整 trace，检查是否发生 allocator 抖动、KV 迁移、排队或设备争用。【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-8】",
+          "interviewer_checks": "检查测量口径、phase 分离、warmup、cache、回退、长尾和完整 trace。",
+          "answer_route": "先校准观测，再定位阶段/路径变化，最后做 A/B 回归。",
+          "detail": "围绕 Attention 端到端占比的故障排查展开。"
+        },
+        {
+          "question": "优化回归应该保存哪些证据？【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-9】",
+          "answer": "保存固定请求集、模型/驱动版本、输入 shape、kernel 选择、attention absolute time、TTFT、TPOT、P99、HBM/显存、输出误差和回退次数。只有这些证据同时通过，才能判断端到端优化没有引入新问题。【题库索引:pbfe6eb05ba43d1e3ed6e.json-1-9】",
+          "interviewer_checks": "检查测量口径、phase 分离、warmup、cache、回退、长尾和完整 trace。",
+          "answer_route": "先校准观测，再定位阶段/路径变化，最后做 A/B 回归。",
+          "detail": "围绕 Attention 端到端占比的故障排查展开。"
+        }
+      ],
+      "origins": [
+        "web:expert-125-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "排查 Attention 端到端占比异常，先确认测量口径和请求阶段。常见问题是把 kernel 时间当作端到端时间、把 prefill 和 decode 混在一起，或 profiler 采样到了 warmup/缓存未命中。固定输入与版本，用完整时间线拆分排队、模型计算、通信、采样和客户端等待，再检查 attention 的 NVTX range、CUDA event 和服务指标是否对齐。"
+          },
+          {
+            "label": "原理链路",
+            "body": "第一步用请求 ID 关联服务 trace、CPU/CUDA profiler 和 GPU kernel。记录 prompt token、completion token、batch、并发、dtype、KV 状态和是否命中 prefix cache。第二步分别测 cold/warm、prefill-only、decode-only 和混合 workload，避免把一次长 prompt 的 TTFT 与 steady-state TPOT 直接平均。\n\n如果 attention 占比突然升高，检查 MLP/通信是否变慢、KV cache 是否失效、序列长度是否增长、batch 是否变小以及 kernel 是否回退到通用实现。如果占比降低但端到端没变，检查瓶颈是否转移到排队、采样、客户端消费、内存分配或同步。Profiler 采样要跳过 warmup，并确认 CUDA 活动可见，第三方/异步 kernel 需要用时间线而非 Python wall time 推断。\n\n修复后固定同一组请求做 A/B，比较 attention absolute time、端到端 time、TTFT、TPOT、P99、HBM bytes、显存和输出误差。保留失败输入、版本、shape 和回退原因，避免只凭一条平均曲线下结论。"
+          },
+          {
+            "label": "工程落地",
+            "body": "用请求 ID 关联服务 trace、CUDA event、profiler 和 kernel 选择，分离 cold/warm、prefill/decode 与 cache 命中。"
+          },
+          {
+            "label": "性能证据",
+            "body": "报告 attention self time、GPU span、端到端、TTFT/TPOT、P99、HBM/显存和回退。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖 warmup、异步计时、prefix cache miss、kernel fallback、长尾、通信和 allocator 抖动。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "先校准口径和阶段，再判断是 attention 本身退化还是瓶颈转移。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "torch.profiler — PyTorch",
+          "url": "https://docs.pytorch.org/docs/main/profiler",
+          "summary": "官方文档说明 CPU/CUDA profiling、schedule 和 execution trace。"
+        },
+        {
+          "title": "Profiling your PyTorch Module",
+          "url": "https://docs.pytorch.org/tutorials/beginner/profiler.html",
+          "summary": "说明如何识别 operator 的时间与内存成本。"
+        },
+        {
+          "title": "Nsight Systems Installation Guide",
+          "url": "https://docs.nvidia.com/nsight-systems/InstallationGuide/",
+          "summary": "说明 CUDA API、GPU workload、NVTX 和系统时间线。"
+        }
+      ]
+    }
+  ],
+  "references": [
+    [
+      "NVIDIA Nsight Systems 用户指南",
+      "https://docs.nvidia.com/nsight-systems/UserGuide/index.html"
+    ],
+    [
+      "PyTorch Profiler 文档",
+      "https://docs.pytorch.org/docs/stable/profiler.html"
+    ],
+    [
+      "vLLM Metrics 文档",
+      "https://docs.vllm.ai/en/latest/usage/metrics.html"
+    ],
+    [
+      "FlashAttention 原论文",
+      "https://arxiv.org/abs/2205.14135"
+    ],
+    [
+      "NVIDIA NCCL Developer Guide",
+      "https://docs.nvidia.com/deeplearning/nccl/"
+    ]
+  ]
+}

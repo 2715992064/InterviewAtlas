@@ -1,1 +1,582 @@
-@site/data/infra/pc43314e4793234b59d59.json
+{
+  "id": "point:pc43314e4793234b59d59",
+  "title": "PD 与 AF 推理解耦",
+  "questions": [
+    {
+      "prompt": "为什么已经把 Prefill 和 Decode 分开了，还要把 Attention 和 FFN 分开？同一条请求经过这两种部署时，实际传的是什么？",
+      "title": "沿请求路径区分 PD 分离和 AF 分离",
+      "probes": [
+        {
+          "question": "预填充端已经给用户发了第一个词。解码端接手时要喂最后一个提示词，还是刚生成的词？首字快了为什么第二个字反而慢？",
+          "answer": "如果预填充已经处理完 p 个提示位置，最后一行输出给出下一词的分布。采样出第一个生成词 `y₁` 时，缓存里有的是提示位置 0 到 `p−1`。解码端要在位置 p 喂入 `y₁`，写入它自己的 K、V，再预测 `y₂`。重新喂最后一个提示词会重复一个位置，把新词漏掉。\n\n如果 `y₁` 由预填充端直接发给客户端，传输尚未就绪的缓存、等待解码槽位和第一次解码的时间，都可能挤在 `y₁` 与 `y₂` 之间。我会单独测这两个词之间的间隔，再看后续稳定生成。也有实现让解码端负责第一次采样，此时部分交接成本就会计入首字时间。",
+          "research_query": "site:arxiv.org DistServe prefill first token next second token KV cache transfer TTFT latency overlap",
+          "references": [
+            {
+              "title": "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving",
+              "url": "https://arxiv.org/abs/2401.09670"
+            }
+          ]
+        },
+        {
+          "question": "面试里说 Mooncake 的 KV Cache 有“外挂”，指的是要给每个模型再接一台存储服务器吗？",
+          "answer": "这里说的是可以把已算好的 KV 块放到推理实例自己的 GPU 显存之外，交给分布式缓存管理。比如同一份长文档被重复提问，预填充实例可以把可复用前缀留在集群的内存池中。另一个实例接到相同前缀，就有机会把这些块取回来，只计算剩余部分。部分配置还能把对象下沉到 SSD，扩展冷数据容量。\n\n以 Mooncake Store 的读取过程为例，客户端先向 Master 查询副本位置并取得读租约，再借助传输引擎或存储后端直接搬数据。大块 K、V 不必经由 Master 中转。缓存可以利用集群已有资源，和为每个模型单独配一台机器没有必然关系。是否读取远端副本还取决于它和本地重算谁更快。",
+          "research_query": "site:github.com kvcache-ai Mooncake store master client distributed KV cache DRAM SSD Transfer Engine zero copy architecture | site:kvcache-ai.github.io Mooncake Store design distributed storage master metadata transfer engine client",
+          "references": [
+            {
+              "title": "Metadata Management — Mooncake",
+              "url": "https://kvcache-ai.github.io/Mooncake/design/store/metadata-management.html"
+            },
+            {
+              "title": "Mooncake/docs/source/design/store/ssd-offload.md at main · kvcache-ai/Mooncake · GitHub",
+              "url": "https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/design/store/ssd-offload.md"
+            }
+          ]
+        },
+        {
+          "question": "如果只在同一张 GPU 上划出不同的 SM 分别跑预填充和解码，或者跑 Attention 和 FFN，这也算分离吗？",
+          "answer": "可以把它理解为在单卡内部做执行资源划分。以 CUDA Green Contexts 为例，可以让提交到不同上下文的工作只用分配给它们的 SM 和工作队列。把一部分 SM 留给延迟敏感的解码，可以减少新来的长提示占满计算资源时的等待。只开两条普通流并不能保证各自独占指定数量的 SM。\n\n这种拆法通常可以在同卡显存里传递缓存或激活，省下跨机通信，但显存带宽和二级缓存等仍可能互相干扰。若同一批次的 FFN 依赖注意力输出，把两者放到不同 SM 上也不能让后者提前获得输入。需要有另一批独立工作可接上，才能形成重叠。负载变化很大时，固定划分还可能留下闲置的 SM。",
+          "research_query": "site:arxiv.org intra GPU SM spatial partition attention FFN disaggregation prefill decode SM partition LLM GPU decoding | site:docs.nvidia.com CUDA green contexts SM partition GPU shared resources memory bandwidth CUDA programming",
+          "references": [
+            {
+              "title": "DuetServe: Harmonizing Prefill and Decode for LLM Serving via Adaptive GPU Multiplexing",
+              "url": "https://arxiv.org/abs/2511.04791"
+            },
+            {
+              "title": "4.7. Green Contexts — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/green-contexts.html"
+            }
+          ]
+        },
+        {
+          "question": "解码端已经攒了 128 条请求，为什么你还说专家看到的是小批量？拆开后批量从哪里来？",
+          "answer": "解码一步通常每条请求只贡献一个新位置。假设模型有 64 个路由专家，每个位置选两个，这 128 条请求一共只有 256 次专家调用。即便路由完全均匀，每个专家平均也只拿到四行输入。为了处理四行数据仍然要读很大的专家权重，矩阵乘法可能主要花时间等权重到位。\n\n如果八个注意力实例在相近时间把同一层的请求送给共享专家池，理想情况下每个专家能凑到 `8×128×2/64=32` 行。一份权重就可以服务更多输入。注意力端不必独自存下八倍请求的 K、V。这个收益要求同一层、同一专家的任务能及时汇合，若等批耗时过长，用户的逐词延迟仍会恶化。",
+          "research_query": "site:arxiv.org MegaScale-Infer FFN small batch attention KV cache large batch independent scaling MoE memory bound experts aggregated",
+          "references": [
+            {
+              "title": "MegaScale-Infer: Serving Mixture-of-Experts at Scale with Disaggregated Expert Parallelism",
+              "url": "https://arxiv.org/abs/2504.02263"
+            }
+          ]
+        },
+        {
+          "question": "PD 一次要搬好几百兆，AF 每次只搬一条隐藏向量。能据此断定 AF 对网络要求更低吗？",
+          "answer": "要把通信次数和每次的依赖也算上。假设 32 层、隐藏维 4096、BF16，每层向前馈端送一条向量并收回一条，先忽略元数据和额外副本。单个位置每层往返 `2×4096×2=16 KiB`，跑完 32 层是 512 KiB。对 2048 个这样处理的位置，累计就有 1 GiB。\n\n同一配置若有八个 KV 头、头宽 128，8192 个提示位置做一次 PD 交接，完整缓存也是 1 GiB。两笔总量相同，网络形态却不同。PD 可以按层提前发送大块数据。AF 要等本层结果才能继续同一条序列的下一层，小消息启动时延很容易累积。若路由先发生在注意力侧，还得算发往多个目标节点的实际副本数。",
+          "research_query": "site:arxiv.org attention FFN disaggregation communication bytes token hidden_size activation top-k network payload local dispatch combine MoE",
+          "references": [
+            {
+              "title": "How Far Can Disaggregation Go? A Design-Space Exploration of Attention-FFN Disaggregation for Efficient MoE LLM Serving",
+              "url": "https://arxiv.org/abs/2605.28302"
+            }
+          ]
+        },
+        {
+          "question": "你说注意力和专家计算可以重叠，可下一层明明要等上一层的 FFN 输出。能把两个微批怎么走讲一遍吗？",
+          "answer": "把一批独立请求拆成甲、乙。注意力端先做甲的第 l 层，送给前馈端。前馈端处理甲的时候，注意力端做乙的第 l 层。等甲的专家结果回来，甲完成残差更新，就能进入第 `l+1` 层注意力。此时前馈端正好可以接着处理乙。这类交替执行就是 MegaScale-Infer 中流水安排的基本出发点。\n\n它没有消除甲自己相邻两层之间的依赖，只是用乙的独立计算填进甲等待的窗口。如果注意力用 1 ms，专家端连同不能隐藏的通信要 3 ms，两个微批轮转仍可能让注意力侧空等。继续切小也有代价，每个专家实际收到的行数会减少，矩阵乘法效率可能随之下降。",
+          "research_query": "site:arxiv.org MegaScale-Infer ping pong micro batches overlapping attention FFN communication pipeline bubbles",
+          "references": [
+            {
+              "title": "MegaScale-Infer: Serving Mixture-of-Experts at Scale with Disaggregated Expert Parallelism",
+              "url": "https://arxiv.org/abs/2504.02263"
+            }
+          ]
+        },
+        {
+          "question": "专家池平均负载才一半，可注意力端一直等着结果。再给池子多加几张卡就能解决吗？",
+          "answer": "先找出等待的是哪些专家。比如一个位置要合并专家 3 和 17 的结果，3 很快完成，17 却排了十几个批次。其他卡即使都空着，也不能替 17 计算，除非它们持有对应权重。此时增加一张只放冷门专家的卡，对这个位置没有帮助。\n\n我会在同一层记录每个专家收到的行数、排队时间、实际执行时间和返回时间，看看慢请求是否集中依赖少数热门专家。若热点稳定，可以把相关专家复制到另一张卡，在相同权重的副本间分流。若热点随输入变化很快，要把迁移权重所需的时间也算进去。随意把请求改送到另一个不同的专家，会改变模型的计算结果。",
+          "research_query": "site:arxiv.org expert load imbalance straggler attention FFN disaggregation MoE gate redundant experts deployment expert parallel",
+          "references": [
+            {
+              "title": "AFORE: Attention-FFN Disaggregation with Overlapped Reconfiguration of Experts",
+              "url": "https://arxiv.org/abs/2610.03203"
+            }
+          ]
+        },
+        {
+          "question": "预填充用两路张量并行，解码用了四路。把预填充端的块号通过 RPC 发过去，解码端就能直接读吗？",
+          "answer": "块号通常只在分配它的缓存池里有意义。假设模型有八个 KV 头，预填充的 P0 存头 0 到 3，P1 存头 4 到 7。解码端四路均分，D0 需要 0、1，D1 需要 2、3，所以都从 P0 的对应切片取数。D2 和 D3 则从 P1 取。即使两边都用块号 17，也不意味着对应相同地址或相同头范围。\n\n我会先让解码端分配本地页，再按层、逻辑位置和全局头编号确定源页到目标页的字节范围。K 和 V 可能采用不同排布，不能盲目把整页对半切。等传输完成，检查各解码分片拼起来是否能还原预填充端的缓存，并用相同新词比较下一步 logits。",
+          "research_query": "site:docs.vllm.ai disaggregated prefilling examples NIXL KV connector transfer engine cross layer prefill decode heterogeneous TP rank mapping KV RDMA",
+          "references": [
+            {
+              "title": "Spec-Driven TP Slicing - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/design/spec_driven_tp_slicing/"
+            }
+          ]
+        },
+        {
+          "question": "如果只用一台服务器，长提示一来就影响正在输出的请求，你会直接上 PD 分离吗？",
+          "answer": "我会先试把长预填充切成可控的小块。在每轮优先安排已有请求的解码，再把剩余的计算预算分给提示词。这样新输入不会一次占住很长时间，也省掉了两套实例之间的缓存交接。需要实际调的是每轮允许处理多少提示位置，太小会让新请求首字等待变长。\n\n若长度分布变化很大，无论怎么切都难以同时满足新老请求，或者预填充和解码的最佳张量并行度明显不同，再考虑独立实例。比较时固定总卡数，记录长提示到来前后老请求的输出间隔、新请求的首字时间以及交接开销。拆分的价值可能主要是减小延迟波动，不能预设总吞吐一定上升。",
+          "research_query": "site:docs.vllm.ai disaggregated prefilling no improvement throughput TTFT TPOT isolation when chunked prefill",
+          "references": [
+            {
+              "title": "Disaggregated Prefilling (experimental) - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/features/disagg_prefill/"
+            }
+          ]
+        },
+        {
+          "question": "你负责的集群已经做了 PD。老板要再拆 AF，怎么用一次小规模试验判断这笔投入值不值？",
+          "answer": "我会先固定解码端的总设备预算和延迟目标，保留当前部署作对照。挑同一批请求，分别测不同上下文长度、每步活跃序列数和专家路由分布。拆分版让多个注意力实例共用一组专家，再调整两侧卡数比例。两边都允许各自选择合适的并行方式，不能只把原来的布局硬切开。\n\n最有解释力的是对照每个生成步的关键路径。假设专家批量变大让计算少了 4 ms，但多出的排队、传输与等待中有 5 ms 无法和其他工作重叠，那么单步反而慢 1 ms。只有当同等质量和延迟下，每小时相同成本能稳定完成更多请求，或者原先达不到的延迟要求现在能满足，我才会建议扩大部署。",
+          "research_query": "site:arxiv.org attention FFN disaggregation prefill decode integrated serving MoE heterogeneous hardware cost evaluation critical path scaling network bandwidth",
+          "references": [
+            {
+              "title": "Should You Split Decode? Disaggregation Across Future Models and Accelerators",
+              "url": "https://arxiv.org/abs/2611.08299"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org attention FFN disaggregation MoE inference MegaScale Infer two micro-batch overlap routing token activation network communication | site:usenix.org DistServe prefill decoding disaggregation KV transfer goodput TTFT TPOT | site:arxiv.org Mooncake Kimi KVCache-centric disaggregated architecture CPU SSD DRAM",
+      "references": [
+        {
+          "title": "{DistServe}: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving",
+          "url": "https://www.usenix.org/conference/osdi24/presentation/zhong-yinmin"
+        },
+        {
+          "title": "MegaScale-Infer: Serving Mixture-of-Experts at Scale with Disaggregated Expert Parallelism",
+          "url": "https://arxiv.org/abs/2504.02263"
+        },
+        {
+          "title": "Mooncake: A KVCache-centric Disaggregated Architecture for LLM Serving",
+          "url": "https://arxiv.org/abs/2407.00079"
+        }
+      ],
+      "spoken": "PD 按请求阶段拆。预填充端处理整段输入，把各层的历史 K、V 交给解码端，后者接着逐词生成。它解决的是长输入和正在生成的请求互相拖慢。AF 按层内模块拆，注意力端负责读写历史，前馈端处理当前激活。即使解码池里全是单步生成，注意力和专家也可能需要完全不同的并行方式，所以仍有理由再拆。",
+      "detail": "以采用专家混合的解码器为例。预填充端跑完提示，得到首个生成词和提示对应的缓存。解码端拿到可访问的缓存、位置以及新词后开始下一步。若解码端再采用 AF，每层先由注意力侧访问本地 K、V，随后把当前隐藏向量和路由所需的信息交给专家侧，收回专家输出，再进入下一层。历史 K、V 不用跟着每层的往返一起搬。\n\nPD 的主要成本集中在阶段交接，AF 的通信则可能在每层、每个生成步都出现。AF 值得做的条件是多个注意力实例汇集起来的工作能提高专家批量，或独立配置资源节省的时间足以抵消通信和排队。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q03094",
+        "infra:IG005-Q08",
+        "infra:IG079-Q01"
+      ]
+    },
+    {
+      "prompt": "PD 分离后，预填充和解码各要配多少资源？如果让你实现两个调度队列，请求从排队到开始生成要经历哪些状态？",
+      "title": "用请求长度和服务能力配置 PD 双队列",
+      "probes": [
+        {
+          "question": "刚才算出 3 个 P、4 个 D，就可以按 3∶4 买卡吗？如果 P 用四卡并行，D 用两卡呢？",
+          "answer": "这里的单位是具备给定吞吐的完整实例。一个预填充实例若需要四张卡，三个就要 12 张。一个解码实例若需要两张卡，四个就要 8 张，实际卡数比成了 `12∶8=3∶2`。如果两侧卡型也不同，还要分别乘以各自的单位时间成本。\n\n测实例吞吐时，我会按计划部署的模型、并行度和真实长度分布逐档加压。输入侧看包含等待的首字时间，输出侧看稳定的生成间隔。取能满足目标的持续处理能力，不能拿离线把批量推到极限的数直接代入。若换成另一种并行方式，要重新测单实例能力，再重新取整。四张卡组成一个实例不保证吞吐恰好是单卡四倍。",
+          "research_query": "site:arxiv.org DistServe prefill phase decoding phase profiling parallelism latency server throughput number replicas",
+          "references": [
+            {
+              "title": "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving",
+              "url": "https://arxiv.org/abs/2401.09670"
+            }
+          ]
+        },
+        {
+          "question": "请求还没开始生成，根本不知道会答多少词。按平均 250 步估出来的 D 容量，遇到长回答怎么办？",
+          "answer": "平均长度适合做整个池子的长期估计，不能保证某个请求一定能跑完。我会把请求按任务类型、输入长度和输出上限分组，用历史分布估计剩余生成量。已经输出 500 个词还没结束的请求，要根据“至少已经生成 500 个”的条件重新估计，不能简单用 250 减 500。\n\n接收时先保证提示缓存能落地，再给后续增长留出页预算，并随着每轮真实生成量调整。若必须保证所有已接收请求都能生成到上限，就按上限预留或提供明确的外部容量。允许排队的业务可以更灵活，但 D 侧高压时要提前减慢 P 的放行速度。Mooncake 也研究过预测解码负载、提前拒绝难以按时完成的请求。",
+          "research_query": "site:arxiv.org Mooncake early rejection predict output length decode load queue capacity prefill scheduling overload",
+          "references": [
+            {
+              "title": "Mooncake: A KVCache-centric Disaggregated Architecture for LLM Serving",
+              "url": "https://arxiv.org/pdf/2407.00079"
+            }
+          ]
+        },
+        {
+          "question": "预填充队列头是一篇 64K 的长文，后面来了很多短问答。严格先来先服务和永远先做短请求，哪个更合适？",
+          "answer": "两种极端各有问题。长文一次跑完，后面几十条本来能很快出首字的请求都要等。一直挑短请求，持续有新流量时长文又可能永远排不上。我会把长文切成可调度的小段，并给每个请求算剩余余量 `首字截止时刻−当前时间−预计剩余服务时间`。余量越小，越需要尽早安排。\n\n估剩余时间时先扣掉可复用的前缀，再按当前上下文和块长查预填充耗时。每轮在输入位置预算内选择任务，为已经等待很久的长文保留推进机会。若预计即便立即执行也赶不上，就按业务约定排队降级或提前返回过载。最后同时检查短问答的首字分位数和长文的最长等待。",
+          "research_query": "site:arxiv.org prefill scheduling shortest job first LLM starvation aging prompt length queue prefill deadline scheduling",
+          "references": [
+            {
+              "title": "Urgency: Slack-Based Request Scheduling for LLM Serving with Heterogeneous Latency SLOs",
+              "url": "https://arxiv.org/abs/2612.33869"
+            }
+          ]
+        },
+        {
+          "question": "解码端拿到一批请求后，是把它们一起跑到最长的那个结束，还是每生成一个词就重新调度？",
+          "answer": "通常按生成迭代更新批次。比如甲、乙、丙一起解码，第一步之后乙遇到结束符，就可以从活跃集合移除并释放它的缓存引用。此时丁的缓存刚传完，下一步就能和甲、丙一起跑。甲和丙的历史状态继续沿用，不需要为了加入丁重新预填充。这就是 Orca 所讲的按迭代调度。\n\n填补空位时还要看加入后的预计步时。新来的丁若带着特别长的上下文，即使只占一个序列槽，也可能显著增加整轮读取的 K、V。我会同时限制活跃序列数、页用量和预测的生成间隔，优先照顾快到下一词截止时间的老请求，避免不断加人导致所有人一起变慢。",
+          "research_query": "site:arxiv.org Orca iteration level scheduling continuous batching autoregressive decode active requests scheduling step select | site:usenix.org Orca distributed serving transformer iteration level scheduling yu OSDI 22",
+          "references": [
+            {
+              "title": "Orca · 按生成迭代调度请求",
+              "url": "https://www.usenix.org/conference/osdi22/presentation/yu"
+            }
+          ]
+        },
+        {
+          "question": "说好是两个队列，为什么看 SGLang 代码时，光解码端就有预分配队列和传输队列？",
+          "answer": "两个队列描述的是两个阶段分别接受哪类工作。写成代码时，解码端还要区分请求到底在等什么。预分配阶段需要建立接收所需的信息并申请目标缓存空间，传输阶段要跟踪哪些数据已经就绪。只有接收成功并且所需元数据齐备的请求，才具备进入解码调度的条件。\n\n举个例子，甲先到，缓存要跨机搬 1 GiB，乙后到，只需补一小段。如果在单个先进先出队列的队首阻塞等待甲，乙即使已经传完也不能开始。把等待资源、等待传输和可运行请求分开，调度器每轮收取完成事件，乙就能先走。观察每个状态停留多久，还能区分是缺接收页、传输慢，还是计算端接不住。",
+          "research_query": "site:github.com sgl-project sglang decode prealloc queue transfer queue pop ready requests polling KV receiver waiting queue",
+          "references": [
+            {
+              "title": "SGLang 源码 · DecodePreallocQueue 与 DecodeTransferQueue",
+              "url": "https://raw.githubusercontent.com/sgl-project/sglang/main/python/sglang/srt/disaggregation/decode.py"
+            }
+          ]
+        },
+        {
+          "question": "预填充和解码的算力都够了，两个池子之间只有一条实测 3 GB/s 的链路。按刚才每秒 12 个请求的例子还跑得动吗？",
+          "answer": "给它补一组缓存尺寸。32 层、八个 KV 头、头宽 128、BF16，每个提示位置有 `2×32×8×128×2=131072` 字节。假设每条的 2000 个位置都要传，且没有额外副本，一条就是 262,144,000 字节。每秒 12 条约为 3.146 GB/s，已经超过可用的 3 GB/s。\n\n即使传输和计算完全重叠，长期也只能送到约 `3×10⁹/262144000=11.44` 条每秒，等待交接的数据会不断积压。分层传输能缩短一次请求裸露的等待，解决不了持续入口速率更高的问题。我会把在途字节和链路余量也纳入放行条件，或者减少重复传输、改变两池的物理放置。",
+          "research_query": "site:arxiv.org DistServe KV cache transfer bandwidth bottleneck intra node inter node PD network bottleneck topology",
+          "references": [
+            {
+              "title": "Topology-Aware Data Movement for Disaggregated GPU Inference",
+              "url": "https://arxiv.org/abs/2607.28633"
+            }
+          ]
+        },
+        {
+          "question": "用户在 KV 传到一半时取消了。调度器把请求从队列删掉后，为什么不能马上把显存页还给下一个请求？",
+          "answer": "逻辑取消只说明不再给用户生成。已经提交的异步传输可能还在读源页、写目标页。如果现在把目标页给另一个请求，新请求刚写好的缓存就可能被旧传输覆盖。只在完成回调里检查请求编号也来不及，数据写入发生在回调之前。\n\n我会先把请求标成取消，停止后续调度并撤销未提交的传输。已经在途的部分保留对相关页的引用，等接收和发送都确认完成，或传输层确认停止访存后再释放。回调带上请求编号和这一轮传输的代次，避免过期通知把取消的请求重新放回就绪队列。vLLM 的连接器也允许在异步发送尚未完成时延迟释放块。",
+          "research_query": "site:docs.vllm.ai KV connector request_finished delay freeing blocks asynchronous transfer cancellation kv transfer scheduler",
+          "references": [
+            {
+              "title": "scheduler - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.26.0/api/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler/"
+            }
+          ]
+        },
+        {
+          "question": "下午业务从长文总结换成短问题、长推理，流量仍是每秒 12 条。为什么原来的 3 个 P 和 4 个 D 很快失衡？",
+          "answer": "请求率没变，每个请求给两侧增加的工作量却变了。假设现在平均只需预填充 500 个位置，但要解码 800 步。沿用原来的实例能力和 80% 目标负载，P 侧需要 `⌈12×500/9600⌉=1` 个实例，D 侧需要 `⌈12×800/800⌉=12` 个。原来的七个实例即使全部重新分工，也未必撑得住。\n\n实际调整前还要按新上下文重新测吞吐，因为解码越来越长时，每步的历史读量也会变化。我会先看待处理输入位置总量和活跃请求剩余生成量的趋势，再考虑给新请求改路由、增加 D 实例。已有长请求的缓存迁移代价很高，可以让旧实例完成在手任务后再切换角色。",
+          "research_query": "site:arxiv.org prefill decode disaggregation dynamic allocation scaling request length load burst workload switching resources Distserve Splitwise",
+          "references": [
+            {
+              "title": "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving",
+              "url": "https://arxiv.org/abs/2401.09670"
+            }
+          ]
+        },
+        {
+          "question": "P0 命中了大段前缀，但队列很长。P1 完全没命中却空着。你会把请求发到哪一个？",
+          "answer": "我会比较两条路径预计什么时候能交付可用结果。假设 P0 前面还要等 180 ms，命中后只需再算 20 ms。P1 只等 5 ms，全部重算需 110 ms。若到解码端的传输条件相同，P1 大约 115 ms 就能完成，P0 却要 200 ms。这时我会用 P1，多做一些计算换取更早开始生成。\n\n如果 D 端也已经有 P0 对应的那段前缀，或者两条路径的可用带宽不同，就得再比较没被计算隐藏的传输时间。前缀命中减少的是特定节点的工作，不能默认另一端也有同样的数据。调度时我会保留多个候选，随着队列水位更新估计，避免所有相似提示同时挤向一台机器。",
+          "research_query": "site:arxiv.org llm serving disaggregated prefill decode scheduling cache aware routing prefill locality load balancing Mooncake prefix KV cache | site:arxiv.org Preble cache reuse load balance distributed prompt scheduling tradeoff",
+          "references": [
+            {
+              "title": "Preble: Efficient Distributed Prompt Scheduling for LLM Serving",
+              "url": "https://arxiv.org/abs/2407.00023"
+            },
+            {
+              "title": "Towards Load-Aware Prefill Deflection for Disaggregated LLM Serving",
+              "url": "https://arxiv.org/abs/2607.02043"
+            }
+          ]
+        },
+        {
+          "question": "平均到达率和平均长度都一样，每秒均匀来 12 条与每秒开头一起涌进 12 条，你的配比还会给出同样的等待时间吗？",
+          "answer": "资源需求的长期平均值相同，瞬时等待可以完全不同。我做了个简化的双队列模拟。三个 P、四个 D，每个实例一次服务一条请求，预填充耗时 `2000/12000` 秒，解码耗时 `250/1000` 秒。先不考虑网络和动态批处理，跑一分钟。均匀到达时最慢一条约 0.167 秒完成预填充，0.417 秒完成两段。\n\n换成每秒开头同时到 12 条，P 端要依次处理四轮，最后一条约 0.667 秒才完成预填充，两段全部完成要约 1.083 秒。这个模型只是用来隔离突发排队效应。实际定容量时我会保留生产流量的到达间隔、长度相关性和突发峰值，用真实批处理策略回放，检查等待时间分布。",
+          "research_query": "site:arxiv.org DistServe goodput queue simulation poisson distribution arrival trace rate disaggregation workload validation",
+          "references": [
+            {
+              "title": "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving",
+              "url": "https://arxiv.org/abs/2401.09670"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:usenix.org DistServe goodput prefill decoding parallelism placement algorithm rates SLO separate resources | site:github.com sgl-project sglang PrefillBootstrapQueue DecodePreallocQueue transfer queue PD disaggregation waiting KV slots | site:usenix.org DistServe goodput prefill decoding parallelism placement algorithm rates SLO separate resources",
+      "references": [
+        {
+          "title": "DistServe · 在首字和逐词延迟约束下配置资源",
+          "url": "https://www.usenix.org/conference/osdi24/presentation/zhong-yinmin"
+        },
+        {
+          "title": "SGLang · 解码侧预分配与传输队列",
+          "url": "https://raw.githubusercontent.com/sgl-project/sglang/main/python/sglang/srt/disaggregation/decode.py"
+        }
+      ],
+      "spoken": "我会把预填充和解码当成两种不同的工作量。前者按每秒新到的、需要重算的输入位置估算，后者按每秒要执行的增量生成步数估算。分别用满足延迟目标时的单实例吞吐去除，再给波动留余量。调度上，预填充队列控制新请求进入，解码队列优先让已经开始生成的序列按时向前走。",
+      "detail": "假设每秒 12 条请求，平均每条要预填充 2000 个位置、交接后再解码 250 步。单实例分别能做 12000 个输入位置或 1000 个解码位置每秒。按目标负载率 80% 估，P 侧要 `⌈24000/9600⌉=3` 个实例，D 侧要 `⌈3000/800⌉=4` 个。这是容量起点，还要核对显存和链路。\n\n我会让请求从等待预填充进入已分配接收空间、预填充与传输、解码就绪、持续生成，最后释放。调度循环每轮接收完成事件，把已到齐的请求加入解码批次，更新可用页数，再据此放行下一批预填充。传输未完成的请求不能堵住已经就绪的请求。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0847",
+        "infra:IG028-Q04",
+        "infra:IG092-Q02"
+      ]
+    },
+    {
+      "prompt": "跨机做 PD 分离，每个请求都可能多传上 GiB 的 KV Cache。为什么还值得拆？给出一条可落地的传输路径，算一下什么情况下会更慢。",
+      "title": "跨机 PD 的传输路径与盈亏条件",
+      "probes": [
+        {
+          "question": "刚才那个例子，网络至少要多快才能打平？如果网卡写着 200 Gb/s，能直接当作 200 GB/s 来算吗？",
+          "answer": "没有重叠时，假设能省下的时间是 Δ，固定开销为 h，待传数据量为 S。要求 `S/B+h≤Δ`，因此 `B≥S/(Δ−h)`。代入 1 GiB 和 `70−5=65 ms`，需要约 `16.52 GB/s` 的有效载荷带宽，约合 132.2 Gb/s。若固定开销本身已经超过收益，单靠提带宽没有用。\n\n200 Gb/s 是每秒 2000 亿比特，理论上限换成字节只有 25 GB/s。还要扣掉协议、并发流共享和端点搬运的损失。我会用实际块大小、卡到网卡的拓扑和并发数测 GPU 到 GPU 的净载荷吞吐。若只能跑到 15 GB/s，按这个请求的条件仍然亏时间。",
+          "research_query": "site:arxiv.org splitwise efficient generative LLM inference phase splitting network transfer KV cache prompt computation layer streaming overlap",
+          "references": [
+            {
+              "title": "Splitwise: Efficient generative LLM inference using phase splitting",
+              "url": "https://arxiv.org/abs/2311.18677"
+            }
+          ]
+        },
+        {
+          "question": "说可以边算边传，究竟能遮掉多少？假设四层模型，每层预填充 3 ms、传输 2 ms，画一下时间线。",
+          "answer": "假设计算与传输各有一条独立通道，层算完即可发送，也没有额外启动开销。四层计算依次在 3、6、9、12 ms 完成。链路分别在 3 到 5、6 到 8、9 到 11、12 到 14 ms 发送。到 14 ms 数据全部到齐。先算完再发要 `12+8=20 ms`，流水处理省掉 6 ms，最后一层的 2 ms 仍然存在。\n\n若每层传输改成 5 ms，数据会在链路前排队。各层到达时间依次为 8、13、18、23 ms。可以用 `结束ᵢ=max(计算完成ᵢ,结束ᵢ₋₁)+传输ᵢ` 逐层算。短提示下，拆成许多小消息的固定开销可能超过能遮住的传输时间。",
+          "research_query": "site:arxiv.org splitwise layer wise transfer KV cache overlap prompt compute latency critical path layer by layer",
+          "references": [
+            {
+              "title": "Splitwise · 按层发送与整段串行传输的对照",
+              "url": "https://arxiv.org/pdf/2311.18677"
+            }
+          ]
+        },
+        {
+          "question": "用 vLLM 的 NIXL 做 PD，解码端主动拉和预填充端主动推，除了方向不同，调度上还差什么？",
+          "answer": "拉取模式里，P 先把提示计算完，D 拿到源块信息并准备好本地空间后发起 `NIXL READ`。P 要保留源块直到对端不再需要它们。D 可以按自己当前的可用页和解码负载选择何时拉，但若接收准备得晚，P 完成到开始传输之间就会多一段等待。\n\n推送模式要求 D 提前准备目标内存，并把接收信息交给 P。P 将可发送的数据与对应的接收登记匹配后，发起 `NIXL WRITE`。登记先到要等数据，数据先到要等登记。提前预留可能减少交接空档，也可能让 D 端的目标页长时间空占。两种方式最终数据都从 P 到 D，区别是由谁发起、何时准备以及哪一端承担等待。",
+          "research_query": "site:docs.vllm.ai nixl connector push pull metadata prefill decode handshake request remote blocks push mode timeout",
+          "references": [
+            {
+              "title": "NIXL push-mode KV transfer - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/design/nixl_kv_push_connector/"
+            }
+          ]
+        },
+        {
+          "question": "两台机器都装了高速网卡，为什么更换发起传输的 GPU 编号，延迟就差一大截？",
+          "answer": "从源端 GPU 显存到目标端 GPU 显存，数据先要到网卡，跨过网络后还要从对端网卡到目标卡。GPU 与网卡可能挂在同一个 PCIe 交换机下，也可能要经过主机桥甚至另一颗 CPU 所在的互连。即使网口的标称速率一样，实际可用带宽和访问路径也会不同。有些组合还可能退回经主机内存暂存的路径。\n\n我会先用 `nvidia-smi topo -m` 和 `lspci -t` 标出两端卡与网卡的亲和关系，再固定消息大小、方向和并发数，测不同 GPU 与网卡组合的有效带宽。把两端都换到邻近路径后若耗时下降，再安排每个并行分片优先走对应网卡，同时检查几条流有没有挤在同一个出口。",
+          "research_query": "site:docs.nvidia.com GPUDirect RDMA GPU buffers direct PCIe root complex topology bandwidth peer memory | site:docs.nvidia.com/cuda/gpudirect-rdma supported systems root complex PCIe switches CUDA GPU NIC",
+          "references": [
+            {
+              "title": "1. Overview — GPUDirect RDMA 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/gpudirect-rdma/"
+            }
+          ]
+        },
+        {
+          "question": "多轮聊天里，上一轮的回答是解码端生成的。第二轮为什么还会出现 D 往 P 反向传 KV 的需求？",
+          "answer": "第一轮 P 只计算了最初的提示，后面生成的长回答主要是在 D 端逐步写入缓存。到了第二轮，回答已经成了新输入的一部分。如果 P 没保留这段缓存，就得重新对它做预填充。支持双向传输的连接器可以让 P 从 D 拉取仍然有效的历史页，在已有上下文上只计算剩余部分。\n\n这里不能直接把聊天记录的字符数当成命中长度。我会按完整模板重新得到 token 序列，找出与上一轮完全一致且已有缓存的连续前缀。最后一个刚采样的词可能还没作为输入执行过，不完整页也可能需要补算。若回答很短或者原来的 D 已淘汰这些块，直接重算可能更快。",
+          "research_query": "site:docs.vllm.ai nixl bidirectional KV transfer decode prefill multi-turn cache remote prefix block level conversation latency",
+          "references": [
+            {
+              "title": "NixlConnector Usage Guide - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/features/nixl_connector_usage/"
+            }
+          ]
+        },
+        {
+          "question": "连接器只传成功了一部分缓存。是让解码端本地重算，还是让请求失败？已经把首个词发给用户了怎么办？",
+          "answer": "vLLM 的 NIXL 使用说明提供了 `fail` 和 `recompute` 两种加载失败策略。前者直接结束失败请求，后者让 D 端补算失败的部分。若 D 端已经接近逐词延迟上限，突然插入一段很长的预填充会影响在跑的其他用户。我会先按缺失位置量、剩余时限和 D 的可用预算决定能否容纳重算。\n\n无论采用哪种策略，都不能把未写完的页当成完整缓存。若上层允许续传而首个词已经发出，要保存已提交的 token 序列，从一致的前缀恢复，并把已发的词作为确定输入继续推进。重新采一个可能不同的首词、或把同一段文本再发一次，都会破坏用户看到的结果。",
+          "research_query": "site:docs.vllm.ai NixlConnector kv load failure policy recompute fail error decode disaggregated prefilling connector recompute",
+          "references": [
+            {
+              "title": "NixlConnector Usage Guide - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/features/nixl_connector_usage/"
+            }
+          ]
+        },
+        {
+          "question": "两边同一个模型，单页字节数也一样，为什么把整页拷过去还是会生成乱码？",
+          "answer": "字节数相同不保证每个位置含义相同。假设一个页里有三个位置、两个头、每头只有一个数。按位置优先写入 `[0,1,10,11,20,21]`，十位表示位置，个位表示头。如果接收端按头优先解释，它会把前三个数当成头 0 的三个位置，第二个位置就从 10 错读成了 1。\n\n我会用这种可辨认的编号填充测试页，逐层检查 K、V 存储顺序、位置与头的步长、分片对应关系和量化尺度是否一致。即使布局完全相同，若一端存的是旋转后的键，另一端还会再做一次 RoPE，也会出错。传输正确性应按逻辑坐标还原后逐项比较，并在同一个后续词上对齐输出。",
+          "research_query": "site:docs.vllm.ai disaggregated KV transfer compatibility cache dtype model architecture backend block size layout HND NHD",
+          "references": [
+            {
+              "title": "Spec-Driven TP Slicing - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/design/spec_driven_tp_slicing/"
+            }
+          ]
+        },
+        {
+          "question": "机器内 NVLink 很快，机器间网络却慢，一台机器又装不下两份完整模型。还能保留 PD 分离吗？",
+          "answer": "可以把两套模型沿相同的层边界切成流水线阶段。假设共 32 层，机器 A 放预填充和解码各自的前 16 层，机器 B 放两边各自的后 16 层。每个阶段的 P 和 D 可以占不同的卡。第 5 层的 KV 只需要交给解码的第 5 层，整个传输留在 A 内，第 25 层则留在 B 内。\n\n这是 DistServe 在跨节点带宽不足时考虑的一种放置方法。机器间仍然要传阶段边界处的隐藏状态，也会增加流水线等待。它解决的是大量逐层缓存穿过慢链路的问题。最终要确认每个节点同时容纳对应的两份权重分片和运行时缓存，再比较跨阶段激活流量与原先整段 KV 的流量。",
+          "research_query": "site:arxiv.org DistServe low bandwidth high bandwidth placement prefill decoding colocate pipeline stages same machine inter node activation",
+          "references": [
+            {
+              "title": "DistServe 第 4.2 节 · 跨节点带宽较低时的分阶段放置",
+              "url": "https://arxiv.org/pdf/2401.09670"
+            }
+          ]
+        },
+        {
+          "question": "把缓存量化到原来的四分之一再传，是否一定比传 BF16 更快？什么时候反而不值得？",
+          "answer": "如果压缩前后有效带宽相同，原来传 S 字节，压缩后连同尺度等元数据传 S′ 字节，最多省 `（S−S′）/B` 的网络时间。还要扣掉量化、解包、恢复数据类型和额外同步里没能隐藏的部分。以 1 GiB、25 GB/s 为例，假设压完确实只剩四分之一，纯传输约省 32.2 ms。\n\n若两端合起来额外花 40 ms，就已经得不偿失。短提示或高速节点内链路的节省空间更小。若 D 的注意力内核能直接读取量化缓存，收益可能延续到后续生成。还要用相同输入对比下一词分布和长文检索准确率，因为传输途中丢掉的数值信息不会在解包时自动恢复。",
+          "research_query": "site:arxiv.org disaggregated prefill decode KV cache compression transfer quantization network CacheGen transmission latency overhead",
+          "references": [
+            {
+              "title": "HACK: Homomorphic Acceleration via Compression of the Key-Value Cache for Disaggregated LLM Inference",
+              "url": "https://arxiv.org/abs/2502.03589"
+            }
+          ]
+        },
+        {
+          "question": "如果一条新请求因为传 KV 多等了 20 ms，却让九条老请求都少卡了一次，这次拆分到底算赢还是输？",
+          "answer": "先把服务承诺落到每条请求上。比如要求首字不超过 800 ms、连续输出停顿不超过 100 ms。若新请求从 500 ms 变成 520 ms，仍然达标，九条老请求的最长间隔却从 140 ms 降到 70 ms，那么同一批十条请求里达标数明显增加。若新请求原来已贴近截止时间，或老请求本来就达标，判断也会不同。\n\n我会在相同总卡数下复用同一份请求到达轨迹，把混部、分块预填充和跨机分离都跑一遍。逐步增加入口流量，找出每种方法还能维持目标达标率的最大请求率。同时保留首词到第二词的间隔，因为整段平均每词时间会把交接时的一次长停顿摊薄。",
+          "research_query": "site:arxiv.org DistServe SLO attainment per GPU goodput TTFT TPOT comparison throughput interference evaluation ablation",
+          "references": [
+            {
+              "title": "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving",
+              "url": "https://arxiv.org/abs/2401.09670"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:usenix.org DistServe near optimal placement bandwidth KV cache PD separation cluster topology performance disaggregating prefilling decoding | site:docs.vllm.ai NIXL Connector vLLM P2P KV transfer RDMA prefill decode producer consumer pull metadata | site:docs.vllm.ai \"NixlConnector\" \"prefill\" \"blocks\" kv connector vllm disaggregated prefilling pull mode",
+      "references": [
+        {
+          "title": "{DistServe}: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving",
+          "url": "https://www.usenix.org/conference/osdi24/presentation/zhong-yinmin"
+        },
+        {
+          "title": "NixlConnector Usage Guide - vLLM",
+          "url": "https://docs.vllm.ai/en/latest/features/nixl_connector_usage/"
+        },
+        {
+          "title": "Disaggregated Prefilling (experimental) - vLLM",
+          "url": "https://docs.vllm.ai/en/stable/features/disagg_prefill/"
+        }
+      ],
+      "spoken": "多传一次缓存，换来的是把长提示的预填充从逐词生成的执行队列里移走。这样已有用户不会因为新文档进入就反复停顿，两端还能分别选适合自己的批量和并行方式。是否划算要比较同一批请求上省掉的排队和计算时间，与交接过程中真正落在关键路径上的时间。",
+      "detail": "一种做法是路由器为请求选好 P 和 D。P 计算提示的各层缓存，并将请求标识、源端信息和块映射交给 D。D 在本地分配目标块，通过支持远程读取的连接器取回相应数据，确认可读后才用新词继续解码。控制消息可以经过路由器，整块缓存数据直接在工作节点间传递。\n\n例如完整缓存为 1 GiB，实测单向有效带宽 25 GB/s，纯传输约 43 ms。再加 5 ms 固定开销，若没有重叠，新增约 48 ms。假设其他环节合计节省 70 ms，到相同生成位置能快约 22 ms。换成 10 GB/s 就要约 112 ms，反而多花约 42 ms。还应比较原先正在生成的其他请求受益多少。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG005-Q06",
+        "infra:IG074-Q05",
+        "infra:IG135-Q05"
+      ]
+    },
+    {
+      "prompt": "路由器面前有多个 Prefill 和 Decode 实例。怎样给一个请求选出合适的一对，把分离部署省下的时间真正留给用户？",
+      "title": "联合选择预填充端、解码端和缓存传输路径",
+      "probes": [
+        {
+          "question": "路由器怎么知道哪台机器有这段前缀？总不能每来一个请求，就把整段提示词发给所有预填充实例问一遍吧？",
+          "answer": "让工作实例在本地写入或淘汰 KV 块时发布事件，路由器在控制面维护一棵按前缀组织的索引。以 Dynamo 的设计为例，前缀树节点会关联持有对应块的工作实例。请求到达后，路由端按照相同的分词和分块规则得到输入的块序列，查一次树就可以得到各候选实例能复用多少块。\n\n比如提示有六块，P0 持有前四块，P1 只持有前两块，那么预计还要处理的输入分别是两块和四块。这个索引只需要描述前缀与实例的对应关系，不需要把 K、V 数据传到路由器。真正派发时仍由目标实例确认本地块是否可用，因为事件传递和请求到达之间有时间差。",
+          "research_query": "site:docs.nvidia.com Dynamo router KV event block stored removed prefix radix tree token ids LoRA multi tenant salt",
+          "references": [
+            {
+              "title": "Router Design | NVIDIA Dynamo Documentation",
+              "url": "https://docs.nvidia.com/dynamo/knowledge-base/modular-components/router/router-design"
+            }
+          ]
+        },
+        {
+          "question": "两位用户说的都是“请总结这张图片”，文字 token 完全一样，能把他们路由到同一份缓存吗？",
+          "answer": "要看真正送入模型的上下文。多模态模板可能用相同的占位 token 表示图片，实际视觉特征却来自不同文件。前面的键和值受到视觉特征影响，后续文本位置又会读到这些键和值。即使后面文字逐字相同，图片之后的缓存也不能沿用另一张图片的结果。\n\n我会把模型与适配器版本、前序块标识、当前块的 token 和该块涉及的多模态输入身份一起纳入匹配。若业务要求租户隔离，还要把租户的缓存命名空间或盐纳入首块。不同用户仍可以被调度到同一实例，但实际能否复用取决于完整前缀是否等价，以及对应的共享范围。",
+          "research_query": "site:docs.vllm.ai automatic prefix caching cache salts lora id multimodal placeholder extra hashes parent block token exact",
+          "references": [
+            {
+              "title": "Automatic Prefix Caching - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.20.1/design/prefix_caching/"
+            }
+          ]
+        },
+        {
+          "question": "路由器刚收到第 42 号缓存事件，下一条直接跳到 45。现在有新请求过来，能继续相信这台机器上有完整前缀吗？",
+          "answer": "缺掉的两条可能恰好是淘汰事件。若路由器仍按旧索引做决定，它会低估需要计算的输入量。我会把这台实例相关的命中估计标为不可靠，暂时不把可疑块计入收益。仍可按普通负载路由，让实例在本地查一次真实可用的前缀。缺了的部分从最后一个有效的连续边界开始重算。\n\n恢复时按实例和事件序号请求重放，接上 43、44 后再处理后面的变化。若历史已超出重放窗口，就从该实例当前的索引快照重建，并以对应的序号继续订阅。实例重启后还要区分新的运行代次，防止旧的持有记录误挂到重新使用相同名字的服务上。",
+          "research_query": "site:docs.nvidia.com dynamo kv router event gaps reset stale index eviction recover prefix cache routing events replay snapshots",
+          "references": [
+            {
+              "title": "KV Event Replay — Dynamo vs vLLM | NVIDIA Dynamo Documentation",
+              "url": "https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/router/kv-event-replay-comparison"
+            }
+          ]
+        },
+        {
+          "question": "十个请求几乎同时进来，都看到 P0 最空。怎么防止它们一窝蜂压到 P0，P1 却在闲着？",
+          "answer": "派发一次就应该把这次决定带来的工作量记入下一次选择。比如 P0 还有 10 ms 的工作，P1 还有 30 ms，新请求预计都要算 25 ms。第一条给 P0 后，我会立刻把 P0 的预计负载更新到 35 ms。第二条再比较就会选 P1。若等实例下次上报利用率，十个请求看到的可能全是旧数字。\n\n多个路由进程并存时，还要共享已分配的工作量，或者让工作实例发放有限的接收额度，避免每个进程都花掉同一份空闲容量。请求取消、派发失败或预填充完成后，要按请求标识撤销相应的预留。已经算完的输入不能一直积在预填充负载上。",
+          "research_query": "site:docs.nvidia.com Dynamo router active prefill load newly assigned requests expected overlap concurrent routers thundering herd optimistic routing",
+          "references": [
+            {
+              "title": "Routing Concepts | NVIDIA Dynamo Documentation",
+              "url": "https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/router/routing-concepts"
+            }
+          ]
+        },
+        {
+          "question": "D0 还有十个空闲序列槽，D1 只剩两个。为什么有时你反而把请求交给 D1？",
+          "answer": "空槽数只反映还能挂多少条序列。假设两个实例最多各容纳 16 条。D0 已经有六条，每条历史 32K，总共 192K 个位置。D1 虽然有十四条，每条历史只有 1K，合计 14K。如果注意力读取是当前主要开销，D0 每步可能要搬更多数据，留给新请求的缓存页也更少。\n\n我会先检查两边都能容纳新序列的历史和近期增长，再把它加进各自的预计批次，按活跃位置数和序列数估一轮耗时。序列数还影响矩阵乘法形状和调度成本，不能只数位置。若 D1 加入后仍能按期发词，同时满足接收空间要求，它就可能是更合适的落点。",
+          "research_query": "site:docs.nvidia.com Dynamo cache aware routing decode cost active kv blocks router load gpu cache tier host disk weights",
+          "references": [
+            {
+              "title": "KV-Aware Routing | NVIDIA Dynamo Documentation",
+              "url": "https://docs.nvidia.com/dynamo/knowledge-base/concepts/system-architecture/kv-aware-routing"
+            }
+          ]
+        },
+        {
+          "question": "一台机器的 GPU 命中 4K 前缀，另一台的主机内存命中 8K。一定要选命中更长的吗？",
+          "answer": "要比较能够省掉的净时间。假设从头算完提示要 100 ms。GPU 命中 4K 后，剩余计算 55 ms，几乎无需搬运。另一台主机内存命中 8K 后，剩余只算 20 ms，但把这 8K 搬回设备需要 45 ms 且不能和计算重叠，总共 65 ms。两台排队相同时，命中较短的反而快 10 ms。\n\n实际可以分别用不同长度测 GPU 命中、主机回填和更低层存储回填的耗时，再按层级给命中收益打折。Dynamo 提供了这类分层权重。若同一前缀的前半段已在显存、后半段只在主机，就只对缺失部分收取回填成本，不能把同一段缓存的收益算两次。",
+          "research_query": "site:docs.nvidia.com dynamo routing cache tier host disk credit prefill hit projected active blocks disk host secondary cache",
+          "references": [
+            {
+              "title": "Frontend Configuration Reference | NVIDIA Dynamo Documentation",
+              "url": "https://docs.nvidia.com/dynamo/reference/components/frontend-configuration"
+            }
+          ]
+        },
+        {
+          "question": "两条请求都只剩 512 个 token 没算，一条前面命中 1K，一条命中 32K。路由时把剩余工作估成一样，会差在哪里？",
+          "answer": "剩余位置数相同，投影和前馈的行数确实接近。但每个新增查询都得读前面的键和值。设已命中 P 个位置，新增 N 个位置，因果注意力需要处理 `NP+N(N+1)/2` 对可见位置。第一项是新增查询对旧前缀的访问，第二项是新片段内部的三角部分。\n\n代入 `N=512`，前缀 1024 时是 655,616 对，前缀 32768 时是 16,908,544 对，相差约 25.8 倍。整层耗时不会直接放大这么多，因为其他工作并未同比增长。我会用命中长度和未命中长度两维做耗时估计，特别把长历史上追加少量新词的情况从普通短提示里分出来。",
+          "research_query": "site:docs.nvidia.com Dynamo router prefill cost expected length cached tokens attention additional cost input sequence latency model",
+          "references": [
+            {
+              "title": "Router Design | NVIDIA Dynamo Documentation",
+              "url": "https://docs.nvidia.com/dynamo/knowledge-base/modular-components/router/router-design"
+            }
+          ]
+        },
+        {
+          "question": "单独测 P0 到 D1 的传输只要 8 ms，线上同一对实例却常常要等 40 ms。路由器哪里可能漏算了？",
+          "answer": "点对点测试给出的是链路空闲时的时间。若另有四条同样大小的传输也走这个网卡出口，公平分带宽且同时开始的理想模型下，五条各自只拿到五分之一带宽，8 ms 就可能变成 40 ms。另一种情况是只有 8 ms 在传，前面 32 ms 都花在等待目标页或传输队列。\n\n我会分别记下源数据可用、目标登记完成、传输实际提交和完成四个时刻。若提交前就慢，优先查接收资源。若提交后才慢，就按物理出口、目标网卡和共享链路统计正在搬的字节。路由时给这些共享资源也预留工作量，避免把逻辑上不同的几对实例误认为拥有互不影响的带宽。",
+          "research_query": "site:arxiv.org disaggregated LLM serving join routing prefill decode congestion network topology KV transfer contention dynamic routing",
+          "references": [
+            {
+              "title": "Towards Load-Aware Prefill Deflection for Disaggregated LLM Serving",
+              "url": "https://arxiv.org/abs/2607.02043"
+            }
+          ]
+        },
+        {
+          "question": "一条请求只有 32 个输入词。要是解码机器有余力，能让它直接从头算完，绕开远端预填充吗？",
+          "answer": "可以把本地完整处理也作为一条候选路径，前提是解码实例支持预填充。比如 P 端排队 30 ms，处理和交接又要 8 ms，而 D 本地只要 3 ms 就能算完这 32 个位置。只看新请求，本地路径有明显优势。对已经复用了大段历史、只追加很少新词的多轮对话，也可能省掉往返传输。\n\n真正的限制来自 D 上已有的用户。如果插入这次本地计算，会让一批正在生成的请求错过下一词截止时间，我就不会派过去。可以给 D 每轮留一个很小的预填充时间额度，按实测形状估计本地成本，在高负载时收紧。持续把长提示送进 D，会重新引入当初做分离要解决的干扰。",
+          "research_query": "site:arxiv.org prefill deflection decode instance local prefill serving short requests TTFT TPOT split or aggregated scheduling",
+          "references": [
+            {
+              "title": "Towards Load-Aware Prefill Deflection for Disaggregated LLM Serving",
+              "url": "https://arxiv.org/abs/2607.02043"
+            }
+          ]
+        },
+        {
+          "question": "如果两个池子各有一千个实例，每来一条请求就评估一百万对，路由器自己不会成为瓶颈吗？",
+          "answer": "可以先在本地维护实例和拓扑的摘要，把不兼容、不可用和容量不足的实例排除。再利用前面公式里的下界。若手上已有一对能在 54 ms 开始解码，则任何预计 54 ms 以后才能完成提示的 P，或者在 54 ms 内没有计算槽位的 D，都不可能更早。这个判断不需要逐对查询链路。\n\n进一步可按机器、机架和跨机架分组，为每个区域保留前缀命中高、排队短的候选，再对小集合计算具体传输成本。第二步属于近似搜索，可能漏掉全局最优组合。我会用抽样日志离线跑全量配对，比较选中路径多等了多久、线上路由本身省了多久，再确定每组保留多少候选。",
+          "research_query": "site:docs.nvidia.com Dynamo disaggregated router worker selection multiple candidates prefill decode scheduling cost routing random power of two choices",
+          "references": [
+            {
+              "title": "Routing Concepts | NVIDIA Dynamo Documentation",
+              "url": "https://docs.nvidia.com/dynamo/latest/knowledge-base/modular-components/router/routing-concepts"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com Dynamo KV aware routing disaggregated prefill decode selection cost function active blocks overlap prefix load balancing events",
+      "references": [
+        {
+          "title": "KV-Aware Routing | NVIDIA Dynamo Documentation",
+          "url": "https://docs.nvidia.com/dynamo/knowledge-base/concepts/system-architecture/kv-aware-routing"
+        },
+        {
+          "title": "Routing Concepts | NVIDIA Dynamo Documentation",
+          "url": "https://docs.nvidia.com/dynamo/latest/knowledge-base/modular-components/router/routing-concepts"
+        }
+      ],
+      "spoken": "分离部署能把大段输入和逐词生成分开调度，但路由时要把两端放在一起选。预填充最快的实例，可能离空闲的解码实例很远。我会先筛掉模型、适配器或缓存格式不兼容的组合，再比较每一对从现在到能开始解码要等多久，以及加入请求后能否维持正常的输出速度。",
+      "detail": "假设 D 已经分配接收页，传输可以和它处理旧请求重叠。记 P 完成提示所需时间为 A，P 到 D 的交接时间为 X，D 最早有计算槽位的时间为 R。都从现在算，最早开始解码约为 `max(A+X,R)`。还要加上第一轮解码耗时，才能估出下一个词到达的时间。\n\n例如 P0 和 P1 分别要 22、46 ms，D0 和 D1 分别在 90、20 ms 后空闲。P0 到 D1 跨机要 80 ms，P1 到 D1 只要 8 ms。选两个各自最早空闲的端点要等 102 ms，改选 P1 与 D1 只要 54 ms，而任何走 D0 的组合至少要等 90 ms。",
+      "format": "independent-v2",
+      "origins": [
+        "web:aiinfra-more-009"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "vLLM Documentation",
+      "https://docs.vllm.ai/en/stable/"
+    ],
+    [
+      "llm-d · Disaggregated Serving",
+      "https://llm-d.ai/docs/architecture/disaggregation/pd-disaggregation"
+    ],
+    [
+      "PyTorch · AOT Compilation",
+      "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_aot_compile.html"
+    ],
+    [
+      "Ray Serve LLM",
+      "https://docs.ray.io/en/latest/serve/llm/"
+    ]
+  ]
+}

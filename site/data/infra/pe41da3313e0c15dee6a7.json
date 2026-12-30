@@ -1,1 +1,577 @@
-@site/data/infra/pe41da3313e0c15dee6a7.json
+{
+  "id": "point:pe41da3313e0c15dee6a7",
+  "title": "注意力变体比较",
+  "questions": [
+    {
+      "prompt": "同样是 32 个查询头，MHA、GQA 和 MQA 在推理时各存多少 K、V？共享得越多，生成就一定越快吗？",
+      "title": "用同一段上下文比较三种 KV 共享方式",
+      "probes": [
+        {
+          "question": "我把两个 KV 头用 repeat 扩成六个，张量形状和接口要求完全一致，为什么一接上权重，生成的内容就变了？",
+          "answer": "先看训练时约定的头顺序。以 FlashAttention 的连续分组为例，六个查询头配两个 KV 头，每组三个。编号从零开始，查询头 h 应读 `⌊h/3⌋` 号 KV 头。沿头轴把整个张量重复三遍得到的却是 `0,1,0,1,0,1`，第二个查询头开始就可能读错。\n\n我用 PyTorch 做了个只含一个历史位置的例子。两个值头分别存 10 和 20，只有一个键时 softmax 一定等于 1，输出直接暴露读取的是哪个头。开启 GQA 得到 `[10,10,10,20,20,20]`，直接 repeat 得到 `[10,20,10,20,10,20]`。做正确性参照时可以沿头轴用 `repeat_interleave(3,dim=1)`，实际推理则让内核按组索引。",
+          "research_query": "site:github.com Dao-AILab flash-attention MQA GQA heads 6 query 2 kv heads 0 1 2",
+          "references": [
+            {
+              "title": "flash-attention/hopper/flash_attn_interface.py at main · Dao-AILab/flash-attention · GitHub",
+              "url": "https://github.com/Dao-AILab/flash-attention/blob/main/hopper/flash_attn_interface.py"
+            }
+          ]
+        },
+        {
+          "question": "所有头看到的键和值都一样，MQA 怎么还能让一个头关注人名，另一个头关注日期？",
+          "answer": "打分同时取决于查询和键。假设历史只含两个位置，键分别是 1 和 −1，值分别是 10 和 0。两个一维查询头分别给出 1 和 −1。第一个头的分数是 `[1,−1]`，第二个是 `[−1,1]`。同一组键遇到方向相反的查询，两个位置的优先顺序就反了。\n\n我用 PyTorch 算得两个头给首个位置的权重分别约为 0.8808 和 0.1192，最终输出约为 8.808 和 1.192。真实模型里，不同查询投影可以挑选共享特征中的不同方面。限制在于，如果两个位置需要区分的特征根本没被共享键保留下来，仅靠调整查询就分不开它们。这也是增加 KV 组数可能帮助模型质量的原因。",
+          "research_query": "site:arxiv.org multi query attention separate queries same keys values attention softmax heads 1911.02150",
+          "references": [
+            {
+              "title": "Fast Transformer Decoding: One Write-Head is All You Need",
+              "url": "https://arxiv.org/abs/1911.02150"
+            }
+          ]
+        },
+        {
+          "question": "为了省显存，我没用 repeat，只用了 expand 再 reshape。为什么换成 GQA 之后仍有一个四倍大的临时张量？",
+          "answer": "`expand` 可以让一条长度为 1 的轴用零步长反复访问同一份数据。麻烦发生在合并轴时。假设八组各重复四次，连续四个头地址相同，第五个头要跳到下一组。这一串地址不能用一个固定的头步长表示，展平成 32 头时就可能复制。\n\n我在 CPU 用 BF16 的 `[1,8,128,64]` 测过。插入组内轴并扩展为 `[1,8,4,128,64]` 后底层存储仍是 128 KiB，接着改成 `[1,32,128,64]` 就变成 512 KiB，数据指针也变了。换成单个 KV 头，所有头的步长都能为零，实测仍共享存储。查这类问题要看存储大小和步长，最好保留分组轴或直接交给支持 GQA 的内核。",
+          "research_query": "site:docs.pytorch.org expand reshape view copies zero stride repeat_interleave GQA torch.Tensor.expand",
+          "references": [
+            {
+              "title": "torch.Tensor.expand — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.Tensor.expand.html"
+            }
+          ]
+        },
+        {
+          "question": "一个 KV 头给四个查询头用，到底要从显存读几次？有没有个数能说明内核有没有把共享的好处用起来？",
+          "answer": "可以先算只考虑历史 K、V 读取时的理想算术强度。设一组有 r 个查询头，每头 d 维。对一个历史位置，每头点积和加权累加合计约 `4d` 次浮点运算，全组约 `4rd`。若共享的键和值各读一次，BF16 共 `4d` 字节，刚好是每字节 r 次运算。四个头共用时理想值为 4。\n\n如果内核把四个头拆成互不配合的工作块，每块都从显存取一遍，强度就退回到约 1。实际重复读取也可能由二级缓存满足。我会固定长度和查询头数，只测解码注意力，分别看显存读字节、二级缓存命中和耗时。让同组查询在片上重用同一块 K、V，才有机会接近前面的理想值。",
+          "research_query": "site:docs.nvidia.com tensorrt llm XQA grouped query attention reuse KV cache generation bandwidth arithmetic intensity | site:arxiv.org GQA arithmetic intensity decoding group size memory bandwidth KV cache FlashInfer POD FlashDecoding",
+          "references": [
+            {
+              "title": "Hardware-Efficient Attention for Fast Decoding",
+              "url": "https://arxiv.org/abs/2505.21487"
+            }
+          ]
+        },
+        {
+          "question": "手里只有训练好的 MHA 权重，想改成八组 GQA。能挑每组的第一个头保存，剩下的直接丢掉吗？",
+          "answer": "可以把选第一个头当对照，但我会先试组内平均。按 PyTorch 权重排布，先把 32 头的 K 投影还原成 `[8,4,d,D]`，在长度为 4 的轴取平均，再拼成 `[8d,D]`。对 V 独立做同样的操作，Q 和输出投影保持原样。若权重已经打包，要先按原布局拆出来，不能把 Q 的行也平均进去。\n\n均值能最小化一组旧投影到新投影的平方距离。它仍不能保证注意力输出一致，因为平均后还要经过打分和非线性的 softmax。GQA 论文的转换实验里，平均优于挑一个头和随机初始化。实际转换后我会继续训练，让各个查询头适应共享表示，再和原模型对比验证损失与长距离检索表现。",
+          "research_query": "site:arxiv.org GQA conversion mean pooling keys values first head random initialization uptraining grouping checkpoint",
+          "references": [
+            {
+              "title": "GQA 原论文 · 检查点转换、图 4 与图 5",
+              "url": "https://arxiv.org/pdf/2305.13245"
+            }
+          ]
+        },
+        {
+          "question": "在八张卡上做张量并行，八组 GQA 改成单组 MQA，单卡的缓存为什么几乎没省？",
+          "answer": "看每张卡本地到底保留了几个 KV 头。32 个查询头按头切给八张卡，每张负责四个查询头。八组 GQA 恰好可以让每卡只存自己的那组 K、V。改成 MQA，全局逻辑上只剩一组，可每张卡的查询仍要访问它。像 vLLM 的一种实现会把这组复制到八个分片，让各卡直接完成本地注意力。\n\n所以两种方案每卡都要存一个 KV 头。按前面的 8192 个位置算，每卡都是 128 MiB，八卡物理总和都是 1 GiB。若只在一张卡保存唯一副本，其他卡就需要拿到所需的数据或转移查询计算。到底能省多少，要把头的分布、复制方式与由此引入的跨卡流量放在一起看。",
+          "research_query": "site:docs.vllm.ai QKVParallelLinear total_num_kv_heads smaller than tp_size replicated num_kv_head_replicas",
+          "references": [
+            {
+              "title": "vLLM v0.10.0 · QKVParallelLinear 对 KV 头的切分与复制",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/vllm/model_executor/layers/linear.py"
+            }
+          ]
+        },
+        {
+          "question": "同一批长提示词换成 GQA，首字等待没怎么变，后面却明显吐得快。为什么两个阶段的收益差这么大？",
+          "answer": "预填充时一次有很多行查询，内核把一块 K、V 取进来，原本就能让多行查询重复使用。换成 GQA 可以少算 K、V 投影、少写缓存，但所有查询头仍要处理各自能看到的历史位置，前馈也会处理整段提示词。如果这些矩阵乘法占了大头，首个生成词就不会提前太多。\n\n逐步解码时，每条请求通常只来一行查询，沿查询序列方向已经很难摊薄历史读取。改成同组多个头共享一块 K、V，才有新的复用机会。验证时我会先排除排队和前缀命中差异，用相同提示长度分别计首轮前向和稳定解码，再逐步加长历史，看每步读字节和耗时的增长斜率是否一起下降。",
+          "research_query": "site:arxiv.org grouped query attention decode prefill bandwidth time to first token speedup evaluation sequence length batch size roofline",
+          "references": [
+            {
+              "title": "Preble: Efficient Distributed Prompt Scheduling for LLM Serving",
+              "url": "https://arxiv.org/pdf/2407.00023#page=3"
+            }
+          ]
+        },
+        {
+          "question": "如果 MQA 省得最多，为什么团队还愿意为八组 GQA 多留七份缓存？有没有实际的质量和速度数据？",
+          "answer": "GQA 论文的 T5-XXL 实验给了一个具体例子。原 MHA 的平均开发集分数是 47.2，转换后再用原预训练步数的 5% 继续训练，MQA 得到 46.6，八组 GQA 得到 47.1。对应每芯片每样本的报告时间分别是 1.51、0.24 和 0.28 毫秒。这个实验里，多留几组换回了大部分分数差距，时间只比 MQA 多 0.04 毫秒。\n\n这些数来自八颗 TPU v4，各模型分别优化并行方式和可容纳的批量。不能把 0.28 毫秒当成聊天服务生成一个词的延迟。我会先确定自己的关键任务容许多大的质量下降，再在同一延迟上限下比较能接多少并发。若单组已经达标而容量紧张，也完全可以选 MQA。",
+          "research_query": "site:arxiv.org grouped query attention uptraining quality group size T5 XXL eight groups speed benchmark data loss across tasks",
+          "references": [
+            {
+              "title": "GQA 论文表 1 · T5-XXL 的质量、耗时与测试条件",
+              "url": "https://arxiv.org/pdf/2305.13245"
+            }
+          ]
+        },
+        {
+          "question": "前向已经和把 K、V 复制三遍的参考实现对上了。反向时，三份键梯度应该求和还是取平均？",
+          "answer": "求和。一个共享键 K 同时参与三个查询头的计算，把它视为三个临时副本 `Kᵢ=K`。每条复制路径对 K 的导数都是恒等映射，链式法则给出 `∂L/∂K=Σᵢ∂L/∂Kᵢ`。V 同理。如果损失已经按样本或头取过平均，这个比例已包含在上游梯度中，再平均就会把梯度缩小三倍。\n\n我用双精度在 CPU 上做了对照。六个查询头、两个 KV 头，一边启用 GQA，一边把复制出的六个头做成独立叶张量。两边传入同一份随机输出梯度，再把六头的梯度还原成两组三头。组内求和与原生结果的最大绝对误差小于 `7×10⁻¹⁶`，改成平均后，K 的最大偏差超过 1.5。",
+          "research_query": "site:docs.pytorch.org scaled_dot_product_attention enable_gqa constraints number heads divisible key value backward gradient",
+          "references": [
+            {
+              "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.functional.scaled_dot_product_attention.html"
+            }
+          ]
+        },
+        {
+          "question": "为了让一组查询共享读进来的 K、V，我把它们塞进同一个线程块。单请求长上下文反而变慢了，问题可能出在哪？",
+          "answer": "如果一个线程块包办一整组查询和全部历史，单条请求、八组 GQA 就只发出八个块，换成 MQA 甚至可能只剩一个。虽然同一块里的读取复用了，大量计算单元却拿不到工作。我会先看实际发出的块数、每个块的寄存器用量，再看显存带宽有没有接近可达到的水平。\n\n长历史可以沿序列维切成多段，让同组查询同时处理不同区间。每段算出自己的归一化输出 `oᵢ` 和分数的 `lᵢ=logsumexp(sᵢ)`，最终按 `softmax(l)ᵢ` 给各段输出加权。这样既保留组内复用，又增加可并行的块数。段切得太细会多出中间结果和合并开销，短历史下反而不划算。",
+          "research_query": "site:arxiv.org Flash Decoding splitting sequence length parallelism few heads MQA GQA small batch inference underutilized GPU | site:pytorch.org blog flash decoding parallelism sequence length logsumexp attention",
+          "references": [
+            {
+              "title": "Flash-Decoding for long-context inference - PyTorch",
+              "url": "https://pytorch.org/blog/flash-decoding/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org GQA Training Generalized Multi Query Transformer Models MHA MQA quality inference speed uptraining KV memory bandwidth | site:arxiv.org Fast Transformer Decoding One Write-Head is All You Need Shazeer attention memory",
+      "references": [
+        {
+          "title": "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints",
+          "url": "https://arxiv.org/abs/2305.13245"
+        },
+        {
+          "title": "Fast Transformer Decoding: One Write-Head is All You Need",
+          "url": "https://arxiv.org/abs/1911.02150"
+        }
+      ],
+      "spoken": "三种做法保留了 32 个独立的查询头。MHA 给每个头配一套 K、V，GQA 可以让每四个查询头共用一套，总共八套，MQA 则让所有查询头共用一套。相同序列和精度下，缓存容量之比就是 `32∶8∶1`。共享的代价是不同头不能再各自决定怎样从同一个词提取键和值。",
+      "detail": "设有 L 层、T 个历史位置、G 个 KV 头，每头 d 维，每元素 b 字节。每个位置存一份键和一份值，单条缓存共 `2LTGdb` 字节。取 32 层、8192 个位置、每头 128 维、BF16，三者分别是 4 GiB、1 GiB 和 128 MiB。\n\n逐词生成时，同一组查询如果能复用刚读进来的 K、V，就减少了从显存搬运历史的次数。32 个查询仍然各算自己的分数和加权结果，前馈层也照常执行。长上下文、缓存读取占主导时收益更明显。如果实现先把共享头复制回 32 份，或者主要时间花在读取模型权重上，生成速度就很难按容量比例提升。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q53862",
+        "local:Q55340",
+        "infra:IG115-Q03"
+      ]
+    },
+    {
+      "prompt": "GQA 和 MLA 都想少存历史信息。它们和 MHA 相比，究竟改变了哪一步？什么时候值得用 MLA？",
+      "title": "分组共享和联合压缩的区别",
+      "probes": [
+        {
+          "question": "你说不用还原历史键。假设内容键是 128 维，缓存却是 512 维，两个不同长度的向量怎么能直接打分？",
+          "answer": "先把每个向量都写成列向量。内容查询 q 是 `128×1`，上投影在这个头对应的片段 U 是 `128×512`，缓存 c 是 `512×1`。朴素写法先求 `k=Uc`，再算 `qᵀk`。由于矩阵乘法满足结合律，`qᵀ(Uc)=(Uᵀq)ᵀc`。先乘 `Uᵀq`，就得到和 c 一样长的 512 维查询。\n\n关键在于当前查询对整段历史相同。若有 8192 个旧位置，原先要给每个位置做一次 `Ucⱼ` 才能打分，现在每个头只变换当前查询一次。随后每个位置的内容点积确实从 128 维增加到 512 维。收益来自不必存取或重建所有头的历史键，单个点积反而更长。",
+          "research_query": "site:arxiv.org DeepSeek V2 equations low rank key value joint compression multi head latent attention query key absorbed WO",
+          "references": [
+            {
+              "title": "DeepSeek-V2 第 2.1 节 · KV 联合低秩压缩与矩阵吸收",
+              "url": "https://arxiv.org/pdf/2405.04434"
+            }
+          ]
+        },
+        {
+          "question": "softmax 是非线性的，你怎么敢把值投影挪到注意力之后？能把归一化和激活也一起挪过去吗？",
+          "answer": "先固定某个头已经算出的注意力概率 `aⱼ`。值投影 V 对所有历史位置相同，于是 `Σⱼ aⱼ(Vcⱼ)=V(Σⱼ aⱼcⱼ)`。两边用的都是那一行 softmax 算完的权重，没有改变 softmax 的输入或顺序。每个头仍要独立汇总，不能把不同头的概率混成一份。\n\n我用四个头、23 个历史位置做了双精度对照。显式还原 K、V 和把键投影移到查询侧、值投影移到求和之后，输出最大绝对误差约 `3.89×10⁻¹⁶`。若每个值先过 ReLU，再拿它和汇总后才过 ReLU 的结果比，差异就达到 0.457。按位置依赖输入范数的归一化同样不能按这个等式随意挪动。",
+          "research_query": "site:github.com deepseek-ai V3 inference scores bshc wkv_b v_head_dim values einsum kv_cache",
+          "references": [
+            {
+              "title": "DeepSeek-V3/inference/model.py at main · deepseek-ai/DeepSeek-V3 · GitHub",
+              "url": "https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/model.py"
+            }
+          ]
+        },
+        {
+          "question": "普通注意力直接旋转 Q 和 K 就行。为什么到了 MLA，还得专门给位置留一条分支？",
+          "answer": "如果把整个内容键都做旋转，第 t 个查询对第 j 个键的分数会变成 `qₜᵀRₜᵀRⱼUcⱼ`。想把 U 移到查询侧，就得计算 `UᵀRⱼᵀRₜqₜ`。这里多了一个跟历史位置 j 有关的旋转，同一行查询不能只变换一次就复用于所有历史。一般的 U 也不能随便和旋转交换次序。\n\nDeepSeek 把分数拆成两项相加。内容部分仍用 `(Uᵀqₜ)ᵀcⱼ`，位置部分另外生成较短的查询和共享键，分别在位置 t、j 旋转后做点积。这样内容向量能继续压缩保存，每个位置只需多存一小段旋转后的键。两项相加后一起缩放、做一次 softmax，得到同一组注意力概率。",
+          "research_query": "site:arxiv.org decoupled RoPE MLA relative rotation commuting key absorption DeepSeek V2 position",
+          "references": [
+            {
+              "title": "DeepSeek-V2 · Decoupled Rotary Position Embedding",
+              "url": "https://arxiv.org/pdf/2405.04434"
+            }
+          ]
+        },
+        {
+          "question": "吸收权重以后，传给内核的查询有 512 加 64 维。我按 1/√576 缩放，为什么和朴素实现对不上？",
+          "answer": "要保持同一个模型的函数，先看变换前的分数。DeepSeek-V3 这组配置里，内容键 128 维、位置键 64 维，原始拼接点积的基础缩放是 `1/√192`。吸收只改变矩阵乘法的结合顺序。虽然现在用 512 维算内容点积，未缩放的标量与原先完全相同。改用 `1/√576` 相当于把所有分数再缩小到原来的 `1/√3`，概率会变平。\n\n我在缩小的例子里把内容维 8、位置维 4、压缩维 13 分别代入。两条路径都除以 `√12` 时输出只差双精度舍入误差，压缩路径改除 `√17` 后，最大绝对偏差约 0.0754。长上下文配置还可能叠加 YaRN 的缩放修正，接内核时应显式传递模型最终使用的系数。",
+          "research_query": "site:github.com deepseek-ai DeepSeek-V3 softmax_scale qk_head_dim mscale yarn scaling kv_lora_rank",
+          "references": [
+            {
+              "title": "DeepSeek-V3/inference/model.py at main · deepseek-ai/DeepSeek-V3 · GitHub",
+              "url": "https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/model.py"
+            }
+          ]
+        },
+        {
+          "question": "按 DeepSeek-V3 的公开配置，8192 个位置的缓存到底有多大？为什么有人算出几十 GiB，你却说半个多 GiB？",
+          "answer": "先对齐缓存布局。V3 的 61 个主干层，每个位置存 512 维内容向量和 64 维共享位置键。按 BF16、单序列、无填充和副本，实际需要 `61×8192×(512+64)×2=549 MiB`。这两段只存一次，不能再给每个查询头乘一份，也无需把 512 同时算作一份键和一份值。\n\n如果走朴素实现，把每头的键和值全部展开保存，128 个头各有 192 维键和 128 维值，算出来就是 `61×8192×128×320×2=38.125 GiB`。这个差距是同一模型两种存法的差距。作为对照，假设用八组、键值各 128 维的普通 GQA，同样层数和长度会用 1952 MiB。基准不同，节省比例自然不同。",
+          "research_query": "site:github.com deepseek-ai DeepSeek-V3 config_671B n_layers 61 qk_rope_head_dim kv_lora_rank 512 n_heads 128",
+          "references": [
+            {
+              "title": "DeepSeek-V3/inference/configs/config_671B.json at main · deepseek-ai/DeepSeek-V3 · GitHub",
+              "url": "https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/configs/config_671B.json"
+            }
+          ]
+        },
+        {
+          "question": "既然可以直接读压缩缓存，为什么 vLLM 在预填充时反而会把 K、V 展开？",
+          "answer": "一次只处理一个新位置时，把很长的历史全部展开，算出来的每个键和值只服务当前这一行查询。直接读压缩表示能少搬很多数据。预填充则有成百上千行查询，一次展开的 K、V 可以反复使用，展开开销被很多行分摊，此时更在意每对位置要做多少乘加。\n\n按 V3 的尺寸，展开后每头每对位置的打分和加权长度合计 `192+128=320`，在压缩域则是 `576+512=1088`。只看这两项，后者约为前者的 3.4 倍。vLLM 因此区分侧重计算量与侧重数据搬运的两条路径。长前缀只追加少量新词时，还要看新查询长度与可见历史长度之比，不能只根据请求名叫预填充就下结论。",
+          "research_query": "site:docs.vllm.ai MLA prefill compute friendly decode matrix absorption memory friendly MLA common MHA MQA chunked",
+          "references": [
+            {
+              "title": "mla_attention - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/api/vllm/model_executor/layers/attention/mla_attention/"
+            }
+          ]
+        },
+        {
+          "question": "配置里既有 q_lora_rank 又有 kv_lora_rank。是不是要把两个低秩向量都缓存？能直接把 wkv_a 的输出塞进去吗？",
+          "answer": "生成下一个位置时，需要旧位置提供键和值，不再使用旧查询。查询侧的低秩中间量只用于生成当前各头的查询，用完就能释放。因此 `q_lora_rank` 会影响投影权重和临时激活的尺寸，但不用乘历史长度放进长期缓存。这里的 rank 描述模型内部的分解维度，也不代表部署时另挂了微调适配器。\n\n看参考代码，`wkv_a` 的输出要先拆成两段。内容段经过 `kv_norm` 后写入 `kv_cache`，位置段按当前绝对位置旋转，写入 `pe_cache`。如果把原始投影整段写入，再让按这套约定实现的内核直接读取，内容幅度和位置角度都会错。可以先逐位置比对这两段，再检查注意力分数。",
+          "research_query": "site:github.com deepseek-ai DeepSeek-V3 kv_norm wkv_a kv_lora_rank q_lora_rank 1536 normalized cached",
+          "references": [
+            {
+              "title": "DeepSeek-V3/inference/configs/config_v3.1.json at main · deepseek-ai/DeepSeek-V3 · GitHub",
+              "url": "https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/configs/config_v3.1.json"
+            },
+            {
+              "title": "DeepSeek-V3 推理代码 · 写入 kv_cache 与 pe_cache",
+              "url": "https://raw.githubusercontent.com/deepseek-ai/DeepSeek-V3/main/inference/model.py"
+            }
+          ]
+        },
+        {
+          "question": "我们线上已经有一个 GQA 模型。把服务端缓存改成 576 维，能直接吃到 MLA 的收益吗？",
+          "answer": "先问模型里有没有能从同一份压缩向量重建内容键和值的投影。现有 GQA 分别学习了 K、V 矩阵。若把它们沿输出行堆成一个矩阵 W，想精确写成 `W=UD`，中间维数至少要达到 W 的秩。把这个维数硬设成 512，超出这部分的方向就可能丢掉。现有 RoPE 若覆盖所有键，还要处理旋转和吸收不兼容的问题。\n\n一种可研究的迁移路线是 MHA2MLA。它选择保留一部分旋转维度，对内容键和值做联合奇异值分解，再通过微调恢复能力。迁移到具体 GQA 时，还要考虑原先按组共享的映射。只有重新得到匹配的权重、核对短长上下文质量并接入相应内核后，才谈得上部署收益。",
+          "research_query": "site:arxiv.org MHA2MLA joint SVD partial RoPE GQA transition key and value weights conversion DeepSeek",
+          "references": [
+            {
+              "title": "Towards Economical Inference: Enabling DeepSeek's Multi-Head Latent Attention in Any Transformer-based LLMs",
+              "url": "https://arxiv.org/abs/2502.14837"
+            }
+          ]
+        },
+        {
+          "question": "明明是 576 维的 MLA 缓存，切到 FP8 后为什么有个后端按每层每位置 656 字节分配？多出来的 80 字节是什么？",
+          "answer": "以 vLLM 为 DeepSeek-V3.2 提供的 FlashMLA 稀疏后端为例，这个布局只把内容部分量化成 FP8。前 512 个数每个一字节，共 512 字节。它们按每 128 个一组量化，还要存四个 FP32 比例因子，共 16 字节。最后 64 维位置键仍用 BF16，所以是 128 字节。\n\n合起来 `512+16+128=656`。相对假设每个数都存一字节的 576，多出的 64 来自位置键保留的第二个字节，另外 16 用来恢复量化尺度。原先全 BF16 要 1152 字节，按这个布局约节省 43.1%。这是特定版本、特定缓存格式的单条记录，算整池容量还要按实际页大小和其他索引的独立存储核算。",
+          "research_query": "site:github.com deepseek-ai FlashMLA fp8 kv cache 656 bytes rotary embeddings quantization block 128 scale 512 | site:docs.vllm.ai 656 bytes FP8 scale 512 64 MLA V3.2 cache",
+          "references": [
+            {
+              "title": "flashmla_sparse - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/api/vllm/v1/attention/backends/mla/flashmla_sparse/"
+            }
+          ]
+        },
+        {
+          "question": "既然 MLA 已经把历史压缩了，DeepSeek-V3.2 为什么还要做稀疏注意力？一次只看部分位置，其他缓存能直接删掉吗？",
+          "answer": "MLA 压缩的是每个位置保留多少特征。若仍做密集因果注意力，第 t 个查询还是要对 t 个键打分。整段长 N 的输入有 `N(N+1)/2` 个可见位置对，缩短每条缓存记录并没有改变这个数量。\n\nDeepSeek Sparse Attention 增加了索引器，先给历史位置打分、选择相关位置，再把选中的记录交给成本更高的主注意力。若每个查询最多选 k 个，主注意力最多处理约 `Nk` 对。此外还要算索引、筛选和取数的开销。当前查询没选中某个位置，只说明这一步不需要它。下一步问题可能转向文档开头的证据，所以不能据此永久删掉那条记录。",
+          "research_query": "site:arxiv.org DeepSeek V3 multihead latent attention sparse attention full dense attention long context DeepSeek V3.2 Lightning indexer top k | site:arxiv.org DeepSeek-V3.2 Pushing Frontier Open Large Language Models sparse attention DeepSeek AI indexer",
+          "references": [
+            {
+              "title": "DeepSeek-V3.2: Pushing the Frontier of Open Large Language Models",
+              "url": "https://arxiv.org/abs/2512.02556"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org DeepSeek V2 Multi-head latent attention decoupled RoPE absorb W UK WV latent compression 512 | site:github.com deepseek-ai DeepSeek-V3 inference model.py attn_impl absorb kv_cache pe_cache",
+      "references": [
+        {
+          "title": "DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model",
+          "url": "https://arxiv.org/abs/2405.04434"
+        },
+        {
+          "title": "DeepSeek-V3/inference/model.py at main · deepseek-ai/DeepSeek-V3 · GitHub",
+          "url": "https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/model.py"
+        }
+      ],
+      "spoken": "MHA 给每个头单独生成 K、V。GQA 减少的是 KV 头的数量，几个查询头直接共用一套已经投影好的键和值，所有头共用一套就是 MQA。MLA 换了存法，每个位置保存一份压缩的内容向量和一小段位置键。各头可以用不同的映射，从这份内容里得到各自需要的键和值。",
+      "detail": "以 DeepSeek 的实现为例，记历史位置 j 保存的内容向量为 `cⱼ`。头 h 的内容键可以写成 `Uₕcⱼ`，值可以写成 `Vₕcⱼ`。解码时先把查询改写成 `Uₕᵀqₕ`，直接和缓存的 c 打分，再加上独立的位置分数。得到注意力权重后，先对 c 加权求和，只对汇总结果做一次值投影。这样不必每步还原整段历史的多头 K、V。\n\n缓存压力不大时，MHA 实现直接。想压缩缓存又沿用常规分组注意力内核，GQA 很合适。长上下文或高并发下，若模型已按 MLA 训练，推理引擎又能直接消费压缩表示，MLA 能进一步腾出存储空间。选择时还得算压缩域打分的运算量。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q54626",
+        "local:GQ0528",
+        "infra:IG088-Q02",
+        "infra:IG168-Q01"
+      ]
+    },
+    {
+      "prompt": "给出 hidden_size 和 RoPE 维度，能推算 MLA 相当于几个 GQA 的 KV 头吗？请从 K、V 的广播和缓存形状讲起。",
+      "title": "把 MLA 缓存折算为 GQA 头数",
+      "probes": [
+        {
+          "question": "我用 7168 除以 128 个查询头，得到每头 56 维。为什么这个算法在 DeepSeek-V3 上连 RoPE 的 64 维都装不下？",
+          "answer": "`hidden_size` 表示残差流里每个位置有多少个特征。只有当 Q 投影的总输出宽度也等于这个数，并且正好均分给各头时，才能直接除以头数。V3 的查询经过投影后，每头有 128 维内容和 64 维位置，合起来是 192 维，整行查询的输出宽度就是 `128×192=24576`。\n\n值这边又是另一种宽度。每个头最终得到 128 维，拼在一起有 16384 维，再由输出矩阵映回 7168，才能和残差相加。遇到陌生模型，我会看 Q 投影最后一维怎么 reshape、K 和 V 怎么拆、输出矩阵收多少列。这样既能确定每头宽度，也能判断隐藏维除以头数这个捷径能不能用。",
+          "research_query": "site:github.com deepseek-ai DeepSeek-V3 model.py qk_head_dim n_heads wq_b wo dim q_lora_rank 7168",
+          "references": [
+            {
+              "title": "DeepSeek-V3/inference/configs/config_v3.1.json at main · deepseek-ai/DeepSeek-V3 · GitHub",
+              "url": "https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/configs/config_v3.1.json"
+            },
+            {
+              "title": "DeepSeek-V3 参考实现 · qk_head_dim 与输出投影",
+              "url": "https://raw.githubusercontent.com/deepseek-ai/DeepSeek-V3/main/inference/model.py"
+            }
+          ]
+        },
+        {
+          "question": "预算刚好等于 2.25 个头。固定 128 个查询头，用三组 GQA 会不会更接近，也更充分地利用空间？",
+          "answer": "等大小分组时，KV 头数必须整除查询头数。128 不能被 3 整除，标准 GQA 接口也无法把每个 KV 头分给同样多的查询头。即使另外实现 43、43、42 这种不等长分组，三个头仍要 `3×256=768` 个元素，比 576 的预算多三分之一。\n\n如果目标是不超预算，取两个 KV 头，每组 64 个查询头，用 512 个元素，留有 64 个元素的余量。若要找高于预算的最近一档标准配置，就是四头，共 1024 个元素。要更细地调容量，可以在重新设计模型时调整头宽或压缩秩。对已有权重而言，调头数会改变投影和头的对应关系，需要一起处理。",
+          "research_query": "site:docs.pytorch.org torch.nn.functional.scaled_dot_product_attention enable_gqa number heads divisible constraints query key value",
+          "references": [
+            {
+              "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention"
+            }
+          ]
+        },
+        {
+          "question": "论文里写 GQA-8，代码注释却写每八个查询头一组。这两句话换算到 128 个查询头上是同一个模型吗？",
+          "answer": "原论文里的 G 指组数，所以 GQA-8 有八个 KV 头。128 个查询头均分，每组服务 16 个查询头。若注释的意思确实是组内有八个查询头，那么组数就是 `128÷8=16`，需要 16 份不同的 K、V。两种写法都出现了数字 8，实际缓存量却相差一倍。\n\n我会顺着张量确认。假设每头键宽 128，未切分的 K 投影输出宽度若为 1024，就是八个 KV 头。若为 2048，则是十六个。再用查询头号检查映射，例如第 9 号查询在第一种连续分组下仍归第 0 组，第二种已经是第 1 组。拿缓存做容量对比时，公式里的 G 要填实际存了多少组。",
+          "research_query": "site:arxiv.org GQA number of groups versus group size 8 key value heads 64 GQA-8 Ainslie",
+          "references": [
+            {
+              "title": "GQA 论文第 2.2 节 · GQA-G 的命名",
+              "url": "https://arxiv.org/pdf/2305.13245"
+            }
+          ]
+        },
+        {
+          "question": "另一位候选人算出 1.8 个头，还说自己沿用了原模型的键宽和值宽。他的分母是怎么来的？",
+          "answer": "键要和查询做点积，所以两者维数相同。值被注意力概率加权，其维数决定每头输出宽度，可以与键不同。若对照的 GQA 也保持 128 维内容键、64 维位置键、128 维值，并且每个 KV 头单独存自己的位置键，那么每头就有 `192+128=320` 个元素。用相同的 576 去除，确实得到 1.8。\n\n之前的 2.25 用的是另一套对照尺寸，键和值各 128 维。两者算的都是容量比，但假设的基准模型不同。若进一步规定位置键在所有组之间共享，就应把 64 当作只出现一次的固定开销，解 `256G+64=576`，此时就正好得到两组。先画清位置键挂在哪条轴上，比背一个数字更可靠。",
+          "research_query": "site:docs.pytorch.org scaled dot product attention shape Ev different value key embedding dimensions softmax scale",
+          "references": [
+            {
+              "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html"
+            }
+          ]
+        },
+        {
+          "question": "我在 vLLM 里看到 MLA 解码函数就叫 forward_mqa。既然走的是单个 KV 头，为什么还要折算出 2.25 个头？",
+          "answer": "这是两个不同的问题。权重吸收后，用于打分的共享键可以写成 `[c,kᴿ]`，长度为 576。每个查询头用自己的变换后查询去读这一条记录，加权汇总的值就是其中前 512 维的 c。按谁和谁共享数据来看，它确实能写成一组键值服务多个查询的形式，因此接口可以沿用 MQA 的说法。\n\n但这个共享头比普通的 128 维键和 128 维值宽得多，而且值和键的内容段还用同一份底层数据。按共享组数看是一，按实际存储与普通头相比是 `576/256=2.25`。加权汇总后，每个头还要通过对应的值映射得到最终输出。只看接口名，既看不出每条记录的宽度，也看不出这一步变换。",
+          "research_query": "site:docs.vllm.ai MLA MQA form query key value latent attention head one compressed c_kv projection implementation | site:github.com deepseek-ai FlashMLA h_kv 1 d_v 512 576 q kv cache dimensions",
+          "references": [
+            {
+              "title": "mla_attention - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/api/vllm/model_executor/layers/attention/mla_attention/"
+            }
+          ]
+        },
+        {
+          "question": "如果把 GQA 所有组的键和值都拼成一个长向量，是不是就能把它写成一种特殊的 MLA？",
+          "answer": "先忽略位置旋转，或者把位置处理单独固定下来。两组 GQA 在某个位置存了 `k₁,v₁,k₂,v₂`，可以直接拼成 `c=[k₁;v₁;k₂;v₂]`。属于第一组的头，用两块选择矩阵分别取出第一段和第二段。第二组取后两段。这样构造出来的每个头看到的键和值都和原先一样，注意力分数、概率和输出自然一致，总存储也没变。\n\n这里用到的映射只能选择对应片段。一般的 MLA 可以让不同头对同一份 c 做不同的线性组合，所以只知道两者的缓存长度相同，推不出头之间存在一一对应关系。若要迁移真实模型，还需要把原先各组 RoPE 如何作用、是否额外归一化也纳入等价条件。",
+          "research_query": "site:arxiv.org Multi-head latent attention compression equivalent GQA 4.5 dh DeepSeek KV cache query capacity comparison | site:arxiv.org MLA MQA GQA expressivity representation shared value heads matrix absorption expressive power | site:arxiv.org TransMLA GQA represent MLA expressive power RoPE conversion",
+          "references": [
+            {
+              "title": "TransMLA: Multi-Head Latent Attention Is All You Need",
+              "url": "https://arxiv.org/abs/2502.07864"
+            }
+          ]
+        },
+        {
+          "question": "按每个位置算，MLA 比四头 GQA 小得多。为什么服务上只跑一批很短的请求时，实际分给每条请求的页反而更大？",
+          "answer": "页式缓存按整页分配。如果两套后端的页大小不同，分配位置数要分别算 `⌈T/B⌉×B`，其中 T 是当前长度，B 是每页能放的位置数。举个假设，MLA 每位置 1152 字节，每页放 64 个位置。四头 GQA 每位置 `4×256×2=2048` 字节，每页放 16 个位置。\n\n一条 17 个位置的请求，前者要一整页，能放 64 个位置，单层占 72 KiB。后者要两页，共 32 个位置，单层只占 64 KiB。等序列长到 64 个位置，两者就分别是 72 和 128 KiB。实际对比时我会从后端取每页字节数和各请求占用的独立页数，区分已经预留的总池、正在使用的页和其中真正有效的数据。",
+          "research_query": "site:docs.vllm.ai paged MLA kv cache page size bytes number of blocks alignment cross layers kv cache spec",
+          "references": [
+            {
+              "title": "kv_cache_interface - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/api/vllm/v1/kv_cache_interface/"
+            }
+          ]
+        },
+        {
+          "question": "按八卡张量并行估部署预算，MLA 的 2.25 还能直接拿来和八头 GQA 的每卡用量做比较吗？",
+          "answer": "需要把全局逻辑容量换成本地实际驻留量。八个 KV 头正好按八卡均分，GQA 每卡每层每位置各存 256 个元素。若 MLA 只把查询头切给八卡，每张卡都要独立访问共享的内容向量和位置键，每卡仍存 576 个元素。在这个布局下，MLA 全局逻辑数据更紧凑，每卡却要用对照方案的 2.25 倍。\n\n若引擎支持解码上下文并行，可以在可用的副本之间再沿历史位置切分。假设四路均匀分摊且历史足够长，576 个元素摊到每张卡平均约为 144 个。代价是要交换查询或合并分段注意力结果。比较能开多少并发时，要看这种切分在当前后端能否使用，以及单步通信增加多少。",
+          "research_query": "site:docs.vllm.ai context parallelism MLA tensor parallel replicated kv cache decode context parallel KV head replication | site:docs.vllm.ai 'Decode Context Parallelism' MLA kv cache duplication TP size kv heads DCP",
+          "references": [
+            {
+              "title": "Context Parallel Deployment - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/serving/context_parallel_deployment/"
+            }
+          ]
+        },
+        {
+          "question": "面试官让我当场写 KV 广播。能保留原来的缓存大小，同时支持 MQA、GQA 和 MHA 三种情况吗？",
+          "answer": "把查询头拆成组号 g 和组内编号 r。输入采用 `[批量,头,长度,维度]`，键和值没有 r 这条轴，所有同组查询就会使用同一组数据。下面是无掩码、无 dropout 的完整注意力计算，需要先 `import torch`。\n\n```python\ndef grouped(q,k,v):\n    b,h,m,d = q.shape\n    g = k.size(1)\n    assert h % g == 0 and v.size(1) == g\n    x = q.reshape(b,g,h//g,m,d)\n    s = torch.einsum('bgrmd,bgtd->bgrmt',x,k)\n    a = (s / d**0.5).softmax(-1)\n    y = torch.einsum('bgrmt,bgtv->bgrmv',a,v)\n    return y.flatten(1,2)\n```\n\n`g=1` 对应 MQA，`g=h` 对应 MHA。代码还允许值宽与键宽不同。我用八个查询头、键宽 5、值宽 4 的双精度数据，分别把 KV 头数设成 1、2、4、8，与 PyTorch 的 SDPA 对比，最大绝对误差小于 `7×10⁻¹⁶`。这段实现会生成完整的分数矩阵，适合作为小规模验证。",
+          "research_query": "site:docs.pytorch.org torch.einsum ellipsis broadcasting grouped query attention avoid repeat tensors dim",
+          "references": [
+            {
+              "title": "torch.einsum — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.einsum.html"
+            }
+          ]
+        },
+        {
+          "question": "如果面试官明确要求沿用 DeepSeek-V2 表 1 的设计比例，能不能不看模型具体尺寸就答出来？反过来只给两头预算，压缩维要怎么设？",
+          "answer": "可以。表 1 另外规定了内容压缩维 `r=4d`，解耦位置维 `p=d/2`，对照 GQA 的键和值各为 d。于是每层每位置的元素数为 `4d+d/2=4.5d`，除以每组 `2d` 就是 2.25。此时 d 消掉了，隐藏维也不用参与计算。真正让题目可解的是这几个维度之间的固定比例。\n\n反过来，若位置部分保持 `d/2`，总预算只有两组的 `4d`，留给内容向量的上限就是 `3.5d`。取 `d=128`，最高为 448 维。它能满足容量约束，能否保留原任务质量，还要训练后比较。若两种布局的存储精度不同，先把预算换成字节，再扣除位置部分和量化尺度。",
+          "research_query": "site:arxiv.org DeepSeek V2 MLA KV cache comparison d_c 4dh d_rope half 4.5 times Table 1 multi-head attention",
+          "references": [
+            {
+              "title": "DeepSeek-V2 表 1 · 2.25 组的原始假设与存储单位",
+              "url": "https://arxiv.org/pdf/2405.04434"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org DeepSeek-V2 MLA 2.25 groups GQA KV cache size Table 1 4.5 dh heads | site:github.com deepseek-ai DeepSeek-V3 671B.json dim 7168 kv_lora_rank 512 qk_rope 64",
+      "references": [
+        {
+          "title": "DeepSeek-V2 第 8 页 · 解耦位置键与每位置缓存元素数",
+          "url": "https://arxiv.org/pdf/2405.04434"
+        },
+        {
+          "title": "DeepSeek-V3/inference/configs/config_671B.json at main · deepseek-ai/DeepSeek-V3 · GitHub",
+          "url": "https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/configs/config_671B.json"
+        }
+      ],
+      "spoken": "这两个数还不够。我会先问“相当”指每个位置占用同样多的字节，还是要让两套注意力算出相同结果。前者可以折算。若 MLA 缓存的内容维数为 r，位置键维数为 p，GQA 每头键和值的维数为 k、v，存储精度相同，那么容量相当的 KV 头数是 `(r+p)/(k+v)`。",
+      "detail": "MHA 的每个查询头有自己的 K、V。GQA 把查询头分成 G 组，组内广播同一份键和值，MQA 取 `G=1`。缓存按单层写作 `[B,T,G,k]` 和 `[B,T,G,v]`，每个位置合计 `G(k+v)` 个元素。MLA 的压缩缓存是 `[B,T,r]` 和 `[B,T,p]`，没有按查询头复制。两边的层数、位置数和精度相同时，就可以约去公共因子。\n\n用 DeepSeek-V3 的 `r=512,p=64` 对比 `k=v=128` 的 GQA，得到 `576/256=2.25`。它表达的是占用介于两头和三头之间。真实模型有 128 个查询头，也没有哪个头只执行四分之一。输入隐藏维 7168 不能决定缓存秩或对照模型的头宽。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG082-Q02"
+      ]
+    },
+    {
+      "prompt": "线上选模型时，为什么经常优先看 GQA？如果 MQA 能省更多缓存，什么证据会让你仍然选 GQA？",
+      "title": "用线上请求和任务质量选择 KV 组数",
+      "probes": [
+        {
+          "question": "Llama 2 的论文经常被拿来支持 GQA。它真做过同等条件的比较吗，能证明 GQA 在所有任务上都更好吗？",
+          "answer": "论文用 30B 规模的消融模型比较多头、单组和八组方案。表 18 里，TriviaQA 的精确匹配分数依次是 44.7、42.8、46.2，GQA 在这里最高。换成 BoolQ，三者分别是 71.0、70.6、69.4，排序就不一样了。单看一项得分或几个百分点的差异，都不足以说明所有任务都会受益。\n\n推理实验用八张 A100 做张量并行，固定输出 128 个 token，批量从一开始逐次翻倍。在 2K 上下文、批量 128 时，MHA 已经显存不足，另外两种仍然能运行。图里小批量的时延却很接近。对服务选型最有用的信息是高并发的可行范围变大了，而具体任务仍要用自己的数据来测。",
+          "research_query": "site:arxiv.org \"Llama 2\" \"GQA\" \"MQA\" \"ablation\" 30B trained 150B tokens latency quality 8 heads | site:arxiv.org/pdf/2307.09288 \"GQA\" \"MQA\" \"Table 18\" 30B training tokens multi query Llama GQA 8 Appendix | site:arxiv.org/pdf/2307.09288 \"attention architecture ablations\" MHA 71.0 79.3 MQA 70.6 GQA ablation",
+          "references": [
+            {
+              "title": "Llama 2 附录 · 表 18 与图 24 的 30B 消融实验",
+              "url": "https://arxiv.org/pdf/2307.09288#page=48"
+            }
+          ]
+        },
+        {
+          "question": "长文里只藏一个订单号，三个模型都能找对。怎么设计一组更容易暴露共享过度的测试？",
+          "answer": "我会保留单目标检索作对照，再让模型一次区分几条互相干扰的证据。例如放入三份客户同名、订单号只差一位的合同，给其中两份各加一条变更记录。问题要求找出指定订单最新的交付日期、金额和对应条款。这样即使找到了订单号，把另一份合同的金额接过来也算错。\n\n接着固定合同内容，成对地改变证据间距、干扰项数量和目标在开头、中间、末尾的位置。分别统计漏找、串单、沿用旧版本、引用不对应的比例。若多个模型只有共享方式不同，就能进一步分析容量影响。若比较的是不同厂商的完整模型，结果只足以支持这次选型，还需要控制训练数据和结构差异才能归因到 GQA。",
+          "research_query": "site:arxiv.org RULER long context evaluation multi key retrieval multi hop tracing information aggregation",
+          "references": [
+            {
+              "title": "RULER: What's the Real Context Size of Your Long-Context Language Models?",
+              "url": "https://arxiv.org/abs/2404.06654"
+            }
+          ]
+        },
+        {
+          "question": "八组 GQA 算下来还有 4 GiB 余量。为什么回放线上日志，明明同时也就二十条请求，偶尔还是装不下？",
+          "answer": "前面假设的是某一时刻的平均驻留长度。日志里按请求统计的平均输入长度不能直接替代它。长请求既会生成更多位置，又会在系统里停留更久，忙时随机截一张快照，更容易看到几条长请求同时活跃。\n\n假设 17 条各占 8192 个位置，另有三条已经增长到 24576。八组 GQA 下分别占 17 GiB 和 9 GiB，总数到了 26 GiB。此时请求数没变，24 GiB 仍然会超。我会按日志中的到达、逐步追加、共享页和释放时刻还原每次分配后的在用页数，找出真正超过池容量的时刻。若只在少数超长请求重叠时发生，可以给这些请求单独留并发名额，避免所有短请求一起排队。",
+          "research_query": "site:arxiv.org vLLM PagedAttention serving memory dynamic batching request arrival length distribution KV cache fragmentation",
+          "references": [
+            {
+              "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+              "url": "https://arxiv.org/abs/2309.06180"
+            }
+          ]
+        },
+        {
+          "question": "二十个用户都在问同一份手册，前 6144 个位置完全一样。开前缀缓存以后，还有必要为省显存换 GQA 吗？",
+          "answer": "假定同一模型、同一组可共享的完整缓存页，手册部分只需存一份。每条请求另有 2048 个独立位置，物理存储相当于 `6144+20×2048=47104` 个位置。沿用前面的配置，MHA 每位置 512 KiB，一共 23 GiB，GQA 则只要 5.75 GiB。原先装不下的 MHA 此时也勉强能放进 24 GiB。\n\n但 MHA 只剩 1 GiB，二十条各再长约 102 个位置就接近上限。如果用户经常继续追问，GQA 的余量仍有价值。还要区分共享存储和共享计算，每条请求的查询不同，解码时仍要各自给手册内容打分。是否换模型要看共享命中、后续生成长度和实际延迟。",
+          "research_query": "site:docs.vllm.ai prefix caching automatic same prefix KV cache shared blocks throughput prefill time decode",
+          "references": [
+            {
+              "title": "Automatic Prefix Caching - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.35.0/features/automatic_prefix_caching/"
+            }
+          ]
+        },
+        {
+          "question": "MQA 每秒吐出的 token 更多，但用户反馈卡顿也更多。你会用哪个指标决定上哪个模型？",
+          "answer": "先把用户能接受的首字等待和生成速度换成每条请求的条件。例如首字不超过 800 ms、后续平均每词不超过 50 ms，一条请求必须两项都满足且成功完成才记一次。相同一分钟里，MQA 完成 600 条却只有 420 条达标，GQA 完成 540 条、486 条达标，那么合格请求吞吐分别是 7 和 8.1 条每秒。按这个约定我会选后者。\n\n平均每词时间还可能掩盖一次很长的停顿。如果投诉是说到一半突然停住，我会从客户端每次收到文本的时间重建最长停顿，并增加对应门槛。最后在相同到达序列下统计，超时、失败和被拒绝的请求也保留在分母里，避免只看幸存的短回答。",
+          "research_query": "site:docs.vllm.ai bench serve goodput request rate ttft tpot slo goodput thresholds benchmarking",
+          "references": [
+            {
+              "title": "serve - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.32.0/cli/bench/serve/"
+            }
+          ]
+        },
+        {
+          "question": "换成 GQA 后我放宽了并发，老请求每次卡顿都碰上新文档进来。是组数选多了，还是调度出了问题？",
+          "answer": "这个现象更值得先查长预填充有没有占住同一个执行批次。GQA 让更多请求能同时驻留，调度器也就可能一次接进更长的新输入。老请求下一次只需解码一个位置，却要等整段新文档算完，用户看到的就是生成中间突然停顿。\n\n我会固定已在生成的请求数量、历史长度和模型，先跑一遍纯解码，再在相同时间点插入一份长文档。若停顿和长预填充重合，就把这份输入切成小块，给每轮解码留出位置，再比较老请求的最大间隔和新请求的首字等待。若切块后老请求恢复平稳，说明可以在当前组数下通过调度解决。块太小也会拉长新文档的等待，需要两边一起测。",
+          "research_query": "site:arxiv.org SARATHI Serve chunked prefill decode stalls mixed workloads serving requests TTFT TPOT",
+          "references": [
+            {
+              "title": "Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve",
+              "url": "https://arxiv.org/abs/2403.02310"
+            }
+          ]
+        },
+        {
+          "question": "同一个 GQA 模型换了推理引擎，小批量几乎一样，大批量却慢很多。怎么确认线上真的用了针对分组查询的内核？",
+          "answer": "我会取一组线上最常见的解码形状，固定批量、历史长度、头宽、缓存精度和页大小，把首轮编译排除后抓 GPU 时间线。先定位实际调用的是哪条注意力路径，再检查它前面有没有把 K、V 展开的复制或重排。模型配置里写着八个 KV 头，只能说明模型结构，无法证明后端执行了哪种内核。\n\n比如 TensorRT-LLM 文档描述的 XQA 路径，默认允许启用，但仍会依据配置和启发式判断在 XQA 与 masked MHA 之间选择。对明确支持的配置，可以在隔离压测中试 `TRTLLM_FORCE_XQA=1`，看实际内核是否切换、结果是否一致、耗时差距能否复现。若热点在前后的数据重排，单换注意力内核就解决不了。",
+          "research_query": "site:docs.nvidia.com TensorRT LLM XQA kernel heuristic supported settings GQA MQA generation fallback multi block attention | site:nvidia.github.io TensorRT-LLM XQA shouldUse FORCE_XQA masked MHA optimization heuristics GQA",
+          "references": [
+            {
+              "title": "Multi-Head, Multi-Query, and Group-Query Attention — TensorRT LLM",
+              "url": "https://nvidia.github.io/TensorRT-LLM/features/attention.html"
+            }
+          ]
+        },
+        {
+          "question": "现有 MHA 模型的回答质量很好。为了从 80 GiB 降到 20 GiB，可以只量化缓存，保留原来所有头吗？",
+          "answer": "只看数据位宽，把 16 位降到 4 位，原始载荷确实会从 80 GiB 降到 20 GiB，投影和头数都可以保留。但真正分配时还要算每组的尺度、零点、对齐，以及可能保留高精度的最近一段历史。如果上限严格就是 20 GiB，按理想四倍压缩来排并发会过于乐观。\n\n量化引入的误差也和分组共享不同。K 的误差会改变检索分数，V 的误差会混入加权输出。KIVI 的实验就分别研究了按通道处理键、按位置处理值。我会在同一份 MHA 权重上先对比原始与量化缓存的答案、实际页大小和解码耗时，再拿可用的 GQA 模型做任务对比。若原模型难替换且量化达标，保留它是合理选项。",
+          "research_query": "site:arxiv.org KV cache quantization KIVI grouping keys values per channel per token inference GQA comparison",
+          "references": [
+            {
+              "title": "KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache",
+              "url": "https://arxiv.org/abs/2402.02750"
+            }
+          ]
+        },
+        {
+          "question": "负责人希望换 GQA 后把每词 40 ms 降到 20 ms。你只拿到原模型的时间线，能先判断这个目标有没有可能吗？",
+          "answer": "可以先给出一个乐观上界。把关键路径上的 40 ms 拆开，若能被 KV 共享直接缩短的部分只有 12 ms，其余 28 ms 完全不变，那么把这 12 ms 全部抹掉也够不到 20 ms。若它真的随头数从 32 降到 8 而缩短四倍，实际也要 `28+12/4=31 ms`。\n\n反过来设可缩短的比例为 f，想达到两倍加速需要 `(1−f)+f/4≤1/2`，也就是至少三分之二的时间能按四倍比例缩短。估这个比例时，不能把整个注意力区间都算进去，逐头打分、softmax 和已经与别的计算重叠的传输都要单独看。这个上界针对固定批量，释放缓存后提高并发带来的吞吐收益另算。",
+          "research_query": "site:arxiv.org speculative decoding multiquery attention GQA weight memory bandwidth longer output latency Amdahl model inference roofline | site:docs.nvidia.com CUDA best practices Amdahl law optimizing fraction parallel speedup",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/"
+            }
+          ]
+        },
+        {
+          "question": "两种模型都过了质量和延迟门槛。GQA 每台能多接请求，MQA 用的机器却便宜一些，最后怎么算成本？",
+          "answer": "我会分别找出在同一请求分布、同一达标率下，每个实例能持续接住的最高到达速率。假设 GQA 每台稳定接 9 条每秒，价格每小时 12 元。MQA 每台接 7 条，价格 10 元。若忙时需要 60 条每秒，前者至少要 `⌈60/9⌉=7` 台，每小时 84 元，后者要 9 台，每小时 90 元。单机更便宜的方案在这个负载下反而贵一些。\n\n若夜间只有每秒 6 条，两种都只需一台，价格顺序就倒过来了。所以我会把一天的高低峰分别代入，再加入故障冗余、扩容准备时间和模型切换的实际费用。只在峰值算一次，容易把全天的成本比较做反。",
+          "research_query": "site:arxiv.org LLM serving cost goodput SLO cost per request DistServe GPU cost capacity provisioning",
+          "references": [
+            {
+              "title": "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving",
+              "url": "https://arxiv.org/abs/2401.09670"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org Llama 2 GQA MQA latency performance quality inference 34B 70B appendix grouped query attention | site:arxiv.org \"Llama 2\" \"GQA\" inference efficiency grouped query 2307.09288 70B",
+      "references": [
+        {
+          "title": "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints",
+          "url": "https://arxiv.org/abs/2305.13245"
+        },
+        {
+          "title": "Llama 2 表 1 · 不同规模模型的注意力配置",
+          "url": "https://arxiv.org/pdf/2307.09288#page=6"
+        },
+        {
+          "title": "Llama 2 附录 · MHA、MQA 与 GQA 的推理对比",
+          "url": "https://arxiv.org/pdf/2307.09288#page=48"
+        }
+      ],
+      "spoken": "MHA 每个查询头独享键和值，MQA 让所有头共用一份，GQA 允许分成几组，各组提取不同的信息。线上我会先算达到目标并发需要把缓存压到多小，再看每种模型在关键任务上的质量。如果八组已经能把高峰请求接住，单组又容易漏掉要引用的证据，继续省显存就不值得。",
+      "detail": "举个选型例子。每个实例有 24 GiB 可给缓存，忙时要同时容纳 20 条平均驻留 8192 个位置的请求。假设 32 层、头宽 128、BF16，32 头 MHA 共要 80 GiB，八组 GQA 要 20 GiB，单组 MQA 要 2.5 GiB。八组第一次让这批请求装得下，继续压到一组能否多接请求，还要看每步计算能否满足用户等待时间。\n\n我会用同一批长文问答检查引用是否准确，再按原来的到达时间回放请求，比较每秒有多少回答同时满足首字和持续生成要求。如果两种模型质量相同，单组能稳定多服务用户，我也会选 MQA。Llama 2 在较大的 34B、70B 上采用 GQA，正是把部署规模纳入了设计。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG139-Q04"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints",
+      "https://arxiv.org/html/2305.13245"
+    ],
+    [
+      "DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model",
+      "https://arxiv.org/html/2405.04434"
+    ],
+    [
+      "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+      "https://arxiv.org/abs/2205.14135"
+    ],
+    [
+      "NVIDIA NCCL Developer Guide",
+      "https://docs.nvidia.com/deeplearning/nccl/"
+    ],
+    [
+      "vLLM · Automatic Prefix Caching",
+      "https://docs.vllm.ai/en/stable/features/automatic_prefix_caching/"
+    ]
+  ]
+}

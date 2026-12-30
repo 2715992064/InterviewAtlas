@@ -1,1 +1,728 @@
-@site/data/infra/pb8bd01d9a880b46f4de4.json
+{
+  "id": "point:pb8bd01d9a880b46f4de4",
+  "title": "Online Softmax",
+  "questions": [
+    {
+      "title": "Online Softmax 原理",
+      "prompt": "Online Softmax 的计算原理是什么？",
+      "spoken": "Online Softmax 的核心是把“减最大值、求指数和、加权求和”合并成可流式更新的状态。对已处理部分维护最大值 m、归一化分母 l=Σexp(x_j−m) 和未归一化输出 o=Σexp(x_j−m)v_j。读到新 logit x 后，m_new=max(m,x)，l_new=exp(m−m_new)l+exp(x−m_new)，o_new=exp(m−m_new)o+exp(x−m_new)v。扫描结束输出 o/l。若按 tile 处理 attention，tile 内先求 row max 和局部和，再用同样的 rescale 合并旧状态。这样不用物化整行 logits 或 attention probability 矩阵，能减少 HBM 往返，同时保持与稳定 softmax 等价的数学结果。",
+      "detail": "初始化 m=-∞、l=0、o=0。对每个有效 tile 计算 s=QKᵀ、tile_max、exp(s−m_new)，并按行更新 l 和 o。mask 位置不参与 tile_max/sum，因果 mask 可用 −∞ 语义或显式 predicate。最终只需把 o 除以 l，若整行无有效位置要按 kernel 约定返回零或跳过，而不能产生 NaN。并行实现要保证每个 row 的 m/l/o 配对更新，tile 合并顺序和 dtype 经过验证。性能重点是 Q/K/V 的加载、shared/register 使用、exp 计算、HBM 写回和与 matmul 融合。",
+      "probes": [
+        {
+          "question": "为什么旧状态要乘 exp(m−m_new)？【题库索引:pb8bd01d9a880b46f4de4.json-0-0】",
+          "answer": "旧的 l/o 原本以 m 为参考，新元素导致参考最大值变成 m_new。把旧贡献乘 exp(m−m_new) 就能转换到同一归一化尺度。【题库索引:pb8bd01d9a880b46f4de4.json-0-0】",
+          "interviewer_checks": "递推、rescale、mask、dtype 与 HBM",
+          "answer_route": "先写 m/l/o 状态，再讲 tile 合并和边界",
+          "detail": "追问围绕 online softmax 的数学与实现。"
+        },
+        {
+          "question": "整行 mask 后没有有效元素怎么办？【题库索引:pb8bd01d9a880b46f4de4.json-0-1】",
+          "answer": "l=0，不能做 o/l。kernel 应按约定返回零、跳过或标记无效，不能让 NaN 传播到后续层。【题库索引:pb8bd01d9a880b46f4de4.json-0-1】",
+          "interviewer_checks": "递推、rescale、mask、dtype 与 HBM",
+          "answer_route": "先写 m/l/o 状态，再讲 tile 合并和边界",
+          "detail": "追问围绕 online softmax 的数学与实现。"
+        },
+        {
+          "question": "Online Softmax 是否改变 attention 结果？【题库索引:pb8bd01d9a880b46f4de4.json-0-2】",
+          "answer": "在相同精度和舍入条件下递推与稳定 softmax 等价，数值上可能有不同的累加顺序和微小误差。应比较误差容差。【题库索引:pb8bd01d9a880b46f4de4.json-0-2】",
+          "interviewer_checks": "递推、rescale、mask、dtype 与 HBM",
+          "answer_route": "先写 m/l/o 状态，再讲 tile 合并和边界",
+          "detail": "追问围绕 online softmax 的数学与实现。"
+        },
+        {
+          "question": "为什么能减少 HBM 写回？【题库索引:pb8bd01d9a880b46f4de4.json-0-3】",
+          "answer": "不保存完整 logits 或概率矩阵，只保留每行 m、l、o 和当前 tile。Q/K/V 在片上分块处理，减少中间矩阵读写。【题库索引:pb8bd01d9a880b46f4de4.json-0-3】",
+          "interviewer_checks": "递推、rescale、mask、dtype 与 HBM",
+          "answer_route": "先写 m/l/o 状态，再讲 tile 合并和边界",
+          "detail": "追问围绕 online softmax 的数学与实现。"
+        },
+        {
+          "question": "tile 内部如何合并？【题库索引:pb8bd01d9a880b46f4de4.json-0-4】",
+          "answer": "先求 tile_max，再用 m_new=max(m_old,tile_max)，按 exp(m_old−m_new) 重标定旧 l/o，加上 tile 的局部 l/o。【题库索引:pb8bd01d9a880b46f4de4.json-0-4】",
+          "interviewer_checks": "递推、rescale、mask、dtype 与 HBM",
+          "answer_route": "先写 m/l/o 状态，再讲 tile 合并和边界",
+          "detail": "追问围绕 online softmax 的数学与实现。"
+        },
+        {
+          "question": "mask 用 −∞ 会有什么坑？【题库索引:pb8bd01d9a880b46f4de4.json-0-5】",
+          "answer": "−∞ 不能参与 max、exp 或产生 −∞−(−∞) 的 NaN。实现通常用 predicate 跳过无效元素或在 max 后显式处理全无效行。【题库索引:pb8bd01d9a880b46f4de4.json-0-5】",
+          "interviewer_checks": "递推、rescale、mask、dtype 与 HBM",
+          "answer_route": "先写 m/l/o 状态，再讲 tile 合并和边界",
+          "detail": "追问围绕 online softmax 的数学与实现。"
+        },
+        {
+          "question": "为什么 l/o 最好用 fp32？【题库索引:pb8bd01d9a880b46f4de4.json-0-6】",
+          "answer": "半精度指数和累加更容易溢出、下溢和累积误差。常用 fp32 保存 m/l/o，再按输出 dtype 转换。【题库索引:pb8bd01d9a880b46f4de4.json-0-6】",
+          "interviewer_checks": "递推、rescale、mask、dtype 与 HBM",
+          "answer_route": "先写 m/l/o 状态，再讲 tile 合并和边界",
+          "detail": "追问围绕 online softmax 的数学与实现。"
+        },
+        {
+          "question": "Online Softmax 和 FlashAttention 是同一个东西吗？【题库索引:pb8bd01d9a880b46f4de4.json-0-7】",
+          "answer": "不是。Online Softmax 是数值递推，FlashAttention 还包括 Q/K/V tiling、片上存储、kernel 调度和融合。前者可被其他实现复用。【题库索引:pb8bd01d9a880b46f4de4.json-0-7】",
+          "interviewer_checks": "递推、rescale、mask、dtype 与 HBM",
+          "answer_route": "先写 m/l/o 状态，再讲 tile 合并和边界",
+          "detail": "追问围绕 online softmax 的数学与实现。"
+        },
+        {
+          "question": "性能瓶颈通常在哪里？【题库索引:pb8bd01d9a880b46f4de4.json-0-8】",
+          "answer": "长序列时 HBM 访问和 tile 读写，短序列时 kernel launch、exp 和 reduction。用 profiler 分别看内存、算力和同步。【题库索引:pb8bd01d9a880b46f4de4.json-0-8】",
+          "interviewer_checks": "递推、rescale、mask、dtype 与 HBM",
+          "answer_route": "先写 m/l/o 状态，再讲 tile 合并和边界",
+          "detail": "追问围绕 online softmax 的数学与实现。"
+        },
+        {
+          "question": "如何做正确性回归？【题库索引:pb8bd01d9a880b46f4de4.json-0-9】",
+          "answer": "比较标准稳定 softmax/attention 与 online kernel 的输出、梯度或 logits，覆盖 mask、长序列、极值、全无效行、不同 tile 和 dtype。【题库索引:pb8bd01d9a880b46f4de4.json-0-9】",
+          "interviewer_checks": "递推、rescale、mask、dtype 与 HBM",
+          "answer_route": "先写 m/l/o 状态，再讲 tile 合并和边界",
+          "detail": "追问围绕 online softmax 的数学与实现。"
+        }
+      ],
+      "origins": [
+        "infra:IG071-Q16"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "Online Softmax 的核心是把“减最大值、求指数和、加权求和”合并成可流式更新的状态。对已处理部分维护最大值 m、归一化分母 l=Σexp(x_j−m) 和未归一化输出 o=Σexp(x_j−m)v_j。读到新 logit x 后，m_new=max(m,x)，l_new=exp(m−m_new)l+exp(x−m_new)，o_new=exp(m−m_new)o+exp(x−m_new)v。扫描结束输出 o/l。若按 tile 处理 attention，tile 内先求 row max 和局部和，再用同样的 rescale 合并旧状态。这样不用物化整行 logits 或 attention probability 矩阵，能减少 HBM 往返，同时保持与稳定 softmax 等价的数学结果。"
+          },
+          {
+            "label": "原理链路",
+            "body": "初始化 m=-∞、l=0、o=0。对每个有效 tile 计算 s=QKᵀ、tile_max、exp(s−m_new)，并按行更新 l 和 o。mask 位置不参与 tile_max/sum，因果 mask 可用 −∞ 语义或显式 predicate。最终只需把 o 除以 l，若整行无有效位置要按 kernel 约定返回零或跳过，而不能产生 NaN。并行实现要保证每个 row 的 m/l/o 配对更新，tile 合并顺序和 dtype 经过验证。性能重点是 Q/K/V 的加载、shared/register 使用、exp 计算、HBM 写回和与 matmul 融合。"
+          },
+          {
+            "label": "工程落地",
+            "body": "用 m/l/o invariant 解释每个 tile 的 rescale。"
+          },
+          {
+            "label": "性能证据",
+            "body": "对比标准 softmax 的数值、mask 边界、HBM 流量和 kernel 时间。"
+          },
+          {
+            "label": "故障边界",
+            "body": "全无效行、溢出或 NaN 时按约定返回并回退安全实现。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "Online Softmax 提供数学递推，FlashAttention 负责完整 IO-aware kernel。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "Online normalizer calculation for softmax",
+          "url": "https://arxiv.org/abs/1805.02867",
+          "summary": "提出 online softmax 的 running max/denominator 递推，减少内存访问并支持融合。"
+        },
+        {
+          "title": "From Online Softmax to FlashAttention",
+          "url": "https://courses.cs.washington.edu/courses/cse599m/23sp/notes/flashattn.pdf",
+          "summary": "推导 online softmax 递推，并说明它如何避免保存完整 attention 矩阵。"
+        },
+        {
+          "title": "FlashAttention paper",
+          "url": "https://proceedings.neurips.cc/paper/2022/hash/67d57c32e20fd0a7a302cb81d36e40d5-Abstract-Conference.html",
+          "summary": "说明 IO-aware tiling 与 online softmax 结合以减少 HBM 访问。"
+        }
+      ]
+    },
+    {
+      "title": "Online Softmax 伪代码",
+      "prompt": "请编写 Online Softmax 以及 FlashAttention 的伪代码？",
+      "spoken": "伪代码可以按行或 tile 写成。初始化 m=-∞、l=0、o=0。每次取一块 logits s 和对应 V，先用 causal/padding mask 标记有效元素，对有效元素求 tile_max。令 m_new=max(m,tile_max)，计算 p=exp(s−m_new)，将 l 更新为 exp(m−m_new)l+sum(p)，将 o 更新为 exp(m−m_new)o+pV，最后 m=m_new。扫描完所有 tile 后输出 o/l。无效位置不能进入 max、sum 或 pV。整行无效时直接走约定分支。并行 kernel 要把每个 query row 的 m/l/o 放在寄存器或 shared 中，保证更新顺序和同步正确。",
+      "detail": "伪代码的关键不在循环本身，而在 invariant：l 始终等于已处理有效 logits 相对当前 m 的指数和，o 始终是同一尺度下的加权 V。tile 内 reduction 先处理 mask，再做 row max/sum。旧状态重标定必须同时作用于 l 和 o，不能只缩放一个。若采用 block-level reduction，需要在共享统计写入和读取之间同步。测试中逐步打印小数组每个 tile 的 m/l/o，与 CPU stable softmax 对比，覆盖非整 tile、causal 边界、padding 和 NaN/Inf 输入。",
+      "probes": [
+        {
+          "question": "伪代码里 m/l/o 的 invariant 是什么？【题库索引:pb8bd01d9a880b46f4de4.json-1-0】",
+          "answer": "处理到当前 tile 后，m 是有效 logits 最大值，l 是相对 m 的指数和，o 是同一尺度的加权 V。三者必须始终对应同一批有效元素。【题库索引:pb8bd01d9a880b46f4de4.json-1-0】",
+          "interviewer_checks": "伪代码、invariant、mask、同步与调试",
+          "answer_route": "按初始化、tile 更新、结束输出逐步说明",
+          "detail": "追问围绕 online softmax 伪代码的实现细节。"
+        },
+        {
+          "question": "为什么 mask 要在 tile_max 前处理？【题库索引:pb8bd01d9a880b46f4de4.json-1-1】",
+          "answer": "无效位置若参与 max，可能把最大值抬高；参与 sum 又会改变分母。应在 reduction 中跳过或赋予安全的 −∞ 语义。【题库索引:pb8bd01d9a880b46f4de4.json-1-1】",
+          "interviewer_checks": "伪代码、invariant、mask、同步与调试",
+          "answer_route": "按初始化、tile 更新、结束输出逐步说明",
+          "detail": "追问围绕 online softmax 伪代码的实现细节。"
+        },
+        {
+          "question": "旧 o 为什么也要重标定？【题库索引:pb8bd01d9a880b46f4de4.json-1-2】",
+          "answer": "o 与 l 都按旧 m 归一化。m 变大时只缩放 l 不缩放 o 会让最终比例失真。【题库索引:pb8bd01d9a880b46f4de4.json-1-2】",
+          "interviewer_checks": "伪代码、invariant、mask、同步与调试",
+          "answer_route": "按初始化、tile 更新、结束输出逐步说明",
+          "detail": "追问围绕 online softmax 伪代码的实现细节。"
+        },
+        {
+          "question": "tile 不满时如何写？【题库索引:pb8bd01d9a880b46f4de4.json-1-3】",
+          "answer": "越界 lane 设为无效，不能读非法内存。max/sum/pV 只聚合有效元素，输出仍按真实长度归一化。【题库索引:pb8bd01d9a880b46f4de4.json-1-3】",
+          "interviewer_checks": "伪代码、invariant、mask、同步与调试",
+          "answer_route": "按初始化、tile 更新、结束输出逐步说明",
+          "detail": "追问围绕 online softmax 伪代码的实现细节。"
+        },
+        {
+          "question": "block reduction 需要哪些同步？【题库索引:pb8bd01d9a880b46f4de4.json-1-4】",
+          "answer": "tile 数据准备、局部统计写入 shared、其他 warp 读取以及最终 o 写回之间都要有正确 barrier。只用 warp sync 不足以保证跨 warp 可见。【题库索引:pb8bd01d9a880b46f4de4.json-1-4】",
+          "interviewer_checks": "伪代码、invariant、mask、同步与调试",
+          "answer_route": "按初始化、tile 更新、结束输出逐步说明",
+          "detail": "追问围绕 online softmax 伪代码的实现细节。"
+        },
+        {
+          "question": "出现 NaN 先查哪里？【题库索引:pb8bd01d9a880b46f4de4.json-1-5】",
+          "answer": "查是否出现 −∞−(−∞)、l=0 除法、输入 NaN/Inf、mask 分支和 exp dtype。对每个 tile 的 m/l/o 做小规模 dump。【题库索引:pb8bd01d9a880b46f4de4.json-1-5】",
+          "interviewer_checks": "伪代码、invariant、mask、同步与调试",
+          "answer_route": "按初始化、tile 更新、结束输出逐步说明",
+          "detail": "追问围绕 online softmax 伪代码的实现细节。"
+        },
+        {
+          "question": "为什么可用寄存器保存 o？【题库索引:pb8bd01d9a880b46f4de4.json-1-6】",
+          "answer": "o 是每个 query row 的输出向量，tile 逐步更新。放寄存器能减少 HBM 写回，但向量太大可能增加寄存器压力和 spill。【题库索引:pb8bd01d9a880b46f4de4.json-1-6】",
+          "interviewer_checks": "伪代码、invariant、mask、同步与调试",
+          "answer_route": "按初始化、tile 更新、结束输出逐步说明",
+          "detail": "追问围绕 online softmax 伪代码的实现细节。"
+        },
+        {
+          "question": "如何验证 tile 顺序不影响结果？【题库索引:pb8bd01d9a880b46f4de4.json-1-7】",
+          "answer": "在合理浮点误差内随机打乱 tile 顺序，与 CPU stable softmax 比较。数学上合并可结合，浮点舍入可能产生微小差异。【题库索引:pb8bd01d9a880b46f4de4.json-1-7】",
+          "interviewer_checks": "伪代码、invariant、mask、同步与调试",
+          "answer_route": "按初始化、tile 更新、结束输出逐步说明",
+          "detail": "追问围绕 online softmax 伪代码的实现细节。"
+        },
+        {
+          "question": "causal mask 在不同 query 行怎样变化？【题库索引:pb8bd01d9a880b46f4de4.json-1-8】",
+          "answer": "每行允许的 key 上界不同，tile 内需用 row/column 坐标判断有效性，不能用同一 mask 复用所有行。【题库索引:pb8bd01d9a880b46f4de4.json-1-8】",
+          "interviewer_checks": "伪代码、invariant、mask、同步与调试",
+          "answer_route": "按初始化、tile 更新、结束输出逐步说明",
+          "detail": "追问围绕 online softmax 伪代码的实现细节。"
+        },
+        {
+          "question": "伪代码如何映射到融合 kernel？【题库索引:pb8bd01d9a880b46f4de4.json-1-9】",
+          "answer": "QKᵀ、mask、online update 和 PV 累加放在同一 tile loop，最后一次性写 O/l。用 profiler 确认没有中间 logits/probability 的全局写回。【题库索引:pb8bd01d9a880b46f4de4.json-1-9】",
+          "interviewer_checks": "伪代码、invariant、mask、同步与调试",
+          "answer_route": "按初始化、tile 更新、结束输出逐步说明",
+          "detail": "追问围绕 online softmax 伪代码的实现细节。"
+        }
+      ],
+      "origins": [
+        "infra:IG085-Q09"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "伪代码可以按行或 tile 写成。初始化 m=-∞、l=0、o=0。每次取一块 logits s 和对应 V，先用 causal/padding mask 标记有效元素，对有效元素求 tile_max。令 m_new=max(m,tile_max)，计算 p=exp(s−m_new)，将 l 更新为 exp(m−m_new)l+sum(p)，将 o 更新为 exp(m−m_new)o+pV，最后 m=m_new。扫描完所有 tile 后输出 o/l。无效位置不能进入 max、sum 或 pV。整行无效时直接走约定分支。并行 kernel 要把每个 query row 的 m/l/o 放在寄存器或 shared 中，保证更新顺序和同步正确。"
+          },
+          {
+            "label": "原理链路",
+            "body": "伪代码的关键不在循环本身，而在 invariant：l 始终等于已处理有效 logits 相对当前 m 的指数和，o 始终是同一尺度下的加权 V。tile 内 reduction 先处理 mask，再做 row max/sum。旧状态重标定必须同时作用于 l 和 o，不能只缩放一个。若采用 block-level reduction，需要在共享统计写入和读取之间同步。测试中逐步打印小数组每个 tile 的 m/l/o，与 CPU stable softmax 对比，覆盖非整 tile、causal 边界、padding 和 NaN/Inf 输入。"
+          },
+          {
+            "label": "工程落地",
+            "body": "用 m/l/o invariant 贯穿每个 tile 的更新。"
+          },
+          {
+            "label": "性能证据",
+            "body": "逐 tile 与 CPU stable softmax 对比，检查 mask、同步和 NaN。"
+          },
+          {
+            "label": "故障边界",
+            "body": "越界、全无效行或同步错误时走安全分支并回退标准 kernel。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "融合以减少中间 HBM 写回为目标，不能牺牲语义。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "FlashAttention online softmax pseudocode",
+          "url": "https://www.cse.iitd.ac.in/~rijurekha/col851/flashattention.pdf",
+          "summary": "给出 m=-∞、l=0 的 online softmax 伪代码与递推。"
+        },
+        {
+          "title": "From Online Softmax to FlashAttention",
+          "url": "https://courses.cs.washington.edu/courses/cse599m/23sp/notes/flashattn.pdf",
+          "summary": "说明 tile 级 m/l/o 合并和单次访问的推导。"
+        },
+        {
+          "title": "Modular software pipelining",
+          "url": "https://www.modular.com/blog/software-pipelining-for-gpu-kernels-part-1-the-pipeline-problem",
+          "summary": "解释 FlashAttention 通过 running max/sum/output 避免两次遍历 KV tile。"
+        }
+      ]
+    },
+    {
+      "title": "Online Softmax 与 FlashAttention",
+      "prompt": "Online Softmax 与 FlashAttention 的核心思想分别是什么，它们之间是什么关系？",
+      "spoken": "FlashAttention 是把 Online Softmax 放进一个 IO-aware 的完整 attention kernel。它把 Q、K、V 按 tile 放进片上 SRAM 或 shared memory，计算一个 Q tile 与多个 K/V tile 的乘积，在每个 query 行上维护 m、l、o 三个状态，边做 mask、指数归一化和 V 加权，边更新输出。整个过程中不把 N×N 的 logits 或概率矩阵写回 HBM，最后只写一次输出 O，因此减少了 HBM 读写和中间张量显存。",
+      "detail": "标准 attention 通常经历 S=QKᵀ/√d、写出 S、做 mask 和 softmax、再与 V 相乘，长序列下最大的代价之一是反复读写 N×N 中间矩阵。FlashAttention 先固定一个 Q tile，再流式扫描 K/V tiles。对当前 tile 得到局部最大值 m_tile 和局部统计，令 m_new=max(m_old,m_tile)，再按 exp(m_old−m_new) 重标定旧 l、o，累加当前 tile 的贡献，最后输出 O=o/l。\n\nOnline Softmax 只解决数值递推，FlashAttention 还规定了 tile 形状、片上缓存、线程映射、同步、mask 融合以及训练反向的保存策略。它仍然计算精确 attention，变化的是数据搬运和中间结果的落点。实际收益取决于序列长度、head_dim、tile 尺寸、shared/register 压力、occupancy 和 kernel 启动开销。短序列或形状不适配时，通用 kernel 可能更快。验证时要同时对比输出误差、HBM 读写、显存峰值、kernel 时间和端到端 TTFT。",
+      "probes": [
+        {
+          "question": "Online Softmax 只有递推公式，为什么还不等于 FlashAttention？【题库索引:pb8bd01d9a880b46f4de4.json-2-0】",
+          "answer": "Online Softmax 给出的是 m、l、o 如何合并的数学规则。它没有决定 Q/K/V 怎样分块、数据放在 shared 还是寄存器、线程如何协作、mask 如何融合，也没有处理 kernel 调度和反向传播。FlashAttention 把这些内存层次和执行细节一起设计，目标是减少 HBM 往返。【题库索引:pb8bd01d9a880b46f4de4.json-2-0】",
+          "interviewer_checks": "检查 online softmax 递推、tile 数据流、HBM 访问和 attention 语义。",
+          "answer_route": "先区分数学递推与 kernel 设计，再说明性能证据和边界。",
+          "detail": "围绕 FlashAttention 的具体数据流和验证方法展开。"
+        },
+        {
+          "question": "FlashAttention 具体避免了哪类中间结果写回？【题库索引:pb8bd01d9a880b46f4de4.json-2-1】",
+          "answer": "它避免把完整的 N×N score 矩阵和 softmax 概率矩阵作为全局中间张量写入 HBM。每个 tile 的局部结果直接参与 m、l、o 更新，片上只保留当前块和行状态。最终写回的是输出 O，训练时还要按实现策略保存或重算必要的统计量。【题库索引:pb8bd01d9a880b46f4de4.json-2-1】",
+          "interviewer_checks": "检查 online softmax 递推、tile 数据流、HBM 访问和 attention 语义。",
+          "answer_route": "先区分数学递推与 kernel 设计，再说明性能证据和边界。",
+          "detail": "围绕 FlashAttention 的具体数据流和验证方法展开。"
+        },
+        {
+          "question": "为什么 tile 大小会影响性能？【题库索引:pb8bd01d9a880b46f4de4.json-2-2】",
+          "answer": "tile 太小会增加循环次数、同步和地址计算，Q/K/V 重复加载也更多。tile 太大则会占用更多 shared memory 和寄存器，降低并发度，甚至发生寄存器 spill。应在真实 head_dim、序列长度和 GPU 资源约束下扫描 tile 配置，用 Nsight 观察 HBM 吞吐、occupancy、bank conflict 和 kernel 时间。【题库索引:pb8bd01d9a880b46f4de4.json-2-2】",
+          "interviewer_checks": "检查 online softmax 递推、tile 数据流、HBM 访问和 attention 语义。",
+          "answer_route": "先区分数学递推与 kernel 设计，再说明性能证据和边界。",
+          "detail": "围绕 FlashAttention 的具体数据流和验证方法展开。"
+        },
+        {
+          "question": "因果 mask 在 FlashAttention 的 tile 循环里怎么做？【题库索引:pb8bd01d9a880b46f4de4.json-2-3】",
+          "answer": "每个 score 元素根据 query 行号和 key 列号判断 j≤i，或在块级别识别完全有效、部分有效和完全无效的 tile。无效元素不能参加 row max、指数和以及 P·V 累加。部分 tile 仍需要正确处理边界，不能用同一个 mask 复用所有 query 行。【题库索引:pb8bd01d9a880b46f4de4.json-2-3】",
+          "interviewer_checks": "检查 online softmax 递推、tile 数据流、HBM 访问和 attention 语义。",
+          "answer_route": "先区分数学递推与 kernel 设计，再说明性能证据和边界。",
+          "detail": "围绕 FlashAttention 的具体数据流和验证方法展开。"
+        },
+        {
+          "question": "为什么更新输出时要同时重标定 l 和 o？【题库索引:pb8bd01d9a880b46f4de4.json-2-4】",
+          "answer": "旧 l 和旧 o 都是以 m_old 为基准保存的。如果新 tile 出现更大的 m_new，旧贡献在新尺度下要乘 exp(m_old−m_new)。只缩放 l 不缩放 o 会改变 o/l 的比例，导致结果错误。【题库索引:pb8bd01d9a880b46f4de4.json-2-4】",
+          "interviewer_checks": "检查 online softmax 递推、tile 数据流、HBM 访问和 attention 语义。",
+          "answer_route": "先区分数学递推与 kernel 设计，再说明性能证据和边界。",
+          "detail": "围绕 FlashAttention 的具体数据流和验证方法展开。"
+        },
+        {
+          "question": "FlashAttention 是近似 attention 吗？【题库索引:pb8bd01d9a880b46f4de4.json-2-5】",
+          "answer": "经典 FlashAttention 计算的是精确 attention，语义上仍是 softmax(QKᵀ)V，只受浮点舍入和归约顺序影响。论文还讨论过 block-sparse 等近似扩展，但那是另一种算法。验收时应与高精度标准实现比较最大绝对误差和相对误差，不能因为它不写 N×N 矩阵就把它归类为近似。【题库索引:pb8bd01d9a880b46f4de4.json-2-5】",
+          "interviewer_checks": "检查 online softmax 递推、tile 数据流、HBM 访问和 attention 语义。",
+          "answer_route": "先区分数学递推与 kernel 设计，再说明性能证据和边界。",
+          "detail": "围绕 FlashAttention 的具体数据流和验证方法展开。"
+        },
+        {
+          "question": "长上下文下它主要省的是算力还是显存？【题库索引:pb8bd01d9a880b46f4de4.json-2-6】",
+          "answer": "QKᵀ 和 P·V 的理论乘加量仍是 O(N²d)，所以它没有消除 attention 的主要 FLOPs。它减少了 N×N 中间矩阵的 HBM 读写和显存占用，常常因此获得更高实际吞吐，并允许更长序列。长序列时收益通常更明显，但仍要看带宽、片上容量和并行布局。【题库索引:pb8bd01d9a880b46f4de4.json-2-6】",
+          "interviewer_checks": "检查 online softmax 递推、tile 数据流、HBM 访问和 attention 语义。",
+          "answer_route": "先区分数学递推与 kernel 设计，再说明性能证据和边界。",
+          "detail": "围绕 FlashAttention 的具体数据流和验证方法展开。"
+        },
+        {
+          "question": "为什么短序列有时看不到 FlashAttention 的收益？【题库索引:pb8bd01d9a880b46f4de4.json-2-7】",
+          "answer": "短序列的 attention 工作量小，kernel launch、调度、mask 分支和 tile 初始化占比会变高。专用 kernel 的编译和选择成本也可能抵消内存收益。应把短序列、不同 batch、不同 head_dim 与端到端请求一起测，不能只用长序列结果推断所有场景。【题库索引:pb8bd01d9a880b46f4de4.json-2-7】",
+          "interviewer_checks": "检查 online softmax 递推、tile 数据流、HBM 访问和 attention 语义。",
+          "answer_route": "先区分数学递推与 kernel 设计，再说明性能证据和边界。",
+          "detail": "围绕 FlashAttention 的具体数据流和验证方法展开。"
+        },
+        {
+          "question": "训练反向传播需要额外保存什么？【题库索引:pb8bd01d9a880b46f4de4.json-2-8】",
+          "answer": "反向需要重建或读取注意力概率相关信息。实现可以保存每行的 log-sum-exp 统计量并在反向时重算局部 QKᵀ，也可以保存更多中间结果换取时间。选择取决于显存预算和重算成本，验证要同时看 forward、backward 的显存峰值、时间和梯度误差。【题库索引:pb8bd01d9a880b46f4de4.json-2-8】",
+          "interviewer_checks": "检查 online softmax 递推、tile 数据流、HBM 访问和 attention 语义。",
+          "answer_route": "先区分数学递推与 kernel 设计，再说明性能证据和边界。",
+          "detail": "围绕 FlashAttention 的具体数据流和验证方法展开。"
+        },
+        {
+          "question": "怎样证明 FlashAttention 的优化来自 IO，而不是只因为换了实现？【题库索引:pb8bd01d9a880b46f4de4.json-2-9】",
+          "answer": "固定模型、dtype、shape、mask、硬件和并发，分别与标准 attention 和其他 fused kernel 对比。记录 kernel 时间、HBM 读写字节数、显存峰值、SM 利用率、occupancy，并做端到端 TTFT 或训练 step 对照。若输出误差和工作量一致而 HBM 访问明显下降，才能把收益归因于 IO-aware tiling。【题库索引:pb8bd01d9a880b46f4de4.json-2-9】",
+          "interviewer_checks": "检查 online softmax 递推、tile 数据流、HBM 访问和 attention 语义。",
+          "answer_route": "先区分数学递推与 kernel 设计，再说明性能证据和边界。",
+          "detail": "围绕 FlashAttention 的具体数据流和验证方法展开。"
+        }
+      ],
+      "origins": [
+        "infra:IG104-Q03"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "FlashAttention 是把 Online Softmax 放进一个 IO-aware 的完整 attention kernel。它把 Q、K、V 按 tile 放进片上 SRAM 或 shared memory，计算一个 Q tile 与多个 K/V tile 的乘积，在每个 query 行上维护 m、l、o 三个状态，边做 mask、指数归一化和 V 加权，边更新输出。整个过程中不把 N×N 的 logits 或概率矩阵写回 HBM，最后只写一次输出 O，因此减少了 HBM 读写和中间张量显存。"
+          },
+          {
+            "label": "原理链路",
+            "body": "标准 attention 通常经历 S=QKᵀ/√d、写出 S、做 mask 和 softmax、再与 V 相乘，长序列下最大的代价之一是反复读写 N×N 中间矩阵。FlashAttention 先固定一个 Q tile，再流式扫描 K/V tiles。对当前 tile 得到局部最大值 m_tile 和局部统计，令 m_new=max(m_old,m_tile)，再按 exp(m_old−m_new) 重标定旧 l、o，累加当前 tile 的贡献，最后输出 O=o/l。\n\nOnline Softmax 只解决数值递推，FlashAttention 还规定了 tile 形状、片上缓存、线程映射、同步、mask 融合以及训练反向的保存策略。它仍然计算精确 attention，变化的是数据搬运和中间结果的落点。实际收益取决于序列长度、head_dim、tile 尺寸、shared/register 压力、occupancy 和 kernel 启动开销。短序列或形状不适配时，通用 kernel 可能更快。验证时要同时对比输出误差、HBM 读写、显存峰值、kernel 时间和端到端 TTFT。"
+          },
+          {
+            "label": "工程落地",
+            "body": "实现时固定 tile、线程映射、mask 和同步策略，避免中间 score/probability 矩阵落到 HBM，并保留标准实现回退。"
+          },
+          {
+            "label": "性能证据",
+            "body": "对比 HBM 读写、显存峰值、kernel 时间、occupancy、误差和端到端 TTFT。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖短序列、非整 tile、因果 mask、极端 logits、不同 dtype、反向重算和资源不足。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "FlashAttention 保持 attention 语义，收益来自 IO 和融合，tile 资源压力与实现复杂度需要用实测数据判断。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "url": "https://proceedings.neurips.cc/paper_files/paper/2022/hash/67d57c32e20fd0a7a302cb81d36e40d5-Abstract-Conference.html",
+          "summary": "论文将 FlashAttention 定义为 IO-aware 的精确 attention，通过 tiling 减少 HBM 与片上 SRAM 之间的读写。"
+        },
+        {
+          "title": "FlashAttention arXiv paper",
+          "url": "https://arxiv.org/abs/2205.14135",
+          "summary": "论文摘要和正文入口，说明精确 attention、tiling、HBM 访问复杂度和长序列收益。"
+        },
+        {
+          "title": "From Online Softmax to FlashAttention",
+          "url": "https://courses.cs.washington.edu/courses/cse599m/23sp/notes/flashattn.pdf",
+          "summary": "推导 online softmax 的分块合并，并说明它如何支持不物化 attention 矩阵的实现。"
+        }
+      ]
+    },
+    {
+      "title": "Softmax 稳定性与实现",
+      "prompt": "Softmax 的数值稳定性问题如何处理，Online Softmax 在工程中怎样落地？",
+      "spoken": "稳定 Softmax 先取行最大值 m，再计算 y_i=exp(x_i−m)/Σ_j exp(x_j−m)。减最大值把最大的指数限制在 1，避免 fp16、bf16 或 fp32 直接 exp(x) 溢出。Online Softmax 在此基础上按 tile 维护 running max、指数和以及可选的加权累加，遇到更大的 max 时用 exp(m_old−m_new) 同时重标定旧状态。工程实现还要处理 mask、全无效行、低精度输入、fp32 累加、NaN/Inf 和并行归约。",
+      "detail": "设一行 logits 为 x，稳定实现先算 m=max_i x_i，再算 l=Σ_i exp(x_i−m)，输出 y_i=exp(x_i−m)/l。因为 x_i−m≤0，指数项位于 (0,1]，主要风险从溢出转为极小值下溢和累加误差。半精度输入通常在 fp32 中保存 m、l 和输出累加，最后按需要转换回目标 dtype。\n\nOnline Softmax 不必先得到整行 m。处理新 tile 时令 m_new=max(m_old,m_tile)，并更新 l_new=exp(m_old−m_new)l_old+Σexp(x_tile−m_new)。如果同时算 attention 的 V，则 o_new=exp(m_old−m_new)o_old+Σexp(x_tile−m_new)V_tile，最终输出 o/l。mask 必须在 max 和 sum 前生效。全无效行不能执行 0/0，输入中的 NaN/Inf 也要按框架约定处理。并行 kernel 的验证应比较高精度参考结果、梯度、边界行为和实际性能，而不是只看一组正常数据。",
+      "probes": [
+        {
+          "question": "为什么减去行最大值就能防止 exp 溢出？【题库索引:pb8bd01d9a880b46f4de4.json-3-0】",
+          "answer": "令 m=max(x)，每个 x_i−m 都不大于 0，因此 exp(x_i−m) 最大为 1。分母整体只会由有限个不超过 1 的项组成。这个变换不改变 softmax，因为分子和分母同时乘了 exp(−m)。【题库索引:pb8bd01d9a880b46f4de4.json-3-0】",
+          "interviewer_checks": "检查减最大值、mask 时序、fp32 累加、异常值和误差验证。",
+          "answer_route": "先写公式，再说明 kernel 边界和验证方法。",
+          "detail": "围绕 Softmax 数值稳定性与实现细节展开。"
+        },
+        {
+          "question": "稳定 Softmax 还会遇到下溢吗？【题库索引:pb8bd01d9a880b46f4de4.json-3-1】",
+          "answer": "会。很小的 x_i−m 在低精度下可能 exp 后变成 0，这会丢掉极小概率项。通常这对主结果影响很小，但在长向量、梯度敏感任务或概率需要保留尾部时要用 fp32 累加，必要时比较高精度参考误差。【题库索引:pb8bd01d9a880b46f4de4.json-3-1】",
+          "interviewer_checks": "检查减最大值、mask 时序、fp32 累加、异常值和误差验证。",
+          "answer_route": "先写公式，再说明 kernel 边界和验证方法。",
+          "detail": "围绕 Softmax 数值稳定性与实现细节展开。"
+        },
+        {
+          "question": "为什么 m、l 和 o 常用 fp32 保存？【题库索引:pb8bd01d9a880b46f4de4.json-3-2】",
+          "answer": "m 需要稳定比较，l 是大量指数项的累加，o 还要累加向量。用 fp16/bf16 累加会更快出现舍入、下溢和累积误差。输入和矩阵乘法可以保持低精度，统计量用 fp32 是常见折中，最终输出再转换到模型要求的 dtype。【题库索引:pb8bd01d9a880b46f4de4.json-3-2】",
+          "interviewer_checks": "检查减最大值、mask 时序、fp32 累加、异常值和误差验证。",
+          "answer_route": "先写公式，再说明 kernel 边界和验证方法。",
+          "detail": "围绕 Softmax 数值稳定性与实现细节展开。"
+        },
+        {
+          "question": "mask 应该在 max 之前还是之后应用？【题库索引:pb8bd01d9a880b46f4de4.json-3-3】",
+          "answer": "必须在 max reduction 之前排除无效位置，否则 padding 或未来 token 可能成为最大值并进入分母。实现可以用 predicate 跳过无效 lane，或把无效 logit 设为安全的负无穷，同时要避免在全无效行上计算负无穷减负无穷。【题库索引:pb8bd01d9a880b46f4de4.json-3-3】",
+          "interviewer_checks": "检查减最大值、mask 时序、fp32 累加、异常值和误差验证。",
+          "answer_route": "先写公式，再说明 kernel 边界和验证方法。",
+          "detail": "围绕 Softmax 数值稳定性与实现细节展开。"
+        },
+        {
+          "question": "一整行都是 mask 时，正确行为是什么？【题库索引:pb8bd01d9a880b46f4de4.json-3-4】",
+          "answer": "这行没有有效概率，l 应保持为 0。kernel 不能直接计算 o/l，否则会产生 NaN。具体返回零、跳过该行或抛出错误要和上层 attention 约定一致，并用专门测试锁定行为。【题库索引:pb8bd01d9a880b46f4de4.json-3-4】",
+          "interviewer_checks": "检查减最大值、mask 时序、fp32 累加、异常值和误差验证。",
+          "answer_route": "先写公式，再说明 kernel 边界和验证方法。",
+          "detail": "围绕 Softmax 数值稳定性与实现细节展开。"
+        },
+        {
+          "question": "输入里有 NaN 或正负 Inf 时怎么办？【题库索引:pb8bd01d9a880b46f4de4.json-3-5】",
+          "answer": "先定义框架语义。正 Inf 可能让 max 和后续减法出现 Inf−Inf，NaN 应传播还是被屏蔽也要明确。工程上要在参考实现和 kernel 中保持同一约定，并在 debug 版本统计异常行，不能用静默替换掩盖数据问题。【题库索引:pb8bd01d9a880b46f4de4.json-3-5】",
+          "interviewer_checks": "检查减最大值、mask 时序、fp32 累加、异常值和误差验证。",
+          "answer_route": "先写公式，再说明 kernel 边界和验证方法。",
+          "detail": "围绕 Softmax 数值稳定性与实现细节展开。"
+        },
+        {
+          "question": "Online Softmax 的重标定公式如何证明数值等价？【题库索引:pb8bd01d9a880b46f4de4.json-3-6】",
+          "answer": "旧统计以 m_old 为基准，新统计以 m_new 为基准。旧项 exp(x−m_old) 可以写成 exp(m_old−m_new)·exp(x−m_new)，所以旧 l 和 o 同时乘这个系数后，和新 tile 的贡献相加就得到同一总和，只是参考零点变了。【题库索引:pb8bd01d9a880b46f4de4.json-3-6】",
+          "interviewer_checks": "检查减最大值、mask 时序、fp32 累加、异常值和误差验证。",
+          "answer_route": "先写公式，再说明 kernel 边界和验证方法。",
+          "detail": "围绕 Softmax 数值稳定性与实现细节展开。"
+        },
+        {
+          "question": "并行归约会不会改变结果？【题库索引:pb8bd01d9a880b46f4de4.json-3-7】",
+          "answer": "浮点加法不满足结合律，不同 warp 或 tile 顺序会带来微小差异。应固定误差阈值，用高精度 CPU 或框架参考实现比较 max absolute error、relative error 和梯度误差。若任务需要严格复现，还要固定归约顺序和确定性配置。【题库索引:pb8bd01d9a880b46f4de4.json-3-7】",
+          "interviewer_checks": "检查减最大值、mask 时序、fp32 累加、异常值和误差验证。",
+          "answer_route": "先写公式，再说明 kernel 边界和验证方法。",
+          "detail": "围绕 Softmax 数值稳定性与实现细节展开。"
+        },
+        {
+          "question": "为什么 Softmax 有时受内存限制？【题库索引:pb8bd01d9a880b46f4de4.json-3-8】",
+          "answer": "对每行 logits 先写回再读出做归一化，会产生额外全局内存往返。Online Softmax 或 fused kernel 可以把 max、exp、sum 和后续加权计算放在同一数据流中，减少中间张量访问。实际是否受带宽限制要用 profiler 的内存吞吐和算术强度判断。【题库索引:pb8bd01d9a880b46f4de4.json-3-8】",
+          "interviewer_checks": "检查减最大值、mask 时序、fp32 累加、异常值和误差验证。",
+          "answer_route": "先写公式，再说明 kernel 边界和验证方法。",
+          "detail": "围绕 Softmax 数值稳定性与实现细节展开。"
+        },
+        {
+          "question": "怎样验证稳定性优化没有改变模型结果？【题库索引:pb8bd01d9a880b46f4de4.json-3-9】",
+          "answer": "建立高精度参考路径，覆盖随机 logits、极大极小值、重复最大值、长向量、padding、causal mask、不同 dtype 和全无效行。比较概率、attention 输出和训练梯度，再做固定 shape 与真实 workload 的性能回归，记录误差阈值和回退条件。【题库索引:pb8bd01d9a880b46f4de4.json-3-9】",
+          "interviewer_checks": "检查减最大值、mask 时序、fp32 累加、异常值和误差验证。",
+          "answer_route": "先写公式，再说明 kernel 边界和验证方法。",
+          "detail": "围绕 Softmax 数值稳定性与实现细节展开。"
+        }
+      ],
+      "origins": [
+        "infra:IG180-Q06"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "稳定 Softmax 先取行最大值 m，再计算 y_i=exp(x_i−m)/Σ_j exp(x_j−m)。减最大值把最大的指数限制在 1，避免 fp16、bf16 或 fp32 直接 exp(x) 溢出。Online Softmax 在此基础上按 tile 维护 running max、指数和以及可选的加权累加，遇到更大的 max 时用 exp(m_old−m_new) 同时重标定旧状态。工程实现还要处理 mask、全无效行、低精度输入、fp32 累加、NaN/Inf 和并行归约。"
+          },
+          {
+            "label": "原理链路",
+            "body": "设一行 logits 为 x，稳定实现先算 m=max_i x_i，再算 l=Σ_i exp(x_i−m)，输出 y_i=exp(x_i−m)/l。因为 x_i−m≤0，指数项位于 (0,1]，主要风险从溢出转为极小值下溢和累加误差。半精度输入通常在 fp32 中保存 m、l 和输出累加，最后按需要转换回目标 dtype。\n\nOnline Softmax 不必先得到整行 m。处理新 tile 时令 m_new=max(m_old,m_tile)，并更新 l_new=exp(m_old−m_new)l_old+Σexp(x_tile−m_new)。如果同时算 attention 的 V，则 o_new=exp(m_old−m_new)o_old+Σexp(x_tile−m_new)V_tile，最终输出 o/l。mask 必须在 max 和 sum 前生效。全无效行不能执行 0/0，输入中的 NaN/Inf 也要按框架约定处理。并行 kernel 的验证应比较高精度参考结果、梯度、边界行为和实际性能，而不是只看一组正常数据。"
+          },
+          {
+            "label": "工程落地",
+            "body": "先实现高精度参考路径，再实现 mask、reduction、fp32 统计和全无效行分支，最后接入 fused/online kernel。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录 exp、归约、内存读写、kernel 时间、显存峰值以及端到端 attention 指标。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖 NaN/Inf、极值、下溢、全 mask、非整 tile、低精度和确定性要求。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "用 fp32 统计换取稳定性，用 online/fused 数据流减少访问，实际取舍由误差阈值和实测延迟共同决定。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "Online normalizer calculation for softmax",
+          "url": "https://arxiv.org/abs/1805.02867",
+          "summary": "提出减少内存访问的 online normalizer 计算，并报告 Softmax 与融合 TopK 的性能结果。"
+        },
+        {
+          "title": "PyTorch softmax documentation",
+          "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.softmax.html",
+          "summary": "定义 softmax 接口、维度和 dtype 行为，作为实现语义对照。"
+        },
+        {
+          "title": "NVIDIA Matrix Multiplication Background User’s Guide",
+          "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html",
+          "summary": "说明 GPU tile、算术强度、内存限制与 tile 尺寸对性能的影响。"
+        }
+      ]
+    },
+    {
+      "title": "专家深挖 · Online Softmax · 多租户治理",
+      "prompt": "面试官围绕 Online Softmax 的多租户治理会怎么拷问？",
+      "spoken": "多租户运行 Online Softmax 时，治理重点是把请求调度、显存工作区、kernel 变体和故障隔离分开管理。租户的长度、dtype、mask 和优先级会影响 tile 选择与延迟，调度器要按租户配额和 SLA 做排队、限流与取消，不能让一个长上下文请求占满共享资源。若使用 MIG 或独占设备，可获得更强的硬件隔离；共享 GPU 则要用明确的并发上限、workspace 预算和回退策略。",
+      "detail": "先定义租户级资源账本。对每个请求记录 batch、序列长度、head_dim、dtype、mask 类型和预计 workspace，调度前检查显存预算、并发额度和 deadline。kernel/autotune 缓存的键至少包含 GPU 架构、驱动/编译版本、shape、dtype、mask、实现版本和安全边界，避免不同租户或不同模型共用错误变体。\n\n队列层要区分短请求与长请求，设置最大排队时间、优先级和取消传播。动态 batching 只能合并语义兼容、shape 兼容且属于允许共享域的请求，不能为了吞吐混入不同安全域。共享设备上可用 rate limiter 控制模型实例同时占用的资源，MIG 则把计算、L2、显存带宽等资源切成实例以获得更稳定的 QoS。\n\n观测要按租户拆分 TTFT、TPOT、P50/P99、排队时长、kernel 回退率、显存峰值、workspace 分配失败、数值异常和取消后的资源回收时间。验收包括混合负载、恶意长上下文、突发并发、节点故障和租户退出，确认没有越权读写、缓存串租、饥饿和回收延迟。",
+      "probes": [
+        {
+          "question": "同一块 GPU 上两个租户都在跑 Online Softmax，准入时到底看什么？【题库索引:pb8bd01d9a880b46f4de4.json-4-0】",
+          "answer": "至少看预计显存峰值、当前 workspace、并发额度、请求长度、deadline、租户优先级和设备剩余能力。可以先估算 attention 工作区和 batch 叠加后的峰值，再决定排队、降级或拒绝。只看当前显存空闲量不够，因为碎片、其他 kernel 和未来 batch 都会改变峰值。【题库索引:pb8bd01d9a880b46f4de4.json-4-0】",
+          "interviewer_checks": "检查租户准入、批处理兼容性、资源隔离、QoS、回退和审计。",
+          "answer_route": "先给调度原则，再给资源与隔离实现，最后给可观测验证。",
+          "detail": "围绕 Online Softmax 的多租户运行与治理展开。"
+        },
+        {
+          "question": "动态 batching 能不能把不同租户的请求放进同一个 batch？【题库索引:pb8bd01d9a880b46f4de4.json-4-1】",
+          "answer": "只有在数据隔离、模型版本、dtype、mask 语义、shape 约束和 SLA 都允许时才合并。若 batch 共享 kernel 但请求之间有不同安全域，应在调度层保留租户边界并禁止通过缓存或输出张量互相引用。更稳妥的做法是按兼容键分组，再在每组内做 batching。【题库索引:pb8bd01d9a880b46f4de4.json-4-1】",
+          "interviewer_checks": "检查租户准入、批处理兼容性、资源隔离、QoS、回退和审计。",
+          "answer_route": "先给调度原则，再给资源与隔离实现，最后给可观测验证。",
+          "detail": "围绕 Online Softmax 的多租户运行与治理展开。"
+        },
+        {
+          "question": "kernel 或 autotune cache 怎样避免串租和错误复用？【题库索引:pb8bd01d9a880b46f4de4.json-4-2】",
+          "answer": "缓存键要包含设备架构、驱动与编译版本、模型/算子版本、shape、head_dim、dtype、mask、tile 配置和特性开关。缓存值要带校验和与生成版本，升级或发现错误时可以失效。租户标识是否进入键取决于代码和数据是否共享，涉及租户专属参数或安全策略时必须纳入隔离域。【题库索引:pb8bd01d9a880b46f4de4.json-4-2】",
+          "interviewer_checks": "检查租户准入、批处理兼容性、资源隔离、QoS、回退和审计。",
+          "answer_route": "先给调度原则，再给资源与隔离实现，最后给可观测验证。",
+          "detail": "围绕 Online Softmax 的多租户运行与治理展开。"
+        },
+        {
+          "question": "长上下文租户如何避免把短请求拖死？【题库索引:pb8bd01d9a880b46f4de4.json-4-3】",
+          "answer": "把长上下文请求按预计 token、workspace 和服务时间分类，设置单租户并发上限和最大占用时间。调度器可采用加权公平、deadline 或带配额的优先级队列，并允许在安全点取消。短请求应有独立的延迟预算，不能只看整体平均吞吐。【题库索引:pb8bd01d9a880b46f4de4.json-4-3】",
+          "interviewer_checks": "检查租户准入、批处理兼容性、资源隔离、QoS、回退和审计。",
+          "answer_route": "先给调度原则，再给资源与隔离实现，最后给可观测验证。",
+          "detail": "围绕 Online Softmax 的多租户运行与治理展开。"
+        },
+        {
+          "question": "共享 GPU 与 MIG 在这个问题上怎么选？【题库索引:pb8bd01d9a880b46f4de4.json-4-4】",
+          "answer": "共享 GPU 便于提高利用率，但需要软件限流、队列隔离和对长尾的持续监控。MIG 能把 SM、部分缓存和显存带宽划分到实例，通常能提供更稳定的 QoS 和故障域，但可用分区规格有限，碎片化也可能降低总体利用率。根据 SLA、负载波动和成本选择，不能把 MIG 当作所有性能问题的替代方案。【题库索引:pb8bd01d9a880b46f4de4.json-4-4】",
+          "interviewer_checks": "检查租户准入、批处理兼容性、资源隔离、QoS、回退和审计。",
+          "answer_route": "先给调度原则，再给资源与隔离实现，最后给可观测验证。",
+          "detail": "围绕 Online Softmax 的多租户运行与治理展开。"
+        },
+        {
+          "question": "租户请求取消后，如何证明 Online Softmax 的资源真的释放了？【题库索引:pb8bd01d9a880b46f4de4.json-4-5】",
+          "answer": "取消信号要传到队列、batcher、kernel 执行边界和 workspace 回收路径。记录请求 ID 对应的 buffer、stream event、临时分配和回收时间，验证取消后显存水位、活动 kernel 和队列长度回到预期。还要测试 kernel 无法立刻中断时的超时与隔离，避免一个取消请求长期占用资源。【题库索引:pb8bd01d9a880b46f4de4.json-4-5】",
+          "interviewer_checks": "检查租户准入、批处理兼容性、资源隔离、QoS、回退和审计。",
+          "answer_route": "先给调度原则，再给资源与隔离实现，最后给可观测验证。",
+          "detail": "围绕 Online Softmax 的多租户运行与治理展开。"
+        },
+        {
+          "question": "多租户下应该按哪些指标判断公平性？【题库索引:pb8bd01d9a880b46f4de4.json-4-6】",
+          "answer": "按租户分别看排队时间、TTFT、TPOT、P95/P99、吞吐份额、拒绝率、回退率和显存峰值。比较相同请求类别在不同背景负载下的变化，观察是否出现某租户长期饥饿或优先级反转。整体平均值掩盖不了单租户的长尾。【题库索引:pb8bd01d9a880b46f4de4.json-4-6】",
+          "interviewer_checks": "检查租户准入、批处理兼容性、资源隔离、QoS、回退和审计。",
+          "answer_route": "先给调度原则，再给资源与隔离实现，最后给可观测验证。",
+          "detail": "围绕 Online Softmax 的多租户运行与治理展开。"
+        },
+        {
+          "question": "数值异常该由谁负责处理，如何回退？【题库索引:pb8bd01d9a880b46f4de4.json-4-7】",
+          "answer": "kernel 需要检测 NaN、Inf、全 mask 行和 workspace 错误，并把请求级错误原因返回调度层。可以回退到更通用、更高精度的实现，或降低 batch/序列长度后重试，但要设置重试上限和 deadline。回退次数、误差和租户维度都要记录，不能无限重试造成雪崩。【题库索引:pb8bd01d9a880b46f4de4.json-4-7】",
+          "interviewer_checks": "检查租户准入、批处理兼容性、资源隔离、QoS、回退和审计。",
+          "answer_route": "先给调度原则，再给资源与隔离实现，最后给可观测验证。",
+          "detail": "围绕 Online Softmax 的多租户运行与治理展开。"
+        },
+        {
+          "question": "Online Softmax 的共享缓存会不会泄露另一个租户的数据？【题库索引:pb8bd01d9a880b46f4de4.json-4-8】",
+          "answer": "如果缓存只保存编译产物，重点是版本和策略隔离。如果缓存保存输入相关的中间结果、前缀状态或调优结果，就必须按租户或安全域加键，并在回收时清理敏感内容。测试时要用交叉租户随机请求验证输出、地址范围和日志中都没有残留数据。【题库索引:pb8bd01d9a880b46f4de4.json-4-8】",
+          "interviewer_checks": "检查租户准入、批处理兼容性、资源隔离、QoS、回退和审计。",
+          "answer_route": "先给调度原则，再给资源与隔离实现，最后给可观测验证。",
+          "detail": "围绕 Online Softmax 的多租户运行与治理展开。"
+        },
+        {
+          "question": "怎么做一次真正能说明问题的多租户压测？【题库索引:pb8bd01d9a880b46f4de4.json-4-9】",
+          "answer": "固定硬件、软件版本和模型，构造短请求、长上下文、突发流量、不同 dtype 和取消请求的混合负载。逐租户记录排队、TTFT、TPOT、P99、显存、回退、错误和恢复时间，同时做单租户基线。再注入设备故障、编译缓存失效和 workspace 不足，验证限流、降级、回滚和隔离是否按预期生效。【题库索引:pb8bd01d9a880b46f4de4.json-4-9】",
+          "interviewer_checks": "检查租户准入、批处理兼容性、资源隔离、QoS、回退和审计。",
+          "answer_route": "先给调度原则，再给资源与隔离实现，最后给可观测验证。",
+          "detail": "围绕 Online Softmax 的多租户运行与治理展开。"
+        }
+      ],
+      "origins": [
+        "web:expert-070-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "多租户运行 Online Softmax 时，治理重点是把请求调度、显存工作区、kernel 变体和故障隔离分开管理。租户的长度、dtype、mask 和优先级会影响 tile 选择与延迟，调度器要按租户配额和 SLA 做排队、限流与取消，不能让一个长上下文请求占满共享资源。若使用 MIG 或独占设备，可获得更强的硬件隔离；共享 GPU 则要用明确的并发上限、workspace 预算和回退策略。"
+          },
+          {
+            "label": "原理链路",
+            "body": "先定义租户级资源账本。对每个请求记录 batch、序列长度、head_dim、dtype、mask 类型和预计 workspace，调度前检查显存预算、并发额度和 deadline。kernel/autotune 缓存的键至少包含 GPU 架构、驱动/编译版本、shape、dtype、mask、实现版本和安全边界，避免不同租户或不同模型共用错误变体。\n\n队列层要区分短请求与长请求，设置最大排队时间、优先级和取消传播。动态 batching 只能合并语义兼容、shape 兼容且属于允许共享域的请求，不能为了吞吐混入不同安全域。共享设备上可用 rate limiter 控制模型实例同时占用的资源，MIG 则把计算、L2、显存带宽等资源切成实例以获得更稳定的 QoS。\n\n观测要按租户拆分 TTFT、TPOT、P50/P99、排队时长、kernel 回退率、显存峰值、workspace 分配失败、数值异常和取消后的资源回收时间。验收包括混合负载、恶意长上下文、突发并发、节点故障和租户退出，确认没有越权读写、缓存串租、饥饿和回收延迟。"
+          },
+          {
+            "label": "工程落地",
+            "body": "建立租户级配额、兼容键、优先级队列、取消传播和 workspace 回收，必要时使用 MIG 或独占设备。"
+          },
+          {
+            "label": "性能证据",
+            "body": "按租户记录排队、TTFT、TPOT、P99、吞吐份额、显存峰值、回退率和恢复时间。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖长上下文、突发并发、缓存失效、workspace 不足、取消、设备故障和数值异常。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "共享 GPU 提高利用率，MIG 提供更强隔离，最终按 SLA、负载波动、成本和资源碎片化实测选择。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "attention",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "NVIDIA Multi-Instance GPU User Guide",
+          "url": "https://docs.nvidia.com/datacenter/tesla/mig-user-guide/latest/introduction.html",
+          "summary": "说明 MIG 的 GPU 实例划分、显存带宽与缓存路径隔离，以及多租户 QoS 和故障隔离场景。"
+        },
+        {
+          "title": "Kubernetes Device Plugins",
+          "url": "https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/device-plugins/",
+          "summary": "说明设备插件如何向 kubelet 广告 GPU 等扩展资源，并处理设备分配和健康状态。"
+        },
+        {
+          "title": "Triton Rate Limiter",
+          "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/user_guide/rate_limiter.html",
+          "summary": "说明跨模型 rate limiter、资源计数和优先级如何控制同时执行，避免资源过载。"
+        },
+        {
+          "title": "Triton Dynamic Batcher",
+          "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/user_guide/batcher.html",
+          "summary": "说明动态 batching 的兼容条件、延迟窗口、队列优先级和吞吐延迟取舍。"
+        }
+      ]
+    }
+  ],
+  "references": [
+    [
+      "Triton Fused Softmax 教程",
+      "https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html"
+    ],
+    [
+      "Triton Fused Attention 教程",
+      "https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html"
+    ],
+    [
+      "FlashAttention 原论文",
+      "https://arxiv.org/abs/2205.14135"
+    ],
+    [
+      "FlashAttention-2 论文",
+      "https://arxiv.org/abs/2307.08691"
+    ],
+    [
+      "Kubernetes · Schedule GPUs",
+      "https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/"
+    ]
+  ]
+}

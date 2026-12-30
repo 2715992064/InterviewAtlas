@@ -1,1 +1,603 @@
-@site/data/infra/pdf2a315de9114c58668f.json
+{
+  "id": "point:pdf2a315de9114c58668f",
+  "title": "卷积实现与优化",
+  "questions": [
+    {
+      "prompt": "不调用卷积算子，怎样手写带步幅、填充、膨胀和分组的 Conv2D？Depthwise 与 Pointwise 卷积各改了哪一部分？",
+      "title": "从输出坐标手写分组卷积",
+      "probes": [
+        {
+          "question": "数学课里的卷积要把核翻过来。你的代码直接把窗口乘上权重，为什么能对齐 PyTorch？",
+          "answer": "深度学习里常说的 Conv2D，按 PyTorch 的定义实际执行二维互相关。窗口左上角乘权重左上角，核内的两个下标都按原方向增长。严格的离散卷积需要把两个空间维反过来。如果给的是同一组固定权重，两者通常得不到相同结果。\n\n例如窗口是 `[[1,2],[3,4]]`，核只有左上角为 1，其他都为零。按这里的实现输出 1，核旋转 180 度再算就会得到 4。全 1 核或中心对称的核看不出这个区别，所以验证时我会专门用非对称核。若要复现传统卷积，可以在调用前用 `w.flip(-2,-1)` 只翻空间轴，保持输入与输出通道顺序不变。",
+          "research_query": "site:docs.pytorch.org nn Conv2d cross correlation valid 2D cross-correlation operator flip kernel",
+          "references": [
+            {
+              "title": "Conv2d — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.modules.conv.Conv2d.html"
+            }
+          ]
+        },
+        {
+          "question": "输入高 8，核高 3，步幅和膨胀率都是 2。导出成 ONNX 后输出还是 4 行，为什么采样位置可能错了一行？",
+          "answer": "核的三个点相隔 2 行，所以实际覆盖 `1+(3−1)×2=5` 行。上下各补 `p₁,p₂` 行时，合法窗口的个数是 `⌊(8+p₁+p₂−5)/2⌋+1`。按 SAME 规则要取 `⌈8/2⌉=4` 行，最少总填充为 `(4−1)×2+5−8=3`，这是个奇数。\n\n按从 0 开始的原图坐标，SAME_UPPER 上补 1 下补 2，第一窗采 `−1,1,3`。SAME_LOWER 上补 2 下补 1，采 `−2,0,2`。两者形状相同，有效行甚至分属奇偶两组。排查时我会让每行都填上行号加一，核只留中间一项，直接看第一行输出是 2 还是 1。要复现这种不对称填充，就先显式补零，再把卷积内部的 padding 设为零。",
+          "research_query": "site:onnx.ai Conv pads dilation strides kernel effective output shape SAME_UPPER SAME_LOWER",
+          "references": [
+            {
+              "title": "Conv - ONNX 1.25.0 documentation",
+              "url": "https://onnx.ai/onnx/operators/onnx__Conv.html"
+            }
+          ]
+        },
+        {
+          "question": "输入 4 通道，输出 6 通道，分成两组。手算 `y[0,4,1,2]` 时，该拿权重的哪一片去乘谁？",
+          "answer": "从 0 编号，每组有 3 个输出、2 个输入。输出 4 属于第 `4//3=1` 组，读输入 2 和 3。权重 `[6,2,Kh,Kw]` 的第一维是全局输出编号，第二维才是组内输入编号，所以 `w[4,0]` 乘通道 2，`w[4,1]` 乘通道 3。\n\n例如用 `3×2` 核，步幅 `(2,1)`，对称填充 `(1,2)`，膨胀 `(2,2)`。输出位置 `(1,2)` 对应的原图起点是 `(1×2−1,2×1−2)=(1,0)`。两通道各读第 1、3、5 行和第 0、2 列交叉的 6 个值，合计 12 个乘积再加 `b[4]`。故意把输入通道 0、1 改成大数，输出 4 应该纹丝不动。",
+          "research_query": "site:docs.pytorch.org Conv2d groups in_channels out_channels groups equal side by side weight shape",
+          "references": [
+            {
+              "title": "Conv2d — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.modules.conv.Conv2d.html"
+            }
+          ]
+        },
+        {
+          "question": "把 TensorFlow 的 Depthwise 权重迁到 PyTorch，输入 4 通道，每个通道有 3 个核，直接 reshape 成 `[12,1,3,3]` 行吗？",
+          "answer": "直接改形状会把空间下标和通道下标混在一起。TensorFlow 的权重轴是 `[Kh,Kw,Cin,M]`，输出通道 `c×M+m` 用输入 `c` 和第 `m` 个核。PyTorch 按输出通道存整张核，所以先对转成张量的权重做 `w.permute(2,3,0,1).reshape(12,1,3,3)`，再用 `groups=4`。这把每个输入的 3 个核排在一起。\n\n我会用一张只有输入通道 2 的中心像素为 1 的图来验，关闭偏置，3×3 核只留中心，依次填 1 到 12。步幅 1、补 1 后，只有输出 6、7、8 的中心能读到非零，值应为 7、8、9。把前两个轴错排成 `[M,Cin,Kh,Kw]` 后，分组仍把非零限制在这三个通道，实测值却变成了 8、11、3。因此还要对比数值。",
+          "research_query": "site:tensorflow.org tf nn depthwise_conv2d channel_multiplier output ordering i channel multiplier q",
+          "references": [
+            {
+              "title": "tf.nn.depthwise_conv2d | TensorFlow v2.16.1",
+              "url": "https://www.tensorflow.org/api_docs/python/tf/nn/depthwise_conv2d"
+            }
+          ]
+        },
+        {
+          "question": "把 32 进、64 出的 3×3 卷积换成逐通道卷积加 1×1 卷积，乘加省了多少？接着优化哪一层最划算？",
+          "answer": "先按单个输出位置算，忽略偏置。普通卷积要给 64 个输出各做一次长度 `9×32` 的点积，共 `18,432` 次乘加。逐通道卷积每个输入只配一个 3×3 核，用 `9×32=288` 次，后面的 1×1 把 32 通道混到 64 通道，再用 `32×64=2,048` 次。合计 2,336 次，约为原来的 12.7%。空间位置数相同，整张图也是这个比例。\n\n如果只看算术量，1×1 已占 `2,048/2,336≈87.7%`，进一步缩小 3×3 核的收益有限。实际要缩短延迟，我会分开测两层，再测连起来的时间。如果逐通道那步花了大半时间，就先查中间特征图有没有多余的读写或布局转换。",
+          "research_query": "site:arxiv.org MobileNets Efficient Convolutional Neural Networks depthwise separable cost 1/N 1/DK Howard",
+          "references": [
+            {
+              "title": "MobileNets: Efficient Convolutional Neural Networks for Mobile Vision Applications",
+              "url": "https://arxiv.org/abs/1704.04861"
+            }
+          ]
+        },
+        {
+          "question": "已经训练好的普通卷积，能把权重拆成一层 Depthwise 和一层 Pointwise，保证对任意输入都输出一样吗？",
+          "answer": "假设两层之间没有激活，先忽略偏置。固定一个输入通道 `c`，把它连到每个输出的空间核各铺成一行，得到 `A_c∈R^(Cout×KhKw)`。若逐通道卷积只产生一张特征图，后面每个输出最多把它乘上不同的系数。于是 `A_c=p_c d_cᵀ`，秩至多为 1。\n\n只要第一个输出想取窗口左上角，第二个想取右下角，这两行就线性无关，一个核无法两者兼顾。每个输入改用 `M` 个核，可以表示秩不超过 `M` 的矩阵。具体做法是逐通道做奇异值分解，把右奇异向量装进空间核，左奇异向量乘奇异值装进 1×1 权重。保留全部非零项能精确重构，截断时要检查误差和实际开销。",
+          "research_query": "site:arxiv.org depthwise separable convolution rank one exact decomposition regular convolution network decoupling SVD",
+          "references": [
+            {
+              "title": "Network Decoupling: From Regular to Depthwise Separable Convolutions",
+              "url": "https://arxiv.org/abs/1808.05517"
+            }
+          ]
+        },
+        {
+          "question": "在手机 CPU 上，逐通道 3×3 的乘加只有后面 1×1 的七分之一，两层却差不多耗时。你会怎么解释，又会怎么改循环？",
+          "answer": "逐通道卷积很难把取进来的一个值复用给其他输出通道。以步幅 1、输入输出同尺寸、每通道一个核、FP32 为例。大图忽略边界和权重，即便每个输入只取一次、每个输出只写一次，9 次乘加也要摊上 8 字节，按一次乘加算 2 FLOP，只有 `18/8=2.25 FLOP/B`。1×1 可以让同一输入参与几十个输出，容易把向量运算单元用起来。\n\n对通道连续的数据，我会让向量的各个分量同时算相邻通道，再一次算同一行两个相邻输出。两张 3×3 窗口共享 6 个位置，只需加载 3×4 个位置的向量。接着对比一次算 1、2、4 列的耗时与访存，检查扩大窗口有没有引起寄存器溢出。",
+          "research_query": "site:arxiv.org depthwise convolution memory bound arithmetic intensity ARM CPU GPU depthwise convolution optimization reuse",
+          "references": [
+            {
+              "title": "Towards Effective Depthwise Convolutions on ARMv8 Architecture",
+              "url": "https://arxiv.org/abs/2206.12124"
+            },
+            {
+              "title": "High Performance Depthwise and Pointwise Convolutions on Mobile Devices",
+              "url": "https://arxiv.org/abs/2001.02504"
+            }
+          ]
+        },
+        {
+          "question": "1×1 卷积常被说成一次矩阵乘。输入是 NCHW，步幅又等于 2，还能对原张量直接做一次 reshape 吗？",
+          "answer": "先看步幅 1、无填充、无分组。连续 NHWC 输入可以看作 `[NHW,Cin]`，乘 `[Cin,Cout]` 就行。连续 NCHW 则是每个样本里一个通道的所有位置挨在一起，更自然的做法是把权重看成 `[Cout,Cin]`，逐样本右乘输入 `[Cin,HW]`，得到 `[Cout,HW]`。硬把 NCHW 改成 `[NHW,Cin]` 会把相邻像素当成不同通道。\n\n步幅 2 时每个通道只要偶数行、偶数列。举例说 4×4 图的线性下标是 `0,2,8,10`，相邻间隔先是 2 再是 6，普通连续矩阵视图表达不了。可以先取 `x[:,:,::2,::2]` 再打包，也可以让内核加载时按坐标跳读，省掉那次拷贝。",
+          "research_query": "site:docs.nvidia.com convolution performance implicit GEMM 1x1 NHWC stride filter dimensions",
+          "references": [
+            {
+              "title": "Optimizing Convolutional Layers",
+              "url": "https://docs.nvidia.com/deeplearning/performance/pdf/Optimizing-Convolutional-Layers-User-Guide.pdf#page=11"
+            }
+          ]
+        },
+        {
+          "question": "反向传播时，我把每个窗口算出的输入梯度原样写回去，结果只有图像四角是对的。为什么？",
+          "answer": "一个输入像素可能参与多个输出，损失对它的导数要把所有路径的贡献相加。比如单通道 3×3 输入，2×2 全 1 核，步幅 1 且无填充。令损失等于四个输出之和，每个窗口都给覆盖的像素贡献 1。四角只出现一次，边中点出现两次，中心出现四次，正确梯度是 `[[1,2,1],[2,4,2],[1,2,1]]`。直接赋值会把它们全写成 1。\n\n把窗口展开成行时，前向是 `Y=Xcol Wᵀ`，因此先算 `dXcol=dY W`。接下来按原来的步幅、膨胀和填充把每一项累加回对应坐标，PyTorch 的 Fold 就执行这种求和。这里不能再除以覆盖次数，取平均会把中心的真实贡献从 4 改成 1。",
+          "research_query": "site:docs.pytorch.org Fold Unfold summing overlapping blocks sliding input convolution gradients",
+          "references": [
+            {
+              "title": "Unfold — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.modules.fold.Unfold.html"
+            }
+          ]
+        },
+        {
+          "question": "手写卷积跟库函数比过一次，输出总和一样就能过关吗？怎样让测试连反向里写错的索引都能抓到？",
+          "answer": "两个输出交换位置，总和不变。即使把总和当损失再求导，所有位置的上游梯度都等于 1，仍可能看不出交换。我会逐元素比前向，再生成与输出同形状的随机张量 `v`，让两条路径共用它。分别运行 `torch.autograd.grad(y,(x,w,b),v)`，比较输入、权重和偏置的梯度。这等价于对两边的 `⟨v,y⟩` 求导，位置错位时各项乘到的系数就不同了。\n\n用种子 271、双精度输入 `[2,4,7,8]`，这段实现实测覆盖普通卷积、两组非方核、通道倍数为 1 和 3 的逐通道卷积，以及高宽步幅不同的 1×1。对照 `F.conv2d`，五组前向最大绝对差约 `5.33×10⁻¹⁵`，三类梯度合计最大绝对差约 `1.24×10⁻¹⁴`。",
+          "research_query": "site:docs.pytorch.org torch autograd grad_outputs vector Jacobian gradcheck double precision",
+          "references": [
+            {
+              "title": "torch.autograd.grad — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/2.16/generated/torch.autograd.grad.html"
+            },
+            {
+              "title": "torch.autograd.gradcheck.gradcheck — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.autograd.gradcheck.gradcheck.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org Conv2d groups depthwise kernel cross correlation padding stride dilation output size | site:docs.nvidia.com deep learning convolution guide implicit gemm cudnn optimization 2D conv",
+      "references": [
+        {
+          "title": "Conv2d — PyTorch 2.16 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.Conv2d"
+        },
+        {
+          "title": "Convolutional Layers User's Guide",
+          "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-convolutional/"
+        }
+      ],
+      "spoken": "我会从一个输出元素往回找。输出所在的组决定能读哪些输入通道，输出行列乘步幅得到卷积窗口的起点。再减填充、加上核内下标乘膨胀率，得到实际输入坐标。每个有效输入和对应权重相乘，沿组内通道和两个空间维求和，最后加一次偏置。",
+      "detail": "以 NCHW 和对称零填充为例，权重形状是 `[Cout,Cin/G,Kh,Kw]`。代码先补零，因此切片时不用再减填充。步幅、填充和膨胀按高、宽传入二元组。\n\n```python\nimport torch\nimport torch.nn.functional as F\n\ndef conv2(x,w,b=None,stride=(1,1),pad=(0,0),dil=(1,1),g=1):\n    n,c,h,l=x.shape\n    o,u,r,s=w.shape\n    a,t=stride\n    p,q=pad\n    d,e=dil\n    assert g>0 and c==g*u and o%g==0\n    assert min(a,t,d,e)>0 and min(p,q)>=0\n    oh=(h+2*p-d*(r-1)-1)//a+1\n    ow=(l+2*q-e*(s-1)-1)//t+1\n    assert min(oh,ow)>0\n    z=F.pad(x,(q,q,p,p))\n    y=x.new_empty(n,o,oh,ow)\n    for k in range(o):\n        i=(k//(o//g))*u\n        for j in range(oh):\n            for m in range(ow):\n                v=z[:,i:i+u,j*a:j*a+d*r:d,m*t:m*t+e*s:e]\n                y[:,k,j,m]=(v*w[k]).sum((1,2,3))\n    return y if b is None else y+b.view(1,o,1,1)\n```\n\n令 `g=Cin`，每个核只看一个输入通道，就是逐通道的 Depthwise。Pointwise 通常用 `1×1`、`g=1`，在同一位置混合各通道。这里用切片方便检查索引。实际加速可以把多个输出位置和输出通道组成矩阵块，复用窗口数据，避免 Python 三重循环。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG008-Q27",
+        "infra:IG010-Q37",
+        "infra:IG029-Q14",
+        "infra:IG096-Q01"
+      ]
+    },
+    {
+      "prompt": "把普通卷积换成 Depthwise 加 Pointwise 后，乘加少了很多，为什么 GPU 上反而可能变慢？你会怎样优化其中的 Depthwise？",
+      "title": "逐通道卷积在 GPU 上为什么跑不快",
+      "probes": [
+        {
+          "question": "你算出每字节只有 4.49 次浮点运算，可 Nsight Compute 里显存带宽只有峰值的两成。这个判断还成立吗？",
+          "answer": "4.49 是根据张量大小估的算术强度。要判断哪一层限制了速度，得把那一层的实际流量代进去。比如显存可持续带宽为 1 TB/s，沿用这个强度只能支持约 4.49 TFLOP/s。若输入刚由上一个内核写到 L2，实际从显存读得很少，直接用这条显存上界就会误判。\n\n我会在 Nsight Compute 里分开看 DRAM、L2 和 L1 的读写量与吞吐。若 L2 已经很忙而显存很闲，下一步该减少重复取窗口。若各层都闲，再看活跃 warp、每个调度器可发射的 warp 和等长延迟加载的停顿。小图可能根本没发出足够多的并行请求，离任何一级带宽上限都还远。",
+          "research_query": "site:docs.nvidia.com Nsight compute roofline arithmetic intensity hierarchical memory L1 L2 DRAM speed of light",
+          "references": [
+            {
+              "title": "Kernel Profiling Guide",
+              "url": "https://docs.nvidia.com/nsight-compute/pdf/ProfilingGuide.pdf#page=58"
+            }
+          ]
+        },
+        {
+          "question": "同一段代码让一个 warp 算同一像素的 32 个通道，为什么换成 NCHW 后读取量突然涨了？",
+          "answer": "固定一个核位置，看 32 个线程这一条加载指令。NHWC 中相邻通道相隔一个 FP16。起点按 32 字节对齐时，连续 64 字节只占两个 32 字节扇区。NCHW 中相邻通道跨过整张 `56×56` 的平面，地址差 `56×56×2=6,272 B`。32 个线程会触及 32 个不同扇区，只取其中 64 字节有用数据。\n\n这是按计算能力 6.0 及以后设备的访存合并规则算的一条指令，缓存可能让后续读复用已取回的扇区。若上游给的是 NCHW，可以让相邻线程算同一通道里连续的输出列。步幅 1 时固定核位置又能读连续地址，先试这种改动就能省去整图转换。",
+          "research_query": "site:docs.nvidia.com cuda best practices coalesced access global memory 32 byte segments warp stride examples",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/"
+            }
+          ]
+        },
+        {
+          "question": "能写一段内核，让一个线程同时算两个相邻输出，真正把共享的输入值存下来吗？",
+          "answer": "设单图 NHWC、3×3、步幅 1、补 1，权重按 `[3,3,C]` 连续存储，张量下标能放入有符号 32 位整数。每块用 32 个线程，网格为 `((C+31)/32,H,(W+1)/2)`。线程各负责一个通道。每一行的两个窗口都从同一组四个值里取数，左边取前三个，右边取后三个，内部位置共读 12 个输入而非 18 个。\n\n```cpp\nextern \"C\" __global__ void dw2(const float* x,const float* w,\n    float* y,int H,int W,int C){\n    int c=blockIdx.x*32+threadIdx.x;\n    int h=blockIdx.y, j=2*blockIdx.z;\n    if(c>=C) return;\n    float a=0,b=0;\n    for(int r=0;r<3;r++){\n        int i=h+r-1;\n        if(i<0 || i>=H) continue;\n        float t[4]={};\n        #pragma unroll\n        for(int l=0;l<4;l++){\n            int k=j+l-1;\n            if(k>=0 && k<W) t[l]=x[(i*W+k)*C+c];\n        }\n        #pragma unroll\n        for(int l=0;l<3;l++){\n            float f=w[(r*3+l)*C+c];\n            a+=t[l]*f; b+=t[l+1]*f;\n        }\n    }\n    int p=(h*W+j)*C+c;\n    y[p]=a;\n    if(j+1<W) y[p+C]=b;\n}\n```\n\n最后一对只剩一列时，右侧的读有边界判断，右侧的写也跳过。这里刻意用 FP32 方便验算。用 NVRTC 面向 SM80 编译时每线程用了 30 个寄存器，编译报告没有溢出读写。把相同线程索引放在 CPU 上逐一模拟，对照标量实现，包含宽 1、奇数宽和通道数 31、32、33 在内的 140 种形状均逐元素相等。",
+          "research_query": "site:arxiv.org optimizing depthwise convolution GPU direct register tiling output pixels reuse GPU width row | site:arxiv.org GPU depthwise CUDA output tile register reuse depthwise convolution spatial reuse data reuse FCM",
+          "references": [
+            {
+              "title": "CNN 各类卷积的空间与通道复用分析",
+              "url": "https://arxiv.org/pdf/2007.00864#page=16"
+            },
+            {
+              "title": "GPU 上的卷积实现与分块",
+              "url": "https://arxiv.org/pdf/1910.13157#page=5"
+            }
+          ]
+        },
+        {
+          "question": "既然相邻输出能共享输入，干脆每个块都先把输入搬进共享内存，能再省多少？",
+          "answer": "先改线程块的职责。前面的一个块只算一对位置，各线程又分属不同通道，线程之间几乎没有东西可共享。假设一个块改算 8×8 个输出、32 个通道，步幅为 1，处在图像内部。3×3 核所需的输入带一圈边界，大小为 `10×10×32`。FP32 下需要 12,800 字节共享内存。按每线程算相邻两列的方案，每通道原来要从全局地址发起 `8×4×12=384` 次标量读取，现在合作搬入只需 100 个值。\n\n这 284 次差额里可能有很多原本就命中 L1。合作加载还要写共享内存、同步，再从共享内存读。我要对比两版的耗时和缓存流量。改成全块同步后，通道越界的线程也要按约定参加同步，不能直接照抄前面的提前退出。",
+          "research_query": "site:docs.nvidia.com CUDA best practices shared memory convolution tiles halo input reuse synchronization redundant reads",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "普通卷积用 Tensor Core 很快。把 64 个逐通道卷积也拼成一次大矩阵乘，为什么可能把省下来的乘加又做回去了？",
+          "answer": "卷积转矩阵乘时，每一行对应一个输出位置，每一列对应一个输出通道，内积长度等于核面积乘组内输入通道数。逐通道 3×3 且通道倍数为 1，每组其实是 `[3136,9]×[9,1]`。矩阵又窄又短，直接套宽矩阵乘的分块很难填满计算单元。\n\n如果把所有输入窗口横着接起来，右边配一个 `[576,64]` 的块对角权重矩阵，每列只有 9 项允许非零。用普通稠密乘法，每个输出要算 576 项，有用的只有 1/64。可选的做法是专门映射独立通道，或直接按窗口计算。相邻的 1×1 层天然要混合 64 通道，反倒更适合交给稠密矩阵乘内核。",
+          "research_query": "site:docs.nvidia.com convolution implicit GEMM dimensions grouped convolution N P Q C R S small K Tensor Core efficiency",
+          "references": [
+            {
+              "title": "Convolutional Layers User's Guide",
+              "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-convolutional/index.html"
+            }
+          ]
+        },
+        {
+          "question": "让一个线程块接着做后面的 1×1，就能消掉整张中间特征图。既然这么划算，为什么还要保留两层分开的版本？",
+          "answer": "两步对通道的需求相反。逐通道卷积算完一个输入通道就能得到一份结果，1×1 的每个输出却得把全部输入通道的贡献累加完。设每个块负责相同的一小片空间和 16 个输出通道，一共 64 个输出通道。同一空间位置就有 4 个块各自需要完整的 64 个逐通道结果。若块间不共享，它们可能把第一步重复算四遍。\n\n让一个块包下 64 个输出又会提高同时存活的累加器数量。可以把输入通道分段，算一段就更新这 64 个输出，最后只写回一次。这样理论上能省掉 `2×401,408 B` 中间读写。实测还得和独立的高效 1×1 内核比较，确认额外重算、寄存器和同步没有吃掉收益。",
+          "research_query": "site:arxiv.org Fusing depthwise pointwise convolutions GPU output channels tile recomputation intermediate activation memory overhead",
+          "references": [
+            {
+              "title": "Fusing Depthwise and Pointwise Convolutions for Efficient Inference on GPUs",
+              "url": "https://arxiv.org/abs/2404.19331"
+            }
+          ]
+        },
+        {
+          "question": "单独测 NHWC 的 Depthwise 更快，接进原来的 NCHW 网络却更慢。怎样判断要不要把整个网络都换布局？",
+          "answer": "先把输入转换、两层卷积和输出转回原布局一起计时，确保两条路径的起点和终点一样。这里的 FP16 特征图每张约 401 KB，一次真正的重排要读一张再写一张。来回两次就多出约 1.6 MB 的张量流量，约等于逐通道那一步最低读写量的两倍。单个内核少花的时间未必够抵消。\n\n我会从这对相邻层开始扩大范围，让前一层直接产出通道连续的数据，后一层也按同一布局消费。沿时间线查找发生真实复制的地方，尤其留意残差分支合并处。只改变 stride 元数据的视图和重新分配并拷贝整张图的操作，成本差得很远。以整段耗时最短的边界决定在哪儿转。",
+          "research_query": "site:docs.nvidia.com optimizing convolution layers NCHW NHWC transpose overhead layout performance small filters",
+          "references": [
+            {
+              "title": "Convolutional Layers User's Guide",
+              "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-convolutional/"
+            }
+          ]
+        },
+        {
+          "question": "输入有 33 个通道，想用 half2 一次算两个通道。把最后一个通道单独处理就够了吗？",
+          "answer": "还要看每个像素的起始地址。连续 NHWC 下，33 个半精度数占 66 字节。即使整张图的基址按 4 字节对齐，下一个像素的基址也偏了 2 字节。每个像素都从通道 0 开始强转成 `half2*`，会有一半像素不满足 4 字节对齐。权重按 `[3,3,C]` 存时也有同样的问题。\n\n一种做法是把物理通道跨度补到 34，输入、权重和输出都保持相同规则，最后一个无效通道填零且下游忽略。不能改布局时，先检查对应的各个指针是否都对齐，不适用就标量加载再打包，尾部只读写有效值。若要求 FP32 累加，加载成对也可以拆开转成两个 float 做累加。",
+          "research_query": "site:docs.nvidia.com cuda programming guide half2 vectorized memory access 4 byte alignment __half2 odd channels | site:docs.nvidia.com cuda programming guide \"naturally aligned\" global memory 4 bytes word",
+          "references": [
+            {
+              "title": "CUDA C Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.3.0/cuda-c-programming-guide/"
+            },
+            {
+              "title": "4.6. Half2 Arithmetic Functions — CUDA Math API Reference Manual 12.8 documentation",
+              "url": "https://docs.nvidia.com/cuda/archive/12.8.1/cuda-math-api/cuda_math_api/group__CUDA__MATH____HALF2__ARITHMETIC.html"
+            }
+          ]
+        },
+        {
+          "question": "同一段网络在 56×56 时优化有效，缩成 7×7、批量 1 后几乎没收益。怎么区分内核慢和 CPU 提交得慢？",
+          "answer": "先算工作规模。前面的双列内核在 `7×7×64` 时只有 `7×4×2=56` 个单 warp 块，大 GPU 上有些 SM 可能连一个块都分不到。即使每个块少读几次，节省的总时间也很有限。另一种情况是 GPU 很快执行完，下一层还没提交，时间线上出现明显空隙。\n\n我会先预热，在同一条流里连续跑多轮，用首尾事件计整段时间，避免每层都同步。再用 Nsight Systems 对照 CPU 提交和 GPU 执行区间。对固定形状捕获 CUDA Graph，保持相同内核再测。若内核时长相近但空隙和整段时间都缩短，提交开销占比大。若空隙本来就少，应该回到块数、每块任务和融合方式上。",
+          "research_query": "site:developer.nvidia.com CUDA graphs launch overhead small kernels GPU elapsed time CUDA events stream",
+          "references": [
+            {
+              "title": "Getting Started with CUDA Graphs | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/cuda-graphs/"
+            }
+          ]
+        },
+        {
+          "question": "如果面试官说的是高斯模糊里的可分离卷积，上面关于通道的分析还能照搬吗？",
+          "answer": "高斯模糊常说的是空间可分离。只看一个通道，如果二维核可以写成 `K=u vᵀ`，先用 `v` 水平滤波，再用 `u` 垂直滤波，在边界处理一致且忽略舍入时就能还原二维结果。例如 `v=u=[1,2,1]/4`，两次一维卷积相当于中心为 `4/16`、四角为 `1/16` 的 3×3 核，每个内部像素的乘加从 9 次减到 6 次。\n\n前面讨论的 Depthwise 则允许每个通道用完整的二维核，随后用 1×1 混合通道。空间可分离的加速要看核宽，宽度 `k` 时乘加由 `k²` 降到 `2k`。对 3×3 这样的小核，多写再读一幅水平滤波结果可能比省掉的三次乘加更贵。",
+          "research_query": "site:arxiv.org depthwise separable convolutions spatial separable k x 1 1 x k Xception distinction | site:docs.nvidia.com separable convolution row column convolution CUDA sample Gaussian filter",
+          "references": [
+            {
+              "title": "VPI - Vision Programming Interface: Separable Convolution",
+              "url": "https://docs.nvidia.com/vpi/1.1.12/algo_sep_convolution.html"
+            },
+            {
+              "title": "Xception: Deep Learning with Depthwise Separable Convolutions",
+              "url": "https://arxiv.org/abs/1610.02357"
+            }
+          ]
+        }
+      ],
+      "research_query": "depthwise convolution GPU arithmetic intensity memory bound optimization CUDA depthwise pointwise GPU fusion arxiv | site:docs.nvidia.com deep learning convolution performance implicit GEMM depthwise arithmetic intensity groups GPU",
+      "references": [
+        {
+          "title": "Fusing Depthwise and Pointwise Convolutions for Efficient Inference on GPUs",
+          "url": "https://arxiv.org/abs/2404.19331"
+        },
+        {
+          "title": "Optimizing Convolutional Layers",
+          "url": "https://docs.nvidia.com/deeplearning/performance/pdf/Optimizing-Convolutional-Layers-User-Guide.pdf#page=11"
+        }
+      ],
+      "spoken": "这里说的是先逐通道做空间卷积，再用 1×1 混合通道。普通卷积读一次输入，可以给很多输出通道贡献乘积。逐通道那一步只给本通道做短点积，乘加骤减，整张特征图仍要读写。两层分开执行还要物化中间结果，GPU 可能在等数据或等下一次启动。",
+      "detail": "取 `N=1,H=W=56,Cin=Cout=64`，3×3、步幅 1、补 1、FP16。每张特征图 `56²×64×2=401,408 B`。忽略偏置，按每个张量完整读或写一次估算，逐通道这一步做 `2×56²×64×9=3,612,672 FLOP`，读写加权重约 804 KB，强度约 `4.49 FLOP/B`。普通卷积算术量是它的 64 倍，但输入和输出尺寸一样，算上权重也只需约 877 KB。\n\n我会先把两层和布局转换分别计时。逐通道内核若消耗在搬数据，就让一个线程块算相邻位置，复用重叠窗口。若中间张量的写回与再读取更贵，再考虑把 1×1 的累加接到同一个块中。这里算的是张量字节数，实际穿过显存的字节还要看缓存和重复加载。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG010-Q31"
+      ]
+    },
+    {
+      "prompt": "直接卷积、im2col、隐式 GEMM、Winograd 和 FFT 各自怎么计算？要给一层卷积提速，你会怎么选？",
+      "title": "卷积算法的计算方法与取舍",
+      "probes": [
+        {
+          "question": "不用卷积接口，能用 Unfold 把刚才的 3×3 卷积写出来吗？最后为什么能直接 reshape？",
+          "answer": "这里输入为 NCHW，核为 `[O,C,3,3]`，步幅 1、补 1，偏置长度为 O。PyTorch 的 Unfold 每列存一个窗口，因此把扁平权重放在左边，和主回答里每行一个窗口的写法互为转置。\n\n```python\nimport torch\nfrom torch.nn import functional as F\n\ndef col3(x,w,b):\n    n,c,h,l=x.shape\n    col=F.unfold(x,(3,3),padding=1)\n    y=w.flatten(1) @ col\n    return (y+b[None,:,None]).reshape(n,w.size(0),h,l)\n```\n\n`col` 的形状是 `[N,9C,HW]`，`[O,9C]` 乘它时沿批次广播，结果为 `[N,O,HW]`。每个位置的通道和空间核已经求完内积，只剩把位置下标恢复成行列。这里没有待重叠相加的窗口，直接改形状即可。同一组输入和权重转成双精度，对比带偏置的库函数，实测最大绝对差为 `1.42×10⁻¹⁴`。",
+          "research_query": "site:docs.pytorch.org Unfold Conv2d equivalent unfolding matrix multiplication fold code torch.nn.functional | site:docs.pytorch.org \"Convolution is equivalent\" \"Unfold\" matrix torch matmul",
+          "references": [
+            {
+              "title": "Unfold — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/2.16/generated/torch.nn.Unfold.html"
+            }
+          ]
+        },
+        {
+          "question": "隐式 GEMM 不把窗口存下来，那矩阵里第 57 行、第 65 列的数到底从哪儿取？",
+          "answer": "先约定从 0 计数，矩阵按 `[NPQ,RSC]` 排，输入是 NHWC，`P=Q=56,R=S=3,C=64`。行号 `57` 拆成 `n=0,p=1,q=1`，列号 `65` 拆成 `r=0,s=1,c=1`，因为每 64 列才换一个核位置。步幅 1、补 1 时，读取 `x[0,1+0−1,1+1−1,1]`，即 `x[0,0,1,1]`。落在填充区的元素直接给 0。\n\n每个线程只负责矩阵小块中的若干值。若每读一个数都重新做整除取余，寻址成本会很高。CUTLASS 的优化迭代器会预先算好指针增量和边界掩码，初始行列用快速除余定位，后面按通道块和核位置推进。",
+          "research_query": "site:docs.nvidia.com cutlass implicit gemm convolution analytic iterator fast divmod masks optimized pointer deltas",
+          "references": [
+            {
+              "title": "CUTLASS Convolution — NVIDIA CUTLASS Documentation",
+              "url": "https://docs.nvidia.com/cutlass/4.5.0/media/docs/cpp/implicit_gemm_convolution.html"
+            }
+          ]
+        },
+        {
+          "question": "Winograd 为什么能用四次乘法算出两个 3 点卷积结果？拿四个数演示一下。",
+          "answer": "让输入为 `d=[1,2,3,4]`，权重 `g=[2,1,3]`。直接滑动两次要做六次乘法，输出应该是 `13,19`。Winograd 的 `F(2,3)` 先把权重换成 `g₀,(g₀+g₁+g₂)/2,(g₀−g₁+g₂)/2,g₂`，得到 `[2,3,2,3]`。推理时固定权重可以提前变换。\n\n输入换成 `[d₀−d₂,d₁+d₂,d₂−d₁,d₁−d₃]`，即 `[−2,5,1,−2]`。逐项相乘得 `m=[−4,15,2,−6]`。第一项输出取 `m₀+m₁+m₂=13`，第二项取 `m₁−m₂−m₃=19`。省掉两次乘法的代价是多次加减。沿两个方向各用一次这种结构，2×2 输出块的核心乘法就从 `4×9=36` 次降到 `4×4=16` 次。",
+          "research_query": "site:arxiv.org fast algorithms convolutional neural networks F(2,3) m1 m2 m3 m4 Winograd transform 4 6",
+          "references": [
+            {
+              "title": "Fast Algorithms for Convolutional Neural Networks",
+              "url": "https://arxiv.org/abs/1509.09308"
+            }
+          ]
+        },
+        {
+          "question": "刚才那四次乘法在实数里完全等价。换成 FP16 后，两个结果能差到什么程度？",
+          "answer": "用一个只取中心的核 `[0,1,0]` 和输入 `[2048,1,2048,1]` 就能看到。直接做互相关，两个输出为 `1,2048`，输入和答案在 FP16 里都能准确表示。前面那套变换却需要先算 `1+2048`，FP16 在这里按最近偶数舍入得到 2048，另一项 `2048−1=2047` 还可以精确表示。\n\n这两个值分别乘 `0.5` 和 `−0.5`，相加只剩 `1024−1023.5=0.5`。第一个输出在这个例子里差了一半。用 NumPy 逐步以 FP16 计算能复现，改成 FP32 变换就回到 1。只把最后的累加提升到高精度无法找回早已丢失的那一位，应该检查输入变换、跨通道累加和逆变换各自的精度。",
+          "research_query": "site:arxiv.org Winograd convolution floating point error analysis tile size numerical accuracy transformed summation",
+          "references": [
+            {
+              "title": "Error Analysis and Improving the Accuracy of Winograd Convolution for Deep Neural Networks",
+              "url": "https://arxiv.org/abs/1803.10986"
+            }
+          ]
+        },
+        {
+          "question": "我把输入和卷积核做 FFT，频域相乘再变回来，结果开头多了几个奇怪的数。该怎样补零和裁剪？",
+          "answer": "直接相乘再逆变换得到的是所选长度下的循环卷积，尾部超出的项会卷回开头。要计算完整的线性卷积，长度至少取 `L+K−1`。若目标是深度学习里的实数互相关，先把核翻转。用 `[1,2,3,4]` 和核 `[2,1,3]`，实际把 `[3,1,2]` 与输入分别补到 6 点，频谱相乘再逆变换，得到 `[3,7,13,19,10,8]`。\n\n无填充的合法窗口只对应从下标 `K−1=2` 开始的 `L−K+1=2` 个值，正好是 13 和 19。只用 4 点变换会得到 `[13,15,13,19]`，末尾的 10 和 8 加到了开头两项。这个例子里中间需要的两项恰好没受污染，因此裁剪范围也得一起核对。",
+          "research_query": "site:docs.scipy.org fftconvolve linear convolution full valid correlate opposite flip numpy fft pad",
+          "references": [
+            {
+              "title": "fftconvolve — SciPy v1.18.0 Manual",
+              "url": "https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.fftconvolve.html"
+            }
+          ]
+        },
+        {
+          "question": "几百万个采样点陆续到达，核有 1,025 点，整段 FFT 等不起。分段算怎么保证接缝处的输出是对的？",
+          "answer": "可以用重叠相加。把输入切成互不重叠、每段 3,072 点的小块。和长度 1,025 的核做完整线性卷积后，每段正好有 `3072+1025−1=4096` 个点。把核补到 4,096 点，预先计算频谱。每个输入块也补到 4,096 点，做一次正变换、频域乘法和逆变换。\n\n第 `i` 块结果从全局 `3072i` 处开始加。前 1,024 点要加上上一块的尾巴，合并后可以交付前 3,072 点，最后 1,024 点留给下一块。末块不足时按有效长度裁剪，并在流结束时输出剩余尾部。这个分块长度方便说明原理，实际还要按允许等待的采样时间和每点计算成本选长度。",
+          "research_query": "site:docs.scipy.org oaconvolve overlap add very different size signal long kernel convolution",
+          "references": [
+            {
+              "title": "oaconvolve — SciPy v1.18.0 Manual",
+              "url": "https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.oaconvolve.html"
+            }
+          ]
+        },
+        {
+          "question": "前向选好了最快的分块，训练时能原样拿去算权重梯度吗？",
+          "answer": "把前向写成 `Y=A Wᵀ`。展开的输入 `A` 是 `[3136,576]`，输出梯度 `dY` 是 `[3136,128]`，于是 `dW=dYᵀ A`。输出矩阵从前向的 `3136×128` 变为 `128×576`，需要累加的维度从 576 变为 3,136。批量加到 32 时，这个归约维增到 100,352，最后的权重梯度大小却没变。\n\n假如仍用 128×128 的输出块，权重梯度只有 `1×5` 个块，许多 SM 只能等。可以把样本与空间位置切成多段，让不同块各算一份局部梯度，最后再合并。这又增加了临时结果和归约工作，所以我会单独选权重梯度的块尺寸和分段数，连同合并时间一起比较。",
+          "research_query": "site:docs.nvidia.com convolution performance weight gradient activation gradient mapping GEMM dimensions split K forward",
+          "references": [
+            {
+              "title": "Convolutional Layers User's Guide",
+              "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-convolutional/index.html"
+            }
+          ]
+        },
+        {
+          "question": "最快的 cuDNN 执行计划要用 256 MiB 工作区，线上只剩 64 MiB。该怎么选到一个确实跑得起来的方案？",
+          "answer": "我会把工作区当成选择计划的硬条件。先根据真实的输入输出维度、步幅、数据类型和算子组合构建图，用启发式接口拿到候选，检查当前设备支持情况。对能构建的计划读取各自的工作区需求，过滤掉超过预算的，再用实际张量指针和预分配的工作区做预热和计时。不能直接给需要 256 MiB 的计划传一块 64 MiB 内存。\n\n还要问清楚 64 MiB 是一个请求独占还是几个流共用。两个会重叠执行的 48 MiB 计划不能同时覆盖同一块缓冲区。若按流各留 32 MiB，就在这个新上限下重选。若只能串行复用，得把等待时间也算进去，再比较整体吞吐。",
+          "research_query": "site:docs.nvidia.com cudnn frontend graph execution plans workspace limit heuristic filter support autotune",
+          "references": [
+            {
+              "title": "Overview | NVIDIA cuDNN",
+              "url": "https://docs.nvidia.com/cudnn/latest/developer/overview/"
+            }
+          ]
+        },
+        {
+          "question": "在线请求的图片大小经常变，打开 `cudnn.benchmark` 后偶尔特别慢，怎样判断该不该开？",
+          "answer": "它可能在第一次遇到一组新尺寸时试跑若干算法，后面相同配置才复用结果。我会把每种形状的首次耗时和重复耗时分开，按线上真实到达顺序回放一遍，看看长尾是不是集中在新形状出现的时候。只预热一个固定尺寸再测几百次，会把这一部分成本隐藏掉。\n\n假设某个尺寸选算法多花 12 ms，后续每次省 0.2 ms，要再跑 60 次才回本。高频固定尺寸可以提前预热，长尾尺寸很多时可以限制候选或关闭搜索。若业务允许把输入补到几个常用尺寸，还得比较额外计算和填充对输出的影响。关闭 benchmark 只改变选择方式，若还要求结果可复现，需要另行约束算法的确定性。",
+          "research_query": "site:docs.pytorch.org cudnn benchmark variable input sizes convolution algorithms deterministic benchmark limit",
+          "references": [
+            {
+              "title": "Reproducibility — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/2.16/notes/randomness.html"
+            }
+          ]
+        },
+        {
+          "question": "你说显式展开在那台 CPU 上慢了接近一倍。有多少时间真花在展开窗口，把这一步拿掉就一定追得上库函数吗？",
+          "answer": "我把同一批 FP32 数据留在内存里，用 `torch.utils.benchmark.Timer` 固定一个线程，每个表达式用 `blocked_autorange` 测至少 0.3 秒。一次复测里，单独 `F.unfold` 的中位数为 2.88 ms，用预先展开好的矩阵做乘法加偏置为 4.35 ms，完整显式路径 7.90 ms，直接调用 `F.conv2d` 为 3.76 ms。\n\n这个结果说明展开的代价值得关注，但即使给矩阵乘提前准备好窗口，它加上偏置也比完整的库调用慢。两段单独计时改变了缓存热度、临时张量的生命周期和分配行为，中位数相加也不等于整段的中位数。要确定余下差距，还需看实际调用的内核、数据排布和偏置是否另走一次遍历。",
+          "research_query": "site:docs.pytorch.org torch.utils.benchmark Timer blocked_autorange median CPU threads benchmark warmup convolution",
+          "references": [
+            {
+              "title": "Benchmark Utils - torch.utils.benchmark — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/utils/benchmark.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com convolution algorithms implicit GEMM FFT winograd cuDNN convolution performance choose benchmark | site:docs.nvidia.com cutlass implicit gemm convolution im2col replicated matrix iterator | site:openaccess.thecvf.com Lavin Fast Algorithms convolutional neural networks Winograd 3x3",
+      "references": [
+        {
+          "title": "Convolutional Layers User's Guide",
+          "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-convolutional/"
+        },
+        {
+          "title": "CUTLASS Convolution — NVIDIA CUTLASS Documentation",
+          "url": "https://docs.nvidia.com/cutlass/latest/media/docs/cpp/implicit_gemm_convolution.html"
+        },
+        {
+          "title": "Fast Algorithms for Convolutional Neural Networks",
+          "url": "https://openaccess.thecvf.com/content_cvpr_2016/papers/Lavin_Fast_Algorithms_for_CVPR_2016_paper.pdf#page=1"
+        }
+      ],
+      "spoken": "直接卷积按窗口做点积，形状灵活，性能取决于怎么复用输入。im2col 把窗口排成矩阵，可以直接用高效矩阵乘，代价是重复存了重叠像素。隐式 GEMM 只在计算时拼出正在用的小块。Winograd 和 FFT 则先换到另一个计算域，用变换开销换取更少的乘法。",
+      "detail": "拿单图 `56×56`，64 进、128 出的 3×3 稠密卷积举例。步幅 1、补 1 后，每个输出位置都要做 128 个长度为 576 的点积。显式展开就是 `[3136,576]×[576,128]`，FP16 光窗口矩阵就要 `3,612,672 B`。我会先测隐式 GEMM 作基线，再试当前硬件和库实际支持的 Winograd 方案，看节省的乘法能否抵消变换成本。\n\n换成大核、长信号，FFT 才更值得放进候选。换成每组只有一两个通道，我会加直接卷积。最后固定输入形状、精度和工作区上限，排除误差过大的方案，区分首次选算法和稳定运行耗时。例如同一形状改用 FP32，在本机 PyTorch 2.8 单线程 CPU 上，把显式展开替换为 `F.conv2d`，三轮的中位数从 7.78–8.43 ms 降到 3.93–4.09 ms。每轮交替运行，预热各 6 次、实测各 30 次。这个差值包含完整实现的差异，仅凭计时不能断定库里选了哪种算法。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG010-Q48",
+        "infra:IG041-Q08",
+        "infra:IG161-Q09"
+      ]
+    },
+    {
+      "prompt": "推理框架拿到一个 Conv 节点后，怎样把它变成实际执行的内核？你会在哪些环节做优化？",
+      "title": "推理框架如何执行一层卷积",
+      "probes": [
+        {
+          "question": "我只拿到原始 ONNX 文件，怎样复现你看到的 FusedConv，并确认两个 ReLU 都还在？",
+          "answer": "把同一模型按不同优化级别分别建会话，保存优化后的图。以下假设 `buf` 是原始模型字节串，已导入 `onnx` 和 `onnxruntime as ort`。\n\n```python\nso = ort.SessionOptions()\nso.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED\nso.optimized_model_filepath = \"extended.onnx\"\nsess = ort.InferenceSession(buf, so, providers=[\"CPUExecutionProvider\"])\nfor n in onnx.load(\"extended.onnx\").graph.node:\n    print(n.domain, n.op_type,\n          [a.s for a in n.attribute if a.name == \"activation\"])\n```\n\n在上述模型上两个 `FusedConv` 都打印出 `b\"Relu\"`。独立节点消失后，激活语义保留在属性里。同一输入下，这一路和关闭优化的输出逐元素相等。检查时要连算子域一起看，还要保留原图，优化图里可能有特定硬件才支持的布局。",
+          "research_query": "site:onnxruntime.ai graph optimizations offline serialized optimized_model_filepath optimized model nchwc portability",
+          "references": [
+            {
+              "title": "Graph optimizations | onnxruntime",
+              "url": "https://onnxruntime.ai/docs/performance/model-optimizations/graph-optimizations.html"
+            }
+          ]
+        },
+        {
+          "question": "我只是多导出了第一层激活前的特征图做调试，为什么第一层突然不融合了？",
+          "answer": "假设某个卷积值为 −3。调试接口要拿到 −3，后一层要拿到 `ReLU(−3)=0`。只返回激活后结果的融合算子无法同时满足这两个消费者。即使你这次调用只关心最终预测，建会话时声明的图输出也会影响优化器能做哪些替换。\n\n我把第一层卷积输出 `[1,16,64,64]` 追加到原图输出列表，其他参数保持不变。扩展优化下，原来的两个 `FusedConv` 变成 `Conv → Relu → FusedConv`，第二处融合仍在。开启全部优化后，第一处还多出一次 `ReorderOutput`。因此排查数值时可以导出中间结果，量部署延迟要切回真实的输出列表，并重新创建会话。",
+          "research_query": "site:github.com microsoft onnxruntime conv activation fusion GetOutputEdgesCount IsGraphOutput conv_activation_fusion.cc | site:onnx.ai IR graph outputs intermediate node outputs onnx model",
+          "references": [
+            {
+              "title": "ONNX Runtime 的 Conv 与激活融合实现",
+              "url": "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.22.0/onnxruntime/core/optimizer/conv_activation_fusion.cc"
+            },
+            {
+              "title": "Graph - onnx_ir 1.2.0 documentation",
+              "url": "https://onnx.ai/ir-py/api/generated/onnx_ir.Graph.html"
+            }
+          ]
+        },
+        {
+          "question": "沿着 ONNX Runtime 的 CPU 源码往下看，能举两个真正改变卷积实现路径的条件吗？",
+          "answer": "以 1.22 的普通浮点 MLAS 路径为例，`MlasConvPrepare` 先看所有步幅是否为 1、填充是否全零。满足时，若内积长度 `K` 等于组内输入通道数，核面积就是 1，可以用 `GemmDirect`，不用开窗口展开缓冲区。只把 1×1 的步幅改到 2，就不能靠这个分支直接复用原来的连续矩阵。\n\n跳过直接乘法的特殊情况后，还会比较每组输出通道数和输出空间位置数。比如 3×3、补 1、64 进 128 出、输出 7×7，`128>49`，会进入 `ExpandThenGemm`，工作区按 `49×576` 个元素计算。这个判断针对这份源码的这条路径，启用了 NCHWc 的模型可能派发到另一套实现。",
+          "research_query": "site:github.com microsoft onnxruntime mlas lib convolve.cpp MlasConvPrepare Algorithm Expand Then GEMM pointwise",
+          "references": [
+            {
+              "title": "ONNX Runtime 1.22 的 MlasConvPrepare 分支选择",
+              "url": "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.22.0/onnxruntime/core/mlas/lib/convolve.cpp"
+            }
+          ]
+        },
+        {
+          "question": "NCHWc 末尾这个小写 c 有什么用？如果只有 13 个通道，内存里会多出什么？",
+          "answer": "小写 c 表示拆到最内层的通道块。以块宽 8 为例，把逻辑通道 `c` 拆成外层的 `c//8` 和内层的 `c%8`。物理存储按 `[N,⌈C/8⌉,H,W,8]` 排。这样同一像素的 8 个相邻通道在内存里连续，向量指令能同时更新一组输出，不必跨整张平面去凑数。\n\n13 个通道要两个块，第二块只有 5 个有效值。若是 2×2 单图，共分配 `2×2×2×8=64` 个元素，逻辑上只有 52 个，多了 12 个填充槽。实现要让这些槽对有效输出无影响。后续能继续吃相同布局时就保留，到了需要标准 NCHW 的接口再还原并去掉尾部。具体块宽要查实现和设备。",
+          "research_query": "site:github.com microsoft onnxruntime nchwc transformer reorder output blocked format block size channel Conv CPU | site:uxlfoundation.github.io oneDNN memory formats nChw8c padding offset 8 channels",
+          "references": [
+            {
+              "title": "Understanding Memory Formats — oneDNN v3.0.1 documentation",
+              "url": "https://uxlfoundation.github.io/oneDNN/v3.0/dev_guide_understanding_memory_formats.html"
+            },
+            {
+              "title": "onnxruntime/onnxruntime/core/optimizer/graph_transformer_utils.cc at main · microsoft/onnxruntime · GitHub",
+              "url": "https://github.com/microsoft/onnxruntime/blob/main/onnxruntime/core/optimizer/graph_transformer_utils.cc"
+            }
+          ]
+        },
+        {
+          "question": "权重是常量，为什么运行日志还会在每次推理前出现一次 reorder？怎样让它只做一遍？",
+          "answer": "先确认重排对象。输入图片每次都变，重排输入和重排固定卷积核是两回事。以 oneDNN 为例，创建卷积原语描述符时可以让权重格式为 `any`，由实现选实际布局。随后查询 `weights_desc()`，和模型文件的 OIHW 描述符比较。如果不同，就按目标描述符分配内存，把权重重排进去并保留这个对象。\n\n常见失误是把这段准备逻辑放到了每次执行的函数里，或只缓存原语、没有保存排好序的权重。我的做法是按权重版本、设备和实际目标描述符查缓存。输入形状改变时先确认新原语期望的描述符是否相同。相同就复用，变了再准备另一份。用日志对比冷启动和第二次执行，检查权重那次重排是否消失。",
+          "research_query": "site:uxlfoundation.github.io oneDNN convolution weights format any primitive descriptor reorder reuse inference weight memory",
+          "references": [
+            {
+              "title": "Convolution — oneDNN v3.15.0 documentation",
+              "url": "https://uxlfoundation.github.io/oneDNN/dev_guide_convolution.html"
+            }
+          ]
+        },
+        {
+          "question": "同一个音频 Conv1D，为什么仅仅在长度轴前后换个位置插入大小为 1 的维度，cuDNN 就可能快很多？",
+          "answer": "ONNX Runtime 的 CUDA 后端可以把 `[N,C,D]` 扩成 `[N,C,D,1]`，也能扩成 `[N,C,1,D]`。长度为 5 的一维核分别表示成 5×1 或 1×5，步幅、填充和膨胀也要跟着长度轴移动。新增轴只有一个位置，核沿它只取一个数，挤掉这个轴后两种表示的数学结果一致。\n\n底层看到的高宽、核方向和可连续处理的宽度却变了，候选算法及分块可能随之改变。可以在同一设备上分别用默认设置和 CUDA 执行后端选项 `cudnn_conv1d_pad_to_nc1d=1` 建会话。先用实际音频长度检查输出，再对常见长度分别预热和计时。这个选项改变的是内部映射，无需给音频多加一个采样点。",
+          "research_query": "site:onnxruntime.ai CUDA execution provider cudnn_conv1d_pad_to_nc1d cudnn_conv_algo_search pad 1d",
+          "references": [
+            {
+              "title": "NVIDIA - CUDA | onnxruntime",
+              "url": "https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html"
+            }
+          ]
+        },
+        {
+          "question": "会话里 CUDA 排在第一位，为什么你还要查每个 Conv 分给了谁？把输入绑到显卡上能解决吗？",
+          "answer": "这个顺序只是优先级，各后端仍然要根据算子、类型和子图支持范围申领节点。我会在建会话前打开 `so.enable_profiling=True`，跑过代表性输入后用 `sess.end_profiling()` 取 JSON 路径。筛选 `cat` 为 `Node` 的事件，连着看 `args.op_name`、`args.provider` 和相邻拷贝。上述 CPU 实验就能逐条读出两个 Conv、池化和输出重排的归属。\n\n假如两层 GPU 卷积中间有个 CPU 算子消费大特征图，可能出现一次下传、一次上传。I/O Binding 可让图入口和出口留在设备，图内部的跨设备依赖仍在。此时得查中间节点为何未被接管，必要时改成该后端支持的等价算子，再用时间线核对。",
+          "research_query": "site:onnxruntime.ai profile nodes provider CPU CUDA fallback copies device IOBinding performance tuning profile JSON | site:onnxruntime.ai profiling tools JSON SessionOptions enable_profiling profiler",
+          "references": [
+            {
+              "title": "Profiling tools | onnxruntime",
+              "url": "https://onnxruntime.ai/docs/performance/tune-performance/profiling-tools.html"
+            },
+            {
+              "title": "I/O Binding | onnxruntime",
+              "url": "https://onnxruntime.ai/docs/performance/tune-performance/iobinding.html"
+            }
+          ]
+        },
+        {
+          "question": "把 FP32 卷积换成 QLinearConv，为什么偏置通常存 INT32，还要为每个输出通道单独算它的刻度？",
+          "answer": "输入量化值先减去零点，表示真实值时要乘 `sₓ`。第 `o` 个输出的权重同理要乘 `s_w[o]`。因此整数点积 `Σ(qₓ−zₓ)(q_w−z_w)` 每个单位对应真实值 `sₓs_w[o]`。要在累加域直接加偏置，偏置就得使用同样的刻度，零点取 0。ONNX 的 QLinearConv 把这项定义为 INT32，能和常用的宽累加结果一起处理。\n\n例如 `sₓ=0.02`，两个通道的权重刻度为 0.05 和 0.1。同为 0.3 的偏置，量化后分别是 300 和 150。若都写 150，第一个通道实际只加了 0.15。加完偏置后再乘 `sₓs_w[o]/s_y`、舍入、加输出零点并夹到输出范围。",
+          "research_query": "site:onnx.ai QLinearConv per output channel scales bias scale zero point int32 quantized convolution",
+          "references": [
+            {
+              "title": "QLinearConv - ONNX 1.25.0 documentation",
+              "url": "https://onnx.ai/onnx/operators/onnx__QLinearConv.html"
+            }
+          ]
+        },
+        {
+          "question": "换成 OpenVINO，能直接查到 CPU 为这两个卷积选了哪种实现、用了什么布局吗？",
+          "answer": "能。用 `core.compile_model` 指定 CPU 和 FP32 精度提示，拿到 `cm` 之后遍历 `cm.get_runtime_model().get_ordered_ops()`，对每个节点读取 `get_rt_info()`。我会把 `layerType`、`originalLayersNames`、`primitiveType`、`runtimePrecision` 和 `outputLayouts` 放在同一行看。可用字段取决于设备插件。\n\n用同一模型在本机 Core Ultra 5 225H 上实测，两个卷积都显示 `brgconv_avx2_f32`，原始层名分别包含卷积及其后的激活。输入先从 `abcd` 转为 `acdb`，按逻辑 NCHW 解释就是通道移到最内侧，两个卷积之间维持这个布局，池化归约后再转回。这样能定位重排出现在哪里。它具体耗时多少还需结合计时。",
+          "research_query": "site:docs.openvino.ai CPU performance hints runtime model get_runtime_model execType originalLayersNames convolution profiling exec_type",
+          "references": [
+            {
+              "title": "openvino.CompiledModel — OpenVINO™ documentation",
+              "url": "https://docs.openvino.ai/2025/api/ie_python_api/_autosummary/openvino.CompiledModel.html"
+            }
+          ]
+        },
+        {
+          "question": "图里只剩几个串联的节点，加 CPU 线程还有用吗？应该改算子内线程数还是算子间线程数？",
+          "answer": "两个卷积前后依赖，第二个必须等第一个的输出。增加算子间线程并不能让它们同时开始。卷积内部倒有许多独立的输出位置和通道可分给线程。我会保持顺序执行，先改 `intra_op_num_threads`，观察把同一个算子切得更细带来的收益和线程同步开销。\n\n在上述单图、批量 1 的 CPU 实验里，每档预热 20 次，再交替使用 8 份输入测 200 次。1、2、4、8 线程的整图中位耗时约为 161、99、54、43 微秒，4 和 8 线程的 P95 约为 77、87 微秒。一次测量里中位数和尾部给出的排序就有差异。多请求并发时还得重新压测，避免每个请求都占满核心。",
+          "research_query": "site:onnxruntime.ai CPU performance thread management intra_op_num_threads inter_op sequential small convolution oversubscription",
+          "references": [
+            {
+              "title": "Thread management | onnxruntime",
+              "url": "https://onnxruntime.ai/docs/performance/tune-performance/threading.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:onnxruntime.ai performance graph optimization conv batchnorm layout transformer CPU execution providers kernels partition | site:onnxruntime.ai execution provider GetCapability subgraphs graph partition kernels selection | site:github.com/microsoft/onnxruntime onnxruntime core providers cpu nn conv.cc MlasConvPrepare MlasConv",
+      "references": [
+        {
+          "title": "Graph optimizations | onnxruntime",
+          "url": "https://onnxruntime.ai/docs/performance/graph-optimizations"
+        },
+        {
+          "title": "Execution Providers | onnxruntime",
+          "url": "https://onnxruntime.ai/docs/execution-providers/index.html"
+        },
+        {
+          "title": "ONNX Runtime 1.22 CPU Conv 源码",
+          "url": "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.22.0/onnxruntime/core/providers/cpu/nn/conv.cc"
+        },
+        {
+          "title": "onnxruntime/onnxruntime/core/providers/cuda/nn/conv.cc at main · microsoft/onnxruntime · GitHub",
+          "url": "https://github.com/microsoft/onnxruntime/blob/main/onnxruntime/core/providers/cuda/nn/conv.cc"
+        }
+      ],
+      "spoken": "以 ONNX Runtime 为例，Conv 节点规定了数学运算。建会话时，框架先简化图，再让各执行后端声明能接管的子图，按分配结果做融合和布局优化。运行时，CPU 可能调 MLAS，CUDA 后端可以调 cuDNN。实际做的工作还包括准备权重、决定内存布局和分配临时缓冲区。",
+      "detail": "例如输入 `[1,3,128,128]`，两段 `3×3 Conv → ReLU`，输出通道依次为 16、32，最后做全局平均池化。我会先看常量权重能否预排布、激活能否在写回时完成，再看两层之间能否一直沿用同一种内部布局。反复改布局可能把单层节省的时间花掉。\n\n在本机 ONNX Runtime 1.32 的 CPU 后端上，关闭图优化时这张图有 5 个节点。开扩展优化后变为两个带 ReLU 的 `FusedConv` 和一个池化。开全部优化后，卷积和池化都使用 `com.microsoft.nchwc` 域，直到最后才出现 `ReorderOutput`。这说明优化对象可以是一整段计算。要确认到底省了哪些开销，还要核对执行时间和实际后端。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG010-Q33",
+        "infra:IG022-Q09",
+        "infra:IG053-Q02"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C Programming Guide",
+      "https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html"
+    ],
+    [
+      "Kubernetes · Schedule GPUs",
+      "https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/"
+    ],
+    [
+      "AIInfraGuide · 综合面经题库",
+      "https://caomaolufei.github.io/AIInfraGuide/interview/ai-infra-%E7%BB%BC%E5%90%88%E9%9D%A2%E7%BB%8F%E9%A2%98%E5%BA%93-1/"
+    ]
+  ]
+}

@@ -1,1 +1,733 @@
-@site/data/infra/pf81ae3613afebea16b98.json
+{
+  "id": "point:pf81ae3613afebea16b98",
+  "title": "数值精度与误差排查",
+  "questions": [
+    {
+      "title": "低精度转换稳定性",
+      "prompt": "进行 FP32、FP16、BF16 或 FP8 转换时，怎样保证数值计算稳定？",
+      "spoken": "FP32、FP16、BF16、FP8 转换的稳定性取决于动态范围、有效精度、累加 dtype 和缩放策略。FP16 精度较高但指数范围小，BF16 动态范围接近 FP32 但尾数更短，FP8 还需要 E4M3/E5M2 选择和 amax scaling。工程上保留关键 reduction、norm、softmax、loss 和 optimizer state 的高精度，使用 loss scaling/grad clipping/溢出检测，并在转换前后比较误差、梯度和收敛。",
+      "detail": "FP16 有 5 位 exponent、10 位 fraction，容易在大范围梯度或 activation 上溢出/下溢。BF16 有 8 位 exponent、7 位 fraction，范围更宽但舍入误差更大。FP8 常见 E4M3 适合 forward 权重/激活精度，E5M2 给 backward gradient 更大动态范围。转换不能只看 bit 数，还要看张量分布和算子敏感性。\n\nFP8 scaling 先求 amax，再按 scale=fp8_max/amax 缩放并 cast，或者用 delayed/block scaling 让尺度来自历史或局部块。scale 要在多卡同步，否则不同 rank 的量化范围不一致。关键 reduction 和累加通常使用 FP32，softmax/norm/loss 需要稳定公式或高精度路径，optimizer/master weight 也常保持 FP32。\n\n验证覆盖随机和真实分布、极值、长序列、不同 batch、梯度 overflow/underflow、NaN/Inf 和硬件差异。记录最大/均方误差、相对误差、梯度范数、loss 曲线、任务指标、吞吐和显存。发现误差超阈值时按层或算子回退到 BF16/FP16/FP32，不能全局盲目切换。",
+      "probes": [
+        {
+          "question": "FP16 和 BF16 的主要稳定性差异是什么？【题库索引:pf81ae3613afebea16b98.json-0-0】",
+          "answer": "FP16 指数范围较小，容易在大 activation/gradient 上溢出。BF16 指数范围接近 FP32，动态范围更安全，但尾数位少，舍入误差更大。选择要看张量范围和对精度敏感的算子。【题库索引:pf81ae3613afebea16b98.json-0-0】",
+          "interviewer_checks": "检查 FP16/BF16/FP8 范围、amax scaling、累加精度、溢出检测和回退。",
+          "answer_route": "先比较格式，再说明 scaling、高精度路径和验证。",
+          "detail": "围绕低精度转换稳定性展开。"
+        },
+        {
+          "question": "FP8 E4M3 和 E5M2 怎么分工？【题库索引:pf81ae3613afebea16b98.json-0-1】",
+          "answer": "E4M3 有更多 mantissa 精度但动态范围较小，常用于 forward 的权重和 activation。E5M2 动态范围更大、精度较低，常用于 backward gradient。实际使用由 Transformer Engine recipe、张量分布和模型回归决定。【题库索引:pf81ae3613afebea16b98.json-0-1】",
+          "interviewer_checks": "检查 FP16/BF16/FP8 范围、amax scaling、累加精度、溢出检测和回退。",
+          "answer_route": "先比较格式，再说明 scaling、高精度路径和验证。",
+          "detail": "围绕低精度转换稳定性展开。"
+        },
+        {
+          "question": "FP8 为什么需要 amax scaling？【题库索引:pf81ae3613afebea16b98.json-0-2】",
+          "answer": "FP8 可表示范围有限，直接 cast 会大量溢出或下溢。先求张量绝对最大值 amax，再用 scale=fp8_max/amax 把最大值压到可表示范围，恢复时乘回 scale。scale 的更新方式决定了对突发值和历史分布的响应。【题库索引:pf81ae3613afebea16b98.json-0-2】",
+          "interviewer_checks": "检查 FP16/BF16/FP8 范围、amax scaling、累加精度、溢出检测和回退。",
+          "answer_route": "先比较格式，再说明 scaling、高精度路径和验证。",
+          "detail": "围绕低精度转换稳定性展开。"
+        },
+        {
+          "question": "current scaling 和 delayed scaling 怎么选？【题库索引:pf81ae3613afebea16b98.json-0-3】",
+          "answer": "current scaling 使用当前张量 amax，响应快但需要额外读取和同步，异常值会立即改变 scale。delayed scaling 使用 amax history，吞吐更稳定但可能滞后于分布突变。按训练稳定性、通信和额外内存测量。【题库索引:pf81ae3613afebea16b98.json-0-3】",
+          "interviewer_checks": "检查 FP16/BF16/FP8 范围、amax scaling、累加精度、溢出检测和回退。",
+          "answer_route": "先比较格式，再说明 scaling、高精度路径和验证。",
+          "detail": "围绕低精度转换稳定性展开。"
+        },
+        {
+          "question": "为什么 softmax、LayerNorm 和 loss 常保留高精度？【题库索引:pf81ae3613afebea16b98.json-0-4】",
+          "answer": "它们包含 reduction、指数、方差、归一化或最终标量累加，误差会沿层传播。常用 FP32 计算 max/sum/variance/loss，再把结果转换回模型 dtype。具体可用低精度 kernel，但必须有稳定公式与误差回归。【题库索引:pf81ae3613afebea16b98.json-0-4】",
+          "interviewer_checks": "检查 FP16/BF16/FP8 范围、amax scaling、累加精度、溢出检测和回退。",
+          "answer_route": "先比较格式，再说明 scaling、高精度路径和验证。",
+          "detail": "围绕低精度转换稳定性展开。"
+        },
+        {
+          "question": "loss scaling 解决了什么问题？【题库索引:pf81ae3613afebea16b98.json-0-5】",
+          "answer": "低精度反向中很小的梯度可能下溢成 0。把 loss 乘一个 scale 放大梯度，反向后再除回，并在发现 Inf/NaN 时降低 scale、跳过更新。BF16 通常更少依赖动态 loss scaling，但仍需监控溢出。【题库索引:pf81ae3613afebea16b98.json-0-5】",
+          "interviewer_checks": "检查 FP16/BF16/FP8 范围、amax scaling、累加精度、溢出检测和回退。",
+          "answer_route": "先比较格式，再说明 scaling、高精度路径和验证。",
+          "detail": "围绕低精度转换稳定性展开。"
+        },
+        {
+          "question": "转换后怎样检测 silent overflow？【题库索引:pf81ae3613afebea16b98.json-0-6】",
+          "answer": "统计每层 amax、Inf/NaN、zero ratio、梯度范数和 scale history。对关键 tensor 与 FP32 reference 比较最大/相对误差，设置触发回退或降 scale 的阈值。只看最终 loss 可能太晚。【题库索引:pf81ae3613afebea16b98.json-0-6】",
+          "interviewer_checks": "检查 FP16/BF16/FP8 范围、amax scaling、累加精度、溢出检测和回退。",
+          "answer_route": "先比较格式，再说明 scaling、高精度路径和验证。",
+          "detail": "围绕低精度转换稳定性展开。"
+        },
+        {
+          "question": "多卡 FP8 scaling 为什么需要同步？【题库索引:pf81ae3613afebea16b98.json-0-7】",
+          "answer": "不同 rank 的 activation/gradient 分布可能不同，若各自选择 scale，通信合并后量化误差不一致。实现可 all-reduce amax 或聚合 history，再用统一 scale。同步本身会产生通信和额外 buffer，要纳入时间线。【题库索引:pf81ae3613afebea16b98.json-0-7】",
+          "interviewer_checks": "检查 FP16/BF16/FP8 范围、amax scaling、累加精度、溢出检测和回退。",
+          "answer_route": "先比较格式，再说明 scaling、高精度路径和验证。",
+          "detail": "围绕低精度转换稳定性展开。"
+        },
+        {
+          "question": "为什么 block scaling 能改善离群值问题？【题库索引:pf81ae3613afebea16b98.json-0-8】",
+          "answer": "per-tensor scale 被一个离群值控制时，普通元素会占用很少的 FP8 刻度。block scaling 为局部块计算独立 amax 和 scale，减少不同分布之间的相互影响，但增加 scale 元数据和计算/访存。【题库索引:pf81ae3613afebea16b98.json-0-8】",
+          "interviewer_checks": "检查 FP16/BF16/FP8 范围、amax scaling、累加精度、溢出检测和回退。",
+          "answer_route": "先比较格式，再说明 scaling、高精度路径和验证。",
+          "detail": "围绕低精度转换稳定性展开。"
+        },
+        {
+          "question": "低精度转换的最终验收怎么做？【题库索引:pf81ae3613afebea16b98.json-0-9】",
+          "answer": "固定模型、数据、随机种子、硬件和 recipe，对比 FP32/BF16 baseline 的输出、梯度、loss、下游指标、吞吐、显存、Inf/NaN 和 checkpoint 恢复。按层或算子记录误差，明确可接受阈值和回退开关。【题库索引:pf81ae3613afebea16b98.json-0-9】",
+          "interviewer_checks": "检查 FP16/BF16/FP8 范围、amax scaling、累加精度、溢出检测和回退。",
+          "answer_route": "先比较格式，再说明 scaling、高精度路径和验证。",
+          "detail": "围绕低精度转换稳定性展开。"
+        }
+      ],
+      "origins": [
+        "infra:IG017-Q03"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "FP32、FP16、BF16、FP8 转换的稳定性取决于动态范围、有效精度、累加 dtype 和缩放策略。FP16 精度较高但指数范围小，BF16 动态范围接近 FP32 但尾数更短，FP8 还需要 E4M3/E5M2 选择和 amax scaling。工程上保留关键 reduction、norm、softmax、loss 和 optimizer state 的高精度，使用 loss scaling/grad clipping/溢出检测，并在转换前后比较误差、梯度和收敛。"
+          },
+          {
+            "label": "原理链路",
+            "body": "FP16 有 5 位 exponent、10 位 fraction，容易在大范围梯度或 activation 上溢出/下溢。BF16 有 8 位 exponent、7 位 fraction，范围更宽但舍入误差更大。FP8 常见 E4M3 适合 forward 权重/激活精度，E5M2 给 backward gradient 更大动态范围。转换不能只看 bit 数，还要看张量分布和算子敏感性。\n\nFP8 scaling 先求 amax，再按 scale=fp8_max/amax 缩放并 cast，或者用 delayed/block scaling 让尺度来自历史或局部块。scale 要在多卡同步，否则不同 rank 的量化范围不一致。关键 reduction 和累加通常使用 FP32，softmax/norm/loss 需要稳定公式或高精度路径，optimizer/master weight 也常保持 FP32。\n\n验证覆盖随机和真实分布、极值、长序列、不同 batch、梯度 overflow/underflow、NaN/Inf 和硬件差异。记录最大/均方误差、相对误差、梯度范数、loss 曲线、任务指标、吞吐和显存。发现误差超阈值时按层或算子回退到 BF16/FP16/FP32，不能全局盲目切换。"
+          },
+          {
+            "label": "工程落地",
+            "body": "按格式、张量分布和算子敏感性选择 dtype/recipe，保留高精度 reduction、loss、optimizer，监控 scale 与异常。"
+          },
+          {
+            "label": "性能证据",
+            "body": "比较误差、梯度、loss、任务指标、吞吐、显存、scale 更新和同步开销。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖极值、离群值、Inf/NaN、下溢、长序列、多卡 scale、shape 约束和硬件差异。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "低精度换取带宽/显存/吞吐，高精度路径与分层回退保证稳定，最终以训练质量验收。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "kernel",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "FP8 Current Scaling — NVIDIA Transformer Engine",
+          "url": "https://docs.nvidia.com/deeplearning/transformer-engine/features/low_precision_training/fp8_current_scaling/fp8_current_scaling.html",
+          "summary": "说明 E4M3/E5M2、amax、scale、FP8 cast 和 current scaling 代价。"
+        },
+        {
+          "title": "Using FP8 and FP4 with Transformer Engine",
+          "url": "https://docs.nvidia.com/deeplearning/transformer-engine/examples/fp8_primer.html",
+          "summary": "说明 delayed/current/block scaling、autocast、shape 约束和多卡 scale/amax 同步。"
+        },
+        {
+          "title": "FP8 Blockwise Scaling — NVIDIA Transformer Engine",
+          "url": "https://docs.nvidia.com/deeplearning/transformer-engine-releases/release-2.14/user-guide/features/low_precision_training/fp8_blockwise_scaling/fp8_blockwise_scaling.html",
+          "summary": "说明 per-block amax/scale 计算与离群值、精度和开销权衡。"
+        }
+      ]
+    },
+    {
+      "title": "输出不符与误差定位",
+      "prompt": "模型输出与预期不符时，如何定位首个误差并处理误差累积？",
+      "spoken": "模型输出不符时，先固定输入、随机种子、模型/权重版本、dtype、设备、并行拓扑和采样配置，确认是确定性错误、数值误差还是数据/协议错误。然后做逐层、逐算子、逐 token 的对照，找到第一个出现超阈值差异的张量，而不是只看最终 logits。对该张量检查 shape/layout/dtype、mask、权重、归约顺序、溢出/NaN 和 kernel fallback，再用高精度 reference、二分禁用优化和放大误差的方法定位传播链。",
+      "detail": "建立 reference path，使用 FP32 或 CPU/高精度算子运行同一批输入。保存每层输入、输出、mask、权重版本和统计量，按模块比较 max absolute error、relative error、cosine、finite ratio 和 sign/argmax。先按层二分，找到第一个超阈值模块，再在模块内部按算子和中间张量二分。\n\n误差来源通常分为数据/预处理不一致、layout/stride 错误、mask/shape 错误、低精度转换、累加顺序、随机算子和未同步的异步 kernel。若差异从第一层就出现，查输入和权重。若中途逐渐放大，查归一化、softmax、reduction、残差和量化。若只在某设备/并行度出现，查 collective 顺序、dtype、kernel 选择和非确定性。\n\n处理方式按根因选择。修复索引、mask、shape 和同步错误，关键 reduction/norm/softmax 提升累加精度或使用稳定公式，对可接受的浮点差异设置相对/绝对阈值。若出现 Inf/NaN，记录 amax、grad scale、finite check 并回退。最终用长短序列、极值、不同 batch/设备和真实任务指标回归，防止只修一个样例。",
+      "probes": [
+        {
+          "question": "如何定义“输出不符”的阈值？【题库索引:pf81ae3613afebea16b98.json-1-0】",
+          "answer": "先区分 bitwise、绝对误差、相对误差、cosine 和任务级指标。对 logits/概率可设 max_abs、max_rel 和 KL 阈值，对生成任务还要看 token 一致率或下游质量。阈值应由 dtype、参考实现和业务容忍度共同决定。【题库索引:pf81ae3613afebea16b98.json-1-0】",
+          "interviewer_checks": "检查 reference、逐层二分、阈值、非确定性、Inf/NaN 和任务级回归。",
+          "answer_route": "先固定实验，再找第一个错误张量，最后处理根因和回归。",
+          "detail": "围绕模型输出不符与误差定位展开。"
+        },
+        {
+          "question": "为什么要找第一个错误张量？【题库索引:pf81ae3613afebea16b98.json-1-1】",
+          "answer": "后续层会放大或混合误差，最终输出只说明结果错了，不能说明原因。找到第一个超阈值张量后，输入、权重、mask、layout 和算子边界更小，能用 reference 复现并快速二分。【题库索引:pf81ae3613afebea16b98.json-1-1】",
+          "interviewer_checks": "检查 reference、逐层二分、阈值、非确定性、Inf/NaN 和任务级回归。",
+          "answer_route": "先固定实验，再找第一个错误张量，最后处理根因和回归。",
+          "detail": "围绕模型输出不符与误差定位展开。"
+        },
+        {
+          "question": "怎样区分数据预处理错误和 kernel 数值误差？【题库索引:pf81ae3613afebea16b98.json-1-2】",
+          "answer": "先在 CPU/高精度路径比较 tokenization、padding、mask、输入 dtype 和权重 checksum。若第一层输入就不同，是数据或协议问题。若输入一致而第一层算子输出偏差，再查 kernel、dtype 和累加。【题库索引:pf81ae3613afebea16b98.json-1-2】",
+          "interviewer_checks": "检查 reference、逐层二分、阈值、非确定性、Inf/NaN 和任务级回归。",
+          "answer_route": "先固定实验，再找第一个错误张量，最后处理根因和回归。",
+          "detail": "围绕模型输出不符与误差定位展开。"
+        },
+        {
+          "question": "误差逐层放大通常先查哪些算子？【题库索引:pf81ae3613afebea16b98.json-1-3】",
+          "answer": "查 LayerNorm/RMSNorm、Softmax、attention reduction、残差相加、量化反量化和长链路 matmul。记录每层均值、方差、amax、finite ratio 和相对误差，判断是单点爆发还是持续累积。【题库索引:pf81ae3613afebea16b98.json-1-3】",
+          "interviewer_checks": "检查 reference、逐层二分、阈值、非确定性、Inf/NaN 和任务级回归。",
+          "answer_route": "先固定实验，再找第一个错误张量，最后处理根因和回归。",
+          "detail": "围绕模型输出不符与误差定位展开。"
+        },
+        {
+          "question": "只在多卡上错，单卡正确，如何定位？【题库索引:pf81ae3613afebea16b98.json-1-4】",
+          "answer": "固定输入和 rank，检查 all-reduce/all-gather/reduce-scatter 的顺序、shape、dtype、通信 buffer 和同步。比较每 rank 的中间张量 checksum，确认没有一个 rank 提前更新或使用不同版本权重。【题库索引:pf81ae3613afebea16b98.json-1-4】",
+          "interviewer_checks": "检查 reference、逐层二分、阈值、非确定性、Inf/NaN 和任务级回归。",
+          "answer_route": "先固定实验，再找第一个错误张量，最后处理根因和回归。",
+          "detail": "围绕模型输出不符与误差定位展开。"
+        },
+        {
+          "question": "如何排查非确定性导致的输出差异？【题库索引:pf81ae3613afebea16b98.json-1-5】",
+          "answer": "固定随机种子、算法开关、线程/stream 顺序和输入，重复运行多次比较分布。若差异只在并行 reduction 或原子操作中出现，使用确定性实现或放宽误差阈值，并记录性能代价。【题库索引:pf81ae3613afebea16b98.json-1-5】",
+          "interviewer_checks": "检查 reference、逐层二分、阈值、非确定性、Inf/NaN 和任务级回归。",
+          "answer_route": "先固定实验，再找第一个错误张量，最后处理根因和回归。",
+          "detail": "围绕模型输出不符与误差定位展开。"
+        },
+        {
+          "question": "Inf/NaN 出现时应保存哪些证据？【题库索引:pf81ae3613afebea16b98.json-1-6】",
+          "answer": "保存出问题的 layer、输入/输出、amax、scale、dtype、mask、grad norm、loss scale、权重版本和设备。用 isfinite 逐层钩住第一个非有限值，再检查前一算子的中间范围和转换。【题库索引:pf81ae3613afebea16b98.json-1-6】",
+          "interviewer_checks": "检查 reference、逐层二分、阈值、非确定性、Inf/NaN 和任务级回归。",
+          "answer_route": "先固定实验，再找第一个错误张量，最后处理根因和回归。",
+          "detail": "围绕模型输出不符与误差定位展开。"
+        },
+        {
+          "question": "如何用二分禁用优化定位根因？【题库索引:pf81ae3613afebea16b98.json-1-7】",
+          "answer": "先切换到全 FP32/reference，再逐个恢复低精度、融合、FlashAttention、量化、编译和通信 overlap。每次只改变一个开关，比较第一个错误张量和最终误差，避免多项同时改动掩盖原因。【题库索引:pf81ae3613afebea16b98.json-1-7】",
+          "interviewer_checks": "检查 reference、逐层二分、阈值、非确定性、Inf/NaN 和任务级回归。",
+          "answer_route": "先固定实验，再找第一个错误张量，最后处理根因和回归。",
+          "detail": "围绕模型输出不符与误差定位展开。"
+        },
+        {
+          "question": "误差可接受但任务质量下降，怎么办？【题库索引:pf81ae3613afebea16b98.json-1-8】",
+          "answer": "数值指标小不代表生成分布不敏感。比较 logits KL、top-k overlap、token 一致率、困惑度和下游任务，找出对决策边界敏感的层/算子，必要时对它们提高精度或使用更稳的 scaling。【题库索引:pf81ae3613afebea16b98.json-1-8】",
+          "interviewer_checks": "检查 reference、逐层二分、阈值、非确定性、Inf/NaN 和任务级回归。",
+          "answer_route": "先固定实验，再找第一个错误张量，最后处理根因和回归。",
+          "detail": "围绕模型输出不符与误差定位展开。"
+        },
+        {
+          "question": "修复后怎样防止回归？【题库索引:pf81ae3613afebea16b98.json-1-9】",
+          "answer": "把最小复现输入、极值、不同 dtype/设备/并行度和长短序列加入 CI。保存参考输出、误差阈值、checksum、finite ratio、性能和任务指标，版本升级或 kernel 更换时自动比较。【题库索引:pf81ae3613afebea16b98.json-1-9】",
+          "interviewer_checks": "检查 reference、逐层二分、阈值、非确定性、Inf/NaN 和任务级回归。",
+          "answer_route": "先固定实验，再找第一个错误张量，最后处理根因和回归。",
+          "detail": "围绕模型输出不符与误差定位展开。"
+        }
+      ],
+      "origins": [
+        "infra:IG036-Q06"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "模型输出不符时，先固定输入、随机种子、模型/权重版本、dtype、设备、并行拓扑和采样配置，确认是确定性错误、数值误差还是数据/协议错误。然后做逐层、逐算子、逐 token 的对照，找到第一个出现超阈值差异的张量，而不是只看最终 logits。对该张量检查 shape/layout/dtype、mask、权重、归约顺序、溢出/NaN 和 kernel fallback，再用高精度 reference、二分禁用优化和放大误差的方法定位传播链。"
+          },
+          {
+            "label": "原理链路",
+            "body": "建立 reference path，使用 FP32 或 CPU/高精度算子运行同一批输入。保存每层输入、输出、mask、权重版本和统计量，按模块比较 max absolute error、relative error、cosine、finite ratio 和 sign/argmax。先按层二分，找到第一个超阈值模块，再在模块内部按算子和中间张量二分。\n\n误差来源通常分为数据/预处理不一致、layout/stride 错误、mask/shape 错误、低精度转换、累加顺序、随机算子和未同步的异步 kernel。若差异从第一层就出现，查输入和权重。若中途逐渐放大，查归一化、softmax、reduction、残差和量化。若只在某设备/并行度出现，查 collective 顺序、dtype、kernel 选择和非确定性。\n\n处理方式按根因选择。修复索引、mask、shape 和同步错误，关键 reduction/norm/softmax 提升累加精度或使用稳定公式，对可接受的浮点差异设置相对/绝对阈值。若出现 Inf/NaN，记录 amax、grad scale、finite check 并回退。最终用长短序列、极值、不同 batch/设备和真实任务指标回归，防止只修一个样例。"
+          },
+          {
+            "label": "工程落地",
+            "body": "建立高精度 reference、逐层 hook、误差阈值、二分开关和 finite/amax 监控，保留最小复现。"
+          },
+          {
+            "label": "性能证据",
+            "body": "比较误差、KL、token 一致率、任务质量、性能和不同设备/并行度表现。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖数据协议、layout/mask、低精度、归约顺序、非确定性、Inf/NaN 和多卡通信。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "可接受浮点差异用阈值管理，结构性错误必须修复，敏感算子按层回退高精度。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "kernel",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "Numerical accuracy — PyTorch",
+          "url": "https://docs.pytorch.org/docs/stable/notes/numerical_accuracy.html",
+          "summary": "说明有限精度、非结合加法、CPU/GPU 差异、批处理差异和中间溢出。"
+        },
+        {
+          "title": "Type Info — PyTorch",
+          "url": "https://docs.pytorch.org/docs/stable/type_info.html",
+          "summary": "提供各 dtype 的 bits、eps、max、tiny 等数值范围信息。"
+        },
+        {
+          "title": "FP8 Current Scaling — Transformer Engine",
+          "url": "https://docs.nvidia.com/deeplearning/transformer-engine/features/low_precision_training/fp8_current_scaling/fp8_current_scaling.html",
+          "summary": "说明 FP8 amax、scale、cast 和非有限值风险。"
+        }
+      ]
+    },
+    {
+      "title": "Reduce 顺序与精度",
+      "prompt": "Reduce 的计算顺序不同为什么会改变结果，如何控制这种误差？",
+      "spoken": "Reduce 的顺序会改变浮点结果，因为浮点加法不满足结合律。并行归约把一串求和拆成局部块，再用 tree、ring 或分层 collective 合并，每一种树形都会产生不同的舍入路径。误差大小取决于输入动态范围、累加 dtype、分块方式和是否存在正负抵消。工程上要把“数学上等价”与“bitwise 一致”分开，先定义允许的误差，再决定是否固定算法和累加精度。",
+      "detail": "设真实结果为 S=Σᵢxᵢ，浮点实现得到 fl(Σᵢxᵢ)。因为 fl(a+b) 会在每一步舍入，(a+b)+c 与 a+(b+c) 的舍入一般不同。把大值和很多小值相加时，小值可能在早期被吞掉，先做局部块求和再合并通常会改变误差分布。若输入有强烈的正负抵消，最终 S 很小，绝对误差不大也可能带来很大的相对误差。\n\n在 GPU 上，block 内 reduction、跨 block 的二次归约以及多卡 NCCL AllReduce 都可能改变顺序。NCCL 的 AllReduce 结果按各 rank 的输入求和定义，但具体 ring、tree、NVLS 或拓扑选择由实现和环境决定。PyTorch 文档也明确说明浮点加法和乘法不满足结合律，CPU、GPU、不同版本或不同后端不保证逐 bit 相同。因此排查时应保存 rank 数、NCCL_ALGO、通信拓扑、kernel 版本和累加 dtype。\n\n降低误差的优先级通常是先用 FP32 accumulator，再检查 reduction 的局部块大小和通信算法，最后才考虑 Kahan 或 pairwise summation。Kahan 能降低串行求和的舍入损失，但在高度并行的 kernel 中会增加寄存器和同步成本，不能替代正确的分层归约设计。对 softmax 先减去最大值，对 LayerNorm 使用稳定的均值/方差算法，对 loss 和梯度聚合保留高精度。",
+      "probes": [
+        {
+          "question": "为什么同一批数换一个求和顺序，结果就不一样？【题库索引:pf81ae3613afebea16b98.json-2-0】",
+          "answer": "浮点数每次相加都会舍入，fl(fl(a+b)+c) 与 fl(a+fl(b+c)) 通常不同。并行 reduction 先做局部和，再合并局部和，相当于改了括号位置。只要输入量级差异明显，低位信息就可能在某一步被舍弃，所以数学上同一个 Σxᵢ 会得到不同的最后几位。【题库索引:pf81ae3613afebea16b98.json-2-0】",
+          "interviewer_checks": "是否把浮点非结合性、并行归约路径、累加精度和验证指标说清楚。",
+          "answer_route": "先写出误差来源，再落到 kernel/collective 实现，最后给可复现实验和取舍。",
+          "detail": "围绕 Reduce 顺序与精度的真实工程追问。"
+        },
+        {
+          "question": "Ring 和 Tree AllReduce 对结果差异的影响在哪里？【题库索引:pf81ae3613afebea16b98.json-2-1】",
+          "answer": "Ring 会沿环分多轮累加，Tree 会按树的层级合并。两者的通信量和延迟不同，浮点累加路径也不同。NCCL 会根据拓扑选择算法，若需要可用 NCCL_ALGO 固定候选，再在固定硬件和 rank 映射下比较误差。不能只看算法名称，还要记录 chunk 大小和累加 dtype。【题库索引:pf81ae3613afebea16b98.json-2-1】",
+          "interviewer_checks": "是否把浮点非结合性、并行归约路径、累加精度和验证指标说清楚。",
+          "answer_route": "先写出误差来源，再落到 kernel/collective 实现，最后给可复现实验和取舍。",
+          "detail": "围绕 Reduce 顺序与精度的真实工程追问。"
+        },
+        {
+          "question": "为什么把累加器改成 FP32 往往比把输入改成 FP32更重要？【题库索引:pf81ae3613afebea16b98.json-2-2】",
+          "answer": "输入可以继续以 BF16 或 FP16 存储和传输，累加器决定每一步加法在哪个精度发生舍入。若在低精度中间结果已经被截断，最后再 cast 到 FP32 只是保存了错误结果。FP32 accumulator 能保留更多有效位，但仍然不保证不同归约树 bitwise 相同。【题库索引:pf81ae3613afebea16b98.json-2-2】",
+          "interviewer_checks": "是否把浮点非结合性、并行归约路径、累加精度和验证指标说清楚。",
+          "answer_route": "先写出误差来源，再落到 kernel/collective 实现，最后给可复现实验和取舍。",
+          "detail": "围绕 Reduce 顺序与精度的真实工程追问。"
+        },
+        {
+          "question": "Kahan 求和能不能直接解决 GPU 并行 Reduce 的误差？【题库索引:pf81ae3613afebea16b98.json-2-3】",
+          "answer": "Kahan 通过补偿项记录被舍弃的低位，适合串行或可控顺序的求和。GPU reduction 需要跨线程合并，补偿项也要参与合并，通常会增加寄存器、同步和实现复杂度。实际工程更常用 pairwise/tree 结构配合 FP32 accumulator，只有误差预算很紧且吞吐可接受时才引入并行补偿算法。【题库索引:pf81ae3613afebea16b98.json-2-3】",
+          "interviewer_checks": "是否把浮点非结合性、并行归约路径、累加精度和验证指标说清楚。",
+          "answer_route": "先写出误差来源，再落到 kernel/collective 实现，最后给可复现实验和取舍。",
+          "detail": "围绕 Reduce 顺序与精度的真实工程追问。"
+        },
+        {
+          "question": "为什么 softmax 的 reduction 不能只把 dtype 换成 FP32？【题库索引:pf81ae3613afebea16b98.json-2-4】",
+          "answer": "softmax 先要处理指数溢出，再做归一化。通常计算 m=max(x)，再算 exp(x-m)，最后除以 Σexp(x-m)。如果直接 exp 原始 logits，FP16/BF16 甚至 FP32 都可能溢出。分母的求和也应使用稳定的累加和非有限值检查，dtype 提升不能替代减最大值。【题库索引:pf81ae3613afebea16b98.json-2-4】",
+          "interviewer_checks": "是否把浮点非结合性、并行归约路径、累加精度和验证指标说清楚。",
+          "answer_route": "先写出误差来源，再落到 kernel/collective 实现，最后给可复现实验和取舍。",
+          "detail": "围绕 Reduce 顺序与精度的真实工程追问。"
+        },
+        {
+          "question": "多卡训练里 rank 数变了，为什么 loss 可能发生变化？【题库索引:pf81ae3613afebea16b98.json-2-5】",
+          "answer": "rank 数改变会改变每个 rank 的局部 batch、梯度分片和 AllReduce 的合并树。即使全局样本相同，局部 reduction 和通信顺序也会不同，浮点舍入会沿训练步骤累积。应固定 global batch、样本顺序、梯度归一化方式、通信算法和 checkpoint 恢复点，再比较误差与训练指标。【题库索引:pf81ae3613afebea16b98.json-2-5】",
+          "interviewer_checks": "是否把浮点非结合性、并行归约路径、累加精度和验证指标说清楚。",
+          "answer_route": "先写出误差来源，再落到 kernel/collective 实现，最后给可复现实验和取舍。",
+          "detail": "围绕 Reduce 顺序与精度的真实工程追问。"
+        },
+        {
+          "question": "如何判断差异来自 reduction 顺序，而不是数据或 kernel 错误？【题库索引:pf81ae3613afebea16b98.json-2-6】",
+          "answer": "先在相同设备用同一输入跑 reference，再只改变 reduction 算法或 rank 数。若 FP64/高精度结果一致，低精度结果随算法改变且误差稳定，通常是顺序舍入。若误差集中在某些位置或出现 NaN，则继续检查 mask、越界、未初始化内存、dtype cast 和异步同步。保留最小复现输入和中间张量。【题库索引:pf81ae3613afebea16b98.json-2-6】",
+          "interviewer_checks": "是否把浮点非结合性、并行归约路径、累加精度和验证指标说清楚。",
+          "answer_route": "先写出误差来源，再落到 kernel/collective 实现，最后给可复现实验和取舍。",
+          "detail": "围绕 Reduce 顺序与精度的真实工程追问。"
+        },
+        {
+          "question": "relative error 什么时候会误导你？【题库索引:pf81ae3613afebea16b98.json-2-7】",
+          "answer": "当 reference 值接近零时，分母很小，微小绝对误差会被放大成巨大 relative error。正负抵消的 reduction 特别容易出现这种情况。报告时应同时给 max absolute、相对输入范数的误差、L2 或 cosine、非有限值比例，并对 logits 额外看 top-k 和概率分布变化。【题库索引:pf81ae3613afebea16b98.json-2-7】",
+          "interviewer_checks": "是否把浮点非结合性、并行归约路径、累加精度和验证指标说清楚。",
+          "answer_route": "先写出误差来源，再落到 kernel/collective 实现，最后给可复现实验和取舍。",
+          "detail": "围绕 Reduce 顺序与精度的真实工程追问。"
+        },
+        {
+          "question": "生产环境要不要强制 deterministic reduction？【题库索引:pf81ae3613afebea16b98.json-2-8】",
+          "answer": "先看业务目标。如果是训练吞吐和成本优先，通常接受容差内的非 bitwise 结果，并通过回归区间监控稳定性。如果需要复现实验、定位数值回归或做审计，可以固定 NCCL 算法、线程配置、版本和硬件，并启用框架的 deterministic 选项。代价是性能下降，且硬件或版本变化仍可能需要重新验证。【题库索引:pf81ae3613afebea16b98.json-2-8】",
+          "interviewer_checks": "是否把浮点非结合性、并行归约路径、累加精度和验证指标说清楚。",
+          "answer_route": "先写出误差来源，再落到 kernel/collective 实现，最后给可复现实验和取舍。",
+          "detail": "围绕 Reduce 顺序与精度的真实工程追问。"
+        },
+        {
+          "question": "遇到长序列时 Reduce 误差突然放大，排查顺序是什么？【题库索引:pf81ae3613afebea16b98.json-2-9】",
+          "answer": "先确认序列长度是否改变了 reduction 的分块和 kernel 选择，再看激活或 attention score 的动态范围。随后比较低精度输入、FP32 accumulator、稳定 softmax 和高精度 reference，记录每层误差增长位置。若只在极长序列出现，还要检查累加器溢出、mask 后的全负无穷行以及通信 chunk 的边界。【题库索引:pf81ae3613afebea16b98.json-2-9】",
+          "interviewer_checks": "是否把浮点非结合性、并行归约路径、累加精度和验证指标说清楚。",
+          "answer_route": "先写出误差来源，再落到 kernel/collective 实现，最后给可复现实验和取舍。",
+          "detail": "围绕 Reduce 顺序与精度的真实工程追问。"
+        }
+      ],
+      "origins": [
+        "infra:IG039-Q02"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "Reduce 的顺序会改变浮点结果，因为浮点加法不满足结合律。并行归约把一串求和拆成局部块，再用 tree、ring 或分层 collective 合并，每一种树形都会产生不同的舍入路径。误差大小取决于输入动态范围、累加 dtype、分块方式和是否存在正负抵消。工程上要把“数学上等价”与“bitwise 一致”分开，先定义允许的误差，再决定是否固定算法和累加精度。"
+          },
+          {
+            "label": "原理链路",
+            "body": "设真实结果为 S=Σᵢxᵢ，浮点实现得到 fl(Σᵢxᵢ)。因为 fl(a+b) 会在每一步舍入，(a+b)+c 与 a+(b+c) 的舍入一般不同。把大值和很多小值相加时，小值可能在早期被吞掉，先做局部块求和再合并通常会改变误差分布。若输入有强烈的正负抵消，最终 S 很小，绝对误差不大也可能带来很大的相对误差。\n\n在 GPU 上，block 内 reduction、跨 block 的二次归约以及多卡 NCCL AllReduce 都可能改变顺序。NCCL 的 AllReduce 结果按各 rank 的输入求和定义，但具体 ring、tree、NVLS 或拓扑选择由实现和环境决定。PyTorch 文档也明确说明浮点加法和乘法不满足结合律，CPU、GPU、不同版本或不同后端不保证逐 bit 相同。因此排查时应保存 rank 数、NCCL_ALGO、通信拓扑、kernel 版本和累加 dtype。\n\n降低误差的优先级通常是先用 FP32 accumulator，再检查 reduction 的局部块大小和通信算法，最后才考虑 Kahan 或 pairwise summation。Kahan 能降低串行求和的舍入损失，但在高度并行的 kernel 中会增加寄存器和同步成本，不能替代正确的分层归约设计。对 softmax 先减去最大值，对 LayerNorm 使用稳定的均值/方差算法，对 loss 和梯度聚合保留高精度。"
+          },
+          {
+            "label": "工程落地",
+            "body": "需要区分三种现象。第一种是正常的浮点舍入差异，结果仍在容差内。第二种是累加精度太低，误差会随 token、序列长度或 rank 数放大。第三种是输入已经包含 NaN、Inf 或极端值，任何归约顺序都不能保证有意义的结果。不要看到两个 GPU 的最后几位不同就直接判定 kernel 错误。"
+          },
+          {
+            "label": "性能证据",
+            "body": "先用同一批固定输入运行 FP64 或 CPU reference，再比较单卡 FP32、单卡低精度、多卡 AllReduce。记录 max absolute error、relative error、L2/cosine error、非有限值比例和最终任务指标。为了定位顺序影响，固定 seed、模型版本、rank 映射、NCCL_ALGO、CUDA graph 状态和 stream 顺序，逐项恢复并二分。"
+          },
+          {
+            "label": "故障边界",
+            "body": "当 |S| 接近零时 relative error 会失真，应同时报告 absolute error 和相对输入尺度的误差。对 logits 还要看 top-k 是否改变，对 loss 要看梯度范数和训练曲线。若结果只在极长序列、大 batch 或多节点出现，优先检查局部块大小、通信分组和累加 dtype。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "固定算法会牺牲一部分拓扑自适应和吞吐，FP32 或 pairwise reduction 会增加带宽、寄存器和 kernel 时间。生产训练通常接受数值容差内的非 bitwise 结果，只有回归测试、审计或复现故障时才启用更强确定性配置。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "kernel",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "PyTorch Numerical Accuracy Notes",
+          "url": "https://docs.pytorch.org/docs/2.16/notes/numerical_accuracy.html",
+          "summary": "说明浮点加法不满足结合律，批处理、切片、后端和 reduction 顺序可能产生不同结果，并给出溢出与非有限值处理建议。"
+        },
+        {
+          "title": "NCCL Collective Operations",
+          "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html",
+          "summary": "定义 AllReduce 的跨 rank 求和语义、相同 count/dtype 约束和结果分发方式。"
+        },
+        {
+          "title": "NCCL Environment Variables",
+          "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html",
+          "summary": "说明 NCCL_ALGO 可选择 Ring、Tree、CollNet、NVLS 等算法，默认会按拓扑和架构自动选择。"
+        },
+        {
+          "title": "Megatron Core Deterministic Training",
+          "url": "https://docs.nvidia.com/megatron/core/developer-guide/latest/api-guide/deterministic-training.html",
+          "summary": "讨论固定 collective 算法、NCCL 配置和硬件环境对确定性训练的影响。"
+        }
+      ]
+    },
+    {
+      "title": "精度验证与口径",
+      "prompt": "如何验证并确定一个算子或模型应该使用什么计算精度？",
+      "spoken": "精度验证不能只报一个“误差很小”。我会先固定 reference、输入分布和比较层级，再分别给出元素级、张量级、模型级和任务级口径。元素级用绝对误差和相对误差，张量级补充 L2、cosine、最大误差位置和非有限值比例，模型级看 logits 的 top-k、概率分布和 loss，任务级看准确率、reward、生成一致性或业务指标。每个 dtype 和算子都要有自己的容差，不能把 BF16 的默认容差套到 FP32。",
+      "detail": "对有限张量，常用判定是 |a-e| ≤ atol + rtol·|e|，其中 a 是实现结果，e 是 reference。atol 负责接近零的值，rtol 负责量级较大的值。PyTorch 的 torch.testing.assert_close 也采用这一形式，并同时检查 shape、device、dtype、layout 等元数据。默认 rtol/atol 只是通用起点，生产项目应在代表性数据上测量误差分布后设定阈值。\n\n比较层级要分开。单个 kernel 或中间张量适合用 FP64、CPU 或高精度实现作 reference，定位第一处误差增长。模型输出要比较 logits 的 max error、均方误差、cosine 和 top-k 重合率，softmax 后还要看 KL 或最大概率差。最终任务应使用固定数据集和相同解码策略，分别统计 accuracy、F1、reward、pass@k、拒答率或生成长度。一个元素级误差略大但 top-1 不变，和 logits 的排序被改变，风险完全不同。\n\n验证矩阵应覆盖短、中、长序列，正常和极端值，batch size，动态 shape，单卡和多卡，目标硬件及 fallback kernel。每个 case 记录模型/权重版本、编译选项、dtype、scale、随机种子、驱动和框架版本。对 NaN 和 Inf 要单独判定，不能因为 equal_nan 选项让异常通过。",
+      "probes": [
+        {
+          "question": "atol 和 rtol 应该怎么设，为什么不能只用一个绝对阈值？【题库索引:pf81ae3613afebea16b98.json-3-0】",
+          "answer": "绝对阈值适合接近零的值，量级变大后同样的误差比例可能完全不同。常用判定是 |a-e|≤atol+rtol·|e|。atol 控制零附近噪声，rtol 控制相对偏差。阈值应在代表性输入、目标 dtype 和硬件上测量 P99 或最大值后确定，同时保留安全余量，不能直接照搬某个 dtype 的默认值。【题库索引:pf81ae3613afebea16b98.json-3-0】",
+          "interviewer_checks": "是否把误差公式、比较层级、非有限值和任务指标区分清楚。",
+          "answer_route": "先定 reference 和容差，再分层比较，最后用任务与性能证据验收。",
+          "detail": "围绕精度验证与口径的真实工程追问。"
+        },
+        {
+          "question": "为什么中间张量通过了，最终准确率却下降？【题库索引:pf81ae3613afebea16b98.json-3-1】",
+          "answer": "中间误差可能在多层残差、softmax 或归一化中累积，最终改变 logits 排序。逐层误差都小不等于 top-1 不变。要同时比较关键层的误差增长、logits top-k 重合率、概率差和任务指标，并找出第一处排序改变的位置。【题库索引:pf81ae3613afebea16b98.json-3-1】",
+          "interviewer_checks": "是否把误差公式、比较层级、非有限值和任务指标区分清楚。",
+          "answer_route": "先定 reference 和容差，再分层比较，最后用任务与性能证据验收。",
+          "detail": "围绕精度验证与口径的真实工程追问。"
+        },
+        {
+          "question": "cosine similarity 很高，能说明两个输出等价吗？【题库索引:pf81ae3613afebea16b98.json-3-2】",
+          "answer": "不能。cosine 只衡量方向，整体缩放、偏置或某个关键 logit 的局部变化都可能被掩盖。对向量表示可以把 cosine 与 L2、范数比一起看。对分类或生成 logits，还必须检查 top-k、softmax 概率、交叉熵和最终决策。【题库索引:pf81ae3613afebea16b98.json-3-2】",
+          "interviewer_checks": "是否把误差公式、比较层级、非有限值和任务指标区分清楚。",
+          "answer_route": "先定 reference 和容差，再分层比较，最后用任务与性能证据验收。",
+          "detail": "围绕精度验证与口径的真实工程追问。"
+        },
+        {
+          "question": "为什么 reference 不能简单用 CPU FP32？【题库索引:pf81ae3613afebea16b98.json-3-3】",
+          "answer": "CPU FP32 只是一个可重复的基线，未必比目标 GPU 的高精度实现更接近真实数学结果。某些算子在 CPU/GPU 使用不同算法，TF32、归约顺序和库版本也会不同。关键算子应尽量使用 FP64、符号公式或高精度独立实现交叉验证，再把 CPU FP32 作为工程回归基线。【题库索引:pf81ae3613afebea16b98.json-3-3】",
+          "interviewer_checks": "是否把误差公式、比较层级、非有限值和任务指标区分清楚。",
+          "answer_route": "先定 reference 和容差，再分层比较，最后用任务与性能证据验收。",
+          "detail": "围绕精度验证与口径的真实工程追问。"
+        },
+        {
+          "question": "生成模型的精度应该比较整段文本，还是比较 logits？【题库索引:pf81ae3613afebea16b98.json-3-4】",
+          "answer": "两者都需要，但用途不同。logits 能定位数值差异和 top-k 排序变化，整段文本能反映解码策略下的实际一致性。采样会放大微小差异，所以先固定 greedy 或固定随机数比较 logits，再在真实采样配置下统计任务质量、拒答率、长度和分布，而不是要求每个 token 完全一致。【题库索引:pf81ae3613afebea16b98.json-3-4】",
+          "interviewer_checks": "是否把误差公式、比较层级、非有限值和任务指标区分清楚。",
+          "answer_route": "先定 reference 和容差，再分层比较，最后用任务与性能证据验收。",
+          "detail": "围绕精度验证与口径的真实工程追问。"
+        },
+        {
+          "question": "怎么验证长序列和极端值没有把误差放大？【题库索引:pf81ae3613afebea16b98.json-3-5】",
+          "answer": "按序列长度、输入幅值和 batch size 做分桶，覆盖短到目标上限的长度。对每层记录误差、激活范围、amax、finite ratio 和梯度范数，重点看 softmax、norm、reduction 和 residual 加法。加入全零、单个大值、强正负抵消和全 mask 等定向 case，分别设定 overflow 与相对误差门槛。【题库索引:pf81ae3613afebea16b98.json-3-5】",
+          "interviewer_checks": "是否把误差公式、比较层级、非有限值和任务指标区分清楚。",
+          "answer_route": "先定 reference 和容差，再分层比较，最后用任务与性能证据验收。",
+          "detail": "围绕精度验证与口径的真实工程追问。"
+        },
+        {
+          "question": "多卡验证时如何区分数值差异和通信错误？【题库索引:pf81ae3613afebea16b98.json-3-6】",
+          "answer": "先在单卡固定输入跑 candidate 与 reference，再在相同 rank 数重复运行。若只在多卡出现，固定 rank 映射和 NCCL 算法，检查 collective 的 count、dtype、调用顺序和 stream 同步。数值舍入通常表现为小而稳定的误差，通信错误更可能出现局部错位、异常值、hang 或误差随 rank 变化突然跳变。【题库索引:pf81ae3613afebea16b98.json-3-6】",
+          "interviewer_checks": "是否把误差公式、比较层级、非有限值和任务指标区分清楚。",
+          "answer_route": "先定 reference 和容差，再分层比较，最后用任务与性能证据验收。",
+          "detail": "围绕精度验证与口径的真实工程追问。"
+        },
+        {
+          "question": "为什么 NaN/Inf 要单独作为失败条件？【题库索引:pf81ae3613afebea16b98.json-3-7】",
+          "answer": "普通 atol/rtol 只对有限数有意义。Inf 只有与同样位置的 Inf 才可能被视为相等，NaN 默认也不相等。即使候选和 reference 同时出现 NaN，也不能说明实现正确。应先用 isfinite 检查并报告首次出现的层、token 和输入，再追查溢出、非法 mask、未初始化内存或错误 scale。【题库索引:pf81ae3613afebea16b98.json-3-7】",
+          "interviewer_checks": "是否把误差公式、比较层级、非有限值和任务指标区分清楚。",
+          "answer_route": "先定 reference 和容差，再分层比较，最后用任务与性能证据验收。",
+          "detail": "围绕精度验证与口径的真实工程追问。"
+        },
+        {
+          "question": "验收报告里最少应该保留哪些证据？【题库索引:pf81ae3613afebea16b98.json-3-8】",
+          "answer": "保留输入和权重哈希、软件与硬件版本、dtype/scale、shape 与 mask、reference 定义、误差公式、分桶样本数、P50/P95/P99 和最大值、非有限值统计、top-k 或任务指标、性能与显存。这样才能复现阈值超限并判断是合法的后端差异还是回归。【题库索引:pf81ae3613afebea16b98.json-3-8】",
+          "interviewer_checks": "是否把误差公式、比较层级、非有限值和任务指标区分清楚。",
+          "answer_route": "先定 reference 和容差，再分层比较，最后用任务与性能证据验收。",
+          "detail": "围绕精度验证与口径的真实工程追问。"
+        },
+        {
+          "question": "怎样避免为了过精度测试而牺牲线上性能？【题库索引:pf81ae3613afebea16b98.json-3-9】",
+          "answer": "把测试路径和部署路径绑定到同一 kernel 版本，再对同一组输入测 latency、吞吐和显存。中间层用严格的局部检查定位问题，线上候选只保留必要的高精度路径。若启用 FP32 accumulator、确定性 collective 或 fallback kernel，要记录它们的性能成本，并设定可接受的质量—性能双门槛。【题库索引:pf81ae3613afebea16b98.json-3-9】",
+          "interviewer_checks": "是否把误差公式、比较层级、非有限值和任务指标区分清楚。",
+          "answer_route": "先定 reference 和容差，再分层比较，最后用任务与性能证据验收。",
+          "detail": "围绕精度验证与口径的真实工程追问。"
+        }
+      ],
+      "origins": [
+        "infra:IG039-Q03"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "精度验证不能只报一个“误差很小”。我会先固定 reference、输入分布和比较层级，再分别给出元素级、张量级、模型级和任务级口径。元素级用绝对误差和相对误差，张量级补充 L2、cosine、最大误差位置和非有限值比例，模型级看 logits 的 top-k、概率分布和 loss，任务级看准确率、reward、生成一致性或业务指标。每个 dtype 和算子都要有自己的容差，不能把 BF16 的默认容差套到 FP32。"
+          },
+          {
+            "label": "原理链路",
+            "body": "对有限张量，常用判定是 |a-e| ≤ atol + rtol·|e|，其中 a 是实现结果，e 是 reference。atol 负责接近零的值，rtol 负责量级较大的值。PyTorch 的 torch.testing.assert_close 也采用这一形式，并同时检查 shape、device、dtype、layout 等元数据。默认 rtol/atol 只是通用起点，生产项目应在代表性数据上测量误差分布后设定阈值。\n\n比较层级要分开。单个 kernel 或中间张量适合用 FP64、CPU 或高精度实现作 reference，定位第一处误差增长。模型输出要比较 logits 的 max error、均方误差、cosine 和 top-k 重合率，softmax 后还要看 KL 或最大概率差。最终任务应使用固定数据集和相同解码策略，分别统计 accuracy、F1、reward、pass@k、拒答率或生成长度。一个元素级误差略大但 top-1 不变，和 logits 的排序被改变，风险完全不同。\n\n验证矩阵应覆盖短、中、长序列，正常和极端值，batch size，动态 shape，单卡和多卡，目标硬件及 fallback kernel。每个 case 记录模型/权重版本、编译选项、dtype、scale、随机种子、驱动和框架版本。对 NaN 和 Inf 要单独判定，不能因为 equal_nan 选项让异常通过。"
+          },
+          {
+            "label": "工程落地",
+            "body": "先建立一个可重复的 case 表。每行包含输入哈希、shape、mask、权重版本、dtype、设备和 kernel 配置。对每个关键中间张量保存 reference 与 candidate 的误差摘要，并把第一处超阈值的位置连回算子、layer 和 token。对随机输入和真实业务样本分开统计，避免只在容易样本上通过。"
+          },
+          {
+            "label": "性能证据",
+            "body": "验收报告至少包含 max absolute、P50/P95/P99 absolute error、relative error、L2/cosine、finite ratio、top-k overlap 和最终任务指标。误差要按层、序列长度、batch、输入类型和硬件分桶。性能数据同时记录 latency、吞吐和显存，防止为了通过精度把实现换成不可部署的路径。"
+          },
+          {
+            "label": "故障边界",
+            "body": "零附近值不适合单独看 relative error，极值输入会触发 overflow，NaN/Inf 不能用普通容差掩盖。随机数、dropout、采样解码和非确定性 collective 会让输出变化，需固定 seed 或改用分布级指标。跨硬件比较时应明确允许的非 bitwise 差异。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "严格阈值提高回归发现能力，但会误报合法的浮点差异并限制 kernel 优化。宽松阈值减少误报，却可能放过排序改变或长链路误差累积。推荐中间算子使用严格数值阈值，模型输出使用分布和排序指标，最终业务使用离线质量门槛，三层一起做决定。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "kernel",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "torch.testing.assert_close",
+          "url": "https://docs.pytorch.org/docs/2.16/testing.html",
+          "summary": "给出 atol+rtol·|expected| 判定公式，并说明 shape、dtype、device、layout、非有限值和默认 dtype 容差。"
+        },
+        {
+          "title": "PyTorch Numerical Accuracy Notes",
+          "url": "https://docs.pytorch.org/docs/2.16/notes/numerical_accuracy.html",
+          "summary": "说明不同后端、批处理和 reduction 顺序不保证 bitwise 相同，以及极值、溢出和 torch.isfinite 检查。"
+        },
+        {
+          "title": "PyTorch cosine_similarity",
+          "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.functional.cosine_similarity.html",
+          "summary": "定义 cosine similarity 和 eps，适合比较高维向量方向的一致性。"
+        }
+      ]
+    },
+    {
+      "title": "专家深挖 · 数值精度与误差排查 · 数值与正确性",
+      "prompt": "面试官围绕 数值精度与误差排查 的数值与正确性会怎么拷问？",
+      "spoken": "数值正确性排查要先把“结果不一样”变成可定位的证据。先固定输入、权重、版本、dtype、设备和随机状态，用高精度 reference 找到第一处超出容差的张量，再沿算子链检查 shape、stride、mask、cast、累加顺序、scale 和同步。发现 NaN/Inf 时要记录首次出现的层和操作，不能只在输出端加一个 isfinite。最后用最小复现 case、回归测试和线上指标确认修复没有换来性能退化。",
+      "detail": "推荐使用三级定位。第一层是元数据检查，确认 shape、dtype、device、layout、stride、mask 和权重版本一致。第二层是数值检查，对每个关键节点计算 max absolute、relative、L2/cosine、finite ratio，并记录最大误差的索引。第三层是语义检查，确认 logits 排序、loss/gradient、任务输出和性能指标。PyTorch 的 detect_anomaly 能在 backward 产生 NaN 时抛错并打印导致该 backward 的 forward traceback，适合短 case 调试，但会显著拖慢运行，只应在调试阶段启用。\n\n很多错误来自“先算坏再 mask”。例如 x/div 在 div=0 的位置已经产生了 Inf 或 NaN，即使后面把输出位置屏蔽，autograd 仍可能沿计算图传播异常梯度。应在除法、log、sqrt 等未定义操作之前筛选合法元素或使用稳定公式。低精度路径还要检查 scale 是否过期、amax 是否跨 rank 同步、累加是否在 FP32、是否发生溢出和 fallback kernel。",
+      "probes": [
+        {
+          "question": "你会怎样定位“输出不一致”到底从哪一层开始？【题库索引:pf81ae3613afebea16b98.json-4-0】",
+          "answer": "先固定输入、权重、seed、版本、dtype、设备和执行配置，用高精度 reference 跑同一 case。按算子或 layer 比较中间张量，找到第一处超出容差的位置，再检查该节点的 shape、stride、mask、cast、累加和 kernel。先定位第一处异常，再看最终输出，避免只在 logits 端猜原因。【题库索引:pf81ae3613afebea16b98.json-4-0】",
+          "interviewer_checks": "是否能从最小复现、第一处误差、非有限值和性能回归四个方向给出可执行排查。",
+          "answer_route": "先固定 case，再逐层定位，最后用回归和性能数据验收。",
+          "detail": "围绕数值精度与误差排查的真实工程追问。"
+        },
+        {
+          "question": "为什么先 mask 输出，仍然可能得到 NaN 梯度？【题库索引:pf81ae3613afebea16b98.json-4-1】",
+          "answer": "因为非法操作已经在计算图里执行了。比如 x/0 先产生 Inf，再把该位置乘零或 mask 掉，backward 仍可能经过这个除法并生成 NaN。正确做法是在除法、log、sqrt 等未定义操作之前筛选合法元素，或改用不会产生非法中间值的稳定公式。【题库索引:pf81ae3613afebea16b98.json-4-1】",
+          "interviewer_checks": "是否能从最小复现、第一处误差、非有限值和性能回归四个方向给出可执行排查。",
+          "answer_route": "先固定 case，再逐层定位，最后用回归和性能数据验收。",
+          "detail": "围绕数值精度与误差排查的真实工程追问。"
+        },
+        {
+          "question": "detect_anomaly 应该怎么用，为什么不能一直开着？【题库索引:pf81ae3613afebea16b98.json-4-2】",
+          "answer": "在一个最小复现的 forward/backward 外包裹 torch.autograd.detect_anomaly 或 set_detect_anomaly。它会记录 forward traceback，并在 backward 生成 NaN 时报错，能快速找到源头。该模式会保存额外信息并显著减速，只用于调试和短 CI case，确认问题后要关闭。【题库索引:pf81ae3613afebea16b98.json-4-2】",
+          "interviewer_checks": "是否能从最小复现、第一处误差、非有限值和性能回归四个方向给出可执行排查。",
+          "answer_route": "先固定 case，再逐层定位，最后用回归和性能数据验收。",
+          "detail": "围绕数值精度与误差排查的真实工程追问。"
+        },
+        {
+          "question": "数值误差和 shape/stride 错误在现象上有什么区别？【题库索引:pf81ae3613afebea16b98.json-4-3】",
+          "answer": "数值误差通常从某个算子开始逐渐扩大，shape 和布局仍正确，误差分布相对稳定。stride 或索引错误常表现为局部位置错位、重复读取、特定 batch 才错或误差呈块状。比较 shape、stride、contiguous 状态、最大误差索引和朴素实现结果，能先排除布局问题。【题库索引:pf81ae3613afebea16b98.json-4-3】",
+          "interviewer_checks": "是否能从最小复现、第一处误差、非有限值和性能回归四个方向给出可执行排查。",
+          "answer_route": "先固定 case，再逐层定位，最后用回归和性能数据验收。",
+          "detail": "围绕数值精度与误差排查的真实工程追问。"
+        },
+        {
+          "question": "如何判断是低精度 scale 失效，而不是模型本身不稳定？【题库索引:pf81ae3613afebea16b98.json-4-4】",
+          "answer": "同一输入分别跑高精度、低精度固定 scale 和动态 scale，记录每层 amax、scale、饱和比例、下溢比例和非有限值。若误差随 scale 或 amax 同步策略改变，并集中在转换节点，优先检查 scale。若高精度也发散，则再查模型输入、优化器或算法本身。【题库索引:pf81ae3613afebea16b98.json-4-4】",
+          "interviewer_checks": "是否能从最小复现、第一处误差、非有限值和性能回归四个方向给出可执行排查。",
+          "answer_route": "先固定 case，再逐层定位，最后用回归和性能数据验收。",
+          "detail": "围绕数值精度与误差排查的真实工程追问。"
+        },
+        {
+          "question": "异步 CUDA 执行会怎样干扰数值排查？【题库索引:pf81ae3613afebea16b98.json-4-5】",
+          "answer": "kernel launch 通常是异步的，真正的错误可能在后续同步或拷贝时才报告。排查时在关键节点插入同步，缩小 batch 和序列长度，并对每个中间张量做 finite 检查。确认根因后再移除同步，因为全程同步会改变调度并严重影响性能。【题库索引:pf81ae3613afebea16b98.json-4-5】",
+          "interviewer_checks": "是否能从最小复现、第一处误差、非有限值和性能回归四个方向给出可执行排查。",
+          "answer_route": "先固定 case，再逐层定位，最后用回归和性能数据验收。",
+          "detail": "围绕数值精度与误差排查的真实工程追问。"
+        },
+        {
+          "question": "多卡只在某些 rank 出现异常，先检查什么？【题库索引:pf81ae3613afebea16b98.json-4-6】",
+          "answer": "先记录每个 rank 的输入哈希、shape、dtype、scale、通信调用序列和 finite ratio。确认所有 rank 以相同 count、dtype 和顺序调用 collective，再检查 rank 到设备映射、拓扑和 stream。只在一个 rank 出现的 NaN 常指向数据分片、局部 mask、越界或未同步的状态。【题库索引:pf81ae3613afebea16b98.json-4-6】",
+          "interviewer_checks": "是否能从最小复现、第一处误差、非有限值和性能回归四个方向给出可执行排查。",
+          "answer_route": "先固定 case，再逐层定位，最后用回归和性能数据验收。",
+          "detail": "围绕数值精度与误差排查的真实工程追问。"
+        },
+        {
+          "question": "怎么构造一个能长期复用的最小数值回归 case？【题库索引:pf81ae3613afebea16b98.json-4-7】",
+          "answer": "从线上失败样本裁剪出最短序列和最小 batch，保存输入、mask、权重版本及运行配置。case 中同时保留高精度 reference、关键中间张量摘要、误差阈值和任务判断。把它加入目标硬件与软件版本的 CI，修复后验证正确性、性能和非有限值都没有回退。【题库索引:pf81ae3613afebea16b98.json-4-7】",
+          "interviewer_checks": "是否能从最小复现、第一处误差、非有限值和性能回归四个方向给出可执行排查。",
+          "answer_route": "先固定 case，再逐层定位，最后用回归和性能数据验收。",
+          "detail": "围绕数值精度与误差排查的真实工程追问。"
+        },
+        {
+          "question": "为什么只看 max absolute error 仍然不够？【题库索引:pf81ae3613afebea16b98.json-4-8】",
+          "answer": "max error 对单个离群点敏感，也无法说明整体分布。还要看 P50/P95/P99、relative error、L2/cosine、误差位置、finite ratio 和 top-k。对接近零的值 relative error 会夸大，对大张量的平均误差又可能掩盖关键 token，所以必须分桶报告。【题库索引:pf81ae3613afebea16b98.json-4-8】",
+          "interviewer_checks": "是否能从最小复现、第一处误差、非有限值和性能回归四个方向给出可执行排查。",
+          "answer_route": "先固定 case，再逐层定位，最后用回归和性能数据验收。",
+          "detail": "围绕数值精度与误差排查的真实工程追问。"
+        },
+        {
+          "question": "修复数值问题后，怎样证明没有把性能打坏？【题库索引:pf81ae3613afebea16b98.json-4-9】",
+          "answer": "在同一硬件、输入分布和 warmup 规则下对比 latency、吞吐、显存、编译时间和功耗。分别测试正常路径和触发高精度 fallback 的比例，再对质量指标做配对比较。只有当误差门槛、任务质量和性能预算都通过，修复才适合上线。【题库索引:pf81ae3613afebea16b98.json-4-9】",
+          "interviewer_checks": "是否能从最小复现、第一处误差、非有限值和性能回归四个方向给出可执行排查。",
+          "answer_route": "先固定 case，再逐层定位，最后用回归和性能数据验收。",
+          "detail": "围绕数值精度与误差排查的真实工程追问。"
+        }
+      ],
+      "origins": [
+        "web:expert-092-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "数值正确性排查要先把“结果不一样”变成可定位的证据。先固定输入、权重、版本、dtype、设备和随机状态，用高精度 reference 找到第一处超出容差的张量，再沿算子链检查 shape、stride、mask、cast、累加顺序、scale 和同步。发现 NaN/Inf 时要记录首次出现的层和操作，不能只在输出端加一个 isfinite。最后用最小复现 case、回归测试和线上指标确认修复没有换来性能退化。"
+          },
+          {
+            "label": "原理链路",
+            "body": "推荐使用三级定位。第一层是元数据检查，确认 shape、dtype、device、layout、stride、mask 和权重版本一致。第二层是数值检查，对每个关键节点计算 max absolute、relative、L2/cosine、finite ratio，并记录最大误差的索引。第三层是语义检查，确认 logits 排序、loss/gradient、任务输出和性能指标。PyTorch 的 detect_anomaly 能在 backward 产生 NaN 时抛错并打印导致该 backward 的 forward traceback，适合短 case 调试，但会显著拖慢运行，只应在调试阶段启用。\n\n很多错误来自“先算坏再 mask”。例如 x/div 在 div=0 的位置已经产生了 Inf 或 NaN，即使后面把输出位置屏蔽，autograd 仍可能沿计算图传播异常梯度。应在除法、log、sqrt 等未定义操作之前筛选合法元素或使用稳定公式。低精度路径还要检查 scale 是否过期、amax 是否跨 rank 同步、累加是否在 FP32、是否发生溢出和 fallback kernel。"
+          },
+          {
+            "label": "工程落地",
+            "body": "把每次排查产物固定成一个最小 case。保存输入/权重哈希、算子配置、seed、版本、设备和中间张量摘要。先关闭编译、融合、异步和低精度，确认 reference 与基础实现一致，再逐项打开优化。对 custom CUDA kernel，增加边界索引、mask、stride 和同步检查，并与 PyTorch 朴素实现逐元素对照。"
+          },
+          {
+            "label": "性能证据",
+            "body": "修复验收同时看正确性和成本。记录第一处误差、最终误差、NaN/Inf、top-k 或任务指标，以及 kernel latency、吞吐、显存和编译时间。若改成 FP32 accumulator 或 fallback kernel，必须量化开销。线上还要保留按模型版本、硬件、输入长度和租户分桶的异常率。"
+          },
+          {
+            "label": "故障边界",
+            "body": "异步执行可能让错误在后续同步点才暴露，先用显式同步和最小 batch 缩小范围。非确定性 collective、dropout、采样和未初始化内存会造成每次结果不同。mask 后仍出现 NaN 时优先检查非法操作是否在 mask 之前发生。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "全程开启 anomaly detection 或同步检查会严重影响性能，不能直接作为生产配置。严格 bitwise 也会限制合法的 kernel 和通信优化。应把高成本工具放在复现与 CI，生产只保留轻量 finite 检查、误差摘要和可回滚的高精度路径。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "kernel",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "PyTorch Autograd anomaly detection",
+          "url": "https://docs.pytorch.org/docs/2.15/autograd.html",
+          "summary": "说明 detect_anomaly 会保留 forward traceback，并在 backward 生成 NaN 时报错，同时提醒该模式会显著降低性能。"
+        },
+        {
+          "title": "torch.isfinite",
+          "url": "https://docs.pytorch.org/docs/main/generated/torch.isfinite.html",
+          "summary": "定义对 NaN、正负 Inf 的有限性检查，可用于定位首次出现的非有限张量。"
+        },
+        {
+          "title": "PyTorch Autograd mechanics",
+          "url": "https://docs.pytorch.org/docs/stable/notes/autograd.html",
+          "summary": "说明未定义操作和先计算后 mask 可能产生任意或 NaN 梯度，建议在除法等操作前屏蔽非法输入。"
+        },
+        {
+          "title": "PyTorch Numerical Accuracy Notes",
+          "url": "https://docs.pytorch.org/docs/2.16/notes/numerical_accuracy.html",
+          "summary": "说明后端、算法、reduction 顺序和累加精度会造成合法的非 bitwise 差异，也说明极值溢出风险。"
+        }
+      ]
+    }
+  ],
+  "references": [
+    [
+      "PyTorch Numerical Accuracy Note",
+      "https://docs.pytorch.org/docs/stable/notes/numerical_accuracy.html"
+    ],
+    [
+      "CUDA C++ Best Practices Guide Numerical Accuracy and Precision",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#numerical-accuracy-and-precision"
+    ],
+    [
+      "CUDA C++ Best Practices Guide Reference Comparison",
+      "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#reference-comparison"
+    ],
+    [
+      "PyTorch torch.testing.assert_close",
+      "https://docs.pytorch.org/docs/stable/testing.html#torch.testing.assert_close"
+    ],
+    [
+      "PyTorch · AOT Compilation",
+      "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_aot_compile.html"
+    ]
+  ]
+}

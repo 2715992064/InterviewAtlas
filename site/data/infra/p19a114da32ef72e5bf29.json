@@ -1,1 +1,457 @@
-@site/data/infra/p19a114da32ef72e5bf29.json
+{
+  "id": "point:p19a114da32ef72e5bf29",
+  "title": "模型参数与 FLOPs 估算",
+  "questions": [
+    {
+      "prompt": "只给 Transformer 的层数和隐藏维，能估出参数量吗？拿 Llama 3.1 8B 算一遍，顺便数清有多少个全连接层。",
+      "title": "从投影矩阵算到 Llama 3.1 8B 的精确参数量",
+      "probes": [
+        {
+          "question": "面试官只说 32 层、隐藏维 4096，催你十秒内给个量级。12Ld² 里的 12 从哪里来，算出来能直接叫 6B 吗？",
+          "answer": "我会先说明按普通多头自注意力、前馈层扩到四倍来估。Q、K、V 和输出投影各是 `d×d`，共 `4d²`。前馈先从 d 升到 4d，再从 4d 降回 d，两块合计 `8d²`。忽略偏置和归一化的小项，一个块就约 `12d²`。代入 `12×32×4096²≈64.42 亿`，这是主干的估计。\n\n还不能把这个数当成整模规模。若词表是 128256，输入输出又没绑权重，光这两张表就多约 10.51 亿。更重要的是，原题的 GQA 把注意力降到 `2.5d²`，SwiGLU 却把前馈改成 `10.5d²`，合起来每块约 `13d²`。所以只给 L 和 d 时，可以先回答数十亿量级，再把最影响结果的结构假设补齐。",
+          "research_query": "site:arxiv.org Transformer 12 L h^2 parameters attention feedforward hidden size 4h parameter count Megatron training | site:arxiv.org/pdf 12lh2 training transformer language models number of parameters reducing activation recomputation 12lh | site:arxiv.org attention is all you need dmodel feed forward 2048 multi head attention 512",
+          "references": [
+            {
+              "title": "Attention Is All You Need · 多头注意力与逐位置前馈层",
+              "url": "https://arxiv.org/pdf/1706.03762#page=3"
+            }
+          ]
+        },
+        {
+          "question": "32 个查询头共用 8 组 K、V，为什么整个注意力模块的参数没有降到四分之一？如果只留一组呢？",
+          "answer": "每四个查询头共用一组 K、V，变窄的是 K 和 V 的输出。每个头还是 128 维，所有查询头拼在一起仍是 4096 维，Q 和 O 两块都原封不动。若有 g 个 KV 头，单层参数就是 `2×4096²+2×4096×128×g`。从普通多头的 32 组改到 8 组，每层从 67,108,864 降到 41,943,040，省了 37.5%。\n\n在其他尺寸不变的假设下，32 层改回普通多头会多 805,306,368 个参数。改成单组 MQA 则会比当前模型少 234,881,024 个。每个位置要缓存的 K、V 元素数倒是和 g 成正比，从 8 组减到 1 组就只剩八分之一。参数和缓存的缩减比例不同，原因就在于它们包含的张量不同。",
+          "research_query": "site:arxiv.org GQA group query attention number of key value heads multi query grouped query 2305.13245",
+          "references": [
+            {
+              "title": "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints",
+              "url": "https://arxiv.org/abs/2305.13245"
+            }
+          ]
+        },
+        {
+          "question": "SwiGLU 的中间维只有 14336，比传统的 16384 小。怎么反倒占了整块八成的参数？",
+          "answer": "把一行隐藏向量 x 展开就很直观。普通前馈算 `φ(xW₁)W₂`，只有一次升维和一次降维。SwiGLU 算 `(SiLU(xW_gate) ⊙ xW_up)W_down`。门控分支和内容分支各做一次升维，逐元素乘完仍有 14336 个元素，最后一起降回 4096 维。这三块权重没有共享。\n\n要和传统四倍扩张的前馈保持同样参数预算，需要 `3dm=8d²`，即 `m≈10923`。14336 虽然小于 16384，却明显超过等预算宽度。实际是 `3×4096×14336=176160768`，占整个块的 80.77%。如果看到配置里改了激活函数，要看前向是否多出一条投影分支。仅仅把 ReLU 换成 SiLU 并不会改变参数量。",
+          "research_query": "site:arxiv.org GLU variants improve transformer 2/3 parameter match SwiGLU three matrices",
+          "references": [
+            {
+              "title": "GLU Variants Improve Transformer",
+              "url": "https://arxiv.org/abs/2002.05202"
+            }
+          ]
+        },
+        {
+          "question": "我在 vLLM 里每个块只找到了四个投影模块。你说有七个，能指给我看另外三个去哪儿了吗？",
+          "answer": "可以看权重形状和前向的拆分位置。以单卡、没有额外填充的实现为例，把形状按 `[输出维,输入维]` 写，`qkv_proj` 是 `[6144,4096]`。一次矩阵乘法后，沿最后一维按 4096、1024、1024 切开，分别得到 Q、K、V。三个投影读同一份输入，合起来算就少了两个模块。\n\n同样，`gate_up_proj` 把两个 14336 维分支合成 28672 维，拆开后再做 SiLU 和逐元素乘法。另两个模块就是 `o_proj` 和 `down_proj`。因此按这种打包方式数，块内有四个投影模块，对应七个逻辑映射。把每块矩阵的元素加起来仍然一样。要回答实际发起了几次 GPU 计算，还得看运行时算子实现。",
+          "research_query": "site:docs.vllm.ai llama QKVParallelLinear MergedColumnParallelLinear gate_up_proj qkv_proj LlamaMLP",
+          "references": [
+            {
+              "title": "llama - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.11.2/api/vllm/model_executor/models/llama/"
+            }
+          ]
+        },
+        {
+          "question": "我把词嵌入和输出头绑在一起了，为什么遍历 state_dict 还是算出 80.3 亿？怎样确认真的共享了？",
+          "answer": "`state_dict()` 按模块路径保存状态。两个键可以指向同一块权重，里面也可能有持久缓冲区。我会先在未分片的模型上看 `head.weight is emb.weight`，再用 `sum(p.numel() for p in model.parameters())` 数独立的 Parameter 对象。若想列出挂在两个名字下的同一对象，可以用 `named_parameters(remove_duplicate=False)` 按对象身份分组。\n\n我在同尺寸的空权重模型里直接令 `head.weight=emb.weight`，按键累加仍是 8,030,261,248，按独立参数数则是 7,504,924,672，正好少了 `128256×4096`。若只做了 `copy_`，两份初值相同，之后能各自更新。共享时输出词表的打分照样要做，节省的是一份独立权重。",
+          "research_query": "site:docs.pytorch.org nn.Module named_parameters remove_duplicate state_dict parameters buffers weight tying",
+          "references": [
+            {
+              "title": "Module — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html"
+            }
+          ]
+        },
+        {
+          "question": "同一个 8B 模型把上下文从 8K 扩到 128K，位置编码和缓存都长了，这笔账该算在哪？",
+          "answer": "先看位置是怎么表示的。Llama 的 RoPE 按位置和频率算旋转角，再对 Q、K 的成对分量做旋转。实现可以预先生成一张更长的系数表，也可以按需算。调整频率规则或预计算长度都不需要给每个位置学习一个新向量。同一套权重能不能在长距离上保持效果，还要靠长上下文训练和评测来判断。\n\n缓存是另一笔运行时开销。这个配置按每元素 2 字节存完整 K、V，单条序列每位置 `2×32×8×128×2=131072` 字节。实际填满 8192 个位置要 1 GiB，填满 131072 个就要 16 GiB，模型仍是 8B。若换成可学习的绝对位置表，每新增一个位置才会确实多出 d 个参数。",
+          "research_query": "site:github.com meta-llama llama-models precompute_freqs_cis max_seq_len rope_scaling cache_k model.py",
+          "references": [
+            {
+              "title": "llama-models/models/llama3/model.py at main · meta-llama/llama-models · GitHub",
+              "url": "https://github.com/meta-llama/llama-models/blob/main/models/llama3/model.py"
+            }
+          ]
+        },
+        {
+          "question": "同事用代码数出来比你多了 1,376,256 个参数。没有显卡，也不想下载十几 GB 的权重，你会从哪里查起？",
+          "answer": "用模型配置在 `with torch.device(\"meta\"):` 下构造同结构的模块，只保留张量的形状和类型。按 `named_parameters()` 逐项列出名字、形状和 `numel()`，先看差额是否在每层重复。这里 `1376256÷32=43008`，很像每块多了几条一维向量。\n\n线性层若用了默认偏置，每个输出维要多一个数。注意力四个输出宽度合计 `4096+1024+1024+4096=10240`，前馈三个合计 `14336×2+4096=32768`，刚好凑成 43008。我在空权重模型里仅打开这七处偏置，总数就变为 8,031,637,504。最后核对实际参数名是否有这些 bias，避免只凭数字巧合下结论。",
+          "research_query": "site:docs.pytorch.org meta device construct model parameter shapes without allocating memory meta torch.device",
+          "references": [
+            {
+              "title": "Meta device — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/meta.html"
+            }
+          ]
+        },
+        {
+          "question": "一个系列为什么同时训练 8B 和 70B？能先训起来，等看见损失曲线再决定模型有多少参数吗？",
+          "answer": "常规稠密训练在初始化时就得确定层数、宽度、词表以及是否共享矩阵，优化器也要为这组参数建立状态。训练更新的是这些数的取值。中途想加宽或加层，需要设计权重迁移和继续训练方案，单靠多跑几步不会从 8B 长成 70B。\n\n决定规模时我会先拿几档小模型做预算实验。按稠密主干 `C≈6PD` 粗估，相同训练计算量下，70B 能看到的 token 数大约只有 8B 的 `8/70`。要结合可用优质数据和验证损失，判断预算更适合增加模型容量还是增加训练量。还要算训练以后的成本。若一项任务 8B 已经达标，常驻显存和大量请求的推理开销都可能让这个尺寸值得单独保留。",
+          "research_query": "site:arxiv.org Chinchilla compute optimal large language models size training tokens compute budget Hoffmann",
+          "references": [
+            {
+              "title": "Training Compute-Optimal Large Language Models",
+              "url": "https://arxiv.org/abs/2203.15556"
+            }
+          ]
+        },
+        {
+          "question": "照这套算法，Mixtral 8×7B 为什么既没到 56B，单个 token 激活的参数也小于 14B？",
+          "answer": "8 表示每个稀疏前馈层里有八个可供选择的专家。把整网各层共享的注意力、词表、归一化和路由器合记为 S，把每层各取一个同规格专家的参数加起来记为 E。模型只保存一套共享部分，所以总量是 `S+8E`。每个位置在每层只选两个专家，按同一口径算活跃量约为 `S+2E`。直接拿 7B 乘以 8 或 2，都会重复计算共享部分。\n\n这就解释了论文中约 47B 总参数和约 13B 活跃参数可以同时成立。算完整模型常驻要给全部专家留空间。估单个 token 的前馈计算只算实际选到的两个。换成一批 token，路由结果可能覆盖八个专家，此时整批实际读过的权重并集就会比单个位置大得多。",
+          "research_query": "site:arxiv.org Mixtral 8x7B 46.7 12.9 active parameters top 2 experts",
+          "references": [
+            {
+              "title": "Mixtral of Experts",
+              "url": "https://arxiv.org/abs/2401.04088"
+            }
+          ]
+        },
+        {
+          "question": "把四张卡上的权重元素数相加，比官网写的参数量多。怎么分清是多加载了参数，还是切分造成的？",
+          "answer": "先拿单机逻辑形状做对照，每个参数记录分片轴、全局有效范围和副本数。比如四卡把一个 `4096×4096` 权重按行均分，每卡拿到不同的 1024 行，相加就对。若每张卡都有同一条长度 4096 的 RMSNorm 增益，把四份都加上就多了 `3×4096`。每层两条再加末尾一条，这项差额就有 798,720。\n\n再看对齐填充。假设词表有 1010 行，补到 1024 后分四片，每片 256 行，物理上就多出 14 行。把分片映射回全局行号，去掉填充并对重复范围去重，再核对是否绑了输出头。若目标是算每张卡实际占用，副本和填充都要算进去，最后还要乘以各自的数据类型字节数。",
+          "research_query": "site:docs.vllm.ai vocab_parallel_embedding padded num_embeddings padding size tensor parallel vocab original size",
+          "references": [
+            {
+              "title": "vocab_parallel_embedding - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/api/vllm/model_executor/layers/vocab_parallel_embedding/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:github.com pytorch torchtune llama3_1_8b vocab_size 128256 14336 num_kv_heads 8 4096 num_layers | site:github.com/meta-llama llama3 model.py wq wo wk wv feed_forward attention_norm output nn.ModelArgs",
+      "references": [
+        {
+          "title": "PyTorch torchtune · Llama 3.1 8B 配置",
+          "url": "https://raw.githubusercontent.com/pytorch/torchtune/main/torchtune/models/llama3_1/_model_builders.py"
+        },
+        {
+          "title": "llama-models/models/llama3/model.py at main · meta-llama/llama-models · GitHub",
+          "url": "https://github.com/meta-llama/llama-models/blob/main/models/llama3/model.py"
+        }
+      ],
+      "spoken": "只知道层数 L 和隐藏维 d，可以用 `12Ld²` 粗估传统 Transformer 的主干，但精确值还取决于 KV 头数、前馈层宽度、词表和权重共享。Llama 3.1 8B 有 32 个解码器块。每块四个注意力投影、三个前馈投影，共 224 个逻辑线性层，加上输出词表投影是 225 个。所有独立参数合计 8,030,261,248 个。",
+      "detail": "这个模型 `d=4096`，32 个查询头，每头 128 维，8 个 KV 头合计只有 1024 维。Q 和 O 各有 `4096²` 个权重，K 和 V 各有 `4096×1024` 个，注意力一共 41,943,040 个。SwiGLU 的 gate、up、down 三个矩阵各有 `4096×14336` 个参数，合计 176,160,768 个。每块再加两份长度为 4096 的 RMSNorm 增益，不计偏置，每块正好 218,112,000 个。\n\n全模型有两张互不共享的词表矩阵，每张 `128256×4096`，再加末尾一次 RMSNorm。于是 `P=32×218112000+2×128256×4096+4096=8030261248`。Embedding 是查表，计入参数但没计为全连接层。RoPE 旋转系数和推理时生成的 KV 缓存也不属于这份参数量。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q36137",
+        "local:Q56992",
+        "local:GQ0828",
+        "infra:IG034-Q01",
+        "infra:IG080-Q08",
+        "infra:IG119-Q04",
+        "infra:IG135-Q02"
+      ]
+    },
+    {
+      "prompt": "给定头数 H、序列长 N、隐藏维 D 和层数 L，如何推导 Transformer 的计算量？N=2048、D=4096 时，开销最大的是哪一项？",
+      "title": "从矩阵尺寸找出长序列的计算拐点",
+      "probes": [
+        {
+          "question": "公式里 H 消掉了。那我把 32 个头拆成 64 个头，训练开销就完全一样吗？",
+          "answer": "先问拆头时固定的是哪一个宽度。如果总宽度 4096 固定，头从 32 增到 64，每头就从 128 维降到 64 维。每对位置做的点积数量翻倍，单个点积的长度减半，乘加总数保持不变，Q、K、V 的总投影宽度也没变。若仍然坚持每个头 128 维，投影输出就会涨到 8192 维，原先的抵消条件已经不成立。\n\n即使总宽度固定，归一化也要按头分别做。序列长 2048 时，要做 softmax 的行数从 `32×2048` 变成 `64×2048`，每行的长度没变。直接存下每头的分数矩阵还要两倍空间。实际内核的分块方式和向量化效率也可能随头维变化，所以主项相同只能说明大矩阵的乘加数相近。",
+          "research_query": "site:arxiv.org Attention is all you need multi-head attention cost reduced dimension per head h comparable",
+          "references": [
+            {
+              "title": "Attention Is All You Need · 每头维度与总计算量",
+              "url": "https://arxiv.org/pdf/1706.03762#page=5"
+            }
+          ]
+        },
+        {
+          "question": "解码器看不到未来，为什么有的报告还按完整方阵算？严格算下三角，这道题会变成多少？",
+          "answer": "把位置从 1 开始编号，第 i 行能看前 i 个键，所以一共只有 `1+2+…+N=N(N+1)/2` 对有效位置。每一对要做跨所有头合计 D 维的点积，再做 D 维的加权累加，按乘加算两次，就是 `2DN(N+1)`。代入题中尺寸约 34.38 GFLOPs，和投影、前馈一起算占约 4.00%。\n\n但给分数加掩码的时机很重要。先做完整 `QKᵀ` 再填负无穷，已经把未来位置算过了。分块内核可以整块跳过主对角线上方的区域，只对穿过对角线的块逐元素遮挡。这些边界块可能仍做了多余的乘加。比较报告时我会分别列出有效位置数和具体执行方式，避免拿两个口径相除。",
+          "research_query": "site:arxiv.org FlashAttention 2 causal mask triangular skip blocks 2x speedup causal",
+          "references": [
+            {
+              "title": "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+              "url": "https://arxiv.org/abs/2307.08691"
+            }
+          ]
+        },
+        {
+          "question": "有人说序列到 16K，注意力就超过前馈了。你刚才却用 6D 当拐点。这两个说法差在哪？",
+          "answer": "“注意力”有两个容易混用的范围。我先把四个投影拿出去，只比较位置间的两次乘法和前馈。令 `4N²D=16ND²`，得到 `N=4D`，也就是 16384。在这个长度它刚好追平前馈，但还有 `8ND²` 的投影，所以二次项只占总量的 40%。若把这四个投影也归入注意力模块，整个模块和前馈追平的点更早，在 `N=2D`。\n\n要问二次项什么时候占全块一半，右边就得写成 `24ND²`，解出来是 `N=6D=24576`。这三个数都基于完整方阵。改成只数有效因果位置，最后一个方程变成 `2DN(N+1)=24ND²`，要到 49151 个位置才追平。",
+          "research_query": "site:arxiv.org long context training attention dominates FLOPs sequence length 6 hidden size transformer context parallel",
+          "references": [
+            {
+              "title": "Scaling Context Requires Rethinking Attention",
+              "url": "https://arxiv.org/abs/2507.04239"
+            }
+          ]
+        },
+        {
+          "question": "把这道题换成 Llama 3.1 8B 的 GQA 和 SwiGLU，你算出的 6D 还成立吗？",
+          "answer": "GQA 里每四个查询头共用一个 KV 头，K、V 的投影宽度变成 `D/4`。因此 Q 和 O 合计 `4ND²`，K 和 V 合计 `ND²`。但四个查询头各有自己的向量，即使读取同一个键，也会给出四个分数，后面的概率和加权结果都可以不同。完整方阵的两次位置间乘法仍要 `4N²D`。\n\n前馈有三块矩阵，中间宽 14336，正好是 `3.5D`，需要 `6ND×3.5D=21ND²`。两个改动一起算，线性项从 24 变成了 `26ND²`，拐点变为 `6.5D=26624`。只看 KV 缓存缩了四倍，就断言长序列的二次计算也能缩四倍，会漏掉每个查询头仍需独立打分这一步。",
+          "research_query": "site:arxiv.org GQA query heads share K V attention scores memory bandwidth grouped query attention",
+          "references": [
+            {
+              "title": "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints",
+              "url": "https://arxiv.org/abs/2305.13245"
+            }
+          ]
+        },
+        {
+          "question": "二次项还不到一成，为什么我把 softmax 拆出来做，显存就先撑不住了？",
+          "answer": "乘法次数和中间结果的大小要分开看。一个头的每对位置只产出一个分数，但有 H 个头。取 `H=32,N=2048`，把一条样本的所有分数按两字节存下来就要 `32×2048²×2=256 MiB`。同样精度的一个隐藏状态 `[2048,4096]` 只需 16 MiB。再单独生成一份概率矩阵，若旧分数还活着，两者就要 512 MiB。\n\n我会先查内存快照，看看峰值时是否真的保留了 `[B,H,N,N]` 的中间量。若要保留精确注意力，可以分块在线更新每行最大值、指数和与加权输出，算完一块就丢掉分数。FlashAttention 利用的正是这个性质，避免把整张表写回显存。所有有效位置对仍参与运算，长序列的乘加量依旧是二次的。",
+          "research_query": "site:arxiv.org FlashAttention exact attention IO complexity materializing N squared reads writes HBM",
+          "references": [
+            {
+              "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+              "url": "https://arxiv.org/abs/2205.14135"
+            }
+          ]
+        },
+        {
+          "question": "实际时间线上 attention 比 MLP 还慢。举一个数值例子说明这和你的推导能同时成立，再说说你会怎么查。",
+          "answer": "举个假设，前馈的两次大矩阵乘法合起来能达到 200 TFLOP/s，做 549.76 GFLOPs 只用约 2.75 ms。注意力要来回读写分数、取最大值、做指数和归一化，若用两次乘法的工作量除以整段时间，折算下来只有 20 TFLOP/s，那 68.72 GFLOPs 就要约 3.44 ms。虽然运算少，实际速度差得更多。\n\n我会先确认时间线中 attention 的区间有没有把 QKV 投影也包进去，再按相同范围比较。对分数写回、softmax 和加权求和分别查实际搬运字节与计算单元利用率。若换成融合实现后读写下降、输出一致、这段时间明显缩短，就能解释原先慢在哪里。上述吞吐只是演算用的假设值。",
+          "research_query": "site:developer.nvidia.com transformer attention roofline FLOPs latency GPU arithmetic intensity memory bandwidth Nsight Compute",
+          "references": [
+            {
+              "title": "AI Model Co-Design: Hardware-Friendly LLM Design | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/ai-model-co-design-hardware-friendly-llm-design/?linkId=100000430616049"
+            }
+          ]
+        },
+        {
+          "question": "同样是 2048 个有效 token，一条长样本和四条各 512 的样本，放进同一个训练步要算一样多吗？",
+          "answer": "线性投影和前馈按位置独立做，只要没有额外补齐，总行数都是 2048，工作量相同。对彼此独立的四条样本，注意力只需在各自内部打分。按完整方阵数，一条长样本每头有 `2048²=4194304` 对，四条短样本共 `4×512²=1048576` 对，只占四分之一。\n\n拼接方式决定了这份节省能否兑现。给变长注意力内核传入累计长度 `[0,512,1024,1536,2048]`，它可以直接跳过跨样本的区域。如果先做整张 2048 的方阵，再用块对角掩码把样本隔开，语义虽然对了，乘法可能没省。若连边界都没告诉内核，后面的样本还会错误地读到前面的内容。",
+          "research_query": "site:docs.nvidia.com megatron core packed sequences sum of squares attention FLOPs cu_seqlens padding | site:docs.nvidia.com NeMo packing sequences attention squared sum cu_seqlens complexity",
+          "references": [
+            {
+              "title": "Sequence Packing — NVIDIA NeMo Framework User Guide",
+              "url": "https://docs.nvidia.com/nemo-framework/user-guide/25.07/sft_peft/packed_sequence.html"
+            }
+          ]
+        },
+        {
+          "question": "把上下文拉到 128K，FlashAttention 也用上了，算力还是不够。如果只看最近 4096 个位置，能省多少？",
+          "answer": "令窗口 W 包含当前位置。前 W 行分别能看 1 到 W 个键，之后每行固定 W 个。于是 `N≥W` 时总对数是 `NW−W(W−1)/2`，固定 W 后对 N 呈线性增长。代入 `N=131072,W=4096`，和全因果的 `N(N+1)/2` 比，只剩约 6.15% 的位置对。这是注意力两次乘法的比例，投影和前馈仍要做。\n\n代价是单层最后一个位置读不到开头。堆叠 L 层可以让信息沿局部连接传播，连续窗口理论上最多覆盖 `1+L(W−1)` 个输入位置，能连通也不保证早期细节会被保留。若任务要跨文档精确引用，我会按证据距离测召回，必要时保留周期性的全局层，并分开估算两种层的开销。",
+          "research_query": "site:arxiv.org sliding window attention Mistral 7B context multiple layers receptive field W k",
+          "references": [
+            {
+              "title": "Mistral 7B",
+              "url": "https://arxiv.org/abs/2310.06825"
+            }
+          ]
+        },
+        {
+          "question": "你推的是整段前向。如果已经缓存了 2048 个位置，现在只喂一个新 token，那个二次项还在吗？",
+          "answer": "单步只新增一行查询，和历史 2048 行以及自己的键打分，然后用这些概率加权 2049 个值。两次矩阵乘法从处理整张方阵变成 `4×2049×D`，D 为 4096 时约 3357 万次浮点运算。投影和前馈也只处理这一行，标准结构合计 `24D²`，约 4.03 亿次。单步对历史长度是线性的。\n\n如果连续喂入 M 个新位置，历史每步增加一个。各步访问的位置数加起来是 `2048M+M(M+1)/2`，所以整段生成累计起来仍含有关于 M 的二次项。缓存省掉了旧行重新通过各层的计算，每一步读取越来越长的历史 K、V 仍可能花掉很多时间。",
+          "research_query": "site:arxiv.org KV cache incremental decoding single query length linear attention complexity transformer inference",
+          "references": [
+            {
+              "title": "Reducing Transformer Key-Value Cache Size with Cross-Layer Attention",
+              "url": "https://arxiv.org/abs/2405.12981"
+            }
+          ]
+        },
+        {
+          "question": "你把词表投影略掉了。如果我要给整段提示词打分，和只想生成下一个词相比，到底漏算了多少？",
+          "answer": "主干最后给出 `[N,D]` 个隐藏特征。若需要每个位置的完整词表分数，把它乘上 `[D,V]` 的权重就要 `2NDV` 次浮点运算。若只要下一词分布，可以先取最后一行再做词表投影，工作量变成 `2DV`。这一步在整个主干之后做一次，不随块数 L 重复。\n\n取 `V=128256,D=4096,N=2048`，算所有行约 2.15 TFLOPs，只算最后一行约 1.05 GFLOPs，相差 2048 倍。若返回所有行再在 Python 端切最后一行，前面的投影已经执行完了。做提示词对数概率时则要按标签错位关系保留相应的预测行，例如给第 20 个词打分，使用第 19 个位置的输出。",
+          "research_query": "site:arxiv.org Chinchilla FLOPs final unembedding output vocabulary language model logits transformer table A4 | site:huggingface.co docs transformers llama logits_to_keep last token logits long sequences only needed inference",
+          "references": [
+            {
+              "title": "Llama · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/model_doc/llama"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org transformer 24 s h^2 4s^2h FLOPs attention Megatron training h 6h self attention | site:github.com/NVIDIA/Megatron-LM num_floating_point_operations attention_term mlp_term sequence length flops training.py",
+      "references": [
+        {
+          "title": "Efficient Transformers: A Survey",
+          "url": "https://arxiv.org/pdf/2009.06732#page=4"
+        },
+        {
+          "title": "Efficient Transformers: A Survey",
+          "url": "https://arxiv.org/pdf/2009.06732#page=5"
+        }
+      ],
+      "spoken": "先按一条序列、标准多头注意力、四倍宽的两层前馈、完整注意力矩阵来数。一次乘加算两次浮点运算，前向主项是 `L(24ND²+4N²D)`。题里的 N 只有 D 的一半，前馈最大，约占 61.5%。生成注意力分数和用概率加权 V 这两项合起来才占 7.69%。",
+      "detail": "矩阵 `[m,k]×[k,n]` 大约要 `2mkn` 次浮点运算。每层 Q、K、V、O 是四次 `[N,D]×[D,D]`，共 `8ND²`。前馈升到 4D 再降回来，两次各 `8ND²`。每个头的维度 `d=D/H`，算 `QKᵀ` 需要 `2N²d`，算 `PV` 也一样。加总 H 个头，正好是 `4N²D`。\n\n代入后，单层四个投影约 274.88 GFLOPs，前馈 549.76 GFLOPs，注意力两次乘法 68.72 GFLOPs。二次项与所有线性项之比为 `N/(6D)=1/12`。这份估算只数块内矩阵乘法，省略了 softmax、归一化、激活和块外的词表投影。若内核跳过未来位置，二次项还会更小。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q53856",
+        "local:Q53858",
+        "local:Q53860",
+        "local:GQ0828",
+        "infra:IG080-Q08",
+        "infra:IG135-Q02"
+      ]
+    },
+    {
+      "prompt": "做一次 8B 模型的监督微调，怎样从参数量和 token 数估出训练成本、显存和 MFU？上线推理又该怎么算？",
+      "title": "从一次 SFT 训练推算成本与设备利用率",
+      "probes": [
+        {
+          "question": "6P 里的 6 能从一个线性层的前向和反向推出来吗？把所有参数都乘 6 容易漏算或多算什么？",
+          "answer": "令权重 `W` 大小为 `[d,m]`，共有 `P=dm` 个元素。一行输入算 `y=xW` 需要约 `2dm` 次浮点运算。给定上游梯度 g，回传输入要算 `gWᵀ`，权重梯度要累加 `xᵀg`，两者各约 `2dm`。前向一次加反向两次，就得到 `6dm`。把每层按位置重复使用的稠密权重合起来才有 `6P`。\n\n输入词嵌入通常只取一行，若权重独立，把整张表算成一次矩阵乘法会高估。反过来，注意力里的 `QKᵀ` 和 `PV` 没有自己的可学习矩阵，却随上下文变长迅速变贵。冻结层、稀疏专家和只选部分位置算输出头，也都要按实际执行的矩阵乘法修正。",
+          "research_query": "site:arxiv.org scaling laws neural language models backward pass twice forward 6N training compute tokens Kaplan",
+          "references": [
+            {
+              "title": "Scaling Laws for Neural Language Models",
+              "url": "https://arxiv.org/abs/2001.08361"
+            }
+          ]
+        },
+        {
+          "question": "训练时 nvidia-smi 几乎一直显示 100%，你算出的 MFU 却只有 40%。剩下的 60% 时间显卡在做什么？",
+          "answer": "不能把这 60 个百分点直接换成空闲时间。NVML 的 GPU 利用率统计采样窗口里有内核运行的时间占比。一个持续搬数据的内核、一个等待通信的内核和把矩阵乘法单元用满的内核，都可能让这一项接近 100%。MFU 衡量的是每秒推进了多少模型所需的有效运算，相对于选定峰值能做到几成。\n\n举例说，若整个窗口都有内核，其中八成时间做有效矩阵乘法，实际速度只有峰值的一半，剩余时间完全在做搬运，MFU 就可能只有 40%。我会在同一段稳定训练步上标出计算、通信与优化器更新，先看关键路径上是否有等待，再对主要矩阵乘法查实际形状和吞吐，才能判断该改并行方式还是算子本身。",
+          "research_query": "site:docs.nvidia.com nvidia-smi GPU utilization percent of time one or more kernels sampling period",
+          "references": [
+            {
+              "title": "nvmlUtilization_t — NVML API Reference Guide",
+              "url": "https://docs.nvidia.com/deploy/nvml-api/620/api/structnvmlUtilization__t.html"
+            }
+          ]
+        },
+        {
+          "question": "一条 SFT 样本有 1500 个提示词 token 和 500 个回答 token，只对回答算损失。训练预算应该按 500 还是 2000 算？",
+          "answer": "普通全量因果微调里，我会按 2000 个实际输入位置估主干，另外记录约 500 个监督目标。把提示词的标签置为忽略值，只是去掉这些位置直接贡献的交叉熵。回答位置还会读取提示词的键和值，所以提示词要先经过前向，回答的梯度也能沿注意力连接传回去。\n\n比如一秒处理 10 条这样的样本，主干推进约 2 万个有效输入位置，提供约 5000 个监督目标。用后一个数代进 `6P` 会把主干工作量低估约四倍。若实现把输出头限制在需要预测回答的位置，就单独缩减词表投影那一项。若还填充到 2048，额外算掉的 48 个空位也要和真实数据吞吐分开记。",
+          "research_query": "site:huggingface.co docs trl SFTTrainer assistant_only_loss completion_only_loss packing tokens prompt total labels ignore",
+          "references": [
+            {
+              "title": "SFT Trainer · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/v1.7.0/en/sft_trainer"
+            }
+          ]
+        },
+        {
+          "question": "八张卡开两路张量并行，每个数据副本一次放两条，累积四次才更新。为什么同事算出来的 token 吞吐正好是你的两倍？",
+          "answer": "八张卡里每两张协作处理同一份输入，只有 `8÷2=4` 个数据副本。一次更新所见的独立样本数是 `2×4×4=32`。假设每条跑满 2048 个位置，一步就是 65,536 个 token。如果把每张卡读到的输入行数都相加，就把同一组张量并行里的样本记了两遍，得到 131,072。\n\n计时还要覆盖这四次前向反向、最后的同步和参数更新。假如一步花 3.2 秒，全局是 `65536÷3.2=20480 token/s`。算 MFU 时分子用这一次全局吞吐，分母用八张卡的总峰值。若样本变长，可以在每个数据副本只选一个代表进程，累加该步所有微批的有效长度。",
+          "research_query": "site:docs.nvidia.com Megatron Core global batch size micro batch gradient accumulation data parallel tensor parallel size",
+          "references": [
+            {
+              "title": "Batching — NVIDIA NeMo Framework User Guide",
+              "url": "https://docs.nvidia.com/nemo-framework/user-guide/24.12/nemotoolkit/nlp/nemo_megatron/batching.html"
+            }
+          ]
+        },
+        {
+          "question": "改成只给每层的 Q 和 V 加 rank 16 的 LoRA。可训练参数还剩多少，能用这个数乘 6 估开销吗？",
+          "answer": "以 32 层、隐藏维 4096、V 的输出宽度 1024 为例。一个 `d_in×d_out` 的矩阵旁边加两个低秩矩阵，新增 `r(d_in+d_out)` 个参数。Q 增加 `16×8192=131072`，V 增加 `16×5120=81920`，合计 `32×212992=6815744`。假设没有别的可训练项，只需要给这约 682 万个参数保存梯度和优化器状态。\n\n但基座仍需参与前向。要给较早层的适配器求梯度，信号还要穿过后面的冻结层，通常仍会算 `gWᵀ`，只省掉基座的权重梯度。对需要回传输入的冻结稠密矩阵，前后合计更接近 `4P`，还要另加低秩分支与注意力。用 `6×682万` 会漏掉大部分计算。",
+          "research_query": "site:arxiv.org LoRA low rank adaptation frozen weights parameters trainable matrices B A overhead",
+          "references": [
+            {
+              "title": "LoRA: Low-Rank Adaptation of Large Language Models",
+              "url": "https://arxiv.org/abs/2106.09685"
+            }
+          ]
+        },
+        {
+          "question": "打开激活重算以后，统计到的每秒浮点运算更多，训练反而变慢。汇报 MFU 时要把多做的前向算进去吗？",
+          "answer": "MFU 的分子按完成同样训练任务所需的模型计算来定。为了少存激活，在反传中额外重做的前向不会多训练一个 token，所以不加进这个分子。如果想知道芯片实际执行了多少浮点运算，可以另报包含重算的硬件 FLOPs 利用率。PaLM 论文就分别给过这两项，540B 模型计入注意力时 MFU 为 46.2%，包含重算的硬件估计为 57.8%。\n\n简化一下，原先每个位置做 `6P`，现在多做 `2P`，每秒处理的位置降到原来的 90%。有效吞吐变成原来的 0.9，实际矩阵运算速率却会变成 `0.9×8/6=1.2` 倍。要判断重算值不值得，还得看省出的显存能否让更大的微批跑得更快。",
+          "research_query": "site:arxiv.org PaLM rematerialization MFU HFU 46.2 57.8 activation recomputation",
+          "references": [
+            {
+              "title": "PaLM 第 66 页 · MFU、硬件 FLOPs 与激活重算",
+              "url": "https://arxiv.org/pdf/2204.02311#page=66"
+            }
+          ]
+        },
+        {
+          "question": "八卡平摊后每张卡的模型状态才 16 GB。为什么第一轮前向和反向都过了，到 optimizer.step() 才显存溢出？",
+          "answer": "我会先核实到底分片了哪些状态，再看第一次更新前后的存活张量。Adam 常在第一次见到梯度时才创建一阶和二阶矩。假如实际用的是普通数据并行，80 亿参数的两份 FP32 状态就要每卡 64 GB。此时权重和梯度还没释放，哪怕刚完成反向时看上去还有空间，更新也可能装不下。\n\n即使确实做了全分片，更新时的类型转换、分组运算临时张量也可能抬高峰值。我会把第一次更新和第二次更新分开采集内存快照，核对 `optimizer.state` 中张量的形状、类型和所在设备。一次增加且长期保留的是状态，更新期间短暂冒出的才是临时开销，两者对应的解决办法不同。",
+          "research_query": "site:docs.pytorch.org Adam foreach peak memory intermediates optimizer step CUDA memory state initialized",
+          "references": [
+            {
+              "title": "How to save memory by fusing the optimizer step into the backward pass — PyTorch Tutorials 2.15.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/optimizer_step_in_backward_tutorial.html"
+            }
+          ]
+        },
+        {
+          "question": "部署时 BF16 权重常驻显存，为什么你估单步解码延迟时还要把 16 GB 算进访存量？一批放八条能省多少？",
+          "answer": "常驻显存省去了每步从主机搬模型的过程。真正执行乘法时，各层仍然要把权重从显存或片上缓存送给计算单元。对远大于片上缓存的稠密模型，假设每步参与计算的权重约 16 GB，按每块只从显存读一次、有效带宽 2 TB/s 估，光这部分传输就要约 8 ms。\n\n八条请求一起解码时，同一块权重能和八行输入相乘。理想情况下整批仍只读 16 GB，平均每个新 token 分摊 2 GB。每条请求都要等这一批完成，所以不能把单条延迟也直接除以八。若上下文很长，每条请求还得读自己的历史 K、V，这部分随批量增加，在大批量下可能反而成为主要流量。",
+          "research_query": "site:arxiv.org efficient scaling transformer inference batch one weight bandwidth KV cache model parameter bytes memory attention Shazeer",
+          "references": [
+            {
+              "title": "Efficiently Scaling Transformer Inference",
+              "url": "https://arxiv.org/abs/2211.05102"
+            }
+          ]
+        },
+        {
+          "question": "服务启动后实际分给 KV 缓存的空间是 20 GiB。客户要 8K 输入再生成 2K，能不能承诺二十路同时跑满？",
+          "answer": "按 32 层、8 个 KV 头、每头 128 维、K 和 V 各两字节来算，单条序列每个位置要 `32×8×128×2×2=128 KiB`。20 GiB 可以放 163,840 个位置。只算 8192 的输入，确实能同时放 20 条，但这会把缓存填满，继续解码就得为新位置腾空间。\n\n按每条预留 `8192+2048=10240` 个位置，需要 1.25 GiB，二十条合计 25 GiB。没有共享、卸载或抢占时，这个池子理论上只够 16 条满长请求。即便第一个生成词由预填充直接采出，少记一个位置也改变不了结论。我会按实际块数和向上取整后的每条用量再验算一次，最后用满长压测判断延迟能否达标。",
+          "research_query": "site:docs.vllm.ai KV cache memory available blocks max concurrency tokens GPU memory profiling kv_cache_memory_bytes",
+          "references": [
+            {
+              "title": "cache - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/api/vllm/config/cache/"
+            }
+          ]
+        },
+        {
+          "question": "按稳定吞吐只要 13.89 小时，为什么排期时你却留了将近 17 个小时？怎么让这个估计有依据？",
+          "answer": "我会用一段包含多次评测和存盘的试跑，记录从启动到结束的墙钟时间，再看最后保留下来的训练进度。假如平均每推进 50 分钟有效训练，就有 10 分钟用于评测、同步保存、恢复或重跑丢失的步骤，那么真正推进训练的时间占比就是 `50/60`。稳态需要 50,000 秒，换成作业时长就是 `50000÷(50/60)=60000` 秒，即 16 小时 40 分钟。\n\n八张卡全程占用对应约 133.3 卡时。异步保存若和训练重叠，只加它实际拖慢进度的部分。若原先的吞吐已经用包含评测和存盘的完整墙钟时间算过，就不能再除一次。数据长度变化很大时，我还会按长度分组试跑，分别估时再求和。",
+          "research_query": "site:arxiv.org goodput training interruptions checkpoint overhead job productive training time ML goodput Google | site:cloud.google.com goodput training checkpoint badput step interruptions accelerator",
+          "references": [
+            {
+              "title": "AI Hypercomputer enhancements for the developer | Google Cloud Blog",
+              "url": "https://cloud.google.com/blog/products/compute/ai-hypercomputer-enhancements-for-the-developer"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org PaLM model FLOPs utilization MFU 6N tokens achieved hardware FLOPs utilization rematerialization | site:nvidia.com A100 80GB 312 BF16 tensor core TFLOPS 624 sparsity | site:deepspeed.readthedocs.io memory mixed precision optimizer 16 bytes adam grad fp32 copy",
+      "references": [
+        {
+          "title": "PaLM: Scaling Language Modeling with Pathways",
+          "url": "https://arxiv.org/abs/2204.02311"
+        },
+        {
+          "title": "NVIDIA A100 | NVIDIA",
+          "url": "https://www.nvidia.com/en-us/data-center/a100//"
+        },
+        {
+          "title": "Memory Requirements — DeepSpeed 0.20.5 documentation",
+          "url": "https://deepspeed.readthedocs.io/en/latest/memory.html"
+        },
+        {
+          "title": "Efficiently Scaling Transformer Inference",
+          "url": "https://arxiv.org/abs/2211.05102"
+        }
+      ],
+      "spoken": "我先问是全量微调还是只训适配器。以 80 亿参数的稠密模型全量 SFT 为例，前向和反向每处理一个 token 粗算 `6P` 次浮点运算。用全局 token 吞吐乘上这个数，再除以所有卡同精度的稠密峰值，就能估 MFU。显存要另外算，训练要保留梯度和优化器状态，服务推理则要给并发请求留下缓存空间。",
+      "detail": "举个预算例子，假定 8 张 A100 做 BF16 训练，稳定吞吐合计 20,800 token/s。近似有效算力是 `6×8×10⁹×20800=998.4 TFLOP/s`，除以 `8×312 TFLOP/s` 得到 40%。若共处理 10.4 亿个位置，就需 50,000 秒，约 13.89 小时或 111.1 卡时，另加评测和存盘耗时。长序列还要补算位置之间的注意力。\n\n若权重和梯度各 2 字节，另有 FP32 主权重和两份 FP32 动量，每参数共 16 字节，整套状态约 128 GB。八卡全分片时平均每卡 16 GB，还要容纳激活、临时聚合和工作区。推理只放一份 BF16 权重约 16 GB，再按实际层数、KV 头数和驻留位置数另加缓存。这里 GB 按十进制计。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q54516",
+        "local:GQ0828",
+        "infra:IG034-Q01",
+        "infra:IG080-Q08"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "Transformer · 注意力与前馈结构",
+      "https://arxiv.org/abs/1706.03762"
+    ],
+    [
+      "Llama 2 · 模型配置",
+      "https://arxiv.org/abs/2307.09288"
+    ],
+    [
+      "GQA · KV 投影宽度",
+      "https://arxiv.org/abs/2305.13245"
+    ],
+    [
+      "PaLM · MFU 定义",
+      "https://arxiv.org/abs/2204.02311"
+    ],
+    [
+      "ZeRO · 训练状态与分片",
+      "https://arxiv.org/abs/1910.02054"
+    ],
+    [
+      "vLLM · Metrics",
+      "https://docs.vllm.ai/en/latest/design/metrics/"
+    ],
+    [
+      "NVIDIA NCCL Developer Guide",
+      "https://docs.nvidia.com/deeplearning/nccl/"
+    ]
+  ]
+}

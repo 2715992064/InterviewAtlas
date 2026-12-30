@@ -1,1 +1,311 @@
-@site/data/infra/p67d9df9b0d25ef6d48ae.json
+{
+  "id": "point:p67d9df9b0d25ef6d48ae",
+  "title": "CPU GPU 架构与调度",
+  "questions": [
+    {
+      "prompt": "在 Kubernetes 集群里调度 GPU 任务，和给普通 CPU 工作负载分配资源有什么区别？",
+      "title": "Kubernetes 中的 GPU 任务放置与资源碎片",
+      "probes": [
+        {
+          "question": "容器只需要半个 CPU 和一张 GPU，资源字段怎么写？为什么不能也给 GPU 写个 `500m`？",
+          "answer": "假设集群已通过设备插件公布 `nvidia.com/gpu`，并按整卡独占分配。下面是容器的资源片段，CPU request 为半个核的调度份额，GPU 只写 limit 时会用相同值作为 request。\n\n```yaml\nresources:\n  requests:\n    cpu: 500m\n  limits:\n    nvidia.com/gpu: 1\n```\n\n在这种模式下，GPU 是整数计数的扩展资源。若 GPU 的 request 和 limit 都写，二者必须相等。`500m` 不能把物理 GPU 自动切成两份，也没有规定显存或计算单元各占一半。需要共享时，先看集群实际公布的是整卡、硬件分区还是共享资源，再申请对应的资源名称和数量。",
+          "research_query": "site:kubernetes.io Schedule GPUs requests limits equal extended resource fractional GPU Kubernetes device plugin cpu 500m",
+          "references": [
+            {
+              "title": "Schedule GPUs | Kubernetes",
+              "url": "https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/"
+            }
+          ]
+        },
+        {
+          "question": "同一节点混装了 24 GiB 和 80 GiB 两种卡，模型至少要 48 GiB。给节点打个“有 80 GiB 卡”的标签就稳了吗？",
+          "answer": "标签只证明节点上有这种卡。若插件把两种卡都计入 `nvidia.com/gpu`，大卡可能已分给别的 Pod，调度器仍看见节点还有一张空闲 GPU。节点条件与设备选择之间缺了一步，结果可能是 Pod 成功落下去，模型加载时才发现显存不足。\n\n可选做法是把卡型拆成同构节点池，或让插件按设备规格公布不同的可申请资源。若集群使用 DRA，且驱动在 `ResourceSlice` 中公布了单设备显存等属性，可以通过 `DeviceClass` 和 `ResourceClaim` 选择满足条件的设备。这里要查驱动具体公布的字段和单位，区分设备总容量、可分配分区和实时剩余显存。",
+          "research_query": "site:kubernetes.io dynamic resource allocation GPU device attributes memory ResourceClaim deviceClass CEL selectors capacity | site:kubernetes.io ResourceSlice ResourceClaim device class GPU CEL device attributes dynamic resource allocation",
+          "references": [
+            {
+              "title": "DRA API Objects | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/dra-api/"
+            },
+            {
+              "title": "Device Capacity Sharing and Partitioning | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/capacity-sharing/"
+            }
+          ]
+        },
+        {
+          "question": "一张 80 GiB 的 GPU 被插件配置成 4 个共享名额，是不是每个容器都保证有 20 GiB？",
+          "answer": "如果用的是 NVIDIA 设备插件的时间切片，4 个名额只是让调度器可以把多个任务放到同一张物理卡上。它们共享底层显存，没有自动划出四个互相隔离的 20 GiB 地址容量。一个容器先占了 60 GiB，另外三个即使都调度成功，也可能在加载或突发请求时分配失败。\n\n如果业务要求更明确的显存和故障隔离，我会先确认 GPU 支持哪些 MIG 规格，再按真实分区申请。MIG 的可选大小和计算资源由具体型号决定，不能照着总显存任意等分。对偶尔运行、可以容忍互相影响的小任务，时间切片才更有吸引力。",
+          "research_query": "site:docs.nvidia.com GPU operator time slicing sharing MIG no memory error isolation replicas GPU request oversubscription",
+          "references": [
+            {
+              "title": "Time-Slicing GPUs in Kubernetes — NVIDIA GPU Operator",
+              "url": "https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/25.9.2/gpu-sharing.html"
+            }
+          ]
+        },
+        {
+          "question": "调度器已经选中节点，GPU 数量和 CPU 核数也都够，为什么 kubelet 还能因为拓扑拒绝这个 Pod？",
+          "answer": "调度器看到的可能是整台机器的可分配总量。假设 Pod 需要 8 个独占 CPU 核和一张 GPU，NUMA 0 上有目标 GPU 但只剩 4 个可独占核，NUMA 1 有 12 个核却没有这张卡。总数满足，放在同一个 NUMA 域里的组合却不存在。\n\n启用了相应的 CPU、设备管理和拓扑提示后，kubelet 的 Topology Manager 会合并各资源提供的候选 NUMA 集合。若采用 `single-numa-node` 且没有共同的合适节点，就可能在准入阶段拒绝。排查要同时看调度事件、kubelet 准入原因和各 NUMA 域的剩余资源。放宽策略能换来可放置性，但可能增加跨插槽访问。",
+          "research_query": "site:kubernetes.io topology manager single numa node device manager CPU manager hint provider kubelet pod admission GPU NUMA",
+          "references": [
+            {
+              "title": "Control Topology Management Policies on a node | Kubernetes",
+              "url": "https://kubernetes.io/docs/tasks/administer-cluster/topology-manager/"
+            }
+          ]
+        },
+        {
+          "question": "两个作业各要 8 个单卡进程，集群现在空 8 张卡。为什么各启动 4 个反而可能让 8 张卡全部闲着？",
+          "answer": "如果每个训练作业都要求 8 个 rank 才能建立通信组，各起 4 个就会互相占住对方缺的资源。进程都在等剩余成员加入，没有一个能开始有效训练。普通逐 Pod 放置无法只凭单个请求知道这 8 个进程之间的启动依赖。\n\n可以把一个作业的这 8 个 Pod 声明成一组，使用支持成组调度的实现。对于启用了相应 Workload API 和功能开关的 Kubernetes，可以用 gang 策略指定 `minCount=8`，当前只让一组占用资源。若程序只需 4 个成员就能弹性启动，门槛才可以相应降低。调度成组成功也不保证容器同时就绪，镜像拉取和训练进程会合仍要处理。",
+          "research_query": "site:kubernetes.io gang scheduling minCount PodGroup basic scheduling Kubernetes GenericWorkload all or nothing minCount distributed training",
+          "references": [
+            {
+              "title": "Gang Scheduling | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/scheduling-eviction/gang-scheduling/"
+            }
+          ]
+        },
+        {
+          "question": "16 卡训练可以落在同一机架的两台机器，也可以落在不同机架。怎样把这个要求交给调度系统，同时避免排队太久？",
+          "answer": "先把不能妥协的条件和性能偏好分开。比如每个进程组都必须拿到完整的单机 8 卡，先用两个各申请 8 卡的工作 Pod 表达这个要求。机架内网络更快，但跨机架也能跑，就把同机架作为优先条件。若程序必须访问同一个受限网络域，才把这个域设为硬约束。\n\n用 Kueue 的拓扑感知调度时，管理员需要先用真实的机架和分区标签建立拓扑与对应资源规格。提交方可以通过 PodSet 的 preferred 或 required 拓扑注解表达差别。如果跨机架训练预计多花 20 分钟，而等同机架卡位要 2 小时，软偏好更可能让作业提前完成。",
+          "research_query": "site:kueue.sigs.k8s.io topology aware scheduling rack block resource flavor required preferred PodSet training network domain",
+          "references": [
+            {
+              "title": "Topology-Aware Scheduling | Kueue",
+              "url": "https://kueue.sigs.k8s.io/v0.20/docs/concepts/topology_aware_scheduling/"
+            }
+          ]
+        },
+        {
+          "question": "排在最前面的训练需要 8 张卡，队列目前只够分 4 张。后面的两个单卡短任务该不该先跑？",
+          "answer": "要看队列承诺了什么。假设同一队列、相同优先级，Kueue 的 `StrictFIFO` 会让暂时放不下的老作业挡住后续作业。`BestEffortFIFO` 则允许符合当前配额的短任务先获准运行。后者能减少空闲，但若短任务源源不断，8 卡作业可能一直凑不齐所需资源。\n\n我会再看剩余 4 张卡预计何时释放，以及短任务能否按时退出。若十分钟后大作业就能启动，两个两分钟的小任务适合先跑。若小任务实际可能占一天，先准入就会推迟大作业。`BestEffortFIFO` 本身不会替你保证运行时长，若需要保证大任务的启动时间，还要配合资源保留、时限或可中断策略。",
+          "research_query": "site:kueue.sigs.k8s.io ClusterQueue BestEffortFIFO StrictFIFO smaller workloads bypass head queue borrowing cohort preemption",
+          "references": [
+            {
+              "title": "Cluster Queue | Kueue",
+              "url": "https://kueue.sigs.k8s.io/docs/concepts/cluster_queue/"
+            }
+          ]
+        },
+        {
+          "question": "在线推理突然要扩两张卡，已经给了最高优先级，为什么抢占训练任务后还要等几十秒？",
+          "answer": "抢占首先是调度决定，设备真正释放发生在被抢占的 Pod 退出之后。训练进程收到终止信号，可能要写检查点、等待其他成员结束并销毁设备上下文。Kubernetes 还会给被抢占者优雅终止时间。即使待调度 Pod 出现 `nominatedNodeName`，也只能说明有候选节点，不能把它当成已经拿到可服务的 GPU。\n\n我会把时间线拆到被抢占任务退出、新容器开始、权重加载和就绪探针成功。若在线服务要求几秒内扩容，而单次模型加载就要半分钟，单靠调整优先级无法满足这个目标。可以保留少量热副本，让支持快速保存与恢复的训练作业承担可抢占部分。",
+          "research_query": "site:kubernetes.io priority preemption GPU preemption graceful termination victim pods nominatedNodeName scheduling limits workload",
+          "references": [
+            {
+              "title": "Pod Priority and Preemption | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/"
+            }
+          ]
+        },
+        {
+          "question": "一台 8 卡节点掉了一张卡，为什么看起来容量还是 8，但新任务只按 7 张卡调度？原来的任务会自己迁走吗？",
+          "answer": "设备插件通过 `ListAndWatch` 向 kubelet 报告设备及健康状态。某个设备变为不健康时，节点的 `allocatable` 会相应减少，用来限制新任务的分配。`capacity` 仍然可以显示原来的总数。剩余实际可申请量还要扣掉已有请求，因此不能看到 7 就认为眼下还能再启动 7 个单卡 Pod。\n\n已经用到故障设备的 Pod 不会因此自动热迁移到健康 GPU。我会通过设备标识和 Pod 分配信息找出受影响的进程，结合设备错误记录判断是单卡还是链路问题。推理副本先让流量退出故障实例，分布式训练则按作业的恢复机制重启相应成员或整组，避免一边重试一边继续分配坏卡。",
+          "research_query": "site:kubernetes.io device plugins ListAndWatch unhealthy allocated devices existing pods allocatable capacity kubelet GPUs",
+          "references": [
+            {
+              "title": "Device Plugins | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/device-plugins/"
+            }
+          ]
+        },
+        {
+          "question": "两台 8 卡机器各自还剩 8 张和 2 张卡，新来一个双卡训练。为什么你反而会把它放在更满的机器上？",
+          "answer": "假设两台机器型号相同，第二台空着的两张卡互联也满足要求。把新任务塞到第二台，剩余状态为 `[8,0]`，还能立刻接一个单机八卡任务。若放在第一台，剩余状态为 `[6,2]`，空闲总数同样是 8，却没有节点能容纳整组。这里希望保留的是未来能放下大作业的组合。\n\n在 Kubernetes 里可以为 `NodeResourcesFit` 配置 `MostAllocated` 或 `RequestedToCapacityRatio`，把 GPU 扩展资源纳入打分。打分只能在已满足硬条件的节点中排序。若第二台的卡跨慢链路、主机内存不足，或两个在线副本需要分散故障风险，我就不会只为了填满节点而选择它。",
+          "research_query": "site:kubernetes.io bin packing MostAllocated RequestedToCapacityRatio extended resources GPU scheduler ResourceAllocationRatio",
+          "references": [
+            {
+              "title": "Resource Bin Packing | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/scheduling-eviction/resource-bin-packing/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:kubernetes.io schedule GPUs extended resources request limits CPU milli CPU resource units GPU plugin | site:kubernetes.io manage resources containers CPU 500m 1 CPU units requests scheduler fractional | site:kubernetes.io workload gang scheduling minCount podgroup co-scheduling Kubernetes gpu distributed jobs",
+      "references": [
+        {
+          "title": "Schedule GPUs | Kubernetes",
+          "url": "https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/"
+        },
+        {
+          "title": "Resource Management for Pods and Containers | Kubernetes",
+          "url": "https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/"
+        },
+        {
+          "title": "PodGroup Scheduling Policies | Kubernetes",
+          "url": "https://kubernetes.io/docs/concepts/workloads/workload-api/policies/"
+        }
+      ],
+      "spoken": "普通 CPU 任务可以申请 `500m` 这样的份额，调度器按资源请求量找能容纳它的节点。常见的整卡 GPU 设备插件按整数个设备分配。对 GPU 任务，还得判断具体卡型、单卡显存和互联是否满足要求。分布式训练往往需要一组进程同时拿到资源才能开始有效计算。",
+      "detail": "假设四台机器各空 2 张卡。一个要求单机 8 卡的 Pod 仍然放不下，因为 Kubernetes 不会把同一个 Pod 横跨四个节点。若程序确实支持多机执行，可以改为 4 个各要 2 卡的工作进程组，再检查跨机网络是否能承受训练所需的通信。仅把资源请求从 8 改成 2，并不会把单机程序自动改造成分布式作业。\n\n实际放置时，我会先筛除显存、型号、健康状态和网络不满足要求的节点，再看整个作业能否一起启动。对可中断的小任务，可以利用零散空闲卡。对必须连续使用高速互联的训练组，要避免小任务把最后几个完整的多卡节点拆散。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0863"
+      ]
+    },
+    {
+      "prompt": "CPU 和 GPU 的架构为什么不同？从一条访存指令停下来时各自怎么调度，说说哪些任务适合交给哪一边。",
+      "title": "CPU 乱序执行与 GPU 多线程调度",
+      "probes": [
+        {
+          "question": "CPU 线程等一次内存读取，操作系统就把它换下去吗？这和 GPU 切换 warp 到底差在哪儿？",
+          "answer": "普通缓存未命中由硬件的访存系统处理。CPU 线程仍在核心上，指令窗口中其他操作只要操作数就绪，就有机会先执行。若独立工作用尽，核心可能停顿。真正进入阻塞 I/O、等待锁而睡眠，或者可运行任务之间需要抢占调度，才会涉及操作系统切换线程。缺页需要等待磁盘时也可能进入这一类。\n\nGPU 的 warp 调度发生在 SM 内部。驻留 warp 的寄存器、程序计数器等已保存在片上，调度器可以给另一个就绪 warp 发射指令，无需先把旧 warp 的所有寄存器写回显存。这个低开销结论只适用于已经驻留的 warp，不代表切换整个进程或任意 GPU 上下文都没有成本。",
+          "research_query": "site:docs.kernel.org scheduler sched eevdf runnable tasks scheduling CPU preempt time slice scheduling linux | site:docs.nvidia.com CUDA warp scheduling zero overhead warp execution context maintained on chip",
+          "references": [
+            {
+              "title": "EEVDF Scheduler — The Linux Kernel documentation",
+              "url": "https://docs.kernel.org/scheduler/sched-eevdf.html"
+            },
+            {
+              "title": "3.2. Advanced Kernel Programming — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html"
+            }
+          ]
+        },
+        {
+          "question": "不用换硬件，怎么通过一个小实验看出单条依赖链和多条独立链的差别？",
+          "answer": "我在一块 64 MiB 的数组里每隔 64 字节放一个下标，把这些位置随机连成一个环。单链从一个起点反复做 `i=next[i]`。八链从环上等距的 8 个起点出发，每轮各前进一步。两种写法都访问同一批 1,048,576 个位置，结束时也检查是否到达各自预期的终点。\n\n本机用 C++、`-O2`，把单个线程固定在同一逻辑核，交替运行两种版本，先预热 5 轮，再取 7 轮中位数。总时间除以读取数，单链约 143.45 纳秒，八链约 18.23 纳秒。八链有机会同时挂起多个独立访存。这个数字是吞吐折算出的平均时间，不代表每条内存请求本身只等了 18 纳秒。",
+          "research_query": "site:intel.com memory latency independent pointer chasing chains memory level parallelism dependent loads latency benchmark CPU",
+          "references": [
+            {
+              "title": "Intel® Memory Latency Checker v3.12",
+              "url": "https://www.intel.com/content/www/us/en/developer/articles/tool/intelr-memory-latency-checker.html"
+            }
+          ]
+        },
+        {
+          "question": "CPU 也有超线程，遇到等待也能换另一条线程执行，那它和 GPU 的多线程是不是一回事？",
+          "answer": "两者都能在某条执行流等数据时利用另一条执行流的独立工作。以支持双路 SMT 的 CPU 核为例，操作系统看到两个逻辑处理器，各自有可见的架构状态，但底层多个执行端口、缓存和队列仍然共享。同一个核心可以从不同硬件线程取用就绪工作。两个线程都把相同的执行资源占满时，吞吐不会翻倍。\n\nGPU 更依赖大量已经驻留的线程组。每个 SM 里的 warp 调度器从候选 warp 选择可发射指令，一次指令通常驱动多条活动线程。启动一万个 CUDA 线程不意味着系统新增一万个受操作系统独立调度的 CPU 线程。要比较两者，得把逻辑处理器、软件线程和硬件发射单位分开。",
+          "research_query": "site:intel.com hyper threading logical processors share core execution resources architecture state simultaneous multithreading scheduling",
+          "references": [
+            {
+              "title": "Hyper-Threading Technology Architecture and Microarchitecture",
+              "url": "https://www.intel.com/content/dam/www/public/us/en/documents/research/2002-vol06-iss-1-intel-technology-journal.pdf#page=4"
+            }
+          ]
+        },
+        {
+          "question": "CPU 的 AVX 指令能一次算一排数，GPU 的一个 warp 也一起算一排数。SIMD 和 SIMT 的区别体现在哪里？",
+          "answer": "从编程接口看，SIMD 把一组数据放进向量寄存器，一条向量指令处理多个分量。例如 256 位寄存器可放 8 个 FP32，向量加法一次表达 8 个相加。CUDA 的 SIMT 让程序员为单个线程写下标、局部变量和控制流，硬件再把一组线程的相同指令组织起来发射。\n\n比如每个线程只在 `x[i]>0` 时更新结果，程序里每个线程都能表达自己的选择。一个 warp 内若有人走真分支、有人走假分支，硬件可能分路径执行并屏蔽暂不参与的线程。向量 CPU 也可以用掩码处理这种条件，所以两者都受有效分量比例影响。warp 的 32 个线程也不能简单解释为每条指令必在一个周期内全部完成。",
+          "research_query": "site:docs.nvidia.com CUDA SIMT SIMD warp divergence 32 independent thread scheduling Volta model comparison",
+          "references": [
+            {
+              "title": "1.2. Programming Model — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html"
+            }
+          ]
+        },
+        {
+          "question": "两段 CUDA 代码都是一半线程走 A、一半走 B，为什么按奇偶分支和按前后半块分支可能差很多？",
+          "answer": "假设一维线程块有 128 个线程，按连续编号划成 4 个 warp。用 `threadIdx.x%2==0` 分支，每个 warp 内都有 16 人走 A、16 人走 B。若两边各是一长串不同的指令，执行 A 时通常有一半线程不参与，执行 B 时换另一半参与。\n\n改成 `threadIdx.x<64`，前两个 warp 整体走 A，后两个整体走 B。整个块走两条路径的人数仍然各 64，但单个 warp 的路径一致了。这个对照假设任务可以重新分配且两条路径确实生成分支。若编译器把短条件变成谓词指令，或重排导致访存从连续变成散乱，还要比较实际指令和总耗时。",
+          "research_query": "site:docs.nvidia.com CUDA best practices guide branch divergence warp threadIdx divided warp size avoid divergence predication",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/"
+            }
+          ]
+        },
+        {
+          "question": "既然靠换 warp 隐藏延迟，为什么占用率已经很高，SM 还是经常发不出指令？",
+          "answer": "占用率统计已经驻留的 warp 占硬件上限的比例。调度器真正能选的是下一条指令的操作数和执行资源都就绪的 warp。比如许多 warp 同时发起缓存未命中的读，紧跟着就要用返回值做乘法，内存没回来时，驻留再多也可能一个都不就绪。整块同步也可能让多数 warp 等同一条慢路径。\n\n我会在 Nsight Compute 里对照 active、eligible 和 issued warps。若活跃很多、可发射很少，再根据等待内存依赖或屏障的停顿去找代码。可以让每个线程提前发出几次独立加载，在等第一批数据时算上一批。若为提高占用率强行压低寄存器，导致临时值溢出到本地内存，反而会增加等待。",
+          "research_query": "site:docs.nvidia.com Nsight Compute eligible warps resident active occupancy scheduler issue stalls no eligible warp registers",
+          "references": [
+            {
+              "title": "3. Compute Triage Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/"
+            }
+          ]
+        },
+        {
+          "question": "一个 warp 里线程都在执行同一段代码，我能直接把自己的值写到共享内存，然后立刻读隔壁线程的值吗？",
+          "answer": "如果读取依赖其他线程先写完，就应该显式表达这个顺序。Volta 起支持独立线程调度，不能把同一 warp 内的每个线程在每条指令处都锁步前进当作同步保证。下面假设是一维线程块中完整的 32 线程 warp，所有人都会经过同步点，共享数组按块内线程号分配。\n\n```cpp\nint t=threadIdx.x;\ns[t]=x;\n__syncwarp(0xffffffffu);\nfloat neighbor=s[t^1];\n```\n\n异或 1 只在相邻的一对线程间交换位置。如果接下来还要覆盖 s，得保证本轮所有读取也结束了。若最后一个 warp 不完整，要重新核对参与掩码和目标线程是否存在。若读写跨越不同 warp，则需要适用于整个参与范围的同步。",
+          "research_query": "site:docs.nvidia.com cuda independent thread scheduling Volta __syncwarp memory ordering warp synchronous unsafe examples",
+          "references": [
+            {
+              "title": "3.2. Advanced Kernel Programming — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html"
+            }
+          ]
+        },
+        {
+          "question": "CPU 上可以提高实时线程的优先级。把在线推理放进高优先级 CUDA 流，能立刻打断正在运行的训练内核吗？",
+          "answer": "不能把流优先级当成有时限保证的抢占机制。它会影响运行时从待调度工作里优先选谁，已经在执行的工作不会单凭新流的优先级就立即让出资源。若训练内核的线程块占满了 SM 的寄存器和共享内存，推理内核可能要等到有块结束才有机会进来。\n\n假如训练把大量迭代都写进一个长驻内核，等待时间会尤其明显。我会把训练工作拆成持续时间更短的批次，在时间线上测从紧急请求提交到首个推理内核实际开始的间隔。若服务有硬延迟要求，还要考虑独占设备或硬件分区。不同流之间的数据依赖仍要靠事件表达，不能靠优先级保证顺序。",
+          "research_query": "site:docs.nvidia.com CUDA stream priorities no preemption already running blocks high priority scheduling kernels thread blocks",
+          "references": [
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            }
+          ]
+        },
+        {
+          "question": "一个向量加法有上百万个独立元素，为什么有时交给 CPU 反而更快？能先粗算一下吗？",
+          "answer": "一百万个 FP32 元素，两份输入约 8 MB，输出约 4 MB。如果输入来自主机，结果也必须回主机，独立显卡要搬约 12 MB。假设实际单向传输带宽是 24 GB/s，传输顺序执行，光搬运就约 `12 MB/24 GB/s=0.5 ms`，还没算内核启动和设备访问。若 CPU 跑这段代码的有效带宽是 60 GB/s，按相同逻辑字节量估算约 0.2 毫秒。\n\n这个结论依赖数据从哪里来。若两份输入本来就在显存里，下一层也留在 GPU，主机往返这笔账就不该算进去。再把加法和后续激活融合，连中间张量写回都可能省掉。选设备要比较整段路径的时间。",
+          "research_query": "site:docs.nvidia.com CUDA best practices GPU transfer overhead small workloads CPU GPU minimize transfers batch operations pinned memory",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "同一份大权重，单条请求做矩阵向量乘，多条请求拼成矩阵乘，为什么 GPU 的利用率会变得很不一样？",
+          "answer": "设权重为 `4096×4096` 的 FP16 矩阵，一共 32 MiB。一个向量乘它，需要约 `2×4096²` 次浮点运算。只算读一次权重，算术强度约 1 FLOP/B。若每次都从显存取权重，很容易先碰到带宽上限，峰值算力再高也难以用足。\n\n若把 64 条请求排成 `[64,4096]`，同一小块权重可以给许多输入行复用。理想情况下，算术量放大 64 倍，权重字节数不变，输入输出各增加到 0.5 MiB，总强度约 `64×32/33≈62 FLOP/B`。此外输出块更多，也有利于铺满设备。线上还要考虑凑够批量的等待时间，吞吐上涨和单条请求更早完成是两项不同目标。",
+          "research_query": "site:docs.nvidia.com CUDA GPU CPU architectural differences memory bandwidth compute latency arithmetic intensity roofline matrix vector matrix multiplication | site:docs.nvidia.com matrix multiplication guide arithmetic intensity GEMV always memory limited FLOPs byte",
+          "references": [
+            {
+              "title": "Matrix Multiplication Background",
+              "url": "https://docs.nvidia.com/deeplearning/performance/pdf/Matrix-Multiplication-Background-User-Guide.pdf#page=6"
+            },
+            {
+              "title": "CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.6.2/pdf/CUDA_C_Programming_Guide.pdf#page=19"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com CUDA programming guide CPUs GPUs more transistors latency hiding flow control 32 warp scheduling | site:intel.com core architecture branch prediction out of order execution cache memory latency instruction parallelism Intel optimization | site:docs.nvidia.com CUDA programming guide warp scheduler register state warp context switching resident zero time cost hardware multithreading",
+      "references": [
+        {
+          "title": "1.2. Programming Model — CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html"
+        },
+        {
+          "title": "Intel® 64 and IA-32 Architectures Software Developer’s Manual, Volume 1: Basic Architecture",
+          "url": "https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf#page=46"
+        },
+        {
+          "title": "3.2. Advanced Kernel Programming — CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html?hl=en-US"
+        }
+      ],
+      "spoken": "通用 CPU 追求单个任务尽快完成，典型高性能核心会用分支预测、缓存和乱序执行，尽量让一条指令的等待不拖住后面的独立工作。GPU 更看重一大批任务的总吞吐。以 NVIDIA 为例，一个 SM 能同时保留多个 warp 的执行状态，一个在等数据时，可以给其他就绪的 warp 发指令。",
+      "detail": "假设 `a=mem[i]` 暂时取不回来，后面有 `b=a+1` 和 `c=u*v`。只要没有其他依赖，乱序 CPU 可以先执行算 c 的指令，算 b 仍要等 a。若改成一条长链 `i=next[i]`，下一个地址都要靠上次读取才能确定，单条链能提供的独立工作就很少。\n\nGPU 的做法是把许多独立任务放在一起。线程块分到 SM 后按 32 个线程组成 warp，调度器挑有就绪指令的 warp 发射。矩阵乘、图像处理这类数据充足且访问规则的任务容易发挥吞吐。分支复杂、规模小、依赖长的单次请求往往更适合 CPU。若有成千上万条彼此独立的链，选择就要重新评估。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG002-Q03",
+        "infra:IG132-Q08",
+        "infra:IG137-Q10",
+        "infra:IG150-Q05",
+        "infra:IG161-Q07",
+        "infra:IG170-Q04"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C Programming Guide",
+      "https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html"
+    ],
+    [
+      "PyTorch · DTensor",
+      "https://docs.pytorch.org/docs/main/distributed/tensor.html"
+    ],
+    [
+      "Triton Tutorials",
+      "https://triton-lang.org/main/getting-started/tutorials/"
+    ]
+  ]
+}

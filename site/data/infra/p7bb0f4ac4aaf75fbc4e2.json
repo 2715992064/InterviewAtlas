@@ -1,1 +1,265 @@
-@site/data/infra/p7bb0f4ac4aaf75fbc4e2.json
+{
+  "id": "point:p7bb0f4ac4aaf75fbc4e2",
+  "title": "GPU 频率统计",
+  "questions": [
+    {
+      "title": "GPU 频率统计",
+      "prompt": "GPU 频率统计：给定长度为 n 的数组（元素范围 0~256），统计每个元素出现的频次并存入另一个数组？",
+      "spoken": "我会把它实现成一个 257 桶的直方图。每个线程按步长读取输入元素，先在 block 的 shared memory 里做局部计数，计数时用 shared atomicAdd 保证同一桶的并发更新不丢失。block 内同步后，再由少量线程把 257 个局部桶用 global atomicAdd 合并到全局结果。输入长度不是线程块整数倍时用 idx < n 保护，元素超出 0~256 时单独计数或直接报错，不能静默写越界。这样把高冲突的全局原子操作变成每个 block 一次归并，通常比所有线程直接更新全局直方图更稳。",
+      "detail": "设输入为 x[0..n-1]，输出 h[0..256]，目标是 h[k]=Σᵢ 1(xᵢ=k)。线程 t 以 grid-stride loop 读取元素，先把 257 个局部桶清零，然后执行 `atomicAdd(&local[x[i]], 1)`。同一桶会被多个线程同时更新，所以普通的 `local[x[i]]++` 会丢计数。局部累加结束后调用 `__syncthreads()`，再由线程 cooperatively 把 local[k] 合并到 h[k]。\n\n直接对全局 h 做 atomicAdd 最简单，但数据集中到少数值时所有 SM 会争用同一地址。shared-memory 版本把竞争限制在 block 内，将全局原子次数从 n 降到大约 257×block 数，代价是每个 block 要清零 257 个桶并占用 shared memory。桶数很大时，应改成分段桶、thread-block cluster 的 distributed shared memory，或直接走 global atomic 路径。\n\n需要明确计数器宽度和非法值策略。n 可能超过 2^32 时使用 uint64_t 或分段累加。输入值要检查 0≤x[i]≤256，输出满足 `sum(h)=有效输入数`。测试覆盖 n=0、全 0、全 256、均匀分布、单桶热点、非整除 block 和非法值。用 CPU reference 或 torch.bincount 逐桶比较，并用 Nsight Compute 看 atomic throughput、bank conflict、DRAM transactions、occupancy 和 kernel time。",
+      "probes": [
+        {
+          "question": "为什么不能让所有线程直接对全局 h[x[i]] 做 ++？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-0】",
+          "answer": "普通 `h[x[i]]++` 是读、加、写三步，两个线程可能读到同一个旧值并互相覆盖。改成 global atomicAdd 后结果正确，但热点数据会让大量线程排队更新同一桶。block-local histogram 先把竞争限制在 shared memory，最后每个 block 对每个桶做一次全局归并，减少全局原子事务。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-0】",
+          "interviewer_checks": "检查是否能把回答落到 GPU 直方图的并发、边界、性能或验证证据上。",
+          "answer_route": "先给结论，再说明数据路径和验证方法。",
+          "detail": "原子读改写语义与热点竞争是这个选择的关键。"
+        },
+        {
+          "question": "257 个桶为什么适合放在 shared memory？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-1】",
+          "answer": "257 个 32 位桶约占 1 KiB，通常可以由每个 block 持有一份局部直方图。初始化成本是固定的 257 次写入，换来把 n 次全局原子更新压缩到 block 数量级的归并。若改成 64 位计数器约占 2 KiB，仍要把 shared-memory 占用纳入 occupancy。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-1】",
+          "interviewer_checks": "检查是否能把回答落到 GPU 直方图的并发、边界、性能或验证证据上。",
+          "answer_route": "先给结论，再说明数据路径和验证方法。",
+          "detail": "桶数乘计数器宽度决定这条路径是否可行。"
+        },
+        {
+          "question": "shared histogram 的初始化和归并需要哪些同步？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-2】",
+          "answer": "清零线程完成后要 `__syncthreads()`，否则有线程可能在其他线程清零前开始累加。局部累加完成后也要同步，归并线程才可读取稳定的 local 桶。不同 block 之间不能用 `__syncthreads()` 互相同步，跨 block 合并必须使用 global atomic 或单独的后续 kernel。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-2】",
+          "interviewer_checks": "检查是否能把回答落到 GPU 直方图的并发、边界、性能或验证证据上。",
+          "answer_route": "先给结论，再说明数据路径和验证方法。",
+          "detail": "同步范围必须与数据的访问范围一致。"
+        },
+        {
+          "question": "输入出现 257 或负数时怎么处理？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-3】",
+          "answer": "对有符号输入先判断 `v>=0`，再判断 `v<257`。非法值可写入 error flag 并让 host 返回错误，也可以单独统计 invalid_count。不能取模映射到合法桶，否则会掩盖上游错误，且 `sum(h)` 不再代表有效输入数。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-3】",
+          "interviewer_checks": "检查是否能把回答落到 GPU 直方图的并发、边界、性能或验证证据上。",
+          "answer_route": "先给结论，再说明数据路径和验证方法。",
+          "detail": "边界检查要在索引桶之前完成。"
+        },
+        {
+          "question": "计数器什么时候从 uint32_t 升到 uint64_t？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-4】",
+          "answer": "单次统计可能超过 2^32-1 个有效元素时，32 位计数器会溢出。可以让局部桶保持 uint32_t，最终归并到 uint64_t，但必须证明单个 block 的计数不会溢出。要完全覆盖任意 n，就让局部和全局都使用 64 位，并接受更高的原子和存储成本。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-4】",
+          "interviewer_checks": "检查是否能把回答落到 GPU 直方图的并发、边界、性能或验证证据上。",
+          "answer_route": "先给结论，再说明数据路径和验证方法。",
+          "detail": "类型选择来自 n 的上限和接口契约。"
+        },
+        {
+          "question": "数据集中到一个值时，shared atomic 还会成为瓶颈吗？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-5】",
+          "answer": "会。同一 block 的线程仍可能同时更新一个 local 桶。可按 warp 或线程私有维护多个子直方图，随后在 block 内归并，降低单地址竞争。代价是更多 shared memory 和归并步骤，所以要用真实分布 benchmark 决定。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-5】",
+          "interviewer_checks": "检查是否能把回答落到 GPU 直方图的并发、边界、性能或验证证据上。",
+          "answer_route": "先给结论，再说明数据路径和验证方法。",
+          "detail": "优化目标是减少热点地址的串行化。"
+        },
+        {
+          "question": "如何用独立参考实现验证结果？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-6】",
+          "answer": "用 CPU 逐项计数或 `torch.bincount` 得到 257 个参考桶，逐元素比较 GPU 输出，并检查 `sum(h)` 等于有效输入数。测试要包含 n=0、全 0、全 256、均匀分布、单桶热点和非整除线程块，才能覆盖清零、边界和冲突路径。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-6】",
+          "interviewer_checks": "检查是否能把回答落到 GPU 直方图的并发、边界、性能或验证证据上。",
+          "answer_route": "先给结论，再说明数据路径和验证方法。",
+          "detail": "输出只有 257 项，逐桶比较成本很低，适合每次回归。"
+        },
+        {
+          "question": "如何估算这个 kernel 的复杂度和内存流量？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-7】",
+          "answer": "输入读取和计数工作是 O(n)，局部桶归并是 O(257×B)，总工作量约 O(n+257B)。全局内存主要是 n 次输入读取和 257 次输出写入，shared memory 还包含每个元素一次原子更新。shared-local 版本把全局原子事务从接近 n 降到每个 block 每桶一次。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-7】",
+          "interviewer_checks": "检查是否能把回答落到 GPU 直方图的并发、边界、性能或验证证据上。",
+          "answer_route": "先给结论，再说明数据路径和验证方法。",
+          "detail": "归并项和原子事务要单独列出。"
+        },
+        {
+          "question": "什么时候选择 distributed shared memory 或直接 global atomic？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-8】",
+          "answer": "桶数量乘计数器宽度超过单个 block 可用的 shared memory 时，局部直方图无法放下，应采用分段、thread-block cluster 的 distributed shared memory 或 global atomic。桶很少但数据很分散时，直接 global atomic 也可能因为省掉清零和归并更快，最终要以实测为准。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-8】",
+          "interviewer_checks": "检查是否能把回答落到 GPU 直方图的并发、边界、性能或验证证据上。",
+          "answer_route": "先给结论，再说明数据路径和验证方法。",
+          "detail": "CUDA 官方直方图示例把 shared、distributed shared 和 global 作为不同容量路径。"
+        },
+        {
+          "question": "实测变慢时你会先看哪些指标？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-9】",
+          "answer": "固定 n、数据分布、block size 和 GPU 时钟，比较两种 kernel 的时间。Nsight Compute 重点看 global/shared atomic throughput、DRAM transactions、shared bank conflict、achieved occupancy、register/shared-memory 用量。热点高就考虑 warp-private 子直方图，清零和归并占比高则增加每个 block 的工作量或切回 global atomic。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-0-9】",
+          "interviewer_checks": "检查是否能把回答落到 GPU 直方图的并发、边界、性能或验证证据上。",
+          "answer_route": "先给结论，再说明数据路径和验证方法。",
+          "detail": "性能结论必须绑定同一输入和同一编译配置。"
+        }
+      ],
+      "origins": [
+        "infra:IG002-Q12",
+        "infra:IG156-Q09"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "用 257 桶直方图统计输入，优先采用 block-local shared histogram，再用全局原子归并。"
+          },
+          {
+            "label": "原理链路",
+            "body": "线程读取元素，按值定位桶，在 shared memory 中原子累加，block 同步后合并到全局 h。"
+          },
+          {
+            "label": "工程落地",
+            "body": "处理 n 非整除、非法值、计数器溢出和 shared-memory 容量，必要时切换分段或 distributed shared-memory 路径。"
+          },
+          {
+            "label": "性能证据",
+            "body": "用 CPU reference 或 torch.bincount 校验结果，用 Nsight Compute 比较原子吞吐、内存事务、bank conflict、occupancy 和 kernel 时间。"
+          },
+          {
+            "label": "故障边界",
+            "body": "热点分布会造成原子争用，未同步会读到未完成的局部桶，越界值会造成非法写入，32 位计数器可能溢出。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "shared-local 版本减少全局原子事务但增加清零和归并成本。桶数、数据分布和 GPU 架构决定最终路径。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "kernel",
+      "review_status": "已联网逐题核对"
+    },
+    {
+      "title": "专家追问：GPU 频率统计的故障排查",
+      "prompt": "面试官围绕 GPU 频率统计的故障排查会怎么拷问？",
+      "spoken": "我会先把问题分成结果错误和性能异常两条线。结果错误先用 CPU reference 对比，再用 Compute Sanitizer 的 memcheck、racecheck、initcheck、synccheck 分别排查越界、shared-memory 数据竞争、未初始化读取和非法同步。结果正确但变慢时，用 Nsight Systems 看 kernel 是否被其他工作打断，用 Nsight Compute 看 global/shared atomic、bank conflict、内存事务、occupancy 和寄存器压力。对直方图最常见的根因是全局桶热点导致原子排队、局部桶没有清零、`__syncthreads()` 放在分支里、输入边界漏检，以及计数器溢出。每个修复都要在固定输入和固定 GPU 配置下重新比较正确性与 kernel 时间。",
+      "detail": "排查从最小可复现输入开始。先固定 n、数据分布、dtype、block size、GPU 型号和编译选项，用 CPU reference 或 `torch.bincount` 逐桶比较，并检查 `sum(h)`。如果结果错误，运行 `compute-sanitizer --tool memcheck` 查 global/shared 越界和未对齐访问，`--tool racecheck` 查 shared-memory hazard，`--tool initcheck` 查未初始化 global memory，`--tool synccheck` 查无效的同步原语。它们关注的错误类型不同，不能只跑一个工具。\n\n若错误只在大 n 或特定分布出现，重点看 grid-stride 的索引和 `idx<n`，局部桶是否每轮清零，非法值是否在索引前拦截，计数器是否溢出，以及是否把 `__syncthreads()` 放在只有部分线程执行的条件分支中。跨 block 的 global histogram 归并要使用 device-scope atomic，不能把 block 内同步误当成全局同步。\n\n若结果正确但变慢，先用 Nsight Systems 确认是 kernel 本身、host launch、同步等待还是其他进程占用 GPU。再用 Nsight Compute 观察 Memory Workload Analysis 中的 global load/store、shared load/store、bank conflict、atomic throughput，以及 Launch Statistics 中的寄存器、shared memory 和 achieved occupancy。输入高度集中到一个值时，shared atomic 或 global atomic 的热点会成为瓶颈，可比较 warp-private 或线程私有子直方图。若清零和归并占比过高，增大每个 block 的数据量、减少 kernel launch，或在桶数很小的场景选择直接 global atomic。修复后必须同时保留逐桶正确性、非法输入行为和性能基线。",
+      "probes": [
+        {
+          "question": "结果错了，你第一步怎么判断是算法错误还是内存越界？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-0】",
+          "answer": "先在很小的 n 上输出输入和 257 个桶，与 CPU reference 逐桶比较，并检查 `sum(h)`。随后运行 Compute Sanitizer memcheck 查越界、未对齐和非法地址，再用 initcheck 查未初始化读取。若 sanitizer 报错，先修内存访问再讨论算法，因为越界可能把错误传播到多个桶。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-0】",
+          "interviewer_checks": "检查是否能把故障定位落到具体工具、具体并发语义和可重复的证据。",
+          "answer_route": "先分类现象，再给验证命令或指标，最后说明修复取舍。",
+          "detail": "先缩小输入，再把 reference 和 sanitizer 结合起来。"
+        },
+        {
+          "question": "为什么只用 memcheck 不够？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-1】",
+          "answer": "memcheck 主要发现非法或未对齐的内存访问，不能覆盖所有 shared-memory 数据竞争和同步错误。直方图还需要 racecheck 检查 shared hazard，initcheck 检查未初始化 global memory，synccheck 检查无效同步原语。四类工具对应四种根因，结果随机波动时尤其不能只依赖 memcheck。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-1】",
+          "interviewer_checks": "检查是否能把故障定位落到具体工具、具体并发语义和可重复的证据。",
+          "answer_route": "先分类现象，再给验证命令或指标，最后说明修复取舍。",
+          "detail": "Compute Sanitizer 官方文档把四个工具的职责分开定义。"
+        },
+        {
+          "question": "直方图结果偶尔少计，最可能的三个原因是什么？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-2】",
+          "answer": "第一是使用普通自增而不是 atomic，读改写发生覆盖。第二是局部桶或全局输出没有在每轮清零，旧结果被混入。第三是 block 归并前缺少 `__syncthreads()`，线程读取了尚未完成的局部桶。还要检查非法值和 n 边界，因为漏掉最后一段元素也会表现为少计。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-2】",
+          "interviewer_checks": "检查是否能把故障定位落到具体工具、具体并发语义和可重复的证据。",
+          "answer_route": "先分类现象，再给验证命令或指标，最后说明修复取舍。",
+          "detail": "要把并发、生命周期和边界三类原因分别验证。"
+        },
+        {
+          "question": "为什么把 __syncthreads() 放进 if (idx<n) 可能导致挂死？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-3】",
+          "answer": "同一 block 内有些线程满足条件进入同步点，另一些线程不满足条件直接跳过，前者会一直等待后者，形成 barrier divergence。清零、局部累加结束和归并前的同步应由整个 block 共同执行，边界判断只包住实际数据访问。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-3】",
+          "interviewer_checks": "检查是否能把故障定位落到具体工具、具体并发语义和可重复的证据。",
+          "answer_route": "先分类现象，再给验证命令或指标，最后说明修复取舍。",
+          "detail": "同步点要求参与该 block 的线程集合一致。"
+        },
+        {
+          "question": "如何定位热点桶造成的原子争用？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-4】",
+          "answer": "构造全 0、全 128、均匀分布三组输入，保持 n 和 launch 配置相同。若全热点明显变慢，说明原子地址集中。Nsight Compute 看 shared/global atomic 请求、序列化 wavefront 和 kernel 时间，分别比较直接 global atomic、block-local 和 warp-private 版本。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-4】",
+          "interviewer_checks": "检查是否能把故障定位落到具体工具、具体并发语义和可重复的证据。",
+          "answer_route": "先分类现象，再给验证命令或指标，最后说明修复取舍。",
+          "detail": "对照输入分布是验证原子热点的最直接实验。"
+        },
+        {
+          "question": "为什么结果正确但 occupancy 很低？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-5】",
+          "answer": "局部直方图占 shared memory，或者线程数和寄存器使用量过高，都会限制每个 SM 同时驻留的 block 数。Nsight Compute 的 Launch Statistics 会给出寄存器、shared-memory 和 occupancy 限制。降低 tile 或 block size、压低寄存器、分段桶可以改善 occupancy，但要确认不会增加归并和访存成本。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-5】",
+          "interviewer_checks": "检查是否能把故障定位落到具体工具、具体并发语义和可重复的证据。",
+          "answer_route": "先分类现象，再给验证命令或指标，最后说明修复取舍。",
+          "detail": "occupancy 是资源约束的结果，不等于单独的性能目标。"
+        },
+        {
+          "question": "如何排查 32 位计数器溢出？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-6】",
+          "answer": "用大于 2^32 的理论上限做分段测试，或者把输入分块后分别统计再合并。观察 `sum(h)` 是否回绕，并临时把局部和全局桶切成 uint64_t 做对照。接口要明确 n 上限，不能依赖调用方“通常不会这么大”。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-6】",
+          "interviewer_checks": "检查是否能把故障定位落到具体工具、具体并发语义和可重复的证据。",
+          "answer_route": "先分类现象，再给验证命令或指标，最后说明修复取舍。",
+          "detail": "计数器类型和最大 n 必须形成可验证的契约。"
+        },
+        {
+          "question": "为什么 GPU kernel 时间正常，但端到端延迟变差？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-7】",
+          "answer": "Nsight Systems 先看时间线，可能是频繁 kernel launch、host-device 同步、数据拷贝或其他 CUDA stream 工作增加了总延迟。直方图 kernel 本身很短时，单独优化 atomic 不一定影响端到端，应该合并小 kernel、复用输出缓冲或使用异步流水线，并用端到端计时验证。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-7】",
+          "interviewer_checks": "检查是否能把故障定位落到具体工具、具体并发语义和可重复的证据。",
+          "answer_route": "先分类现象，再给验证命令或指标，最后说明修复取舍。",
+          "detail": "要区分 kernel 时间和应用路径的等待时间。"
+        },
+        {
+          "question": "如何验证修复没有改变非法输入的行为？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-8】",
+          "answer": "建立明确的非法值策略，例如返回 error flag、统计 invalid_count 或拒绝请求。对包含 -1、257 和随机越界值的输入做回归，检查合法桶不被污染，错误状态可被 host 读取。不能只测合法输入后就认为边界已经修好。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-8】",
+          "interviewer_checks": "检查是否能把故障定位落到具体工具、具体并发语义和可重复的证据。",
+          "answer_route": "先分类现象，再给验证命令或指标，最后说明修复取舍。",
+          "detail": "边界行为需要专门的测试数据和断言。"
+        },
+        {
+          "question": "什么时候应该放弃 shared histogram，改用直接 global atomic？【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-9】",
+          "answer": "当桶数较大导致 shared-memory 限制 occupancy，或者数据分布均匀、n 较小、清零和归并成本超过原子争用收益时，直接 global atomic 可能更快。用同一组输入对比两种实现的 kernel 和端到端时间，再结合 sanitizer 结果和 profiler 指标决定，不能凭经验固定一种路径。【题库索引:p7bb0f4ac4aaf75fbc4e2.json-1-9】",
+          "interviewer_checks": "检查是否能把故障定位落到具体工具、具体并发语义和可重复的证据。",
+          "answer_route": "先分类现象，再给验证命令或指标，最后说明修复取舍。",
+          "detail": "实现选择要由容量、分布和实测共同决定。"
+        }
+      ],
+      "origins": [
+        "web:expert-101-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "先用独立 reference 判断结果，再用 Compute Sanitizer 定位正确性问题，用 Nsight Systems/Compute 分析性能问题。"
+          },
+          {
+            "label": "原理链路",
+            "body": "把少计、随机波动、挂死、越界和变慢分别映射到原子、清零、同步、边界和资源争用。"
+          },
+          {
+            "label": "工程落地",
+            "body": "固定输入与 GPU 配置，最小化复现，按 memcheck、racecheck、initcheck、synccheck 和 profiler 的职责逐层验证。"
+          },
+          {
+            "label": "性能证据",
+            "body": "比较 kernel 与端到端时间，并记录 atomic throughput、bank conflict、内存事务、寄存器/shared-memory 使用量和 achieved occupancy。"
+          },
+          {
+            "label": "故障边界",
+            "body": "条件分支中的 barrier、热点桶、计数器溢出、非法值和多 stream 干扰都可能制造假象。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "shared histogram 适合减少全局原子，但桶数、分布和资源占用可能使直接 global atomic 更优。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "kernel",
+      "review_status": "已联网逐题核对"
+    }
+  ],
+  "references": [
+    [
+      "NVIDIA Compute Sanitizer",
+      "https://docs.nvidia.com/compute-sanitizer/ComputeSanitizer/"
+    ],
+    [
+      "Nsight Compute Profiling Guide",
+      "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+    ],
+    [
+      "Nsight Systems Installation Guide",
+      "https://docs.nvidia.com/nsight-systems/InstallationGuide/index.html"
+    ]
+  ]
+}

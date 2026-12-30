@@ -1,1 +1,614 @@
-@site/data/infra/p6bd428458222ec4277bb.json
+{
+  "id": "point:p6bd428458222ec4277bb",
+  "title": "训练状态保存与恢复",
+  "questions": [
+    {
+      "title": "训练状态保存与恢复",
+      "prompt": "训练状态保存与恢复：分布式训练为什么容易失败，如何恢复？",
+      "spoken": "分布式训练失败要先判断是应用、通信、节点还是调度器故障。单个 worker 的异常会让同一 collective 中的其他 rank 等待，最后表现成 NCCL timeout 或 hang，所以不能只看最后一行报错。我的定位顺序是收齐所有 rank 的首个错误，确认失败 step 和 collective，再用单卡、单机多卡、跨机逐层缩小范围，同时记录 GPU、驱动、CUDA/NCCL、网络接口、拓扑、显存和数据分片。",
+      "detail": "DDP 或 FSDP 的 collective 要求各 rank 以匹配的 count、dtype 和调用顺序参与。某个 rank 因数据异常、OOM、assert 或 dataloader 卡住而提前退出，其他 rank 仍进入 all-reduce，就会看到超时。反过来，P2P、NVLink、PCIe、InfiniBand/RoCE、接口选择或驱动问题，也可能在应用看似正常时造成 hang 或数据损坏。\n\n定位先保留完整日志和时间戳，按 rank 找最早的异常，而不是只看 rank 0。把失败 step、batch id、输入哈希、collective 名称、tensor count/dtype、rank/world size 和 stream 记录下来。运行 NCCL diagnostics 检查 GPU P2P、网络和配置，必要时提高 NCCL 日志级别。然后把问题拆成数据读取、前向、反向、单次 collective 和 checkpoint 写入几个阶段。\n\n恢复上要让所有进程一起退出或由 torchrun/TorchElastic 重启，不能让健康 rank 无限等待。torchrun 的 snapshot 可以保存 epoch/step、模型、优化器以及其他训练状态，重启时从最近快照继续。修复后要验证相同输入能稳定通过，且没有把 timeout 调大来掩盖根因。",
+      "probes": [
+        {
+          "question": "为什么一个 rank 失败会让其他 GPU 看起来像 NCCL 卡死？【题库索引:p6bd428458222ec4277bb.json-0-0】",
+          "answer": "collective 要求所有 rank 以相同的调用顺序参与。一个 rank 先 OOM、assert 或数据读取卡住后，其他 rank 仍在 all-reduce 等待它，最后只能报 timeout 或 hang。先找各 rank 的首个错误和最后到达的 collective，不能把最后的 timeout 当根因。【题库索引:p6bd428458222ec4277bb.json-0-0】",
+          "interviewer_checks": "是否能区分首错与超时症状，并给出分层通信诊断、统一退出和快照恢复方案。",
+          "answer_route": "先收集所有 rank 的首错，再做单卡/单机/跨机缩小，最后验证恢复与性能。",
+          "detail": "围绕分布式训练失败定位的真实工程追问。"
+        },
+        {
+          "question": "你如何区分应用 bug 和网络/硬件故障？【题库索引:p6bd428458222ec4277bb.json-0-1】",
+          "answer": "先用固定输入在单卡运行，再做单机多卡 P2P，最后做跨机通信测试。若单卡已失败，优先查模型、数据和 kernel。若单机通过、跨机失败，检查网卡选择、InfiniBand/RoCE、拓扑、驱动和 NCCL 配置。NCCL diagnostics 可在 communicator 初始化时验证 P2P 和通信路径，但仍要结合应用日志。【题库索引:p6bd428458222ec4277bb.json-0-1】",
+          "interviewer_checks": "是否能区分首错与超时症状，并给出分层通信诊断、统一退出和快照恢复方案。",
+          "answer_route": "先收集所有 rank 的首错，再做单卡/单机/跨机缩小，最后验证恢复与性能。",
+          "detail": "围绕分布式训练失败定位的真实工程追问。"
+        },
+        {
+          "question": "遇到 NCCL timeout，你第一时间收集哪些信息？【题库索引:p6bd428458222ec4277bb.json-0-2】",
+          "answer": "收集所有 rank 的完整日志和时间戳，记录失败 step、batch id、world size、rank 映射、collective 名称、count/dtype、CUDA/NCCL/驱动版本、网络接口、GPU XID、显存和节点状态。先确定哪一个 rank 最早报错或没有进入 collective，再决定是应用、节点还是通信链路。【题库索引:p6bd428458222ec4277bb.json-0-2】",
+          "interviewer_checks": "是否能区分首错与超时症状，并给出分层通信诊断、统一退出和快照恢复方案。",
+          "answer_route": "先收集所有 rank 的首错，再做单卡/单机/跨机缩小，最后验证恢复与性能。",
+          "detail": "围绕分布式训练失败定位的真实工程追问。"
+        },
+        {
+          "question": "为什么不能只把 NCCL timeout 调大？【题库索引:p6bd428458222ec4277bb.json-0-3】",
+          "answer": "timeout 只改变等待时间，不能修复未匹配的 collective、掉线节点或非法内存访问。调大后可能让作业多等几十分钟，浪费资源并掩盖首错。只有在确认通信确实需要更长时间且所有 rank 都在正常推进时，才把 timeout 作为容量配置调整。【题库索引:p6bd428458222ec4277bb.json-0-3】",
+          "interviewer_checks": "是否能区分首错与超时症状，并给出分层通信诊断、统一退出和快照恢复方案。",
+          "answer_route": "先收集所有 rank 的首错，再做单卡/单机/跨机缩小，最后验证恢复与性能。",
+          "detail": "围绕分布式训练失败定位的真实工程追问。"
+        },
+        {
+          "question": "torchrun 的容错重启需要保存哪些状态？【题库索引:p6bd428458222ec4277bb.json-0-4】",
+          "answer": "至少保存模型参数、优化器状态、当前 epoch/step、学习率调度器、梯度累积进度和数据迭代位置。若训练有 AMP，还要保存 GradScaler。随机数状态、采样器 epoch、配置和版本也应保存，否则重启后可能重复样本或改变训练轨迹。【题库索引:p6bd428458222ec4277bb.json-0-4】",
+          "interviewer_checks": "是否能区分首错与超时症状，并给出分层通信诊断、统一退出和快照恢复方案。",
+          "answer_route": "先收集所有 rank 的首错，再做单卡/单机/跨机缩小，最后验证恢复与性能。",
+          "detail": "围绕分布式训练失败定位的真实工程追问。"
+        },
+        {
+          "question": "一个节点掉线后怎样避免剩余进程继续烧钱？【题库索引:p6bd428458222ec4277bb.json-0-5】",
+          "answer": "让 worker failure 通过 TorchElastic 或调度器传播，统一终止同一作业的其他进程，再从最近 snapshot 重启。应用不要让健康 rank 无限等待 collective。监控要把重启次数、恢复 step、丢失工作量和节点健康关联起来，连续失败时触发人工介入。【题库索引:p6bd428458222ec4277bb.json-0-5】",
+          "interviewer_checks": "是否能区分首错与超时症状，并给出分层通信诊断、统一退出和快照恢复方案。",
+          "answer_route": "先收集所有 rank 的首错，再做单卡/单机/跨机缩小，最后验证恢复与性能。",
+          "detail": "围绕分布式训练失败定位的真实工程追问。"
+        },
+        {
+          "question": "怎么证明是数据分片导致的分布式失败？【题库索引:p6bd428458222ec4277bb.json-0-6】",
+          "answer": "把每个 rank 的 batch id、样本索引、输入哈希和 shape 记录下来，比较失败 step 前各 rank 是否拿到预期数据。复现时把 dataloader 替换成固定张量，若故障消失，再逐步恢复真实数据、worker 数和预取。检查坏样本、空 batch、不同长度和 sampler 状态。【题库索引:p6bd428458222ec4277bb.json-0-6】",
+          "interviewer_checks": "是否能区分首错与超时症状，并给出分层通信诊断、统一退出和快照恢复方案。",
+          "answer_route": "先收集所有 rank 的首错，再做单卡/单机/跨机缩小，最后验证恢复与性能。",
+          "detail": "围绕分布式训练失败定位的真实工程追问。"
+        },
+        {
+          "question": "NCCL diagnostics 适合解决哪些问题，不能解决哪些问题？【题库索引:p6bd428458222ec4277bb.json-0-7】",
+          "answer": "它适合在初始化阶段验证 GPU P2P、网络路径、驱动和配置是否存在系统性问题，能把部分硬件或互联故障提前暴露。它不能证明模型的 collective 调用顺序正确，也不能替代梯度数值或数据正确性测试。诊断报告应和应用时间线一起分析。【题库索引:p6bd428458222ec4277bb.json-0-7】",
+          "interviewer_checks": "是否能区分首错与超时症状，并给出分层通信诊断、统一退出和快照恢复方案。",
+          "answer_route": "先收集所有 rank 的首错，再做单卡/单机/跨机缩小，最后验证恢复与性能。",
+          "detail": "围绕分布式训练失败定位的真实工程追问。"
+        },
+        {
+          "question": "为什么要记录 collective 的 count 和 dtype？【题库索引:p6bd428458222ec4277bb.json-0-8】",
+          "answer": "不同 rank 如果对同一个 collective 使用了不同 count、dtype 或调用顺序，可能直接 hang、报错或写坏数据。把这些字段打到日志可以快速确认是否是控制流分叉、动态 shape 或错误分片导致的通信不匹配。【题库索引:p6bd428458222ec4277bb.json-0-8】",
+          "interviewer_checks": "是否能区分首错与超时症状，并给出分层通信诊断、统一退出和快照恢复方案。",
+          "answer_route": "先收集所有 rank 的首错，再做单卡/单机/跨机缩小，最后验证恢复与性能。",
+          "detail": "围绕分布式训练失败定位的真实工程追问。"
+        },
+        {
+          "question": "修复后你会如何做回归验证？【题库索引:p6bd428458222ec4277bb.json-0-9】",
+          "answer": "先用最小通信 case 连续运行多次，再跑单机和跨机的短训练，确认没有 timeout、数据错位和非有限值。然后恢复真实规模，比较 step time、吞吐、网络带宽、GPU 利用率、重启次数和最终 loss。最后模拟 OOM、节点重启或进程退出，验证能从 snapshot 正确恢复。【题库索引:p6bd428458222ec4277bb.json-0-9】",
+          "interviewer_checks": "是否能区分首错与超时症状，并给出分层通信诊断、统一退出和快照恢复方案。",
+          "answer_route": "先收集所有 rank 的首错，再做单卡/单机/跨机缩小，最后验证恢复与性能。",
+          "detail": "围绕分布式训练失败定位的真实工程追问。"
+        }
+      ],
+      "origins": [
+        "local:GQ0856",
+        "infra:IG033-Q08",
+        "infra:IG163-Q05"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "分布式训练失败要先判断是应用、通信、节点还是调度器故障。单个 worker 的异常会让同一 collective 中的其他 rank 等待，最后表现成 NCCL timeout 或 hang，所以不能只看最后一行报错。我的定位顺序是收齐所有 rank 的首个错误，确认失败 step 和 collective，再用单卡、单机多卡、跨机逐层缩小范围，同时记录 GPU、驱动、CUDA/NCCL、网络接口、拓扑、显存和数据分片。"
+          },
+          {
+            "label": "原理链路",
+            "body": "DDP 或 FSDP 的 collective 要求各 rank 以匹配的 count、dtype 和调用顺序参与。某个 rank 因数据异常、OOM、assert 或 dataloader 卡住而提前退出，其他 rank 仍进入 all-reduce，就会看到超时。反过来，P2P、NVLink、PCIe、InfiniBand/RoCE、接口选择或驱动问题，也可能在应用看似正常时造成 hang 或数据损坏。\n\n定位先保留完整日志和时间戳，按 rank 找最早的异常，而不是只看 rank 0。把失败 step、batch id、输入哈希、collective 名称、tensor count/dtype、rank/world size 和 stream 记录下来。运行 NCCL diagnostics 检查 GPU P2P、网络和配置，必要时提高 NCCL 日志级别。然后把问题拆成数据读取、前向、反向、单次 collective 和 checkpoint 写入几个阶段。\n\n恢复上要让所有进程一起退出或由 torchrun/TorchElastic 重启，不能让健康 rank 无限等待。torchrun 的 snapshot 可以保存 epoch/step、模型、优化器以及其他训练状态，重启时从最近快照继续。修复后要验证相同输入能稳定通过，且没有把 timeout 调大来掩盖根因。"
+          },
+          {
+            "label": "工程落地",
+            "body": "上线前把 rank 日志、NCCL 日志、节点健康、GPU XID、网络接口和作业调度事件放到同一时间线。固定一套最小通信测试，分别验证单卡、单机 P2P、跨机带宽和目标 collective。应用侧在每个训练 step 打印 batch id、数据分片和 collective 前后的标记，便于发现某个 rank 没有到达。"
+          },
+          {
+            "label": "性能证据",
+            "body": "诊断本身也要量化。记录每个 collective 的耗时、超时次数、重启次数、从快照恢复的 step、有效训练时间和丢失样本量。修复后比较吞吐、P95 step time、网络带宽和 GPU 利用率，避免只看作业“不再挂”。"
+          },
+          {
+            "label": "故障边界",
+            "body": "NCCL timeout 只是症状，增大 timeout 可能延迟失败并增加成本。OOM、数据损坏、非法 kernel、节点掉线和网络抖动需要分别处理。active diagnostics 报告是信息性诊断，不能代替应用级正确性验证。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "提高日志和启用诊断会增加启动时间与日志量，强制同步会降低吞吐。调试阶段可以接受这些成本，生产要保留轻量健康检查、首错收集、统一退出和可恢复 checkpoint。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "training",
+      "probe_subtype": "checkpoint",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "NCCL Troubleshooting",
+          "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting.html",
+          "summary": "给出 GPU、网络、运行时、日志和 RAS 诊断的排查顺序，建议先做系统诊断再调整 NCCL 参数。"
+        },
+        {
+          "title": "NCCL Diagnostics",
+          "url": "https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2327/user-guide/docs/troubleshooting/diagnostics.html",
+          "summary": "说明 RAS 与 active diagnostics，可在 communicator 初始化阶段验证 GPU P2P 和通信路径。"
+        },
+        {
+          "title": "Fault-tolerant Distributed Training with torchrun",
+          "url": "https://docs.pytorch.org/tutorials/beginner/ddp_series_fault_tolerance.html",
+          "summary": "说明单进程失败会影响整个分布式作业，以及 torchrun 如何从包含模型、优化器和训练进度的 snapshot 重启。"
+        },
+        {
+          "title": "TorchElastic Error Propagation",
+          "url": "https://docs.pytorch.org/docs/stable/elastic/errors.html",
+          "summary": "说明 worker、agent、平台和基础设施错误的分类与传播。"
+        }
+      ]
+    },
+    {
+      "title": "长训练故障恢复",
+      "prompt": "训练运行数小时后节点故障，怎样设计 checkpoint 和恢复流程？",
+      "spoken": "训练中断恢复的核心是让恢复点代表一个一致的训练状态。不能只保存模型权重，还要保存 optimizer、scheduler、AMP GradScaler、当前 step/epoch、梯度累积进度、数据 sampler 位置、随机数状态、配置和版本。保存时要避免正在更新的参数与写盘副本不一致，恢复时先建立正确的 process group 和 rank 映射，再加载所有状态，验证 step、学习率、数据哈希和 loss 轨迹后继续。",
+      "detail": "PyTorch 的 torchrun 容错教程把 snapshot 设计成可重启的训练状态。发生 worker failure 时，torchrun 会终止并重启进程，每个进程从最近 snapshot 加载并继续。snapshot 至少包含模型 state、优化器和训练进度，实际训练还应加入 scheduler、scaler、EMA、梯度累积、数据迭代器以及随机数。若只恢复模型，Adam 的动量和学习率阶段会跳变，恢复后曲线可能偏离。\n\n大型分布式作业应考虑 torch.distributed.checkpoint。它按 rank 保存 ShardedTensor/DTensor 的本地 shard，避免所有 rank 把完整模型聚到一个进程。async_save 可以把 state 暂存到 CPU 后后台写盘，减少关键路径阻塞，但会消耗额外 CPU/pinned memory，并且必须等待 future 完成、管理并发 checkpoint 和原子发布元数据。\n\n恢复流程要有完整性校验。写入临时目录，所有 shard 和 manifest 完成后再原子改名，加载前检查 world size、参数键、shape、dtype、版本和校验和。若数据集或 world size 发生变化，要明确 sampler 重新分片和 global batch 的语义，不能假设只改 rank 数就能得到相同训练轨迹。",
+      "probes": [
+        {
+          "question": "为什么只保存 model.state_dict 不能保证训练接着原轨迹跑？【题库索引:p6bd428458222ec4277bb.json-1-0】",
+          "answer": "优化器有动量、二阶矩和学习率状态，scheduler 有当前阶段，AMP 有 GradScaler，数据采样器和随机数也影响后续 batch。只恢复模型会让这些状态重置，loss 和梯度轨迹会跳变。严格续跑要把所有影响下一步计算的状态一起保存。【题库索引:p6bd428458222ec4277bb.json-1-0】",
+          "interviewer_checks": "是否覆盖完整状态、原子发布、分片保存、异步一致性和恢复演练。",
+          "answer_route": "先定义一致状态，再设计写入/发布协议，最后做故障注入验证。",
+          "detail": "围绕训练中断恢复的真实工程追问。"
+        },
+        {
+          "question": "checkpoint 写到一半进程崩了，如何避免下次加载半文件？【题库索引:p6bd428458222ec4277bb.json-1-1】",
+          "answer": "先写临时目录和临时 manifest，所有 rank 的 shard 完成并校验后，再由协调 rank 原子改名或更新指针。保留上一份已发布快照，加载时只接受完整 manifest 和校验和通过的目录。不要直接覆盖唯一的 checkpoint。【题库索引:p6bd428458222ec4277bb.json-1-1】",
+          "interviewer_checks": "是否覆盖完整状态、原子发布、分片保存、异步一致性和恢复演练。",
+          "answer_route": "先定义一致状态，再设计写入/发布协议，最后做故障注入验证。",
+          "detail": "围绕训练中断恢复的真实工程追问。"
+        },
+        {
+          "question": "DCP 为什么适合大模型分片 checkpoint？【题库索引:p6bd428458222ec4277bb.json-1-2】",
+          "answer": "DCP 让每个 rank 保存自己的 ShardedTensor 或 DTensor 本地 shard，避免把完整模型聚到 rank 0。恢复时也按当前分布式布局加载。需要注意它的 checkpoint 格式可能与 torch.save 不兼容，版本迁移和参数布局要显式管理。【题库索引:p6bd428458222ec4277bb.json-1-2】",
+          "interviewer_checks": "是否覆盖完整状态、原子发布、分片保存、异步一致性和恢复演练。",
+          "answer_route": "先定义一致状态，再设计写入/发布协议，最后做故障注入验证。",
+          "detail": "围绕训练中断恢复的真实工程追问。"
+        },
+        {
+          "question": "异步 checkpoint 会不会把正在更新的参数写进去？【题库索引:p6bd428458222ec4277bb.json-1-3】",
+          "answer": "可靠实现会先把 state 暂存到 CPU buffer，再后台上传，训练继续更新 GPU 参数。这样写盘副本与后续更新隔离，但会增加 CPU/pinned memory。必须等待返回的 future 完成，并限制并发保存数量，否则可能出现内存压力或退出时快照未完成。【题库索引:p6bd428458222ec4277bb.json-1-3】",
+          "interviewer_checks": "是否覆盖完整状态、原子发布、分片保存、异步一致性和恢复演练。",
+          "answer_route": "先定义一致状态，再设计写入/发布协议，最后做故障注入验证。",
+          "detail": "围绕训练中断恢复的真实工程追问。"
+        },
+        {
+          "question": "恢复时 world size 变了，哪些状态还能直接用？【题库索引:p6bd428458222ec4277bb.json-1-4】",
+          "answer": "模型参数通常可以按新布局重新分片，optimizer shard 是否能直接映射取决于 checkpoint 格式和参数分区。数据 sampler、global batch、梯度累积和学习率计划可能需要迁移。应记录原 world size，加载后检查每个参数和优化器状态的覆盖率，不能静默丢弃 shard。【题库索引:p6bd428458222ec4277bb.json-1-4】",
+          "interviewer_checks": "是否覆盖完整状态、原子发布、分片保存、异步一致性和恢复演练。",
+          "answer_route": "先定义一致状态，再设计写入/发布协议，最后做故障注入验证。",
+          "detail": "围绕训练中断恢复的真实工程追问。"
+        },
+        {
+          "question": "怎么验证恢复点真的代表一致训练状态？【题库索引:p6bd428458222ec4277bb.json-1-5】",
+          "answer": "加载后打印 global step、epoch、学习率、scaler、参数和优化器状态摘要、数据 sampler 位置及 RNG 状态。用固定输入做一次前向和梯度计算，与保存前的下一步 reference 比较 loss、梯度和参数更新。再跑若干 step 检查数据哈希和曲线没有突然跳变。【题库索引:p6bd428458222ec4277bb.json-1-5】",
+          "interviewer_checks": "是否覆盖完整状态、原子发布、分片保存、异步一致性和恢复演练。",
+          "answer_route": "先定义一致状态，再设计写入/发布协议，最后做故障注入验证。",
+          "detail": "围绕训练中断恢复的真实工程追问。"
+        },
+        {
+          "question": "训练中断恢复时如何处理数据重复和数据遗漏？【题库索引:p6bd428458222ec4277bb.json-1-6】",
+          "answer": "保存 sampler 的 epoch、shuffle seed、当前 shard 和 batch offset，或使用可重放的数据游标。恢复后从上一个已确认的边界重新读取时，允许少量重复但要记录数量，不能让不同 rank 自己猜 offset。对流式数据还要保存消费位点和数据版本。【题库索引:p6bd428458222ec4277bb.json-1-6】",
+          "interviewer_checks": "是否覆盖完整状态、原子发布、分片保存、异步一致性和恢复演练。",
+          "answer_route": "先定义一致状态，再设计写入/发布协议，最后做故障注入验证。",
+          "detail": "围绕训练中断恢复的真实工程追问。"
+        },
+        {
+          "question": "为什么 checkpoint 还要保存代码和配置版本？【题库索引:p6bd428458222ec4277bb.json-1-7】",
+          "answer": "同一个参数名在代码变更后可能 shape、默认值或 optimizer schema 不同。保存 commit、配置哈希、依赖版本、模型结构和数据集版本，恢复前做兼容检查。需要迁移时显式执行并记录迁移脚本，避免加载成功却得到语义不同的模型。【题库索引:p6bd428458222ec4277bb.json-1-7】",
+          "interviewer_checks": "是否覆盖完整状态、原子发布、分片保存、异步一致性和恢复演练。",
+          "answer_route": "先定义一致状态，再设计写入/发布协议，最后做故障注入验证。",
+          "detail": "围绕训练中断恢复的真实工程追问。"
+        },
+        {
+          "question": "checkpoint 周期应该按时间还是按 step 设？【题库索引:p6bd428458222ec4277bb.json-1-8】",
+          "answer": "两者都要看。按 step 便于控制最多丢失多少训练进度，按时间能限制节点故障时的恢复窗口和写盘负载。大模型写盘耗时高时可采用异步保存，在达到最大恢复损失、存储带宽和 CPU 内存预算的条件下选择周期。【题库索引:p6bd428458222ec4277bb.json-1-8】",
+          "interviewer_checks": "是否覆盖完整状态、原子发布、分片保存、异步一致性和恢复演练。",
+          "answer_route": "先定义一致状态，再设计写入/发布协议，最后做故障注入验证。",
+          "detail": "围绕训练中断恢复的真实工程追问。"
+        },
+        {
+          "question": "怎样做一次真正有价值的恢复演练？【题库索引:p6bd428458222ec4277bb.json-1-9】",
+          "answer": "在短训练中人为终止一个 worker、整机进程或写盘任务，确认所有进程统一退出，调度器重新启动并加载最近已发布快照。比较恢复前后 step、数据哈希、loss、吞吐和最终指标，再检查半写快照不会被选中。演练要覆盖 world size 不变和变更两种路径。【题库索引:p6bd428458222ec4277bb.json-1-9】",
+          "interviewer_checks": "是否覆盖完整状态、原子发布、分片保存、异步一致性和恢复演练。",
+          "answer_route": "先定义一致状态，再设计写入/发布协议，最后做故障注入验证。",
+          "detail": "围绕训练中断恢复的真实工程追问。"
+        }
+      ],
+      "origins": [
+        "web:aiinfra-027"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "训练中断恢复的核心是让恢复点代表一个一致的训练状态。不能只保存模型权重，还要保存 optimizer、scheduler、AMP GradScaler、当前 step/epoch、梯度累积进度、数据 sampler 位置、随机数状态、配置和版本。保存时要避免正在更新的参数与写盘副本不一致，恢复时先建立正确的 process group 和 rank 映射，再加载所有状态，验证 step、学习率、数据哈希和 loss 轨迹后继续。"
+          },
+          {
+            "label": "原理链路",
+            "body": "PyTorch 的 torchrun 容错教程把 snapshot 设计成可重启的训练状态。发生 worker failure 时，torchrun 会终止并重启进程，每个进程从最近 snapshot 加载并继续。snapshot 至少包含模型 state、优化器和训练进度，实际训练还应加入 scheduler、scaler、EMA、梯度累积、数据迭代器以及随机数。若只恢复模型，Adam 的动量和学习率阶段会跳变，恢复后曲线可能偏离。\n\n大型分布式作业应考虑 torch.distributed.checkpoint。它按 rank 保存 ShardedTensor/DTensor 的本地 shard，避免所有 rank 把完整模型聚到一个进程。async_save 可以把 state 暂存到 CPU 后后台写盘，减少关键路径阻塞，但会消耗额外 CPU/pinned memory，并且必须等待 future 完成、管理并发 checkpoint 和原子发布元数据。\n\n恢复流程要有完整性校验。写入临时目录，所有 shard 和 manifest 完成后再原子改名，加载前检查 world size、参数键、shape、dtype、版本和校验和。若数据集或 world size 发生变化，要明确 sampler 重新分片和 global batch 的语义，不能假设只改 rank 数就能得到相同训练轨迹。"
+          },
+          {
+            "label": "工程落地",
+            "body": "采用两阶段提交。每个 rank 把本地 state 写入临时目录，完成后写 shard manifest，协调 rank 确认所有文件存在，再原子发布 checkpoint。保存 metadata 包含 global step、world size、模型/代码版本、配置哈希、数据集版本和随机数。恢复前先做 dry-run 校验键、shape、dtype 和校验和。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录 checkpoint 开始/完成耗时、写入带宽、CPU/pinned memory 峰值、训练暂停时间、恢复耗时和可恢复 step 间隔。异步保存要限制并发数量，不能让多个未完成请求持续占用内存。用恢复后的短跑比较 loss、学习率、吞吐和数据重复率。"
+          },
+          {
+            "label": "故障边界",
+            "body": "进程在 checkpoint 写到一半被杀死时，旧快照必须仍可加载。world size、数据集版本、模型结构和 optimizer schema 改变时要拒绝静默恢复或提供显式迁移。只加载模型权重会丢失优化器与 RNG 状态，适合推理初始化，不能当作严格训练续跑。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "同步保存简单可靠但会阻塞训练。异步保存降低停顿，却增加 CPU 内存、并发管理和一致性复杂度。根据恢复损失预算选择 checkpoint 周期，优先保证最后一个已发布快照完整，再优化写盘速度。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "training",
+      "probe_subtype": "checkpoint",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "Fault-tolerant Distributed Training with torchrun",
+          "url": "https://docs.pytorch.org/tutorials/beginner/ddp_series_fault_tolerance.html",
+          "summary": "说明 snapshot 应包含模型、优化器和训练进度，torchrun 会从最近快照统一重启 worker。"
+        },
+        {
+          "title": "Distributed Checkpoint",
+          "url": "https://docs.pytorch.org/docs/main/distributed/checkpoint.html",
+          "summary": "说明 DCP 按 rank 保存 ShardedTensor/DTensor，本地 shard 由各 rank 负责，并提供 async_save。"
+        },
+        {
+          "title": "Asynchronous Saving with DCP",
+          "url": "https://docs.pytorch.org/tutorials/recipes/distributed_async_checkpoint_recipe.html",
+          "summary": "说明异步保存会复制到 CPU buffer、增加内存，并要求用户管理 future 和并发 checkpoint。"
+        },
+        {
+          "title": "PyTorch Checkpoints",
+          "url": "https://docs.pytorch.org/cppdocs/api/serialize/checkpoints.html",
+          "summary": "列出可恢复训练通常需要的模型参数、优化器状态、epoch 和验证指标。"
+        }
+      ]
+    },
+    {
+      "title": "分片训练 checkpoint 的原子提交",
+      "prompt": "千卡训练怎样保存可恢复的模型、优化器、随机状态和数据游标，避免半写 checkpoint？",
+      "spoken": "千卡到千机训练的 checkpoint 要同时保存模型、分片后的 optimizer、调度器、随机状态和迭代位置，并保留每个并行维度的布局元数据。保存时让各 rank 并行写自己的 shard，避免 rank 0 聚合完整状态。恢复时先按目标 TP/PP/DP/FSDP 结构建立模型，再做 reshard，把 checkpoint 中的全局参数映射到当前 rank。提交采用临时目录、manifest 和原子指针，确保任何 rank 中断都不会留下“看起来存在、实际缺片”的快照。",
+      "detail": "PyTorch DCP 支持多 rank 并行保存和 load-time resharding，可以在一个集群拓扑保存、另一个拓扑加载。FSDP 的 sharded optimizer state 需要通过 FSDP 的 optimizer state API 生成与参数分片一致的状态。Megatron 的分布式 optimizer 把 optimizer state 按 data-parallel rank 分片，checkpoint 格式还区分更快但不可任意变更并行度的 dp_reshardable 与支持并行度变化但更慢的 fully_reshardable。\n\n保存目录应包含模型 shard、optimizer shard、scheduler/scaler、RNG、训练步、并行配置、参数布局、版本和校验信息。每个 rank 先写自己的临时 shard，完成后写校验和和状态，协调者确认所有 rank 完成才发布 manifest。加载时检查参数键、全局 shape、dtype、分片范围、并行度和 optimizer schema，缺片或布局不兼容要明确失败。\n\n模型结构变化、参数重命名和 optimizer 实现变化都需要迁移脚本。若只是 fine-tune，可以只加载模型权重并显式丢弃 optimizer 状态，但不能把这种模式称作严格续训。",
+      "probes": [
+        {
+          "question": "为什么千卡训练不能让 rank 0 保存完整 optimizer？【题库索引:p6bd428458222ec4277bb.json-2-0】",
+          "answer": "Adam 等 optimizer 状态通常包含 fp32 master、momentum 和 variance，规模可能是模型参数的数倍。把它们聚到 rank 0 会造成显存、CPU 内存和网络瓶颈。分布式 checkpoint 让每个 rank 写自己的 shard，恢复时按当前布局重新分片。【题库索引:p6bd428458222ec4277bb.json-2-0】",
+          "interviewer_checks": "是否能说明分片坐标、reshard、manifest 原子发布和 optimizer 状态一致性。",
+          "answer_route": "先定义全局状态与布局，再讲并行写入/加载，最后用故障演练验证。",
+          "detail": "围绕千卡训练 checkpoint 保存与恢复的真实工程追问。"
+        },
+        {
+          "question": "模型 shard 和 optimizer shard 必须使用同一种分片方式吗？【题库索引:p6bd428458222ec4277bb.json-2-1】",
+          "answer": "它们要能通过参数的全局身份建立映射，但物理分片可以不同。optimizer 常按 data-parallel shard，模型还可能按 tensor/pipeline/FSDP shard。保存时要记录参数键、全局 shape、offset 和 optimizer 参数组，加载时由 planner 把状态映射回当前参数布局。【题库索引:p6bd428458222ec4277bb.json-2-1】",
+          "interviewer_checks": "是否能说明分片坐标、reshard、manifest 原子发布和 optimizer 状态一致性。",
+          "answer_route": "先定义全局状态与布局，再讲并行写入/加载，最后用故障演练验证。",
+          "detail": "围绕千卡训练 checkpoint 保存与恢复的真实工程追问。"
+        },
+        {
+          "question": "改变 TP 或 DP 后，哪些 checkpoint 可以直接恢复？【题库索引:p6bd428458222ec4277bb.json-2-2】",
+          "answer": "取决于格式。支持 reshard 的格式会根据全局参数坐标重新切分，固定 bucket 的格式可能只支持相同并行布局。Megatron 文档区分 dp_reshardable 和 fully_reshardable，后者更灵活但成本更高。恢复前必须检查并行配置和 optimizer schema。【题库索引:p6bd428458222ec4277bb.json-2-2】",
+          "interviewer_checks": "是否能说明分片坐标、reshard、manifest 原子发布和 optimizer 状态一致性。",
+          "answer_route": "先定义全局状态与布局，再讲并行写入/加载，最后用故障演练验证。",
+          "detail": "围绕千卡训练 checkpoint 保存与恢复的真实工程追问。"
+        },
+        {
+          "question": "如何保证所有 rank 都写完后再发布 checkpoint？【题库索引:p6bd428458222ec4277bb.json-2-3】",
+          "answer": "每个 rank 写临时 shard 并计算校验和，然后写完成标记。协调者收齐预期 rank 的标记，验证 manifest 和文件大小后，再原子更新 latest 指针。任何 rank 失败都只留下临时目录，旧的已发布快照保持可用。【题库索引:p6bd428458222ec4277bb.json-2-3】",
+          "interviewer_checks": "是否能说明分片坐标、reshard、manifest 原子发布和 optimizer 状态一致性。",
+          "answer_route": "先定义全局状态与布局，再讲并行写入/加载，最后用故障演练验证。",
+          "detail": "围绕千卡训练 checkpoint 保存与恢复的真实工程追问。"
+        },
+        {
+          "question": "为什么 checkpoint 加载成功，训练仍可能悄悄跑偏？【题库索引:p6bd428458222ec4277bb.json-2-4】",
+          "answer": "参数键和 shape 能对上，不代表 optimizer moments、参数组顺序、学习率、scaler、RNG 和数据位置正确。混合 dtype 或布局迁移也可能把状态映射到错误参数。恢复后应做一步 reference 更新，比较 loss、梯度、学习率和参数摘要，并检查每个状态覆盖率。【题库索引:p6bd428458222ec4277bb.json-2-4】",
+          "interviewer_checks": "是否能说明分片坐标、reshard、manifest 原子发布和 optimizer 状态一致性。",
+          "answer_route": "先定义全局状态与布局，再讲并行写入/加载，最后用故障演练验证。",
+          "detail": "围绕千卡训练 checkpoint 保存与恢复的真实工程追问。"
+        },
+        {
+          "question": "什么时候可以只加载模型权重，不恢复 optimizer？【题库索引:p6bd428458222ec4277bb.json-2-5】",
+          "answer": "fine-tune、推理或明确开始新的优化过程时可以。此时应显式设置 no-load-optim，并重新初始化 scheduler、scaler 和数据状态。若目标是从中断处继续原训练，只加载权重会改变优化轨迹，不能称作严格恢复。【题库索引:p6bd428458222ec4277bb.json-2-5】",
+          "interviewer_checks": "是否能说明分片坐标、reshard、manifest 原子发布和 optimizer 状态一致性。",
+          "answer_route": "先定义全局状态与布局，再讲并行写入/加载，最后用故障演练验证。",
+          "detail": "围绕千卡训练 checkpoint 保存与恢复的真实工程追问。"
+        },
+        {
+          "question": "fully_reshardable 为什么更慢？【题库索引:p6bd428458222ec4277bb.json-2-6】",
+          "answer": "它需要保存更通用的全局参数和 optimizer 坐标，加载时还要执行跨布局的 planner、读放大和重分片。固定 DP 布局的快速格式可以减少元数据和搬运。选择时要按改变并行度的需求、恢复窗口和存储带宽做预算。【题库索引:p6bd428458222ec4277bb.json-2-6】",
+          "interviewer_checks": "是否能说明分片坐标、reshard、manifest 原子发布和 optimizer 状态一致性。",
+          "answer_route": "先定义全局状态与布局，再讲并行写入/加载，最后用故障演练验证。",
+          "detail": "围绕千卡训练 checkpoint 保存与恢复的真实工程追问。"
+        },
+        {
+          "question": "怎样验证 optimizer state 没有错位？【题库索引:p6bd428458222ec4277bb.json-2-7】",
+          "answer": "对每个参数保存稳定的全局 key、shape、dtype、参数组和 shard 范围。恢复后在同一 batch 上执行一次 optimizer step，与未中断 reference 比较参数更新、momentum/variance 摘要和 global norm。抽样不足时要做全量 key 覆盖率和校验和检查。【题库索引:p6bd428458222ec4277bb.json-2-7】",
+          "interviewer_checks": "是否能说明分片坐标、reshard、manifest 原子发布和 optimizer 状态一致性。",
+          "answer_route": "先定义全局状态与布局，再讲并行写入/加载，最后用故障演练验证。",
+          "detail": "围绕千卡训练 checkpoint 保存与恢复的真实工程追问。"
+        },
+        {
+          "question": "模型结构变更后如何迁移 checkpoint？【题库索引:p6bd428458222ec4277bb.json-2-8】",
+          "answer": "写显式迁移脚本处理参数重命名、增加/删除层、shape 变换和 optimizer 状态缺失。迁移结果生成新 manifest，记录源版本、目标版本、被重置的状态和校验结果。不要用 strict=False 静默吞掉大量 missing/unexpected keys。【题库索引:p6bd428458222ec4277bb.json-2-8】",
+          "interviewer_checks": "是否能说明分片坐标、reshard、manifest 原子发布和 optimizer 状态一致性。",
+          "answer_route": "先定义全局状态与布局，再讲并行写入/加载，最后用故障演练验证。",
+          "detail": "围绕千卡训练 checkpoint 保存与恢复的真实工程追问。"
+        },
+        {
+          "question": "千机环境如何验证 checkpoint 在灾难中可恢复？【题库索引:p6bd428458222ec4277bb.json-2-9】",
+          "answer": "模拟一个 rank 写盘失败、一个节点掉线、网络短暂中断和恢复时 world size 变化。检查作业能否统一退出、旧快照是否可加载、缺片是否被拒绝、恢复后的数据和 step 是否连续。把恢复耗时、丢失 step、存储带宽和最终质量作为演练指标。【题库索引:p6bd428458222ec4277bb.json-2-9】",
+          "interviewer_checks": "是否能说明分片坐标、reshard、manifest 原子发布和 optimizer 状态一致性。",
+          "answer_route": "先定义全局状态与布局，再讲并行写入/加载，最后用故障演练验证。",
+          "detail": "围绕千卡训练 checkpoint 保存与恢复的真实工程追问。"
+        }
+      ],
+      "origins": [
+        "web:aiinfra-more-012"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "千卡到千机训练的 checkpoint 要同时保存模型、分片后的 optimizer、调度器、随机状态和迭代位置，并保留每个并行维度的布局元数据。保存时让各 rank 并行写自己的 shard，避免 rank 0 聚合完整状态。恢复时先按目标 TP/PP/DP/FSDP 结构建立模型，再做 reshard，把 checkpoint 中的全局参数映射到当前 rank。提交采用临时目录、manifest 和原子指针，确保任何 rank 中断都不会留下“看起来存在、实际缺片”的快照。"
+          },
+          {
+            "label": "原理链路",
+            "body": "PyTorch DCP 支持多 rank 并行保存和 load-time resharding，可以在一个集群拓扑保存、另一个拓扑加载。FSDP 的 sharded optimizer state 需要通过 FSDP 的 optimizer state API 生成与参数分片一致的状态。Megatron 的分布式 optimizer 把 optimizer state 按 data-parallel rank 分片，checkpoint 格式还区分更快但不可任意变更并行度的 dp_reshardable 与支持并行度变化但更慢的 fully_reshardable。\n\n保存目录应包含模型 shard、optimizer shard、scheduler/scaler、RNG、训练步、并行配置、参数布局、版本和校验信息。每个 rank 先写自己的临时 shard，完成后写校验和和状态，协调者确认所有 rank 完成才发布 manifest。加载时检查参数键、全局 shape、dtype、分片范围、并行度和 optimizer schema，缺片或布局不兼容要明确失败。\n\n模型结构变化、参数重命名和 optimizer 实现变化都需要迁移脚本。若只是 fine-tune，可以只加载模型权重并显式丢弃 optimizer 状态，但不能把这种模式称作严格续训。"
+          },
+          {
+            "label": "工程落地",
+            "body": "先定义全局参数坐标和并行布局，再实现 shard writer、manifest 和 reshard planner。manifest 记录每个 shard 的 rank、文件、参数范围、全局 shape、dtype、校验和、step、world size、TP/PP/DP/FSDP 配置和代码版本。写入用临时路径，所有 rank ack 后原子发布。"
+          },
+          {
+            "label": "性能证据",
+            "body": "对保存和恢复分别测吞吐、耗时、存储占用、CPU/GPU 内存、网络流量和训练停顿。比较单 rank 聚合、并行 shard、dp_reshardable 和 fully_reshardable 的成本。恢复测试要覆盖相同布局、改变 DP、改变 TP/PP 以及 checkpoint 版本升级。"
+          },
+          {
+            "label": "故障边界",
+            "body": "optimizer shard 往往比模型权重更容易出现布局不兼容。缺少一个 rank 的文件、padding 规则变化、参数重命名或混合 dtype 映射错误，都可能在加载成功后产生静默训练偏差。任何状态丢弃都要显式记录并区分“续训”和“只加载权重”。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "完全可重分片格式更灵活，但保存和加载更慢、元数据更多。固定并行布局的长训练可以选择更快格式，计划改变模型并行时再切换到 fully_reshardable。无论选择哪种格式，都要保留迁移和回滚路径。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "training",
+      "probe_subtype": "checkpoint",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "PyTorch Distributed Checkpoint",
+          "url": "https://docs.pytorch.org/docs/main/distributed/checkpoint.html",
+          "summary": "说明 DCP 多 rank 并行保存、load-time resharding，以及 FSDP sharded optimizer state 的推荐接口。"
+        },
+        {
+          "title": "Megatron Core Distributed Optimizer",
+          "url": "https://docs.nvidia.com/megatron/dist-optimizer",
+          "summary": "说明 optimizer state 按 data-parallel rank 分片、fp32 main parameters 和不同并行配置下的状态布局。"
+        },
+        {
+          "title": "Megatron Core Distributed Checkpointing",
+          "url": "https://docs.nvidia.com/megatron/api-guide/core/dist-checkpointing",
+          "summary": "说明 dp_reshardable 与 fully_reshardable 两种 checkpoint 格式的速度、可变并行度能力和切换流程。"
+        },
+        {
+          "title": "NeMo Distributed Checkpoint",
+          "url": "https://docs.nvidia.com/nemo-framework/user-guide/latest/nemotoolkit/checkpoints/dist_ckpt.html",
+          "summary": "说明每个 DP rank 独立写 optimizer shard，以及并行保存模型、梯度和状态的机制。"
+        }
+      ]
+    },
+    {
+      "title": "专家深挖 · 训练状态保存与恢复 · 容量与成本",
+      "prompt": "面试官围绕 训练状态保存与恢复 的容量与成本会怎么拷问？",
+      "spoken": "专家会关注 checkpoint 不是“定时保存文件”这么简单。它必须定义可恢复的一致状态、发布协议、保存成本和故障语义。大型训练通常让各 rank 并行写模型与 optimizer shard，使用 manifest 或指针发布完整快照，异步保存则先复制到稳定的 staging buffer 并等待 future。恢复演练要验证进程、节点、存储和并行布局变化后，训练状态、数据位置、质量和性能都符合预期。",
+      "detail": "DCP 的保存和加载是分布式 collective，至少每个 rank 产生一个文件。async_save 会先把 state_dict 脱离到 CPU staging，再后台写盘，减少训练停顿，但增加 CPU/pinned memory，并要求用户管理并发请求。NVIDIA NeMo 的 distributed checkpoint 也采用每个 rank 独立写 shard，支持不同 TP/PP 度数恢复，并建议用并行保存和加载来降低瓶颈。\n\n发布要有明确状态机。created → staging → all shards complete → manifest verified → published。只有 published 快照能被 LATEST 指针选中。中断时标记 in-progress，恢复使用上一个 published 版本。保留策略不能删除被 best/lowest 指针引用的快照，远端对象存储还要注意 RNG、dataloader 和指针可能仍在本地。\n\n验收要注入故障并测量：写盘中断、一个 rank 退出、节点掉线、恢复时 world size 改变、文件损坏和代码版本升级。正确性检查包括参数/optimizer 覆盖率、step、数据游标、RNG、loss 和下一次更新；运营检查包括 checkpoint 延迟、恢复时间、丢失 step、存储空间和吞吐。",
+      "probes": [
+        {
+          "question": "你会怎样定义一个“可恢复”的 checkpoint？【题库索引:p6bd428458222ec4277bb.json-3-0】",
+          "answer": "它至少包含模型、optimizer、scheduler、scaler、训练 step、数据游标、RNG、并行布局、版本和配置。更重要的是所有这些状态来自同一逻辑边界，且 manifest 能证明每个 rank 的 shard 都存在并校验通过。只有 published 状态才算可恢复。【题库索引:p6bd428458222ec4277bb.json-3-0】",
+          "interviewer_checks": "是否能说明 checkpoint 状态机、异步 staging、分片完整性、恢复演练和运营成本。",
+          "answer_route": "先定义可恢复状态，再讲发布与故障语义，最后量化成本和演练结果。",
+          "detail": "围绕训练状态保存与恢复的专家深挖。"
+        },
+        {
+          "question": "异步保存的 staging buffer 为什么会成为新瓶颈？【题库索引:p6bd428458222ec4277bb.json-3-1】",
+          "answer": "异步保存要先把正在训练的状态复制到 CPU 或 pinned memory，后台线程再从副本写盘。模型和 optimizer 很大时，staging 会占用大量主机内存和页锁内存。并发多个保存会线性增加压力，所以通常只允许一个未完成请求并在退出时等待 future。【题库索引:p6bd428458222ec4277bb.json-3-1】",
+          "interviewer_checks": "是否能说明 checkpoint 状态机、异步 staging、分片完整性、恢复演练和运营成本。",
+          "answer_route": "先定义可恢复状态，再讲发布与故障语义，最后量化成本和演练结果。",
+          "detail": "围绕训练状态保存与恢复的专家深挖。"
+        },
+        {
+          "question": "怎样设计 checkpoint 的发布状态机？【题库索引:p6bd428458222ec4277bb.json-3-2】",
+          "answer": "至少区分 temporary、staging、all-shards-complete、verified、published 和 failed。写入失败或进程退出时保留旧 published 版本，清理或标记临时目录。LATEST 只指向 verified 的目录，加载器拒绝 in-progress 和缺 manifest 的路径。【题库索引:p6bd428458222ec4277bb.json-3-2】",
+          "interviewer_checks": "是否能说明 checkpoint 状态机、异步 staging、分片完整性、恢复演练和运营成本。",
+          "answer_route": "先定义可恢复状态，再讲发布与故障语义，最后量化成本和演练结果。",
+          "detail": "围绕训练状态保存与恢复的专家深挖。"
+        },
+        {
+          "question": "如果某个 rank 的 shard 丢了，能否用其他 rank 拼出来？【题库索引:p6bd428458222ec4277bb.json-3-3】",
+          "answer": "只有在 checkpoint 格式保存了足够的全局冗余或其他 shard 包含重叠信息时才可能。一般分片 checkpoint 缺任一必要 shard 都应判定不完整并回退到上一版本，不能用零值或旧 step 静默填充 optimizer。【题库索引:p6bd428458222ec4277bb.json-3-3】",
+          "interviewer_checks": "是否能说明 checkpoint 状态机、异步 staging、分片完整性、恢复演练和运营成本。",
+          "answer_route": "先定义可恢复状态，再讲发布与故障语义，最后量化成本和演练结果。",
+          "detail": "围绕训练状态保存与恢复的专家深挖。"
+        },
+        {
+          "question": "为什么 checkpoint 恢复演练要模拟 world size 变化？【题库索引:p6bd428458222ec4277bb.json-3-4】",
+          "answer": "弹性调度、节点替换或成本优化都可能改变 rank 数。模型权重也许能重新分片，optimizer、sampler、gradient accumulation 和 global batch 的语义却可能变化。演练能验证 reshard planner、学习率和数据进度是否被正确迁移。【题库索引:p6bd428458222ec4277bb.json-3-4】",
+          "interviewer_checks": "是否能说明 checkpoint 状态机、异步 staging、分片完整性、恢复演练和运营成本。",
+          "answer_route": "先定义可恢复状态，再讲发布与故障语义，最后量化成本和演练结果。",
+          "detail": "围绕训练状态保存与恢复的专家深挖。"
+        },
+        {
+          "question": "怎样测量 checkpoint 对训练吞吐的真实影响？【题库索引:p6bd428458222ec4277bb.json-3-5】",
+          "answer": "记录保存前后 step time、GPU 利用率、网络带宽、CPU/pinned memory、写盘带宽和暂停时长。异步模式还要测 staging copy、后台队列和训练结束等待。只看平均保存耗时会掩盖长尾和内存回收造成的抖动。【题库索引:p6bd428458222ec4277bb.json-3-5】",
+          "interviewer_checks": "是否能说明 checkpoint 状态机、异步 staging、分片完整性、恢复演练和运营成本。",
+          "answer_route": "先定义可恢复状态，再讲发布与故障语义，最后量化成本和演练结果。",
+          "detail": "围绕训练状态保存与恢复的专家深挖。"
+        },
+        {
+          "question": "远端对象存储做 checkpoint 有哪些恢复陷阱？【题库索引:p6bd428458222ec4277bb.json-3-6】",
+          "answer": "对象存储里的 shard 可能已经上传，但本地 RNG、dataloader 状态和 LATEST 指针未上传。网络重试也可能留下不完整前缀。要把 manifest、指针和训练元数据放在同一个可验证的发布流程，或明确使用本地/共享文件系统完成精确续训。【题库索引:p6bd428458222ec4277bb.json-3-6】",
+          "interviewer_checks": "是否能说明 checkpoint 状态机、异步 staging、分片完整性、恢复演练和运营成本。",
+          "answer_route": "先定义可恢复状态，再讲发布与故障语义，最后量化成本和演练结果。",
+          "detail": "围绕训练状态保存与恢复的专家深挖。"
+        },
+        {
+          "question": "如何证明异步 checkpoint 没有读到变化中的参数？【题库索引:p6bd428458222ec4277bb.json-3-7】",
+          "answer": "保存实现应先把 state_dict 复制到 staging buffer，再后台写盘。验证时在后台写入期间继续更新模型，比较加载出的快照与复制时刻的参数摘要，而不是与写盘结束时的参数比较。同时检查 future 完成前进程退出的行为。【题库索引:p6bd428458222ec4277bb.json-3-7】",
+          "interviewer_checks": "是否能说明 checkpoint 状态机、异步 staging、分片完整性、恢复演练和运营成本。",
+          "answer_route": "先定义可恢复状态，再讲发布与故障语义，最后量化成本和演练结果。",
+          "detail": "围绕训练状态保存与恢复的专家深挖。"
+        },
+        {
+          "question": "checkpoint 保留策略怎样避免删掉正在被引用的最佳模型？【题库索引:p6bd428458222ec4277bb.json-3-8】",
+          "answer": "最近窗口只管理普通 step 目录，LATEST、LOWEST_VAL 或人工标记的 best 指针目标要被视为受保护对象。删除前解析所有指针并验证目标存在。恢复到旧 checkpoint 继续训练时，新的 step 目录不能覆盖已经 published 的目录。【题库索引:p6bd428458222ec4277bb.json-3-8】",
+          "interviewer_checks": "是否能说明 checkpoint 状态机、异步 staging、分片完整性、恢复演练和运营成本。",
+          "answer_route": "先定义可恢复状态，再讲发布与故障语义，最后量化成本和演练结果。",
+          "detail": "围绕训练状态保存与恢复的专家深挖。"
+        },
+        {
+          "question": "一次完整的灾难恢复验收应包含哪些指标？【题库索引:p6bd428458222ec4277bb.json-3-9】",
+          "answer": "正确性包括参数和 optimizer 覆盖率、step、数据哈希、下一步 loss/gradient 和最终质量。可靠性包括故障类型、恢复成功率、完整快照选择和损坏检测。运营指标包括保存/恢复 P50/P99、丢失 step、存储占用、CPU 内存和训练吞吐。【题库索引:p6bd428458222ec4277bb.json-3-9】",
+          "interviewer_checks": "是否能说明 checkpoint 状态机、异步 staging、分片完整性、恢复演练和运营成本。",
+          "answer_route": "先定义可恢复状态，再讲发布与故障语义，最后量化成本和演练结果。",
+          "detail": "围绕训练状态保存与恢复的专家深挖。"
+        }
+      ],
+      "origins": [
+        "web:expert-093-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "专家会关注 checkpoint 不是“定时保存文件”这么简单。它必须定义可恢复的一致状态、发布协议、保存成本和故障语义。大型训练通常让各 rank 并行写模型与 optimizer shard，使用 manifest 或指针发布完整快照，异步保存则先复制到稳定的 staging buffer 并等待 future。恢复演练要验证进程、节点、存储和并行布局变化后，训练状态、数据位置、质量和性能都符合预期。"
+          },
+          {
+            "label": "原理链路",
+            "body": "DCP 的保存和加载是分布式 collective，至少每个 rank 产生一个文件。async_save 会先把 state_dict 脱离到 CPU staging，再后台写盘，减少训练停顿，但增加 CPU/pinned memory，并要求用户管理并发请求。NVIDIA NeMo 的 distributed checkpoint 也采用每个 rank 独立写 shard，支持不同 TP/PP 度数恢复，并建议用并行保存和加载来降低瓶颈。\n\n发布要有明确状态机。created → staging → all shards complete → manifest verified → published。只有 published 快照能被 LATEST 指针选中。中断时标记 in-progress，恢复使用上一个 published 版本。保留策略不能删除被 best/lowest 指针引用的快照，远端对象存储还要注意 RNG、dataloader 和指针可能仍在本地。\n\n验收要注入故障并测量：写盘中断、一个 rank 退出、节点掉线、恢复时 world size 改变、文件损坏和代码版本升级。正确性检查包括参数/optimizer 覆盖率、step、数据游标、RNG、loss 和下一次更新；运营检查包括 checkpoint 延迟、恢复时间、丢失 step、存储空间和吞吐。"
+          },
+          {
+            "label": "工程落地",
+            "body": "为 checkpoint 定义状态机和目录协议，写入临时目录，manifest 列出每个 rank shard、大小、校验和、参数布局与 global step。所有 rank ack 后才发布 LATEST。恢复程序只读取 published 状态，并在加载前做版本、布局、键和校验和检查。"
+          },
+          {
+            "label": "性能证据",
+            "body": "监控保存耗时、staging 内存、写入带宽、训练停顿、异步队列深度、恢复耗时、丢失 step、磁盘占用和失败率。按模型版本、节点、存储后端和并行布局分桶，找出某类 rank 或存储路径的长尾。"
+          },
+          {
+            "label": "故障边界",
+            "body": "异步保存尚未完成时进程退出，最近的 published 版本可能比训练 step 落后。远端对象存储可能没有本地 LATEST、RNG 或 dataloader 状态。并行度改变、参数重命名和 optimizer 格式升级都要经过迁移或明确拒绝。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "同步保存可证明边界清晰但会阻塞训练，异步保存降低停顿却引入 staging 内存和未完成任务管理。把恢复损失预算、写盘吞吐、内存上限和运营复杂度放在同一张决策表中。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "training",
+      "probe_subtype": "checkpoint",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "NeMo Distributed Checkpoint User Guide",
+          "url": "https://docs.nvidia.com/nemo-framework/user-guide/latest/nemotoolkit/checkpoints/dist_ckpt.html",
+          "summary": "说明 fully parallel saving、每个 DP rank 独立写 shard、异步保存和不同并行策略恢复。"
+        },
+        {
+          "title": "PyTorch Distributed Checkpoint",
+          "url": "https://docs.pytorch.org/docs/main/distributed/checkpoint.html",
+          "summary": "说明多 rank 文件、load-time resharding、collective 协调和 async_save 的 staging/future 语义。"
+        },
+        {
+          "title": "NeMo AutoModel Checkpointing",
+          "url": "https://docs.nvidia.com/nemo/automodel/nightly/development/checkpointing",
+          "summary": "说明 published/in-progress checkpoint、LATEST 指针、异步保存等待点、保留策略和恢复语义。"
+        },
+        {
+          "title": "Asynchronous Saving with DCP",
+          "url": "https://docs.pytorch.org/tutorials/recipes/distributed_async_checkpoint_recipe.html",
+          "summary": "说明异步 checkpoint 的 CPU 内存成本和限制并发保存的实践。"
+        }
+      ]
+    }
+  ],
+  "references": [
+    [
+      "NVIDIA NCCL · Operations",
+      "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/operations.html"
+    ],
+    [
+      "AI-Infra-101 · 100 Questions",
+      "https://github.com/ShengxuanQiu/AI-Infra-101/blob/main/interview/100-questions.md"
+    ],
+    [
+      "AgentGuide · AI Infra 技术地图",
+      "https://github.com/adongwanai/AgentGuide/blob/main/docs/04-interview/23-frontier-interview-guides/ai-infra.md"
+    ],
+    [
+      "AI Platform Engineering Handbook · LLM inference",
+      "https://github.com/jaykuma007/AI-Platform-Engineering-Handbook/blob/main/chapters/volume-4-ai-infrastructure/chapter-03-llm-inference-optimization.md"
+    ],
+    [
+      "NVIDIA Megatron Core Overview",
+      "https://docs.nvidia.com/megatron/overview"
+    ],
+    [
+      "DeepSpeed · Zero Redundancy Optimizer",
+      "https://www.deepspeed.ai/tutorials/zero/"
+    ],
+    [
+      "Ray Serve LLM",
+      "https://docs.ray.io/en/latest/serve/llm/"
+    ]
+  ]
+}

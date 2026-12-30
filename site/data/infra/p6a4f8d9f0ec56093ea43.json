@@ -1,1 +1,265 @@
-@site/data/infra/p6a4f8d9f0ec56093ea43.json
+{
+  "id": "point:p6a4f8d9f0ec56093ea43",
+  "title": "MLIR Bufferization",
+  "questions": [
+    {
+      "title": "MLIR One-Shot Bufferize",
+      "prompt": "MLIR Bufferization 如何把 Tensor IR 转成 MemRef？",
+      "spoken": "MLIR Bufferization 把值语义的 tensor SSA 转成显式 buffer 访问。One-Shot Bufferize 先沿 SSA use-def 链做 in-place 分析，判断一个 tensor result 能否复用某个 operand 的 future buffer，能复用就避免 copy，存在读写冲突或别名不安全就分配新 memref 并插入 copy。只有实现 BufferizableOpInterface 的算子才能直接处理，未知算子要么报错，要么在边界插入 to_buffer/to_tensor。",
+      "detail": "Tensor IR 表达的是不可变值，`tensor.insert`、`linalg` 等操作产生新的 tensor SSA value。Bufferization 需要为这些值选择未来的 memref，并保证读写依赖正确。One-Shot Bufferize 从上到下遍历 IR，使用 `BufferizableOpInterface` 询问每个 operand/result 的 aliasing、读写和 in-place 条件。若一个 result 可以安全复用 operand 的 buffer，就生成 in-place memref 写入；若后续仍需要旧值、存在冲突或没有可靠 alias 信息，就分配新 buffer 并插入 copy。\n\n`-one-shot-bufferize` 默认遇到未实现接口的 tensor op 会失败。开启 `allow-unknown-ops` 后，会在边界插入 `bufferization.to_buffer` 和 `bufferization.to_tensor`，并选择动态 layout。`bufferization.to_tensor` 可以带 `restrict writable`，表示该 memref 没有其他 alias 入口，并允许写入复用；错误使用 restrict 会让分析产生不安全的 in-place 决策。函数边界默认不 bufferize，启用相关选项后才会把 tensor 参数/返回值转换成 memref。\n\nBufferize 之后只解决了 tensor 到 buffer 的转换，不负责自动释放所有分配的 buffer。后续需要 ownership-based deallocation 或显式生命周期处理。验证时看 IR 中的 alloc、copy、to_tensor/to_buffer 数量，检查 alias 语义，运行数值测试，并测量 copy 和内存峰值。",
+      "probes": [
+        {
+          "question": "One-Shot Bufferize 为什么叫 one-shot？【题库索引:p6a4f8d9f0ec56093ea43.json-0-0】",
+          "answer": "它在一个全局分析中沿 SSA use-def 链决定 in-place 或 out-of-place，而不是为每个算子独立插入 copy。全局信息能发现 buffer 复用机会，也要求所有相关 op 的 BufferizableOpInterface 实现完整。【题库索引:p6a4f8d9f0ec56093ea43.json-0-0】",
+          "interviewer_checks": "检查是否理解 in-place 分析、别名契约、未知算子和生命周期边界。",
+          "answer_route": "先解释 tensor 到 buffer 的决策，再给 IR 和运行时证据。",
+          "detail": "名称强调一次分析覆盖整个 bufferization 过程。"
+        },
+        {
+          "question": "什么条件下可以 in-place 复用 buffer？【题库索引:p6a4f8d9f0ec56093ea43.json-0-1】",
+          "answer": "结果必须能安全地别名某个 operand 的 future buffer，旧值不能在写入后仍被需要，别名和读写关系要被接口准确描述。若存在读后写冲突、多个别名入口或未知副作用，分析会选择 out-of-place 并插入 alloc/copy。【题库索引:p6a4f8d9f0ec56093ea43.json-0-1】",
+          "interviewer_checks": "检查是否理解 in-place 分析、别名契约、未知算子和生命周期边界。",
+          "answer_route": "先解释 tensor 到 buffer 的决策，再给 IR 和运行时证据。",
+          "detail": "in-place 是别名和生命周期证明的结果。"
+        },
+        {
+          "question": "为什么 bufferization 可能插入额外 copy？【题库索引:p6a4f8d9f0ec56093ea43.json-0-2】",
+          "answer": "当 operand 仍有活跃读者、写入会破坏另一个 tensor value、layout 不兼容或遇到未知算子边界时，复用会改变语义，因此要分配新 buffer 并复制数据。copy 数量是判断 bufferization 质量的重要指标。【题库索引:p6a4f8d9f0ec56093ea43.json-0-2】",
+          "interviewer_checks": "检查是否理解 in-place 分析、别名契约、未知算子和生命周期边界。",
+          "answer_route": "先解释 tensor 到 buffer 的决策，再给 IR 和运行时证据。",
+          "detail": "copy 是为了保留值语义和布局兼容。"
+        },
+        {
+          "question": "BufferizableOpInterface 需要描述哪些信息？【题库索引:p6a4f8d9f0ec56093ea43.json-0-3】",
+          "answer": "算子需要说明 operand/result 的 aliasing 关系、是否读取或写入 buffer、是否产生新分配以及如何重写成 memref 操作。接口实现必须保守，无法证明安全时要按最坏情况处理，否则可能错误地选择 in-place。【题库索引:p6a4f8d9f0ec56093ea43.json-0-3】",
+          "interviewer_checks": "检查是否理解 in-place 分析、别名契约、未知算子和生命周期边界。",
+          "answer_route": "先解释 tensor 到 buffer 的决策，再给 IR 和运行时证据。",
+          "detail": "接口是分析安全性的契约。"
+        },
+        {
+          "question": "allow-unknown-ops 有什么代价？【题库索引:p6a4f8d9f0ec56093ea43.json-0-4】",
+          "answer": "它让未实现接口的 tensor op 通过边界 materialization 继续编译，但会插入 `to_buffer`/`to_tensor` 和潜在 copy，layout 也可能退化成 fully dynamic。生成的 IR 可能不能再次完整地 One-Shot Bufferize。【题库索引:p6a4f8d9f0ec56093ea43.json-0-4】",
+          "interviewer_checks": "检查是否理解 in-place 分析、别名契约、未知算子和生命周期边界。",
+          "answer_route": "先解释 tensor 到 buffer 的决策，再给 IR 和运行时证据。",
+          "detail": "兼容未知算子以额外边界和保守布局为代价。"
+        },
+        {
+          "question": "restrict writable 的含义是什么？【题库索引:p6a4f8d9f0ec56093ea43.json-0-5】",
+          "answer": "restrict 表示该 memref 没有其他 `to_tensor` 或 materialize_in_destination 入口与之别名，writable 表示生成的 tensor 可被写入并复用底层 buffer。只有确实满足别名契约时才能设置 restrict，否则可能造成错误的 in-place 写入。【题库索引:p6a4f8d9f0ec56093ea43.json-0-5】",
+          "interviewer_checks": "检查是否理解 in-place 分析、别名契约、未知算子和生命周期边界。",
+          "answer_route": "先解释 tensor 到 buffer 的决策，再给 IR 和运行时证据。",
+          "detail": "这两个属性直接影响别名分析。"
+        },
+        {
+          "question": "函数边界默认为什么不 bufferize？【题库索引:p6a4f8d9f0ec56093ea43.json-0-6】",
+          "answer": "函数调用图可能包含递归和复杂别名，默认转换会难以保证全局一致性。启用 bufferize-function-boundaries 且无递归时，才能把 tensor 参数/结果转换为 memref，并用选项控制 signature layout。【题库索引:p6a4f8d9f0ec56093ea43.json-0-6】",
+          "interviewer_checks": "检查是否理解 in-place 分析、别名契约、未知算子和生命周期边界。",
+          "answer_route": "先解释 tensor 到 buffer 的决策，再给 IR 和运行时证据。",
+          "detail": "函数边界需要额外的调用图和 ABI 约束。"
+        },
+        {
+          "question": "bufferization 和 deallocation 是一回事吗？【题库索引:p6a4f8d9f0ec56093ea43.json-0-7】",
+          "answer": "不是。Bufferization 生成 memref.alloc、copy 和访问操作，但 One-Shot Bufferize 不自动插入所有 memref.dealloc。后续应运行 ownership-based buffer deallocation 或使用明确的 allocator/lifetime 管理。【题库索引:p6a4f8d9f0ec56093ea43.json-0-7】",
+          "interviewer_checks": "检查是否理解 in-place 分析、别名契约、未知算子和生命周期边界。",
+          "answer_route": "先解释 tensor 到 buffer 的决策，再给 IR 和运行时证据。",
+          "detail": "转换类型和值语义与内存所有权是两个阶段。"
+        },
+        {
+          "question": "如何从 IR 判断 bufferization 是否产生了性能问题？【题库索引:p6a4f8d9f0ec56093ea43.json-0-8】",
+          "answer": "统计 alloc、copy、to_buffer/to_tensor 和动态 layout 的数量，查看 copy 是否出现在热循环或大 tensor 上。结合内存峰值、带宽和运行时间，判断是别名冲突还是 layout 不兼容导致。【题库索引:p6a4f8d9f0ec56093ea43.json-0-8】",
+          "interviewer_checks": "检查是否理解 in-place 分析、别名契约、未知算子和生命周期边界。",
+          "answer_route": "先解释 tensor 到 buffer 的决策，再给 IR 和运行时证据。",
+          "detail": "IR 结构与运行时指标要一起看。"
+        },
+        {
+          "question": "如何验证 bufferization 没改变结果？【题库索引:p6a4f8d9f0ec56093ea43.json-0-9】",
+          "answer": "用同一输入运行原始 tensor pipeline 和 bufferized memref pipeline，逐元素比较输出，覆盖 alias、边界、动态 shape 和未知算子路径。对不同 schedule/布局还要验证 copy 插入和所有权释放没有引入 use-after-free。【题库索引:p6a4f8d9f0ec56093ea43.json-0-9】",
+          "interviewer_checks": "检查是否理解 in-place 分析、别名契约、未知算子和生命周期边界。",
+          "answer_route": "先解释 tensor 到 buffer 的决策，再给 IR 和运行时证据。",
+          "detail": "数值回归和生命周期检查都要做。"
+        }
+      ],
+      "origins": [
+        "infra:IG030-Q05",
+        "infra:IG030-Q10"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "One-Shot Bufferize 通过 SSA 别名分析决定 in-place 复用或 alloc/copy，并把 tensor op 降成 memref 操作。"
+          },
+          {
+            "label": "原理链路",
+            "body": "BufferizableOpInterface 提供读写和 aliasing 信息，分析沿 use-def 链选择 buffer，未知 op 在边界 materialize。"
+          },
+          {
+            "label": "工程落地",
+            "body": "正确使用 restrict/writable、处理 layout、函数边界和后续 deallocation。"
+          },
+          {
+            "label": "性能证据",
+            "body": "统计 alloc、copy、动态 layout、内存峰值和带宽，确认热路径没有不必要 materialization。"
+          },
+          {
+            "label": "故障边界",
+            "body": "未知 op、错误 alias 属性、活跃旧值和 layout 不兼容都会迫使 copy 或导致错误结果。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "更激进的 in-place 减少内存和 copy，但依赖准确的接口与别名证明，保守策略更安全但可能更慢。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "compiler",
+      "probe_subtype": "ir",
+      "review_status": "已联网逐题核对"
+    },
+    {
+      "title": "专家追问：MLIR Bufferization 分析与排查",
+      "prompt": "面试官围绕 MLIR Bufferization 的分析和排查会怎么拷问？",
+      "spoken": "我会先看 bufferization pass 的诊断和 analysis-only 输出，判断某个 operand 为什么被判定为 out-of-place。重点排查三类问题：算子没有 BufferizableOpInterface、别名/读写信息不完整、layout 或函数边界导致的 materialization。性能问题看 alloc/copy 是否进入热循环，正确性问题看 restrict 是否被错误使用以及 buffer 生命周期是否在 deallocation 后仍被访问。",
+      "detail": "排查从最小 IR 开始，先运行 `-one-shot-bufferize`，若失败看具体未 bufferizable 的 op 和缺失 external model。用 `test-analysis-only=1`、`print-conflicts=1` 输出 in-place 决策和冲突原因。对每个 copy 追踪源 operand 的活跃 use、aliasing 和写入点，确认是必要保护还是接口过于保守。\n\n若出现运行结果错误，优先检查 `to_tensor` 的 restrict/writable 是否真实成立、多个 memref 是否别名、函数边界转换的 layout 是否匹配，以及 unknown op 两侧的 materialization 是否有隐式 copy。若出现崩溃或非法访问，检查 buffer ownership、dealloc 顺序、返回 memref 的所有权和异步使用。\n\n性能方面统计 alloc/copy、动态 layout、memref.cast 和函数边界转换，观察 copy 是否在循环中反复执行。可先改成 destination-passing style、补齐接口实现或调整 compute/ownership 结构，再比较峰值内存、带宽和耗时。任何激进的 in-place 修改都要用 alias-heavy 测试和 sanitizer/IR verifier 回归。",
+      "probes": [
+        {
+          "question": "One-Shot Bufferize 失败提示 unknown op，你怎么处理？【题库索引:p6a4f8d9f0ec56093ea43.json-1-0】",
+          "answer": "先确认该 op 是否有 tensor operand/result，若是则为它实现或注册 BufferizableOpInterface，通常放在对应 dialect 的 Transforms 模块。临时可开启 allow-unknown-ops，让 pass 在边界插入 to_buffer/to_tensor，但要接受额外 copy 和动态 layout。【题库索引:p6a4f8d9f0ec56093ea43.json-1-0】",
+          "interviewer_checks": "检查是否能用 analysis 输出和 IR 证据定位 copy、alias、layout 与生命周期问题。",
+          "answer_route": "先定位 pass 阶段，再给最小 IR、诊断选项和回归方法。",
+          "detail": "优先补接口，临时兼容要量化代价。"
+        },
+        {
+          "question": "如何解释一个 operand 为什么 out-of-place？【题库索引:p6a4f8d9f0ec56093ea43.json-1-1】",
+          "answer": "开启 analysis-only 和 print-conflicts，查看该 operand 的活跃读者、写入别名和冲突位置。常见原因是旧 tensor 仍在后续使用、多个 alias 入口、未知副作用或 destination 不兼容。不要只把 copy 删除，要先证明写入不会破坏旧值。【题库索引:p6a4f8d9f0ec56093ea43.json-1-1】",
+          "interviewer_checks": "检查是否能用 analysis 输出和 IR 证据定位 copy、alias、layout 与生命周期问题。",
+          "answer_route": "先定位 pass 阶段，再给最小 IR、诊断选项和回归方法。",
+          "detail": "分析输出提供了可审查的冲突证据。"
+        },
+        {
+          "question": "错误使用 restrict 会造成什么？【题库索引:p6a4f8d9f0ec56093ea43.json-1-2】",
+          "answer": "如果实际存在另一个 to_tensor 或 aliasing memref，却声明 restrict，分析会认为没有别的访问路径，可能选择 in-place 写入并覆盖仍需读取的数据，结果出现静默错误。应只在别名契约可证明时设置。【题库索引:p6a4f8d9f0ec56093ea43.json-1-2】",
+          "interviewer_checks": "检查是否能用 analysis 输出和 IR 证据定位 copy、alias、layout 与生命周期问题。",
+          "answer_route": "先定位 pass 阶段，再给最小 IR、诊断选项和回归方法。",
+          "detail": "restrict 是安全假设，不是性能开关。"
+        },
+        {
+          "question": "为什么 copy 出现在热循环里？【题库索引:p6a4f8d9f0ec56093ea43.json-1-3】",
+          "answer": "通常是 destination 不能复用、layout 不兼容、每次迭代都创建新 tensor 或 unknown op 边界 materialize。检查 IR 中 alloc/copy 的循环位置和 producer-consumer 关系，改为 destination-passing、调整 layout 或把 buffer 提到合适的生命周期层级。【题库索引:p6a4f8d9f0ec56093ea43.json-1-3】",
+          "interviewer_checks": "检查是否能用 analysis 输出和 IR 证据定位 copy、alias、layout 与生命周期问题。",
+          "answer_route": "先定位 pass 阶段，再给最小 IR、诊断选项和回归方法。",
+          "detail": "热循环 copy 会直接放大带宽和延迟。"
+        },
+        {
+          "question": "如何排查 buffer deallocation 后仍被使用？【题库索引:p6a4f8d9f0ec56093ea43.json-1-4】",
+          "answer": "查看 ownership-based deallocation 生成的 dealloc 位置，追踪 memref 是否被返回、异步任务捕获或跨 block 使用。用 IR verifier 和运行时 sanitizer 检查 use-after-free，必要时把所有权转移到调用方或延后释放。【题库索引:p6a4f8d9f0ec56093ea43.json-1-4】",
+          "interviewer_checks": "检查是否能用 analysis 输出和 IR 证据定位 copy、alias、layout 与生命周期问题。",
+          "answer_route": "先定位 pass 阶段，再给最小 IR、诊断选项和回归方法。",
+          "detail": "所有权要覆盖异步和跨函数生命周期。"
+        },
+        {
+          "question": "函数边界 bufferization 失败时看什么？【题库索引:p6a4f8d9f0ec56093ea43.json-1-5】",
+          "answer": "检查是否启用了 bufferize-function-boundaries、调用图是否有递归、参数和返回值的 memref layout 是否一致，以及调用方是否接受动态 stride。函数签名转换可能插入 cast/copy，先固定 ABI 再优化布局。【题库索引:p6a4f8d9f0ec56093ea43.json-1-5】",
+          "interviewer_checks": "检查是否能用 analysis 输出和 IR 证据定位 copy、alias、layout 与生命周期问题。",
+          "answer_route": "先定位 pass 阶段，再给最小 IR、诊断选项和回归方法。",
+          "detail": "函数边界是独立于局部 op 的约束。"
+        },
+        {
+          "question": "如何判断动态 layout 导致了性能损失？【题库索引:p6a4f8d9f0ec56093ea43.json-1-6】",
+          "answer": "对比 fully-dynamic-layout-map 和 identity-layout-map 的 IR，观察 memref.extract_strided_metadata、动态 stride 计算、cast 和额外 copy。结合地址计算指令、cache/bandwidth 和端到端耗时验证，不要仅凭类型名字判断。【题库索引:p6a4f8d9f0ec56093ea43.json-1-6】",
+          "interviewer_checks": "检查是否能用 analysis 输出和 IR 证据定位 copy、alias、layout 与生命周期问题。",
+          "answer_route": "先定位 pass 阶段，再给最小 IR、诊断选项和回归方法。",
+          "detail": "布局选择要用 IR 和 profiler 双证据。"
+        },
+        {
+          "question": "bufferization 的数值错误如何最小化复现？【题库索引:p6a4f8d9f0ec56093ea43.json-1-7】",
+          "answer": "用静态小 tensor、单个冲突 op 和明确 alias 的函数，分别测试 in-place 与 forced out-of-place。逐步添加多个 use、to_tensor alias、动态 shape 和 unknown op，找出首次改变结果的约束。【题库索引:p6a4f8d9f0ec56093ea43.json-1-7】",
+          "interviewer_checks": "检查是否能用 analysis 输出和 IR 证据定位 copy、alias、layout 与生命周期问题。",
+          "answer_route": "先定位 pass 阶段，再给最小 IR、诊断选项和回归方法。",
+          "detail": "最小 IR 能把别名和生命周期问题隔离。"
+        },
+        {
+          "question": "为什么直接用 bufferizeOp 会多出很多 copy？【题库索引:p6a4f8d9f0ec56093ea43.json-1-8】",
+          "answer": "`bufferizeOp` 跳过全局分析，按保守规则在写入处插入 copy，因此不能获得 One-Shot Bufferize 的跨 use-def 复用机会。它适合局部或渐进式转换，性能敏感 pipeline 应使用全局分析并完善接口。【题库索引:p6a4f8d9f0ec56093ea43.json-1-8】",
+          "interviewer_checks": "检查是否能用 analysis 输出和 IR 证据定位 copy、alias、layout 与生命周期问题。",
+          "answer_route": "先定位 pass 阶段，再给最小 IR、诊断选项和回归方法。",
+          "detail": "局部保守转换与全局别名分析是不同工具。"
+        },
+        {
+          "question": "如何做 Bufferization 的回归验证？【题库索引:p6a4f8d9f0ec56093ea43.json-1-9】",
+          "answer": "固定 MLIR 版本和 pass pipeline，保存关键 IR 的 FileCheck 断言，检查 alloc/copy 数量、layout、dealloc 和函数签名。再用随机数值测试、alias-heavy 测试、动态 shape 和性能基线验证。【题库索引:p6a4f8d9f0ec56093ea43.json-1-9】",
+          "interviewer_checks": "检查是否能用 analysis 输出和 IR 证据定位 copy、alias、layout 与生命周期问题。",
+          "answer_route": "先定位 pass 阶段，再给最小 IR、诊断选项和回归方法。",
+          "detail": "IR 回归与运行时回归要同时存在。"
+        }
+      ],
+      "origins": [
+        "web:expert-105-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "先用 One-Shot Bufferize 的分析输出定位 out-of-place 决策，再分别排查接口、别名、layout 和生命周期。"
+          },
+          {
+            "label": "原理链路",
+            "body": "从 tensor use-def、BufferizableOpInterface、conflict 分析到 alloc/copy/dealloc IR 逐层验证。"
+          },
+          {
+            "label": "工程落地",
+            "body": "补齐接口、正确使用 restrict/writable、控制函数边界和 ownership，并用 FileCheck 固定 IR。"
+          },
+          {
+            "label": "性能证据",
+            "body": "统计热循环 copy、动态 layout、alloc、带宽、峰值内存和端到端时间。"
+          },
+          {
+            "label": "故障边界",
+            "body": "错误 alias 假设会静默破坏结果，unknown op 会 materialize，dealloc 错误会造成 use-after-free。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "保守 copy 更安全但可能浪费带宽，激进 in-place 更快但必须有可证明的别名与生命周期契约。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "compiler",
+      "probe_subtype": "ir",
+      "review_status": "已联网逐题核对"
+    }
+  ],
+  "references": [
+    [
+      "MLIR Bufferization",
+      "https://mlir.llvm.org/docs/Bufferization/"
+    ],
+    [
+      "MLIR Passes - One-Shot Bufferize",
+      "https://mlir.llvm.org/docs/Passes/"
+    ],
+    [
+      "MLIR Ownership-based Buffer Deallocation",
+      "https://mlir.llvm.org/docs/OwnershipBasedBufferDeallocation/"
+    ]
+  ]
+}

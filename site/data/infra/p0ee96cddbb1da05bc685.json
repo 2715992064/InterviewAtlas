@@ -1,1 +1,756 @@
-@site/data/infra/p0ee96cddbb1da05bc685.json
+{
+  "id": "point:p0ee96cddbb1da05bc685",
+  "title": "Kubernetes 编排实践",
+  "questions": [
+    {
+      "prompt": "把一个 Agent 服务打包成容器交给 Kubernetes 后，从提交 Deployment 到第一条请求打进 Pod，中间有哪些组件在工作？",
+      "title": "从提交 Deployment 到请求抵达 Pod",
+      "probes": [
+        {
+          "question": "假设 Agent 的 HTTP 接口用 FastAPI 实现，能从 Dockerfile 开始说说你会怎样把它交给 Kubernetes 吗？",
+          "answer": "假设入口是 `app/main.py` 里的 `app`，依赖清单已包含 FastAPI、Uvicorn 和用到的工具库。我会把变化较少的依赖安装放在复制业务代码之前，这样只改提示词或路由时可以复用已有镜像层。\n\n```dockerfile\nFROM python:3.12-slim\nWORKDIR /srv\nCOPY requirements.txt ./\nRUN pip install --no-cache-dir -r requirements.txt\nCOPY app/ ./app/\nUSER 10001:10001\nCMD [\"python\",\"-m\",\"uvicorn\",\"app.main:app\",\"--host\",\"0.0.0.0\",\"--port\",\"8000\"]\n```\n\n镜像构建好后推到节点能访问的仓库，把对应版本或摘要写进 Pod 模板。容器进程监听 8000 端口，Service 的 targetPort 也指向 8000。若服务只监听回环地址，容器内部自测可能正常，通过 Pod IP 却连不上。",
+          "research_query": "site:docs.docker.com guides python Dockerfile fastapi uvicorn docker COPY requirements exec form container 0.0.0.0 | site:fastapi.tiangolo.com deployment docker fastapi Dockerfile copy dependencies requirements uvicorn 0.0.0.0",
+          "references": [
+            {
+              "title": "FastAPI in Containers - Docker - FastAPI",
+              "url": "https://fastapi.tiangolo.com/deployment/docker/"
+            },
+            {
+              "title": "Dockerfile reference | Docker Docs",
+              "url": "https://docs.docker.com/reference/dockerfile"
+            }
+          ]
+        },
+        {
+          "question": "节点上只有 containerd，运维说集群已经去掉 Docker 了。开发机上用 docker build 做出来的镜像还能跑吗？",
+          "answer": "一般可以。开发机上的 Docker 负责按 Dockerfile 构建镜像，镜像里包含文件系统层和进程启动配置。节点上的 kubelet 通过容器运行时接口 CRI 请求 containerd 等运行时拉取并启动兼容镜像。去掉内置 dockershim 改变的是 kubelet 和运行时的连接方式，已有兼容镜像不需要仅为这件事重写。\n\n常见问题是开发者本机 `docker images` 能看到镜像，就以为集群也有。节点可能在另一台机器，甚至同一节点上的两个运行时都可能使用不同的镜像存储。应确认镜像已推送到可访问的仓库，节点有拉取权限，镜像还包含目标 CPU 架构。",
+          "research_query": "site:kubernetes.io docs kubernetes dockershim removal containerd CRI Docker images OCI runtime kubelet",
+          "references": [
+            {
+              "title": "Check whether dockershim removal affects you | Kubernetes",
+              "url": "https://kubernetes.io/docs/tasks/administer-cluster/migrating-from-dockershim/check-if-dockershim-removal-affects-you/"
+            }
+          ]
+        },
+        {
+          "question": "服务要先加载两分钟的检索索引，日志里每隔三十秒就从头开始加载。怎么设置探针，既别误杀，又别过早接流量？",
+          "answer": "这很像存活探针在初始化完成前就反复失败，kubelet 每次都把容器重启。可以给启动探针单独一个初始化完成的判断，例如每 5 秒检查一次，允许连续失败 36 次，给冷启动留出大约 180 秒。启动探针成功之前，存活和就绪探针都不会介入。\n\n启动完成后，我会让就绪探针判断当前能否接新请求，比如索引是否可以查询、必要的连接池能否工作。失败时让流量暂时绕开该副本。存活探针只处理重启进程有望修复的问题，例如主循环已经卡死。上游模型接口短暂限流，重启所有副本反而会再花一轮时间加载索引。",
+          "research_query": "site:kubernetes.io docs pod lifecycle startup probe readiness liveness failed slow starting model loading",
+          "references": [
+            {
+              "title": "Liveness, Readiness, and Startup Probes | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/workloads/pods/probes/"
+            }
+          ]
+        },
+        {
+          "question": "三个 Pod 都是 Ready，直接访问 Pod IP 的 8000 端口也通，为什么通过 Service 的 80 端口却访问不到？",
+          "answer": "我会在同一个发起请求的 Pod 里分别访问服务域名和 ClusterIP。如果域名失败、IP 成功，先查命名空间和 DNS。两者都失败，再看 Service 实际选中了哪些地址，以及控制器解析出的端口。\n\n```sh\nkubectl -n ai get service agent -o yaml\nkubectl -n ai get pods --show-labels\nkubectl -n ai get endpointslices -l kubernetes.io/service-name=agent -o yaml\n```\n\n如果没有可用地址，核对选择器与标签。地址正确但端口仍是 80，就查 targetPort 是否漏配或命名端口写错。若后端确实是这些 Pod 的 8000 端口，再检查请求所在节点的服务转发规则和网络策略。",
+          "research_query": "site:kubernetes.io docs debug service EndpointSlice selector targetPort kubectl get endpointslices pod ready no endpoints",
+          "references": [
+            {
+              "title": "Debug Services | Kubernetes",
+              "url": "https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/"
+            }
+          ]
+        },
+        {
+          "question": "三个副本都在 EndpointSlice 里，为什么一个 gRPC 客户端连发一千次请求，几乎全打到了同一个副本？",
+          "answer": "普通四层转发通常在建立连接时选择后端。gRPC 基于 HTTP/2，一条长连接里可以多路复用大量 RPC。假设第一次建连选中了 Pod A，后续的一千次调用即使属于不同会话，也可能全部沿用这条连接，Service 没有机会为每个 RPC 重新选一次 Pod。\n\n我会先把不同副本上的连接数、请求数和客户端通道复用情况对起来。若确实只有一条连接，可以让支持负载均衡的客户端发现多个后端地址并按调用选择，或者在入口使用能识别 gRPC 的七层代理。已经开始的一次流式调用仍要由原后端接着处理，不能中途随意换副本。",
+          "research_query": "site:kubernetes.io docs virtual IPs iptables per connection backend selected random HTTP keep alive gRPC balancing Kubernetes | site:kubernetes.io blog gRPC load balancing HTTP2 connections requests multiple pods",
+          "references": [
+            {
+              "title": "gRPC Load Balancing on Kubernetes without Tears | Kubernetes",
+              "url": "https://kubernetes.io/blog/2018/11/07/grpc-load-balancing-on-kubernetes-without-tears/"
+            },
+            {
+              "title": "Virtual IPs and Service Proxies | Kubernetes",
+              "url": "https://kubernetes.io/docs/reference/networking/virtual-ips/"
+            }
+          ]
+        },
+        {
+          "question": "那我把 Service 改成 headless，客户端查到三个 Pod IP，问题就自动解决了吗？",
+          "answer": "`clusterIP: None` 让带选择器的无头服务通过 DNS 返回各个后端地址，省去了普通 Service 虚拟 IP 这一层。客户端因此有机会分别连接 A、B、C，但如果它只取解析列表的第一个地址，再长期复用同一连接，请求仍会集中到一个后端。\n\n要利用这些地址，客户端解析器得能跟踪后端变化，连接策略要能在多个可用地址之间选择。比如三副本变成四副本后，检查解析结果何时刷新、是否为新地址建了通道、已经下线的地址多久停止接收新调用。这样才能分清服务发现已经生效，还是负载分配也真的发生了变化。",
+          "research_query": "site:kubernetes.io docs headless services clusterIP None DNS records endpoints no proxy A AAAA",
+          "references": [
+            {
+              "title": "Service | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/services-networking/service/"
+            }
+          ]
+        },
+        {
+          "question": "外部用户访问 /chat 时，网关一定会先连到 Service 的 ClusterIP，再由 kube-proxy 转发一次吗？",
+          "answer": "不一定。Gateway 定义监听地址、端口等入口信息，HTTPRoute 通过主机名和路径等规则选择后端。后端引用写的是一个 Service，只说明这条路由要把请求交给哪组服务实例。网关控制器可以把 Service 的虚拟 IP 配进代理，也可以根据 EndpointSlice 直接下发 Pod 地址。\n\n比如 `/chat` 只在公网入口报错，集群内访问 Service 正常。我会先检查路由有没有被对应监听器接受、后端引用能否解析，再看代理实际配置的上游地址。如果是 Pod IP，就从网关所在位置直连该地址和端口，确认它是否有到后端的网络路径。只查 ClusterIP 规则可能完全错过故障。",
+          "research_query": "site:kubernetes.io docs service proxy ingress gateway api httproute parentrefs service backendrefs port controller cluster resource",
+          "references": [
+            {
+              "title": "Gateway API | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/services-networking/gateway/"
+            }
+          ]
+        },
+        {
+          "question": "滚动发布时旧 Pod 已经不接新流量了，为什么用户正在看的流式回答还是断在半句话？",
+          "answer": "把旧端点从新流量的候选里移出，只能影响后续选择。已经建立的流式连接仍然连着原进程，Kubernetes 不会把解码进度、网络连接和已经发送的字节迁到新 Pod。若旧进程收到终止信号立即退出，或者宽限时间耗尽被强制结束，客户端就会看到回答中断。\n\n我会让服务进入排空状态后停止接收新任务，继续处理已有的流，按实测流式请求剩余时间设置终止宽限期。正常终止流程里的 preStop 也占用这段时间。对于可能运行数分钟的任务，还可以按任务 ID 保存事件序号和进度，让客户端重连后从上次收到的位置继续。",
+          "research_query": "site:kubernetes.io docs pod termination endpoint slices terminating serving ready drain connections preStop terminationGracePeriodSeconds",
+          "references": [
+            {
+              "title": "EndpointSlices | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/"
+            },
+            {
+              "title": "Pod Lifecycle | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/"
+            }
+          ]
+        },
+        {
+          "question": "Agent 的对话状态存在 emptyDir，容器崩溃再启动时还在，为什么节点故障换了个副本就找不到了？",
+          "answer": "`emptyDir` 的生命周期跟着具体的 Pod。容器退出后，kubelet 在同一个 Pod 里重启容器，原卷还挂在那里。节点故障后，控制器为了补足副本数会创建另一个 Pod。即使使用相同镜像、标签和配置，它也有新的 UID，拿到的是一份新的临时目录。\n\n我会把可以重新下载的索引副本和临时文件留在本地，把会话消息、工具调用记录、下一步执行位置按会话 ID 写进跨副本可用的持久存储。新副本接下请求时先读取最近一次完成的步骤。这样无论客户端被分到哪台机器，都能知道任务已经推进到哪里。",
+          "research_query": "site:kubernetes.io docs pods lifecycle pod uid replacement state persistent storage emptyDir deleted pod volumes",
+          "references": [
+            {
+              "title": "Pod Lifecycle | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/"
+            }
+          ]
+        },
+        {
+          "question": "把耗时的工具调用交给一个只需要成功一次的 Kubernetes Job，为什么还是可能重复创建两张工单？",
+          "answer": "Job 控制器观察的是 Pod 是否成功完成。第一次运行可能已经让工单系统创建了记录，却在把结果写回或报告成功之前断开。控制器看到任务没有完成，就可能再次启动程序。即使并发设为 1、目标完成数也是 1，外部写操作也没有因此获得只执行一次的保证。\n\n我会给同一业务步骤分配稳定的调用编号，比如由会话 ID、任务 ID 和步骤编号组成，重试时沿用它。若工单系统支持幂等键，让它按这个编号原子地创建或返回已有工单。遇到响应丢失，先按编号查结果再决定是否重试。只在本地写一个“已完成”文件，仍然封不住外部成功而本地没来得及记录的时间窗。",
+          "research_query": "site:kubernetes.io docs Jobs Kubernetes same program started twice pod failures retries idempotent side effects",
+          "references": [
+            {
+              "title": "Jobs | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/workloads/controllers/job/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:kubernetes.io docs concepts cluster architecture kube-apiserver scheduler controller manager kubelet proxy components Deployment replicas | site:kubernetes.io docs service virtual ips kube proxy EndpointSlice DNAT traffic ready | site:kubernetes.io docs deployment creates replicaset pods desired state Deployment controller",
+      "references": [
+        {
+          "title": "Kubernetes Components | Kubernetes",
+          "url": "https://kubernetes.io/docs/concepts/overview/components/"
+        },
+        {
+          "title": "Deployments | Kubernetes",
+          "url": "https://kubernetes.io/docs/concepts/workloads/controllers/deployment/"
+        },
+        {
+          "title": "Virtual IPs and Service Proxies | Kubernetes",
+          "url": "https://kubernetes.io/docs/reference/networking/virtual-ips/"
+        }
+      ],
+      "spoken": "我会把启动服务和转发业务请求分开讲。假设为 Agent API 提交一个三副本 Deployment 和一个 ClusterIP Service。API Server 处理认证、授权、准入与对象校验，把期望状态保存到 etcd。Deployment 控制器创建或更新 ReplicaSet，后者负责补齐 Pod。调度器给尚未绑定的 Pod 选节点，节点上的 kubelet 再通过容器运行时把应用启动起来。",
+      "detail": "服务启动后，Pod 的标签要匹配 Service 选择器。EndpointSlice 控制器维护后端地址和就绪条件，探针通过后，这个副本通常才会被选中接收新流量。\n\n以集群内另一个 Pod 发起的新连接为例，DNS 先把服务名解析为虚拟 IP。使用 kube-proxy 的 iptables 模式时，节点上已安装的规则会选出可用后端，把目标改写为 Pod IP 和目标端口，底层网络把包送到容器进程。API Server 和调度器都不用逐条转发这些业务请求。外部用户访问时，还要看入口负载均衡器或网关实际把流量发往哪里。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q00827",
+        "local:Q22057",
+        "local:Q55449",
+        "local:GQ0808"
+      ]
+    },
+    {
+      "prompt": "Agent 服务需要一张 GPU，只能运行在指定型号的节点上，并且希望尽量靠近检索服务。怎样配置 Pod 的调度条件？能直接写出关键 YAML 吗？",
+      "title": "用节点亲和性选 GPU，用 Pod 亲和性缩短访问距离",
+      "probes": [
+        {
+          "question": "节点已经有 A100 的标签了，为什么还要在容器里写 nvidia.com/gpu？只写 limits 会不会没给我预留卡？",
+          "answer": "标签用于描述节点属性，无法表达这张卡已经被几个 Pod 占用。若只按标签选机器，调度器可能把应用放到一台确实装了 A100、但所有设备配额都分完的机器上。普通设备插件暴露的扩展资源会参与调度计数，容器启动时再由节点侧完成实际设备分配。\n\n对于这个 GPU 扩展资源，只填 limits 时，Kubernetes 会把相同的值作为 requests。若两项都写，就必须相等。这里还依赖一个前提，插件按整卡发布资源。若管理员配置了分时副本，申请一份资源可能只得到共享使用权，需要另查插件配置。",
+          "research_query": "site:kubernetes.io docs tasks schedule GPUs limits requests only integer allocatable GPU plugin kubelet resource count labels",
+          "references": [
+            {
+              "title": "Schedule GPUs | Kubernetes",
+              "url": "https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/"
+            }
+          ]
+        },
+        {
+          "question": "要求用东区的 A100，或者西区的 H100。我把型号和区域各写了一个 In 列表，怎么东区的 H100 也被选中了？",
+          "answer": "两个独立的列表只能表达“型号属于 A100、H100 之一，并且区域属于东、西之一”。这两个集合做了自由组合，所以东区 H100、西区 A100 都能通过。要保留型号和区域之间的配对关系，需要把两种允许的组合分别写成一个 `nodeSelectorTerm`。\n\n第一个 term 内放两条 matchExpressions，分别要求东区和 A100。第二个 term 内要求西区和 H100。同一个 term 里各表达式取与，不同 term 之间取或。若还写了单独的 nodeSelector，例如只允许 Linux，两个分支都必须额外满足这个共同条件。",
+          "research_query": "site:kubernetes.io docs scheduling nodeSelectorTerms OR matchExpressions AND nodeSelector nodeAffinity rules",
+          "references": [
+            {
+              "title": "Assigning Pods to Nodes | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/"
+            }
+          ]
+        },
+        {
+          "question": "运维把一台机器的 A100 标签改错了，已经在上面运行的 Pod 会马上被调度到别处吗？",
+          "answer": "看字段后半段 `IgnoredDuringExecution`。它表示调度器在放置新 Pod 时检查这些标签，Pod 已经绑定运行之后，即使节点标签发生变化、不再满足原来的条件，也不会仅因此立刻被驱逐。改标签同样不会改变容器当前实际拿到的那张物理卡。\n\n真正容易出问题的是下一次发布或故障重建。旧副本继续正常运行，新副本却可能找不到足够的合格节点。我会先核实设备插件报告和节点实物，纠正标签来源，再检查新副本能否调度。若确实要清空一台机器做维护，还要单独安排停止新调度和有序迁移。",
+          "research_query": "site:kubernetes.io node affinity IgnoredDuringExecution labels change existing scheduled pods eviction reschedule",
+          "references": [
+            {
+              "title": "Assigning Pods to Nodes | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/"
+            }
+          ]
+        },
+        {
+          "question": "GPU 节点上有 dedicated=gpu:NoSchedule。给这个 Pod 加了容忍以后，它是不是就一定会去 GPU 节点？",
+          "answer": "容忍只是允许调度器忽略这一条匹配的污点。若一个普通 CPU 应用只有这条容忍，没有 GPU 请求，也没有型号亲和性，它仍然可以去没有污点的普通节点。反过来，即使一个 Pod 明确需要 A100，缺少对应的容忍，也过不了那台专用节点的污点检查。\n\n所以要把两种需求分别表达。为防止普通作业挤占昂贵节点，用污点配合授权工作负载的容忍。为让 Agent 确实落在有指定型号和空闲设备的节点上，再保留型号约束与 GPU 请求。`NoSchedule` 影响新的调度决定，已经在节点上运行的旧 Pod 不会因此被赶走。",
+          "research_query": "site:kubernetes.io docs taints tolerations dedicated GPU nodes affinity NoSchedule PreferNoSchedule NoExecute toleration",
+          "references": [
+            {
+              "title": "Toleration | Kubernetes",
+              "url": "https://kubernetes.io/docs/reference/kubernetes-api/definitions/toleration-v1/"
+            }
+          ]
+        },
+        {
+          "question": "检索 Pod 的 app 标签完全吻合，同一个可用区里也有空卡，为什么给检索服务的亲和性看起来没有起作用？",
+          "answer": "先看标签是在什么范围内匹配。假设 Agent 部署在 `ai` 命名空间，检索服务在 `search`。Pod 亲和性规则没有写 namespaces 和 namespaceSelector 时，默认只匹配新 Pod 所在命名空间。即使两个服务都在东区，调度器也可能根本没有把那个检索 Pod 算进来。\n\n可以在 podAffinityTerm 上明确指定 `namespaces: [\"search\"]`，再核对节点的 `topology.kubernetes.io/zone` 标签值是否一致。还要检查同区节点是否因污点或其他资源不足已被过滤。即使这些都通过，偏好规则也只参与打分，其他评分项仍可能使另一个区胜出。",
+          "research_query": "site:kubernetes.io docs scheduling pod affinity namespaceSelector default same namespace namespace labels topologyKey zones",
+          "references": [
+            {
+              "title": "Assigning Pods to Nodes | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/"
+            }
+          ]
+        },
+        {
+          "question": "检索副本都在东区，三个 Agent 副本又不能全挤在东区。怎样同时考虑调用延迟和单区故障？",
+          "answer": "可以给 Agent 自己的副本加一条按可用区分布的约束，标签选择器只统计同一服务的 Pod，设置 `maxSkew: 1` 和 `whenUnsatisfiable: DoNotSchedule`。假设只有东、西两个合格可用区，已经各有一个副本，第三个放东区后分布为 2∶1，满足约束，原先的检索亲和性仍可以给东区加分。\n\n若继续添加第四个，放东区会变成 3∶1，偏差超过 1，就应选西区。这里还要确认西区故障时是否允许降低分散要求。硬约束可能让新副本保持 Pending。若业务更看重恢复副本数，可以把分散设成软偏好并明确接受集中风险。",
+          "research_query": "site:kubernetes.io docs pod topology spread constraints maxSkew minDomains DoNotSchedule high availability hostname pod anti affinity",
+          "references": [
+            {
+              "title": "Pod Topology Spread Constraints | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/"
+            }
+          ]
+        },
+        {
+          "question": "集群还有四张空闲 A100，我把单个 Pod 的请求改成两张卡，怎么还是报 Insufficient nvidia.com/gpu？",
+          "answer": "调度器给一个 Pod 选择一个节点。若四张空卡恰好分散在四台机器，每台只剩一张，即使集群总量有四张，也找不到一个能满足两张卡请求的节点。还有一种情况是监控里 GPU 利用率接近零，但资源已被其他 Pod 申请，调度器账面上没有空余配额。\n\n我会从调度失败事件找出哪些节点通过了型号和污点检查，再逐台对比 Allocatable 与已分配的 GPU 请求。若确实是资源碎片，可以把部分单卡作业重新安排到其他机器，让某台留出两张。跨节点拆成两个 Pod 则要求程序本身支持分布式执行和跨机通信。",
+          "research_query": "site:kubernetes.io docs scheduling scheduler node resources fit GPU pending fragmentation requests fit one node allocatable scheduler GPU",
+          "references": [
+            {
+              "title": "Scheduler Configuration | Kubernetes",
+              "url": "https://kubernetes.io/docs/reference/scheduling/config/"
+            }
+          ]
+        },
+        {
+          "question": "三张卡正好跑三个副本，发布时要求 maxUnavailable 为 0、maxSurge 为 1。为什么新版本一直起不来？",
+          "answer": "允许多一个副本，只意味着控制器能先创建第四个 Pod。集群里三张卡都被旧副本占着，新 Pod 申请不到卡，只能等。与此同时，要求零不可用意味着三个旧副本都要保留到有新副本可用为止。两边互相等，发布自然没有进展。\n\n如果服务必须保持三个就绪副本，就要提前准备一张满足型号、区域等条件的临时卡。若允许短时间只有两个副本，可以把 maxUnavailable 设为 1、maxSurge 设为 0，让一个旧副本先排空并释放卡，再启动新版本。终止中的旧进程可能仍占着设备，确认实际释放后才能判断下一步能否调度。",
+          "research_query": "site:kubernetes.io docs deployment maxSurge maxUnavailable rolling update replicas limited resources GPU pending available",
+          "references": [
+            {
+              "title": "Update a Deployment Without Downtime | Kubernetes",
+              "url": "https://kubernetes.io/docs/tasks/run-application/update-deployment-rolling/"
+            }
+          ]
+        },
+        {
+          "question": "给在线 Agent 设了高优先级，为什么它还是抢不到离线任务占用的那张 GPU？",
+          "answer": "抢占要能让新 Pod 在某个节点上真正变得可调度。即使移走低优先级任务，若剩下的节点标签不合要求、污点没有被容忍，调度器也没有理由先驱逐旧任务。还要看 PriorityClass 是否设了 `preemptionPolicy: Never`，这种配置只提高排队顺序，不主动抢占运行中的 Pod。\n\n还有个容易忽略的冲突。若把检索同机写成硬亲和性，而占卡的离线任务恰好也是唯一被该标签选中的 Pod，移走它就同时破坏了亲和条件。可以沿候选节点把低优先级 Pod 假想移除，再逐项检查剩余依赖。即使抢占成立，旧任务正常退出也需要时间。",
+          "research_query": "site:kubernetes.io docs scheduling priority preemption pod priority nominated node lower priority affinity preemption limitations",
+          "references": [
+            {
+              "title": "Pod Priority and Preemption | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/"
+            }
+          ]
+        },
+        {
+          "question": "Agent 已经和一个检索副本放在同一可用区了，调用日志里却还有跨区访问。亲和性不是生效了吗？",
+          "answer": "亲和性决定 Agent 这个 Pod 被放在哪台节点上。它只能让附近存在一份可用的检索副本，不会把后续网络连接固定到那份副本。假设检索 Service 同时选中东、西两区的 Pod，默认转发策略仍可能为新连接选择另一区的端点。\n\n如果目的是尽量降低跨区流量，可以在支持的集群版本中为检索 Service 配置 `trafficDistribution: PreferSameZone`，并确认实际网络实现会使用端点的拓扑提示。还要区分新建连接和已经复用很久的连接。同区副本不就绪时，偏好策略可以退到其他区，换取服务继续可用。",
+          "research_query": "site:kubernetes.io docs service trafficDistribution PreferSameZone topology hints EndpointSlice local zone traffic call pods",
+          "references": [
+            {
+              "title": "Service | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/services-networking/service/"
+            },
+            {
+              "title": "Topology Aware Routing | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/services-networking/topology-aware-routing/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:kubernetes.io docs scheduling assigning pods nodes nodeAffinity required preferred podAffinity topologyKey matchExpressions weights | site:kubernetes.io docs tasks schedule gpus limits requests node labels device plugin GPU type",
+      "references": [
+        {
+          "title": "Assigning Pods to Nodes | Kubernetes",
+          "url": "https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/"
+        },
+        {
+          "title": "Schedule GPUs | Kubernetes",
+          "url": "https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/"
+        }
+      ],
+      "spoken": "我会把“能不能运行”和“放哪儿更好”分开。用节点亲和性的硬条件筛出标了 A100 的节点，在容器资源里申请一份 GPU，确保设备确实有空位。检索服务在哪里可能会变，所以用 Pod 亲和性给同可用区的候选节点加分。这样同区没卡时，其他区的 A100 仍然可以接手。",
+      "detail": "假设集群用 NVIDIA 设备插件暴露整卡，节点已打好型号和可用区标签，检索 Pod 在同一命名空间，带有 `app=retriever`。下面的镜像名和型号标签是示例，部署时要对应实际仓库和节点标签。\n\n```yaml\napiVersion: v1\nkind: Pod\nmetadata:\n  name: agent\nspec:\n  containers:\n    - name: api\n      image: registry.example.com/agent:v1\n      resources:\n        limits:\n          nvidia.com/gpu: 1\n  affinity:\n    nodeAffinity:\n      requiredDuringSchedulingIgnoredDuringExecution:\n        nodeSelectorTerms:\n          - matchExpressions:\n              - key: example.com/gpu-model\n                operator: In\n                values: [\"A100\"]\n    podAffinity:\n      preferredDuringSchedulingIgnoredDuringExecution:\n        - weight: 80\n          podAffinityTerm:\n            labelSelector:\n              matchLabels:\n                app: retriever\n            topologyKey: topology.kubernetes.io/zone\n```\n\n调度器先过滤掉型号不符或资源不足的节点，再综合各项分数选一个节点。这里的 80 是这条偏好规则的权重，并不表示有 80% 的请求会走同区。Pod 选好节点以后，哪一个副本收到某条业务请求，还取决于 Service 或网关的后端选择。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q02463",
+        "local:Q24292",
+        "local:GQ0364"
+      ]
+    },
+    {
+      "prompt": "把已有 Deployment 的镜像从 v1 改成 v2，kubectl 已经提示 configured，为什么还有用户在访问旧版本？从提交到新副本真正可用，哪些状态能证明更新走到了哪一步？",
+      "title": "沿着 Deployment、ReplicaSet 和 Pod 追踪一次版本发布",
+      "probes": [
+        {
+          "question": "镜像仓库里新推了一个同名的 stable 标签，重新 apply 后没有新的 ReplicaSet。为什么连一次滚动更新都没发生？",
+          "answer": "Deployment 控制器观察的是 Pod 模板的内容。仓库把 stable 指向了另一个镜像摘要，但清单里的 `image: repo/agent:stable` 没有改变，控制器看不到模板的差异，也就不会仅因为远端标签变化而创建新修订。已经运行的容器同样不会自动替换文件系统。\n\n即使手动重启某个 Pod，若使用 IfNotPresent，节点还可能直接使用本地已有镜像。更容易追溯的做法是把本次构建的不可变摘要写进模板，触发一次明确的变更。排查时查运行中容器的 imageID，确认各个副本真正启动了哪一份内容。",
+          "research_query": "site:kubernetes.io Deployment trigger rollout only pod template changed scaling annotation restartedAt image tag digest IfNotPresent",
+          "references": [
+            {
+              "title": "Deployments | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/workloads/controllers/deployment/"
+            },
+            {
+              "title": "Images | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/containers/images/"
+            }
+          ]
+        },
+        {
+          "question": "发布平台盯着 resourceVersion，发现它变了就报发布成功。这个判断会在哪一步误报？",
+          "answer": "API Server 保存新模板时，对象的 resourceVersion 就可以改变，此时新 Pod 可能一个都没创建。稍后控制器只更新状态，对象版本还可以继续变化。这个字段适合做并发更新检查和衔接 watch，跟“有多少个新副本可用”并没有一一对应关系。\n\n我会记下提交后目标 Deployment 的 generation，等控制器在 observedGeneration 中反映出这次改动，再核对实际模板、更新副本数和可用副本数。若等待期间又有人提交了下一版，观察到更高的一代只说明控制器处理了更新的目标，还要单独判断自己这次发布是否已被替代。",
+          "research_query": "site:kubernetes.io docs kubernetes resourceversion generation observedGeneration status update metadata changes deployment",
+          "references": [
+            {
+              "title": "Deployment | Kubernetes",
+              "url": "https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/deployment-v1/"
+            },
+            {
+              "title": "Kubernetes API Concepts | Kubernetes",
+              "url": "https://kubernetes.io/docs/reference/using-api/api-concepts/"
+            }
+          ]
+        },
+        {
+          "question": "新 ReplicaSet 的 DESIRED 是 1，CURRENT 却一直是 0。集群里连 Pending 的 Pod 都找不到，该查哪条日志？",
+          "answer": "先看新 ReplicaSet 的 Events。CURRENT 为零且没有 Pod 对象，说明创建请求可能在到达调度阶段之前就被拒绝了。用 `kubectl describe rs <新组名称>` 查 FailedCreate，再看具体消息是命名空间配额不够、必填资源声明缺失，还是准入策略拒绝了模板。\n\n例如命名空间只允许申请 3 张卡，三个旧副本已经占满配额。哪怕另一个节点确实还有空卡，额外副本的创建也可能直接失败。若是集群里找不到能放置的节点，一般已经能看到 Pod，并在它自己的事件里发现 FailedScheduling。这两种故障要找的对象不同。",
+          "research_query": "site:kubernetes.io deployment replicaset FailedCreate quota exceeded no pods ReplicaFailure resourcequota insufficient vs Pending",
+          "references": [
+            {
+              "title": "Deployments | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/workloads/controllers/deployment/"
+            }
+          ]
+        },
+        {
+          "question": "Pod 已经分配到节点，先显示 ErrImagePull，后来又变成 ImagePullBackOff。是不是容器启动后马上崩了？",
+          "answer": "这两个状态都指向拉取镜像阶段。第一次拉取失败后，kubelet 会逐步延长重试间隔，界面于是显示 ImagePullBackOff。新镜像里的业务进程可能从未运行过，此时看应用日志通常找不到崩溃栈。\n\n我会取 `kubectl describe pod <名称>` 中第一次失败的具体消息。若提示 manifest 不存在，检查仓库路径、版本和镜像是否已推送。若提示未授权，检查 Pod 使用的 imagePullSecrets 是否存在于同一命名空间、是否对应正确仓库。若只有某个节点超时，则优先从该节点检查解析和访问镜像仓库的链路。",
+          "research_query": "site:kubernetes.io docs containers images ImagePullBackOff ErrImagePull imagePullSecrets namespace private registry events retry 300s",
+          "references": [
+            {
+              "title": "Images | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/containers/images/"
+            }
+          ]
+        },
+        {
+          "question": "新 Pod 卡在 Init:0/1，主容器一行日志也没有。下载模型的脚本到底在哪儿执行，失败后能接着下载吗？",
+          "answer": "如果下载脚本写在普通 init container 里，kubelet 会先让它成功退出，再启动应用容器。可以在 Pod 状态里的 initContainerStatuses 查退出码和重启次数，用 `kubectl logs <Pod名> -c fetch-model` 看下载容器的当前日志。若它刚被重启，还可以加 `--previous` 查上一次退出前发生了什么。\n\n能否续传取决于存储和脚本。把下载目录挂到两个容器共享的卷上，在同一 Pod 里重试时可以保留部分文件。下载器还需支持断点续传，完成后校验文件并改名，避免主程序读到残缺权重。若整个 Pod 被替换，原来的 emptyDir 则不能指望继续使用。",
+          "research_query": "site:kubernetes.io docs init containers run sequentially completion init status PodInitializing logs -c previous",
+          "references": [
+            {
+              "title": "Init Containers | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/workloads/pods/init-containers/"
+            }
+          ]
+        },
+        {
+          "question": "把 minReadySeconds 设成 60，希望模型再预热一分钟。为什么探针刚通过十秒，线上请求就打进来了？",
+          "answer": "这里有两个不同的时间点。Pod 就绪后，普通 Service 的端点就有机会被标记为可接收流量。Deployment 的 `minReadySeconds` 用来判断新副本已经持续就绪多久、是否可以计作可用副本，从而推进旧组缩容。它没有要求服务代理把新连接再扣留一分钟。\n\n例如第 20 秒 Pod Ready，之后连续稳定 60 秒，控制器到约第 80 秒才把它计入可用数，但第 30 秒接到请求完全可能。若首个请求必须等模型权重装载和预热推理都完成，就把这两个条件纳入就绪判断。稳定观察期仍可保留，防止刚起来就频繁崩溃的副本过早替换旧副本。",
+          "research_query": "site:kubernetes.io docs minReadySeconds available Ready deployment service EndpointSlice traffic readiness impact before available",
+          "references": [
+            {
+              "title": "Deployments | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/workloads/controllers/deployment/"
+            },
+            {
+              "title": "EndpointSlices | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/"
+            }
+          ]
+        },
+        {
+          "question": "发布状态里出现 ProgressDeadlineExceeded，为什么十分钟过去了，新旧版本还都在，系统没有自动退回 v1？",
+          "answer": "这个条件表示 Deployment 在规定时长内没有取得所需的发布进展。原生控制器会把 Progressing 标为 False，并记录原因。是否回到上一版，由操作者或更上层的发布系统决定。超时也可能只是镜像仓库暂时不可用、资源配额卡住，并不必然说明新版代码有问题。\n\n我会先看新组的 Pod 创建、启动和就绪事件。若是容量问题，补足资源后原发布可以继续。若新版启动就持续报错，可以查看 `kubectl rollout history deployment/agent`，确认要恢复的修订，再执行指定版本的回滚并等待副本重新可用。还要核对外部配置是否与旧代码匹配。",
+          "research_query": "site:kubernetes.io docs deployment paused rollout progressDeadlineSeconds rollback ProgressDeadlineExceeded automated action",
+          "references": [
+            {
+              "title": "Deployments | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/workloads/controllers/deployment/"
+            }
+          ]
+        },
+        {
+          "question": "执行 rollout undo 后镜像已经回到 v1，Agent 却还在用 v2 的提示词和模型地址。为什么没有一起回滚？",
+          "answer": "Deployment 的修订保存的是 Pod 模板。若 v1 和 v2 都引用同一个叫 `agent-config` 的 ConfigMap，发布时直接覆盖了里面的内容，回滚模板只能把引用恢复到旧模板写的名字。这个名字现在仍然指向 v2 的数据，新建的 v1 进程读到的自然还是新配置。\n\n可以给配置使用版本化名字，例如 `agent-config-v1` 和 `agent-config-v2`，让 Pod 模板显式引用对应版本，并保留回滚期内的旧配置。模型文件也应能按固定版本定位。检查回滚结果时，我会一起看运行镜像摘要、进程实际加载的配置编号和模型版本，再用固定请求核对行为。",
+          "research_query": "site:kubernetes.io docs deployment rollback only pod template configmap version updates env vars not automatically restarted immutable config maps",
+          "references": [
+            {
+              "title": "Deployments | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/workloads/controllers/deployment/"
+            },
+            {
+              "title": "ConfigMaps | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/configuration/configmap/"
+            }
+          ]
+        },
+        {
+          "question": "把九个 v1 副本和一个 v2 副本挂在同一个 Service 后面，能保证新版只接到 10% 的业务请求吗？",
+          "answer": "这个比例限制的是副本数量。即使十个端点对每条新连接都有相同的被选机会，一条连接里承载的请求数量也可能相差很大。一个高频客户端恰好连上 v2 并长期复用，就可能让它承担远超 10% 的请求。副本扩缩容和就绪波动还会继续改变比例。\n\n我会为稳定版和试验版分别建 Service，用支持权重路由的 HTTPRoute 把两个后端配成 90∶10。这个比例表达的是预期分流，短窗口内仍有统计波动。若同一用户的多轮对话必须留在同一版本，则按会话做稳定分组，并按版本统计实际请求量和错误率。",
+          "research_query": "site:kubernetes.io docs deployment canary deployment separate deployment labels percentage traffic rolling update not weighted gateway api traffic splitting",
+          "references": [
+            {
+              "title": "Deploy a Release Using a Canary Deployment | Kubernetes",
+              "url": "https://kubernetes.io/docs/tutorials/stateless-application/canary-deployment/"
+            }
+          ]
+        },
+        {
+          "question": "我发布 v2 后一直在等 rollout status，另一条流水线又提交了 v3。最后命令返回成功，能证明 v2 曾经完整上线吗？",
+          "answer": "默认的 `kubectl rollout status` 会跟踪最新修订。假如 v2 刚启动一个副本，v3 就改变了 Pod 模板，控制器可以转去扩容 v3 对应的新组，同时把还没替换完的 v2 缩下去。命令最后成功，完全可能只说明 v3 完成了发布。\n\n流水线应先从模板中核实镜像摘要或构建编号，找到本次对应的 Deployment 修订号 N，再用 `kubectl rollout status deployment/agent --revision=N` 等待该修订。若中途被后来的修订覆盖，命令会中止。这样发布记录就能把“自己这一版已完成”和“被后续版本取代”分开。",
+          "research_query": "site:kubernetes.io docs deployment rollover multiple updates in flight rollout status revision pinned kubectl rollout status --revision",
+          "references": [
+            {
+              "title": "kubectl rollout status | Kubernetes",
+              "url": "https://kubernetes.io/docs/reference/kubectl/generated/kubectl_rollout/kubectl_rollout_status/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:kubernetes.io docs deployments updating deployment rollout observedGeneration availableReplicas minReadySeconds updatedReplicas progressing condition | site:kubernetes.io docs API DeploymentStatus observedGeneration updatedReplicas availableReplicas replicas latest generation",
+      "references": [
+        {
+          "title": "Deployments | Kubernetes",
+          "url": "https://kubernetes.io/docs/concepts/workloads/controllers/deployment/"
+        },
+        {
+          "title": "Deployment | Kubernetes",
+          "url": "https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/deployment-v1/"
+        }
+      ],
+      "spoken": "`configured` 表示 API Server 已经接受这次修改。镜像在 Pod 模板里，模板一变，Deployment 控制器就会为新版本找到或创建对应的 ReplicaSet。滚动更新时，新组逐步扩容、旧组逐步缩容。两个版本只要仍符合 Service 的标签选择器并且就绪，就都有机会接到请求。",
+      "detail": "我先把 `metadata.generation` 和 `status.observedGeneration` 对起来，确认控制器看到了这次修改。再查看新旧 ReplicaSet 各自的期望数和就绪数。若新组连 Pod 都没创建，查控制器事件。若 Pod 已创建，再看有没有绑定节点、镜像能否拉下、进程能否启动，以及就绪探针是否通过。\n\n假设期望三个副本，状态里有三个 available，却只有一个 updated，那旧副本仍在提供服务。可以用 `kubectl rollout status deployment/agent` 等发布完成，再确认新版副本全部可用、旧组已缩到零。对外还应发起新连接，检查返回的实际版本。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q03138",
+        "local:Q31923",
+        "local:GQ0797"
+      ]
+    },
+    {
+      "prompt": "vLLM 服务的请求开始排队，怎样让 KServe 或 KEDA 自动加副本？用等待数和 KV Cache 使用率做指标时，目标值怎么换算成副本数？",
+      "title": "用等待队列和缓存压力为 vLLM 选择副本数",
+      "probes": [
+        {
+          "question": "假设推理服务是自己维护的 Deployment，能把这条等待队列规则写成一份最小的 KEDA 配置吗？",
+          "answer": "假设 Deployment 名叫 agent，位于 ai 命名空间，采集端已给对应的 vLLM 序列加上下面的 namespace 和 job 标签。先在 Prometheus 里确认这条查询只统计这一个服务、每个引擎只统计一次，并且返回单个值。\n\n```yaml\napiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nmetadata:\n  name: agent-queue\n  namespace: ai\nspec:\n  scaleTargetRef:\n    name: agent\n  minReplicaCount: 2\n  maxReplicaCount: 12\n  triggers:\n    - type: prometheus\n      metricType: AverageValue\n      metadata:\n        serverAddress: http://prometheus.monitoring.svc:9090\n        query: 'sum(vllm:num_requests_waiting{namespace=\"ai\",job=\"agent\"})'\n        threshold: \"4\"\n        ignoreNullValues: \"false\"\n```\n\n这份配置保留两个热副本，最多扩到十二个。队列求和后再按每副本四个请求换算。这里还让空的查询结果返回错误，避免采集断开时把“指标消失”当成“所有队列都空了”。实际使用时需要替换集群里的 Prometheus 地址和抓取标签。",
+          "research_query": "site:keda.sh docs prometheus scaler query single vector scalar threshold scaledObject serverAddress deployment metricType AverageValue",
+          "references": [
+            {
+              "title": "Prometheus | KEDA",
+              "url": "https://keda.sh/docs/2.21/scalers/prometheus/"
+            }
+          ]
+        },
+        {
+          "question": "四个副本的等待数分别是 3、5、4、6。监控里写了 avg，KEDA 又选 AverageValue，会算出什么结果？",
+          "answer": "这四个数相加为 18，平均为 4.5。若把 4.5 作为外部总量交给 AverageValue，HPA 还会按四个副本折算一次，每个副本就只剩 1.125。目标为 4 时，忽略稳定窗口等限制，最后建议 `⌈4.5/4⌉=2` 个副本。真实队列本来已经高于目标，这样反倒会建议缩容。\n\n可以直接提交总数 18 并使用 AverageValue，得到 5。也可以在数据完整、每个副本同权的前提下提交均值 4.5，使用 Value 按当前四个副本乘以 `4.5/4`，同样得到 5。要先确认监控查询输出的单位，再选择指标类型。",
+          "research_query": "site:keda.sh docs metricType Value AverageValue threshold replicas scale 5 20 current metric value difference",
+          "references": [
+            {
+              "title": "FAQ | KEDA",
+              "url": "https://keda.sh/docs/2.21/reference/faq/"
+            }
+          ]
+        },
+        {
+          "question": "监控面板明明显示 KV 占用 90%，阈值也写了 70，为什么使用率这条规则一直没有触发？",
+          "answer": "先到 vLLM 的 `/metrics` 看原始样本。以 V1 的 `vllm:kv_cache_usage_perc` 为例，数值 1 表示 100%，面板上显示 90% 时，查询拿到的很可能是 0.9。若把它和 70 比，实际目标就比满载还高出几十倍。保留原始比例时阈值应填 0.70，或者在查询里乘 100 后统一使用百分数。\n\n还要核对版本。旧指标 `vllm:gpu_cache_usage_perc` 在部分 V1 版本已标成弃用。升级后查询只剩空结果，图表也可能继续显示上次的有效值。直接查当前时间的原始指标、标签和数值，可以分清单位错误与指标已经不存在。",
+          "research_query": "site:docs.vllm.ai vllm:kv_cache_usage_perc vllm:gpu_cache_usage_perc deprecated metrics migration V1 model_name 1 means 100 percent",
+          "references": [
+            {
+              "title": "vllm.v1.metrics.loggers - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.10.1/api/vllm/v1/metrics/loggers.html"
+            }
+          ]
+        },
+        {
+          "question": "队列长度一会儿 0、一会儿 30，能用 rate(num_requests_waiting[1m]) 把它平滑一下吗？",
+          "answer": "等待数是一个能升能降的瞬时量。假设队列连续一分钟都保持 30，它的变化率接近零，但还有 30 个请求在等。队列从 30 降到 5 时，面向计数器的 rate 还可能把下降当作计数器重置。最终得到的量既不能代表积压，也很难解释成真实到达率。\n\n若想按最近一分钟的典型积压扩容，可以先限定服务标签，再对每条序列做 `avg_over_time` 后求和。若要捕捉同一时刻的全服务峰值，应先把同一时刻的值相加，再对总和取窗口最大值。分别取各副本的最大值后相加，可能拼出一个从来没同时出现过的峰值。",
+          "research_query": "site:prometheus.io docs gauge rate counter avg_over_time max_over_time metrics gauges request waiting",
+          "references": [
+            {
+              "title": "Understanding metric types | Prometheus",
+              "url": "https://prometheus.io/docs/tutorials/understanding_metric_types/"
+            }
+          ]
+        },
+        {
+          "question": "队列已经空了，KV 指标又恰好采集失败。HPA 会把剩下的副本直接缩到最小值吗？",
+          "answer": "要区分“查到了零”和“这次拿不到指标”。在多指标 HPA 中，如果等待数建议缩容，另一条指标却无法换算出建议副本数，控制器通常跳过这次缩容。因为缺失的那一项原本可能要求保留更多副本。反过来，若有效的指标已经要求扩容，即便另一项失败，仍然可以继续扩容。\n\n这个保护要以错误确实传到 HPA 为前提。若 PromQL 把空结果无条件补成 0，或者采集层用零代替故障，控制器收到的就是有效低值。应同时检查查询结果、KEDA 的错误信息和 HPA 事件，确认链路哪一层改变了缺失值的含义。",
+          "research_query": "site:kubernetes.io docs horizontal pod autoscaler multiple metrics failed fetch error scale down skipped scale up largest recommendation",
+          "references": [
+            {
+              "title": "Horizontal Pod Autoscaling | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/"
+            }
+          ]
+        },
+        {
+          "question": "把 KEDA 的 cooldownPeriod 设成十分钟，为什么刚扩到六个副本，过了几分钟就又缩回两个？",
+          "answer": "cooldownPeriod 管的是触发器不再活跃后，KEDA 等多久才把工作负载缩到零。前面示例的 minReplicaCount 是 2，整个过程都在正副本区间内，六到二的调整由 HPA 完成，改这个冷却值不会直接限制它。\n\n要防止刚把模型加载完就删副本，可以通过 `advanced.horizontalPodAutoscalerConfig.behavior.scaleDown` 设置稳定窗口，保留近期较高的建议副本数，还能用缩容策略限制每段时间最多减几个。假设加载权重要两分钟，业务常在三分钟内出现第二个波峰，我会用这段请求记录回放，比较不同窗口下的二次排队时间和空闲卡成本。",
+          "research_query": "site:keda.sh docs pollingInterval cooldownPeriod scale to zero hpa stabilizationWindowSeconds scaleDown 1 to N",
+          "references": [
+            {
+              "title": "ScaledObject specification | KEDA",
+              "url": "https://keda.sh/docs/2.21/reference/scaledobject-spec/"
+            }
+          ]
+        },
+        {
+          "question": "如果允许把 vLLM 缩到零，只靠它自己的等待请求指标，下一次来请求时谁来叫醒它？",
+          "answer": "最后一个推理进程退出后，已经没有运行中的 vLLM 实例接收新请求，也没有新的引擎队列样本可以上报。Prometheus 里保留下来的历史样本看不到刚刚抵达的请求。此时只靠应用内部的等待数，就缺少从零恢复的触发源。\n\n要么保留一个热副本，要么把计数和排队放到推理进程之外。例如 KEDA HTTP 附加组件的拦截器可以暂存请求，让外部扩缩容逻辑感知积压，等后端就绪再转发。大模型加载可能比客户端超时还久，要同时处理等待上限、超时后的替代响应和请求取消，否则副本起来时原请求早已失效。",
+          "research_query": "site:keda.sh docs scale to zero prometheus scaler metric application issue http add on interceptor pending requests queue model cold start",
+          "references": [
+            {
+              "title": "Scaling | KEDA",
+              "url": "https://keda.sh/http-add-on/1.0/concepts/scaling/"
+            }
+          ]
+        },
+        {
+          "question": "KV 使用率只有三成，等待数却很高。还有这么多缓存，怎么请求就是进不去？",
+          "answer": "KV 占用反映当前缓存块用了多少，调度器还受每轮能处理的 token 预算、并发序列上限和计算进度约束。假如每条输入都很长，预填充一次就吃掉大部分本轮预算，后面的请求即使还有缓存可用也得等。反过来，大量短请求也可能先碰到序列数量限制。\n\n我会对齐同一时段的等待数、运行序列数、输入 token 分布和首词时间。若运行数长期贴着并发上限，逐步放宽它并观察逐词延迟。如果输入长度突然变大、预填充占满设备，可以试分块预填充和增加服务容量。仅扩大缓存池不一定能让下轮多处理一个 token。",
+          "research_query": "site:docs.vllm.ai metrics num_requests_running waiting preemptions prefix cache usage TTFT histograms token metrics",
+          "references": [
+            {
+              "title": "Metrics - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.31.0/design/metrics/"
+            },
+            {
+              "title": "vLLM 调度器的序列数、分块预填充和 token 预算",
+              "url": "https://docs.vllm.ai/en/latest/api/vllm/config/scheduler/"
+            }
+          ]
+        },
+        {
+          "question": "为了少开两张卡，我把每轮能处理的 token 数调大了，队列确实变短了，为什么用户觉得回答更卡？",
+          "answer": "用户有两段等待。发出请求到看到第一个字取决于排队和预填充，已经开始输出后，还要等每一轮解码。启用分块预填充时，更大的 token 预算能让一轮塞进更多提示词，长输入更快处理完，但和它同批的解码请求可能要等更长时间才拿到下一词。\n\n可以固定同一条请求轨迹，只改每轮预算，同时记录首词时间和相邻输出 token 的间隔。若队列变短、首词改善，但逐词间隔的高分位明显变差，就说明优化只照顾了新请求。此时可以收小每轮预填充量，或把超长输入分到另一组实例，再决定哪些负载需要加卡。",
+          "research_query": "site:docs.vllm.ai optimization max_num_batched_tokens max_num_seqs chunked prefill scheduling latency throughput vllm | site:docs.vllm.ai optimization max_num_batched_tokens prefill throughput TTFT inter token latency smaller decode performance",
+          "references": [
+            {
+              "title": "scheduler - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/api/vllm/config/scheduler/"
+            },
+            {
+              "title": "Performance and Tuning — vLLM",
+              "url": "https://docs.vllm.ai/en/v0.4.2/models/performance.html"
+            }
+          ]
+        },
+        {
+          "question": "服务已经由 KServe 管理了，还要直接给它生成的 predictor Deployment 再挂一套 KEDA 规则吗？",
+          "answer": "我会优先用 KServe 自己的集成。以生成式推理文档里的 `v1beta1 InferenceService` 为例，选择 Standard 部署模式，设置 `serving.kserve.io/autoscalerClass: keda`，在 predictor 里指定副本上下限，在 `autoScaling.metrics` 下填入 Prometheus 外部指标、查询和目标。控制器会为推理工作负载生成相应资源。\n\n随后查看实际生成的 ScaledObject 和 HPA，确认它们指向正确的 predictor，目标类型与查询输出的单位一致。若 HPA 已建议扩到六个，实际就绪的仍只有两个，就转去查看新 Pod 的调度和模型加载。再挂第二个控制器同时改同一份副本数，只会让两个决策相互覆盖。",
+          "research_query": "site:kserve.github.io docs KEDA generative inference autoscaling Standard deployment mode autoscalerClass keda annotation autoscaling KServe HPA",
+          "references": [
+            {
+              "title": "Autoscaler | KServe",
+              "url": "https://kserve.github.io/website/docs/model-serving/generative-inference/autoscaling"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:kserve.github.io KEDA LLMInferenceService InferenceService autoscaling vLLM waiting metrics prometheus external metric KV cache | site:keda.sh docs scaling-deployments AverageValue Value metricType replicas total 20 queue average target | site:docs.vllm.ai num_requests_waiting kv_cache_usage_perc waiting gauge metrics prometheus | site:keda.sh \"AverageValue\" \"Value\" metricType example 20 queue replicas ScaledObject specification",
+      "references": [
+        {
+          "title": "Autoscaler | KServe",
+          "url": "https://kserve.github.io/website/docs/model-serving/generative-inference/autoscaling"
+        },
+        {
+          "title": "ScaledObject specification | KEDA",
+          "url": "https://keda.sh/docs/2.21/reference/scaledobject-spec/"
+        },
+        {
+          "title": "vllm.v1.metrics.loggers - vLLM",
+          "url": "https://docs.vllm.ai/en/v0.10.1.1/api/vllm/v1/metrics/loggers.html"
+        }
+      ],
+      "spoken": "我会先把同一模型所有副本的等待请求数加起来，让 Prometheus 返回一个总数，KEDA 把这个数交给 HPA。假设压测发现平均每个副本等 4 个请求时，首词延迟还能接受，就把指标类型设成 AverageValue、目标设为 4。整个服务有 18 个请求排队，按这项指标建议的副本数就是 `⌈18/4⌉=5`。",
+      "detail": "以 vLLM 0.10.1.1 的 V1 指标为例，队列用 `vllm:num_requests_waiting`。若用 KServe 管理推理服务，走它的 KEDA 集成。若自己管理 Deployment，则可给它建一个 ScaledObject。两种方式都要确认实际的指标标签和缩放目标。\n\nKV 使用率可以作为另一项信号。假设每副本缓存等大、流量分布较均匀，当前四个副本平均占用 0.9，目标 0.7。用 Value 接收这个均值，建议 `⌈4×0.9/0.7⌉=6` 个副本。两项都有效时 HPA 取较大的建议，再受容差、上下限和变化速率约束。如果只有一个副本过载，还要先查路由能否把新请求分出去。",
+      "format": "independent-v2",
+      "origins": [
+        "web:aiinfra-more-008"
+      ]
+    },
+    {
+      "prompt": "同一个 GPU 推理镜像在 A 节点能启动，换到 B 节点就报错。驱动、CUDA 运行库、设备权限、共享内存和模型文件各该放在哪儿，怎样排查这种差异？",
+      "title": "GPU 推理容器换节点时的依赖和启动排查",
+      "probes": [
+        {
+          "question": "节点 nvidia-smi 显示 CUDA 12.4，容器里 torch.version.cuda 却是 12.1。要先把它们改成一致的吗？",
+          "answer": "我会先分清读到的是哪一个版本。常见版本的 nvidia-smi 上方显示的是驱动支持的 CUDA 能力，`torch.version.cuda` 反映的是这份 PyTorch 编译时对应的 CUDA 版本。若容器里还有 nvcc，它报告的又是当前使用的工具链版本。这三个值可以来自不同的安装位置。\n\n驱动通常能运行用较早 CUDA 版本构建的程序，因此 12.4 和 12.1 这个组合本身不足以判定故障。我会查实际驱动版本与运行库要求，再在目标容器执行一个 CUDA 运算并同步。若只有某个自编译扩展失败，还要单独看它链接到的库和编译目标。",
+          "research_query": "site:docs.nvidia.com nvidia-smi CUDA version maximum supported driver CUDA runtime not installed version toolkit compatibility",
+          "references": [
+            {
+              "title": "NVIDIA System Management Interface · 驱动和 CUDA 版本字段",
+              "url": "https://docs.nvidia.com/deploy/nvidia-smi/index.html"
+            },
+            {
+              "title": "CUDA Toolkit 13.5 Update 1 - Release Notes — Release Notes 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html"
+            }
+          ]
+        },
+        {
+          "question": "进入 Pod 后 nvidia-smi 能列出显卡，为什么 PyTorch 仍然可能创建不了 CUDA 张量？",
+          "answer": "nvidia-smi 主要通过 NVML 查询设备，容器工具包里对应的是 utility 能力。执行 CUDA 计算还需要 compute 相关的驱动库、可访问的设备，以及支持 CUDA 的框架构建。只验证管理工具能读卡，相当于只测完了其中一条调用路径。\n\n我会用服务实际使用的 Python 环境跑下面几行，先看构建信息，再看设备数量和计算结果。\n\n```python\nimport torch\nprint(torch.version.cuda, torch.cuda.device_count())\nx = torch.eye(4, device=\"cuda:0\")\ny = x @ x\ntorch.cuda.synchronize()\nprint(y.sum().item())\n```\n\n若第一项为 None，先检查是否装了 CPU 版。若设备可见但初始化失败，再核对运行时注入与驱动错误。算完应得到 4，这就比单独查卡名更接近实际工作负载。",
+          "research_query": "site:docs.nvidia.com container toolkit NVIDIA_DRIVER_CAPABILITIES compute utility nvidia-smi NVML visible devices",
+          "references": [
+            {
+              "title": "Specialized Configurations with Docker — NVIDIA Container Toolkit",
+              "url": "https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/docker-specialized.html"
+            }
+          ]
+        },
+        {
+          "question": "平台告诉我分到的是宿主机第 3 号卡，我在程序里指定 cuda:3 却报 invalid device ordinal。该用哪个编号？",
+          "answer": "程序里用的是当前进程可见设备的逻辑序号。假设宿主机有八张卡，平台只把物理编号 3 那张暴露给容器，CUDA 在这个进程里可能只枚举到一个设备，它的合法编号就是 0。再去选择 3，相当于访问进程视野中的第四张卡，当然会越界。\n\n还有一种情况是进程能看见多张卡，但可见列表改变了顺序。例如 `CUDA_VISIBLE_DEVICES=2,1` 会让逻辑设备 0 指向原来的设备 2。排查时用设备 UUID 或 PCI 总线地址把容器与宿主机对应起来，再检查分布式启动器传入的本地进程序号是否小于可见设备数。",
+          "research_query": "site:docs.nvidia.com CUDA_VISIBLE_DEVICES device enumeration ordinal UUID PCI bus ID cuda 0 remapped order",
+          "references": [
+            {
+              "title": "5.2. CUDA Environment Variables — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html"
+            }
+          ]
+        },
+        {
+          "question": "普通矩阵乘没问题，第一次调用自己写的注意力内核却报 no kernel image is available。换到更新的显卡怎么还会失败？",
+          "answer": "PyTorch 自带的矩阵乘和单独编译的注意力扩展，打包进去的设备代码可能不同。运行时会根据 GPU 的计算能力寻找可用的原生机器码 cubin。没有匹配的机器码时，还可以尝试把兼容的 PTX 即时编译到当前设备。若扩展只带了旧架构专用的机器码，也没有可用的 PTX，新卡就找不到能执行的版本。\n\n我会先查两边的计算能力，再核对扩展构建时的目标架构列表和二进制包含的代码。对已知目标卡显式生成相应机器码，适合的路径再保留兼容 PTX。若使用了架构专属指令，还要提供其他设备可执行的实现，单纯扩大版本号范围解决不了。",
+          "research_query": "site:docs.nvidia.com CUDA compatibility guide cubin PTX JIT no kernel image available new GPU architecture SM binary",
+          "references": [
+            {
+              "title": "1. Blackwell Architecture Compatibility — Blackwell Compatibility Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/blackwell-compatibility-guide/"
+            }
+          ]
+        },
+        {
+          "question": "多卡启动时日志里有 failed to extend /dev/shm/nccl，显卡还空着十几 GB。它缺的是哪一块内存？",
+          "answer": "这条路径指向进程间通信使用的主机共享内存。容器中的 `/dev/shm` 通常是有容量限制的 tmpfs，和 GPU 上供线程块使用的 shared memory、显卡的全局显存是三个概念。发生这个报错时，应在报错容器里查看 `df -h /dev/shm`，核对当前挂载和已用量。\n\n还要结合 NCCL 版本判断实际使用的通道。NCCL 2.23 开始支持 cuMem 主机分配，2.24 起在驱动和运行库满足条件时可优先选择它。若日志指向这条路径，就要检查 NUMA 支持和主机分配错误，盲目扩大 tmpfs 未必有效。",
+          "research_query": "site:docs.nvidia.com NCCL troubleshooting shared memory /dev/shm Docker shm-size bus error cuMem host allocations version",
+          "references": [
+            {
+              "title": "Runtime and MPI issues — NCCL 2.31.2 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2312/user-guide/docs/troubleshooting/runtime_and_mpi_issues.html"
+            }
+          ]
+        },
+        {
+          "question": "给 Pod 挂了 8 GiB 的内存卷到 /dev/shm，通信不再报空间不足，怎么过一会容器又被 OOMKilled 了？",
+          "answer": "`emptyDir.medium: Memory` 创建的是占用主机内存的 tmpfs。`sizeLimit: 8Gi` 限定卷最多能写多少，并没有另给容器增加一块独立的 8 GiB 内存。写入这些文件占用的内存会计入写入容器的内存使用量。\n\n例如容器内存上限是 12 GiB，模型加载、分词进程和其他常驻数据已用 9 GiB，再往共享卷实际写入 4 GiB，即使卷还有一半没用，也可能触及容器上限。我会对齐终止原因、容器内存曲线和共享卷实际占用，再按峰值调整内存请求与限制，或者减少同时做预处理的进程数。",
+          "research_query": "site:kubernetes.io docs emptyDir medium Memory sizeLimit tmpfs memory counts against container memory limit /dev/shm",
+          "references": [
+            {
+              "title": "Volumes | Kubernetes",
+              "url": "https://kubernetes.io/docs/concepts/storage/volumes/"
+            }
+          ]
+        },
+        {
+          "question": "把 Hugging Face 缓存里的 snapshots 目录复制到新节点，文件名全在，为什么加载模型还说权重分片不存在？",
+          "answer": "Hub 的常见缓存布局把文件内容存在 blobs 下，snapshots 里每个修订对应的目录通过相对符号链接引用真实文件。复制时如果只保留了链接，另一台节点的目录列表仍能看到每个分片名，打开文件时却找不到链接指向的内容。可以用 `readlink` 和实际读取文件的方式验证。\n\n迁移时可以保留包含 blobs 的完整缓存结构，也可以把指定修订导出成含真实文件的独立模型目录。除了权重分片，要带上索引、配置、分词器和必要的生成配置。最后在无其他本地缓存的环境里按固定修订离线加载，才能发现原节点悄悄补上的缺失文件。",
+          "research_query": "site:huggingface.co docs hub download snapshot_download cache symlinks refs blobs revision commit local_files_only offline",
+          "references": [
+            {
+              "title": "Hub Local Cache · Hugging Face",
+              "url": "https://huggingface.co/docs/hub/en/local-cache"
+            }
+          ]
+        },
+        {
+          "question": "原来容器用 root 跑，换成普通用户以后又开始下载一遍模型，或者提示缓存目录没有权限。该从哪里改？",
+          "answer": "先在服务进程的身份下检查 HOME、HF_HOME、HF_HUB_CACHE 和模型加载参数。原来下载到 `/root/.cache/huggingface` 的内容，换用户后默认路径可能变成另一个主目录。即使把路径指回去，普通用户也可能没有权限穿过上层目录，或者没有权限创建缓存锁文件。\n\n我会把准备好的模型版本作为只读目录挂载，显式传本地模型路径。确实要写的下载缓存、编译产物与临时文件，分别放到该运行用户可写的位置，在导入相关库前设好环境变量。再用 `HF_HUB_OFFLINE=1` 跑一次加载，确认没有依赖网络下载来补齐文件。",
+          "research_query": "site:huggingface.co docs huggingface_hub environment variables HF_HOME HF_HUB_CACHE read offline containers permissions cache",
+          "references": [
+            {
+              "title": "Environment variables · Hugging Face",
+              "url": "https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables"
+            }
+          ]
+        },
+        {
+          "question": "权重能正常读取，但从 A 节点拷来的 TensorRT 引擎在 B 节点反序列化失败。为什么同一个模型不能共用一份引擎缓存？",
+          "answer": "序列化引擎里已经包含针对构建环境选出的执行方案，可能依赖特定 GPU 架构、TensorRT 版本和插件。原始权重相同，只能说明模型参数一致，无法推出这份执行计划也适合另一张卡。TensorRT 提供版本兼容和硬件兼容相关选项，能适用哪些设备要看构建时启用了什么、目标运行时支持什么。\n\n我会把模型修订、构建精度、输入形状范围、硬件目标、运行库和插件版本纳入缓存标识。新节点拿到不兼容的计划时，可以根据原模型重建。重建完用固定输入比较输出，再测新设备上的预热和稳态耗时。",
+          "research_query": "site:docs.nvidia.com TensorRT serialized engine portability GPU compute capability hardware compatibility runtime version cross device plan | site:docs.nvidia.com tensorrt support matrix serialized engines are not portable hardware compatibility mode version compatible",
+          "references": [
+            {
+              "title": "Support Matrix — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/latest/getting-started/support-matrix.html"
+            }
+          ]
+        },
+        {
+          "question": "B 节点上 nvidia-smi 能看到八张卡，Kubernetes 的 Allocatable 却只有七张。第八张卡是被别的 Pod 用掉了吗？",
+          "answer": "Allocatable 表示节点向调度器公布的可分配总量。已有 Pod 申请的资源通常在调度时另行扣除，所以一张卡正被使用，并不会把这个字段从八直接改成七。应先比较节点的 Capacity、Allocatable 和已分配请求，再核对设备插件实际发布的是整卡还是切分资源。\n\n在整卡模式下，设备插件收到特定的 Xid 错误时可能把一张卡标为不健康，从可分配列表中移出，而驱动仍然能枚举到它。我会按 GPU UUID 对齐设备插件日志、节点驱动事件和监控记录，找出哪张卡在何时被标记。这样可以把设备故障和普通的资源占用分开处理。",
+          "research_query": "site:docs.nvidia.com nvidia k8s-device-plugin device plugin allocatable GPU node allocatable resources unhealthy kubelet devices pods",
+          "references": [
+            {
+              "title": "Troubleshooting the NVIDIA GPU Operator — NVIDIA GPU Operator",
+              "url": "https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/troubleshooting.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com container toolkit host driver CUDA toolkit container requirements GPU application runtime compatibility | site:docs.vllm.ai deployment docker shared memory shm-size tensor parallel huggingface cache non root | site:github.com NVIDIA k8s-device-plugin device plugin allocating GPU pods container runtime requirements",
+      "references": [
+        {
+          "title": "Specialized Configurations with Docker — NVIDIA Container Toolkit",
+          "url": "https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/docker-specialized.html"
+        },
+        {
+          "title": "Quick Start Guide — NVIDIA AI Enterprise",
+          "url": "https://docs.nvidia.com/ai-enterprise/release-7/latest/getting-started/quick-start-guide.html"
+        },
+        {
+          "title": "Using Docker — vLLM",
+          "url": "https://docs.vllm.ai/en/v0.8.4/deployment/docker.html"
+        }
+      ],
+      "spoken": "先确认两边容器实际使用的镜像摘要和模型版本相同。镜像里通常带框架、CUDA 用户态运行库和编译好的扩展，宿主机负责内核驱动。Kubernetes 的设备插件向节点报告可分配的 GPU，容器运行时按分配结果让容器访问对应的设备和驱动库。镜像相同，后面这些条件仍可能完全不同。",
+      "detail": "我会从第一个失败的动作往下查。先在 B 节点确认驱动识别到卡，再在目标 Pod 里检查分到的设备、框架能否初始化 CUDA、能否实际执行一次小矩阵乘。如果这里就报错，先查驱动兼容性、设备注入和扩展支持的 GPU 架构。\n\n若单进程计算正常，多进程启动时报错，检查容器内 `/dev/shm` 的容量和进程内存限制。若错误出现在读权重阶段，核对挂载点、运行用户和缓存目录里的模型修订。最后在没有旧缓存的节点上启动同一版本，能完成一次真实请求，才说明依赖已经交代完整。",
+      "format": "independent-v2",
+      "origins": [
+        "web:aiinfra-more-013"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "Kubernetes · Resource Management for Pods and Containers",
+      "https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/"
+    ],
+    [
+      "KServe · Generative Inference Autoscaling",
+      "https://kserve.github.io/website/docs/model-serving/generative-inference/autoscaling"
+    ],
+    [
+      "Kubernetes · Schedule GPUs",
+      "https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/"
+    ],
+    [
+      "vLLM · Metrics",
+      "https://docs.vllm.ai/en/latest/design/metrics/"
+    ],
+    [
+      "NVIDIA NCCL Developer Guide",
+      "https://docs.nvidia.com/deeplearning/nccl/"
+    ]
+  ]
+}

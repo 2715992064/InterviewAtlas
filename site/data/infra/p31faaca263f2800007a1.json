@@ -1,1 +1,759 @@
-@site/data/infra/p31faaca263f2800007a1.json
+{
+  "id": "point:p31faaca263f2800007a1",
+  "title": "集合通信原语与代价",
+  "questions": [
+    {
+      "prompt": "常见的 GPU 分布式通信原语有哪些？AllGather 和 All-to-All 都能从其他卡收到数据，什么情况下该选哪一个？",
+      "title": "从数据归属区分集合通信原语",
+      "probes": [
+        {
+          "question": "换了进程和显卡的绑定，AllGather 后张量形状没变，词表顺序却错了。它究竟按什么顺序拼？",
+          "answer": "按通信组里的 rank 顺序拼，物理 GPU 编号和完成发送的先后都不参与排序。假设三张卡的词表分片依次覆盖词号 0 到 99、100 到 199、200 到 299。若组内进程 0、1、2 实际加载的分片编号为 2、0、1，收集完以后最前面的 100 列就是最后一段词表。\n\n我会先让每个进程发送一个能标识真实分片的小张量，例如 `[组内编号,起始词号,结束词号]`，核对接收顺序和预期全局坐标。正确做法可以是在加载时按新的组内编号分配分片，也可以显式按起始词号重排。只检查结果长度和数值总和都抓不到这个错误。",
+          "research_query": "site:docs.nvidia.com NCCL AllGather rank order not device id root rank CUDA device ordering collective operation",
+          "references": [
+            {
+              "title": "Collective Operations — NCCL 2.32.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html"
+            }
+          ]
+        },
+        {
+          "question": "三个进程各有 2、5、3 行 embedding，要拼成 10 行，能直接调用 `all_gather_into_tensor` 吗？",
+          "answer": "这个接口要求各进程输入等大，预先分配一个 10 行的输出并不能改变这个约束。若使用支持不等长收集的后端和列表式 `all_gather`，可以先交换每卡行数，再按 2、5、3 分别分配接收张量，最后沿行拼接。需要核对实际后端对不等长的支持。\n\n便于跨后端验证的做法是先收集长度，把每卡补到 5 行，等长收集成 `[3,5,D]`，再根据长度分别取前 2、5、3 行并拼接。这里一共保留了 15 行临时空间，只有 10 行有效。不要把展平后的前 10 行直接拿走，否则会留下 0 号卡的填充，同时丢掉 2 号卡的数据。",
+          "research_query": "site:docs.pytorch.org distributed all_gather_into_tensor same size uneven tensors supported all_gather dim0 stack concatenate",
+          "references": [
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed.html"
+            }
+          ]
+        },
+        {
+          "question": "MoE 路由后各卡发给别人的 token 数不同，`all_to_all_single` 的两个 split 列表怎么填？",
+          "answer": "把发送量记成矩阵 S，`S[i,j]` 表示 i 号进程发给 j 号进程的行数。对进程 i，`input_split_sizes` 是第 i 行，`output_split_sizes` 是第 i 列，接收顺序按来源编号排。比如三张卡的发送计划分别为 `[1,2,0]`、`[0,1,1]` 和 `[2,1,1]`，1 号卡只发 2 行，却要从三张卡分别收 2、1、1 行。\n\n如果每个 token 有 D 个特征，1 号卡的输出就分配为 `[4,D]`。输入先按目的地把行排好，split 填的是第 0 维行数，不需要乘 D。运行时只有本卡的发送计划，可以先用一次等分 All-to-All 交换每个目标的计数，再按收到的列表准备数据缓冲区。",
+          "research_query": "site:docs.pytorch.org all_to_all_single uneven split example 2 3 output_split_sizes input_split_sizes rank send token",
+          "references": [
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed._dist2.html"
+            }
+          ]
+        },
+        {
+          "question": "不等长 All-to-All 后，怎么把每个专家处理完的结果按原路退回去？能演示一次往返吗？",
+          "answer": "先让专家做恒等映射，只验通信。假定三进程已初始化，`rank` 是全局编号，`dist` 是 `torch.distributed`。把上一步收到的各来源长度当作这一步的发送长度，反过来也一样。\n\n```python\nsend=torch.tensor([[1,2,0],[0,1,1],[2,1,1]][rank])\nrecv=torch.empty_like(send)\ndist.all_to_all_single(recv,send)\nx=10*rank+torch.arange(int(send.sum()))\ny=x.new_empty(int(recv.sum()))\ndist.all_to_all_single(y,x,recv.tolist(),send.tolist())\nback=torch.empty_like(x)\ndist.all_to_all_single(back,y,send.tolist(),recv.tolist())\nassert torch.equal(back,x)\n```\n\n在 CPU 三进程 Gloo 上实测，1 号进程发出 `[10,11]`，收到 `[1,2,10,22]`，返程后重新拿到 `[10,11]`，三个进程都完全还原。这里还原的是按目的地打包后的顺序。如果专家执行前按专家号重新排过行，要先撤销该次排序，回到源端还要再按原 token 下标解包。",
+          "research_query": "site:github.com pytorch pytorch all_to_all_single backward input_split_sizes output_split_sizes swapped distributed nn functional.py",
+          "references": [
+            {
+              "title": "pytorch/torch/distributed/nn/functional.py at main · pytorch/pytorch · GitHub",
+              "url": "https://github.com/pytorch/pytorch/blob/main/torch/distributed/nn/functional.py"
+            },
+            {
+              "title": "PyTorch 2.8 AllToAllSingle 反向的分片大小处理",
+              "url": "https://raw.githubusercontent.com/pytorch/pytorch/v2.8.0/torch/distributed/nn/functional.py"
+            }
+          ]
+        },
+        {
+          "question": "想省一块显存，NCCL 的 AllGather 能像 AllReduce 一样，直接把收发指针都传成同一个地址吗？",
+          "answer": "AllReduce 的输入与输出是一一对应的，确实可以原地覆盖。AllGather 要把本地内容放进最终大缓冲区里属于自己的位置。设 4 卡每卡 100 个 float，接收区 `buf` 至少要 400 个元素。2 号卡开始前要把本地数据放在下标 200 到 299，发送指针传 `buf+200`，接收指针才是 `buf`。只有 0 号卡两者恰好相同。\n\nReduceScatter 的方向相反。若每卡最终接收 100 个元素，2 号卡可以让输入指向整个 `buf`，输出指向 `buf+200`。这里假定 buf 是对应元素类型的指针，偏移按元素数算。这样复用了原分段位置，也要保证异步操作结束前没有别的计算覆盖这块数据。",
+          "research_query": "site:docs.nvidia.com NCCL in place operation allgather ReduceScatter rank offset sendbuff recvbuff | site:docs.nvidia.com nccl in-place AllGather data+rank sendcount ReduceScatter",
+          "references": [
+            {
+              "title": "Collective Communication Functions — NCCL 2.32.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/api/colls.html"
+            },
+            {
+              "title": "NVIDIA Collective Communication Library (NCCL)",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/archives/nccl_205/pdf/NCCL-Developer-Guide.pdf#page=11"
+            }
+          ]
+        },
+        {
+          "question": "每张卡只用左右邻居的数据，非得做一次 AllGather 吗？用 NCCL 的 Send 和 Recv 要注意什么？",
+          "answer": "如果只是交换相邻分块的边界，直接传两条边更合适。比如把图像按行切给多张卡，做 3×3、步幅 1 的卷积。中间的进程向上一张卡发自己的首行、向下一张卡发末行，同时从这两个邻居接收各一行。首尾进程的外侧按图像边界条件处理，不必把整张图复制给所有人。\n\n在 NCCL 里，每个 `ncclSend` 都要在对端配上元素个数和类型一致的 `ncclRecv`。需要同时推进的一组收发应放进 `ncclGroupStart` 与 `ncclGroupEnd` 之间，避免大家先等发送完成才发起接收。可以先计算不依赖边界的内部行，收到相邻数据之后再补两侧。",
+          "research_query": "site:docs.nvidia.com nccl point to point send recv group calls groupstart groupend many to many deadlock concurrent progress",
+          "references": [
+            {
+              "title": "Point-to-point communication — NCCL 2.32.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/p2p.html"
+            }
+          ]
+        },
+        {
+          "question": "训练时 DDP 会平均梯度，那验证时也能把每卡准确率 AllReduce 后除以卡数吗？",
+          "answer": "只有每卡有效样本数一致，直接平均局部准确率才等于按样本平均。假设 0 号卡只评了 2 条，全对，1 号卡评了 8 条，只对 4 条。平均两卡的百分比得到 `(100%+50%)/2=75%`。真正的全局准确率却是 `6/10=60%`。\n\n我会让每卡构造两个计数 `[正确数,有效总数]`，用一次 SUM AllReduce 得到 `[6,10]`，然后再相除。如果某卡没有有效样本，发送两个零也要参与通信。若整个组总数为零，就不产生这次准确率。验证采样器为了均分额外补过数据时，还要去掉那些重复样本对计数的贡献。",
+          "research_query": "site:docs.pytorch.org distributed allreduce sum average DDP uneven batch size gradient all reduce sample mean | site:docs.pytorch.org torch distributed all_reduce SUM ReduceOp oper reduce values all processes",
+          "references": [
+            {
+              "title": "Distributed Data Parallel — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/ddp"
+            },
+            {
+              "title": "TensorDictBase.all_reduce — tensordict main documentation",
+              "url": "https://docs.pytorch.org/tensordict/main/reference/generated/tensordict.TensorDictBase.all_reduce.html"
+            }
+          ]
+        },
+        {
+          "question": "ReduceScatter 里的“分”到底发生在哪一步？我若先让每卡只保留自己的那一段，再把这些段相加，结果一样吗？",
+          "answer": "语义上先对全局相同下标求和，再把不同位置交给不同进程。两张卡的输入分别为 `[1,2,3,4]` 和 `[10,20,30,40]`，0 号应得到 `[11,22]`，1 号应得到 `[33,44]`。若先各自只保留属于自己的那段，剩 `[1,2]` 和 `[30,40]`，直接相加变成 `[31,42]`，混合了不同坐标。\n\n实现可以边传边算，不需要先在每张卡上真的生成完整和。0 号把后半段给 1 号，1 号把前半段给 0 号，各自把收到的数据和保留部分相加就够了。这样 0 号手里有两个来源的前半段，1 号有两个来源的后半段，才满足按同一位置归约的要求。",
+          "research_query": "site:docs.pytorch.org distributed reduce_scatter_tensor input concatenate stack output world_size torch API",
+          "references": [
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed.html"
+            }
+          ]
+        },
+        {
+          "question": "每次 AllReduce 前后都插一个 `barrier()`，是不是才能保证下一步安全地使用结果？",
+          "answer": "Barrier 回答的是这组进程是否都到达一个同步点。要使用 AllReduce 的结果，真正要满足的是生产数据、执行归约和读取结果这三步之间的先后关系。同一 CUDA 流里按顺序发起同步接口和后续操作，通常已经具备需要的顺序，不用为了每个张量再插两次全组同步。\n\n如果用 `async_op=True` 把归约提前发出去，先保留工作句柄，让不依赖它的计算继续，等到消费结果前再 `wait()`。CUDA 路径还要保证真正读结果的流等待通信完成，必要时建立流间事件依赖。全局屏障可能让原来能重叠的工作串行化，也修不好各卡调用不同集合操作或使用不同数据类型的问题。",
+          "research_query": "site:docs.pytorch.org torch distributed barrier allreduce asynchronous CUDA streams wait synchronization barrier collective rank order",
+          "references": [
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed.html"
+            }
+          ]
+        },
+        {
+          "question": "两张卡都调用了两次 AllReduce，形状和类型也一致。只把两个张量的归约顺序交换，会自动按变量名配对吗？",
+          "answer": "通信库看不到 Python 变量名，同一通信组内的调用顺序必须匹配。比如 0 号卡有 `a=1,b=10`，按 a、b 发起。1 号卡有 `a=2,b=20`，却按 b、a 发起。若两个操作的类型和大小相同，第一次可能正常完成却得到 `1+20=21`，第二次得到 `10+2=12`。预期的 a、b 全局和应该是 3 和 30。\n\n这种问题可能没有超时或形状错误。调试时可以在每个进程记录组内序号、逻辑张量名和形状，按序号对齐查第一处差异。DDP 即使在不同进程上遇到不同的梯度就绪顺序，也需要让各进程按一致的桶顺序发起归约。",
+          "research_query": "site:docs.pytorch.org distributed synchronous collectives same order mismatched gradients allreduce different ordering wrong result DDP",
+          "references": [
+            {
+              "title": "Distributed Data Parallel — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/ddp.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com nccl user guide collective operations AlltoAll Scatter Reduce AllGather semantics rank block | site:docs.pytorch.org distributed all_to_all_single output_splits input split sizes example all_gather",
+      "references": [
+        {
+          "title": "Collective Operations — NCCL 2.32.3 documentation",
+          "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html"
+        },
+        {
+          "title": "Distributed communication package - torch.distributed — PyTorch 2.16 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/distributed.html"
+        }
+      ],
+      "spoken": "我会先问结果应该在谁手里、不同卡的数据是否要做算术运算。AllGather 把各卡的分片按组内编号拼成同一份完整结果，适合下一步每卡都要读全量数据的场景。All-to-All 让每卡给不同目的地送不同片段，适合变换数据布局，例如把 token 送到各自选中的专家。",
+      "detail": "用 3 个进程举例，输入分别为 `[0,1,2]`、`[10,11,12]`、`[20,21,22]`。AllGather 后，每卡都有按行拼接的 9 个数。等分 All-to-All 后，0 号收到 `[0,10,20]`，1 号收到 `[1,11,21]`，2 号收到 `[2,12,22]`。前者复制全体输入，后者相当于把按发送者组织的块矩阵换成按接收者组织。\n\n若改成逐位置求和，结果为 `[30,33,36]`。仅根进程需要完整和，就用 Reduce。所有人都需要，用 AllReduce。每人只需和的一段，用 ReduceScatter。反过来，一份数据从根发给所有人叫 Broadcast，按目的地分开发叫 Scatter。只在两端之间传一块数据则可用 Send 和 Recv。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG082-Q06"
+      ]
+    },
+    {
+      "prompt": "AllReduce 有哪些常见实现？以 Ring AllReduce 为例，推导每张卡的通信量和执行时间。",
+      "title": "推导环形 AllReduce 的字节量与延迟",
+      "probes": [
+        {
+          "question": "四张卡组成 `0→1→2→3→0` 的环。能只跟踪第 0 块，看看它怎么走完六轮吗？",
+          "answer": "约定第一轮由 1 号发第 0 块，最后让 0 号持有这一块的和。四卡在这个位置的值分别为 1、2、4、8。第 1 轮，1 号把 2 发给 2 号，2 号加上 4 得 6。第 2 轮，2 号把 6 发给 3 号，3 号加 8 得 14。第 3 轮，3 号把 14 发给 0 号，加上 1 得到 15。\n\n此后 0 号向 1 号发 15，1 号再发给 2 号，2 号再发给 3 号。后面三轮只复制，不再加本地旧值。其余三块同时从其他起点沿环推进，所以总共是六轮。只跟踪一个块容易误以为每轮只有一条链路在工作，其实四条边都在发不同的块。",
+          "research_query": "site:andrew.gibiansky.com ring allreduce scatter reduce allgather chunk iteration GPU ring",
+          "references": [
+            {
+              "title": "Bringing HPC Techniques to Deep Learning - Andrew Gibiansky",
+              "url": "https://andrew.gibiansky.com/blog/machine-learning/baidu-allreduce/"
+            }
+          ]
+        },
+        {
+          "question": "你说先 ReduceScatter 再 AllGather，可我跟着 NCCL 源码看，没看到两次独立调用。两个阶段在哪儿接起来了？",
+          "answer": "可以沿 `runRing` 看数据动作。按环上的逻辑位置 r 编号，第一步把 `r−1` 对应的块发给下一位，下标按环长取模。接下来若干步收到前一位的部分和，加上本地输入，直接往后送。等轮到自己负责的块，最后一次相加已经能产生这个块的最终值。\n\n源码里的 `directRecvReduceCopyDirectSend` 正好把几件事接在一起，接收、归约、写入本地输出，并把完成的值发给下一位。从这里起，后续只需接收、复制、继续转发，最后一次只接收。所以两段是解释通信语义和字节量的分解，中间并不要求全体停下来，重新启动另一个 GPU 内核。",
+          "research_query": "site:github.com NVIDIA nccl device all_reduce.h ringAllReduce chunk index rank nranks directRecvReduceCopyDirectSend",
+          "references": [
+            {
+              "title": "nccl/src/device/all_reduce.h at master · NVIDIA/nccl · GitHub",
+              "url": "https://github.com/NVIDIA/nccl/blob/master/src/device/all_reduce.h"
+            }
+          ]
+        },
+        {
+          "question": "8 卡各处理 256 MiB，测出一次 AllReduce 耗时 2 毫秒。nccl-tests 的 `algbw` 和 `busbw` 应该分别是多少？",
+          "answer": "算法带宽把每张卡的逻辑输入量除以耗时。`256 MiB=268,435,456 B`，所以 `algbw=268,435,456/0.002/10⁹≈134.22 GB/s`。注意输入用了二进制 MiB，报告带宽按十进制 GB/s。直接拿 256 除以 2 会把这两套单位混在一起。\n\n对 8 卡 AllReduce，nccl-tests 的归一化系数为 `2×7/8=1.75`，因此 `busbw≈234.88 GB/s`。等价地，环形模型里每卡发送 448 MiB。busbw 用来比较通信能力，已经包含这个传输量修正，不能再把同样大的接收量加进去，也不能把它当成某一条物理链路的独立计数器读数。",
+          "research_query": "site:github.com NVIDIA nccl-tests allreduce busbw algbw time size bandwidth formula GB/s",
+          "references": [
+            {
+              "title": "nccl-tests/doc/PERFORMANCE.md at master · NVIDIA/nccl-tests · GitHub",
+              "url": "https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md"
+            }
+          ]
+        },
+        {
+          "question": "如果归约的只有一个标量，环要走那么多轮，有没有更省启动延迟的办法？",
+          "answer": "8 卡可以用递归倍增。第 0 轮每个 rank 与 `rank XOR 1` 交换并合并，手中的和覆盖两个进程。第 1 轮换 `XOR 2`，覆盖四个进程。第 2 轮换 `XOR 4`，就覆盖全部八个。以 0 号为例，它依次从 1、2、4 号收到不同集合的和，每次都把已合并的进程数翻倍。\n\n经典递归倍增只需 `log₂p` 轮，但每轮都传整个 M 字节。8 卡时每卡发 `3M`，环形理想量是 `1.75M`，却要 14 轮。标量甚至无法平均切成 8 个非空块，这时更值得比较少轮次的树或倍增。最终选择还取决于实际拓扑与库对小消息的实现。",
+          "research_query": "site:arxiv.org allreduce algorithms recursive doubling latency bandwidth log p ring recursive halving doubling communication cost analysis",
+          "references": [
+            {
+              "title": "A Generalization of the Allreduce Operation",
+              "url": "https://arxiv.org/abs/2004.09362"
+            },
+            {
+              "title": "Short-circuiting Rings for Low-Latency AllReduce",
+              "url": "https://arxiv.org/abs/2510.03491"
+            }
+          ]
+        },
+        {
+          "question": "既然递归倍增每轮发整块太贵，能不能保留对数轮数，又把发送量压到跟环一样？",
+          "answer": "当 p 是 2 的幂、数据能等分、归约满足相应条件时，可以先递归减半做 ReduceScatter，再递归倍增收集。以 8 卡为例，第一轮伙伴各保留不同半边，把另一半发给对方，同时接收自己负责那半边的贡献并相加。之后把保留区继续对半分。三轮后每卡有一块完整的 `M/8` 结果。\n\n前半段每卡发 `M/2+M/4+M/8=7M/8`，后半段逆序交换 `M/8、M/4、M/2`，总量同样为 `1.75M`，只需 6 轮。它和环的区别还有通信伙伴会变化、每轮消息大小不同。若某些伙伴必须绕过慢链路，理想轮数更少也可能跑不过固定邻居的环。",
+          "research_query": "site:mpich.org allreduce reduce_scatter allgather recursive halving doubling power two algorithm large message",
+          "references": [
+            {
+              "title": "MPICH 的 Rabenseifner AllReduce 实现",
+              "url": "https://raw.githubusercontent.com/pmodels/mpich/main/src/mpi/coll/allreduce/allreduce_intra_reduce_scatter_allgather.c"
+            }
+          ]
+        },
+        {
+          "question": "单棵树深度已经是对数级了，NCCL 为什么还要构造两棵互补的树？",
+          "answer": "单棵树里，叶子只和父节点交换数据，内部节点还要接收孩子的贡献、向上送，再把最终结果往下分。若同一批进程一直负责中转，它们的链路会更忙，部分叶子的带宽却闲着。只看从叶到根经过几层，反映不出这种负载差异。\n\n双二叉树把待归约的张量分成两半，每棵树负责一半。构造时尽量让第一棵树里的内部节点在第二棵树中当叶子，让另外一些进程承担转发。两棵树可以并行推进，保留对数深度，同时把大块数据的中转任务摊开。实际效果还取决于两棵逻辑树映射到物理网络后，是否仍挤在同一条瓶颈链路上。",
+          "research_query": "site:developer.nvidia.com NCCL double binary trees internal nodes leaves complementary trees roots half data bandwidth",
+          "references": [
+            {
+              "title": "Massively Scale Your Deep Learning Training with NCCL 2.4 | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/?p=13452"
+            }
+          ]
+        },
+        {
+          "question": "每卡只有 10 个元素，4 张卡没法平均分块。公式说每卡发送 15 个元素，还能逐卡对上吗？",
+          "answer": "把块长定为 `[3,3,2,2]`，四块依次由 0 到 3 号卡持有最终和。按前面的环向，卡 r 在归约阶段要向外发除第 r 块以外的各块，收集阶段发除第 `r+1` 块以外的各块，下标按 4 取模。若块长为 s，发送数就是 `20−s[r]−s[(r+1)%4]`。\n\n逐轮模拟得到 14、15、16、15。全组共发 60 个元素，每卡平均仍是 15。用同一规则测试 2 到 16 卡、每卡 1 到 65 个元素，975 组都对齐了直接求和。实际 NCCL 还按通道和对齐要求切块，并限制末块的有效元素数，这个小例子说明的是平均量与单卡实发量的区别。",
+          "research_query": "site:github.com NVIDIA nccl runRing remCount last chunk count tail chunkcount nelem align",
+          "references": [
+            {
+              "title": "NCCL runRing 的末轮块长与有效元素处理",
+              "url": "https://raw.githubusercontent.com/NVIDIA/nccl/master/src/device/all_reduce.h"
+            }
+          ]
+        },
+        {
+          "question": "主公式忽略了加法本身。如果求和很慢，怎样把归约计算时间放回模型？",
+          "answer": "把元素数和字节数分开。设每卡 n 个元素、每个 w 字节，`M=nw`，合并一对元素的平均时间为 γ。环的归约阶段每轮本地要做 `n/p` 次合并，共 `p−1` 轮。收集阶段只做复制，因此在通信和计算完全串行的近似下，加上 `(p−1)nγ/p` 这一项即可。\n\n例如 8 卡各 800 万个元素，每卡约做 700 万次合并，所有卡合计 5,600 万次，恰好是每个元素合并 8 份贡献所需的 7 次加法。实际内核能边收边算，完全相加可能高估耗时。若 B 是通过真实 AllReduce 拟合出的有效带宽，还要避免把已反映在测量中的归约开销再加一遍。",
+          "research_query": "site:mpich.org alpha beta gamma allreduce communication reduction cost ring n bandwidth latency reduce operation compute",
+          "references": [
+            {
+              "title": "MPICH 将启动、传输、归约分开计费的模型",
+              "url": "https://raw.githubusercontent.com/pmodels/mpich/main/src/mpi/coll/allreduce/allreduce_intra_reduce_scatter_allgather.c"
+            }
+          ]
+        },
+        {
+          "question": "把归约算法从环换成树，最终的梯度末几位变了，违反 AllReduce 的语义吗？",
+          "answer": "一次 AllReduce 完成后，组内进程应拿到一致的归约结果。改用另一种归约顺序重新运行，浮点求和却可能出现不同舍入。比如 FP32 中有 `2²⁴、1、−2²⁴`。先算 `2²⁴+1`，这个中间值会按最近偶数舍入回 `2²⁴`，再加负数得到 0。先让两个大数抵消，再加 1，结果就是 1。\n\n环和树让不同的贡献先相遇，所以我会先检查单次运行中各卡输出是否一致，再用小规模高精度求和比较两种顺序。若同一次调用中不同进程拿到了不同张量，就应该先查参与组、调用顺序和缓冲区是否提前复用，不能直接归咎于浮点舍入。",
+          "research_query": "site:docs.nvidia.com NCCL numerical accuracy floating point reductions ring tree order reproducibility allreduce | site:docs.nvidia.com floating point non associativity summation different ordering parallel algorithms example",
+          "references": [
+            {
+              "title": "5.5. Floating-Point Computation — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/13.3.0/cuda-programming-guide/05-appendices/mathematical-functions.html"
+            },
+            {
+              "title": "Operations — NCCL 2.3.4 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/archives/nccl_237/nccl-developer-guide/docs/usage/operations.html"
+            }
+          ]
+        },
+        {
+          "question": "能不能从延迟公式直接算出多大的消息该选 Ring，多小的该选 Tree？你会怎么找分界点？",
+          "answer": "可以先估一个候选区间。对固定拓扑和卡数，用实测拟合 `Tᵣ=aᵣ+bᵣM` 与 `Tₜ=aₜ+bₜM`。若环的固定延迟更大、单位字节时间更小，交点是 `M=(aᵣ−aₜ)/(bₜ−bᵣ)`。例如环为 `14+4M` 微秒、树为 `5+7M` 微秒，M 用 MiB 计，理论交点是 3 MiB。这组系数只用于演算。\n\n实际可在相同的进程放置下，分别限制 `NCCL_ALGO=Ring`、`Tree`，再跑默认策略。先按倍数扫大小，在可能交叉的区间加密。协议和通道数切换可能让曲线分段，默认策略也可能使用其他算法。最后按业务真实消息大小比较，避免只据一个尺寸改全局配置。",
+          "research_query": "site:docs.nvidia.com NCCL algorithms tuning NCCL_ALGO ring tree benchmark message size NVLS default selection",
+          "references": [
+            {
+              "title": "Environment Variables — NCCL 2.32.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:github.com NVIDIA nccl-tests PERFORMANCE.md allreduce busbw 2(n-1) allreduce bytes ring | site:developer.nvidia.com NCCL allreduce double binary trees ring small messages bandwidth latency | site:github.com NVIDIA nccl-tests PERFORMANCE.md allreduce busbw 2(n-1) allreduce bytes ring",
+      "references": [
+        {
+          "title": "Massively Scale Your Deep Learning Training with NCCL 2.4 | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/?p=13452"
+        },
+        {
+          "title": "NCCL Tests 的 AllReduce 总线带宽与数据传输量推导",
+          "url": "https://raw.githubusercontent.com/NVIDIA/nccl-tests/master/doc/PERFORMANCE.md"
+        }
+      ],
+      "spoken": "AllReduce 让组内每个进程都得到相同的逐元素归约结果。可以先归约到根再广播，也可以用环、树或递归倍增。环形算法把每卡的 M 字节均分成 p 块，先用 ReduceScatter 算出分块的和，再用 AllGather 把已求好的块发给所有人。",
+      "detail": "把 p 张卡首尾相接。第一阶段每张卡每轮向下一张发一块，同时从上一张收一块，与本地同下标的贡献相加。每个块还要汇入另外 `p−1` 份输入，因此走 `p−1` 轮。第二阶段各卡从自己已有的完整块开始，每轮转发一块，再走 `p−1` 轮就收齐全部结果。\n\n每轮每卡发 `M/p` 字节，合计 `2(p−1)M/p`，接收量相同。全组发送量是 `2(p−1)M`。假设收发可同时推进，每轮启动开销为 α，单向有效带宽为 B，忽略额外归约代价，时间近似 `2(p−1)α+2(p−1)M/(pB)`。小消息容易受轮数限制，大消息更依赖带宽。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG007-Q04",
+        "infra:IG071-Q24"
+      ]
+    },
+    {
+      "prompt": "训练中如何估算 AllReduce 和 All-to-All 的通信量、让通信与计算重叠？多机拓扑和 GPUDirect RDMA 会怎样改变结果？",
+      "title": "跨机通信的流量估算与计算重叠",
+      "probes": [
+        {
+          "question": "MoE 的路由很不均匀，已经不能按每卡平均发 M 字节来算。你拿到每轮的分发记录后怎么估跨机流量？",
+          "answer": "我会在实际打包之后记一个矩阵 `S[i,j]`，表示从进程 i 发送到进程 j 的字节数。对节点 A，把源在 A、目的地不在 A 的项加起来，就是它的跨机发送量。交换源与目的地再求一次，得到接收量。若发送列表记录的是行数，要乘每行特征数和元素字节，另外加量化刻度、索引和必要填充。\n\n例如一台机器的 4 卡分别向外发 10、10、10、98 MiB，节点总量仍是 128 MiB。若四卡共用同一出口，出口下界没变。若每卡各用独立链路，最忙的那张卡要单独发 98 MiB，用平均 32 MiB 就会严重低估。回传也要按实际合并后的结果另算。",
+          "research_query": "site:docs.pytorch.org all_to_all_single split uneven sizes varying ranks input output matrix communication tokens PyTorch",
+          "references": [
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed"
+            }
+          ]
+        },
+        {
+          "question": "同样 8 卡做环形 AllReduce，把同机的卡排在一起或两台机器交替排，跨机发送量能差多少？",
+          "answer": "设每卡输入 64 MiB，按单环等分，每条有向边在两阶段共传 `2×7×8=112 MiB`。把节点 A 的 4 张卡排在一起，后面接 B 的 4 张卡，最后回到 A。此时只有一条 A 到 B 的边和一条 B 到 A 的边，A 的跨机发送量是 112 MiB。\n\n如果环按 `A₀,B₀,A₁,B₁,A₂,B₂,A₃,B₃` 排列，A 有 4 条边跨到 B，发送量变为 448 MiB。每张卡的发送总量没有变，变的是经过节点边界的比例。现实中 NCCL 可以构造多条环，逻辑进程号也未必就是物理环顺序，所以要看每个通道的路径和实际分到的数据量。",
+          "research_query": "site:developer.nvidia.com NCCL rings topology multi node ring GPUs nodes channels cross node network interfaces",
+          "references": [
+            {
+              "title": "NCCL Deep Dive: Cross Data Center Communication and Network Topology Awareness | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/nccl-deep-dive-cross-data-center-communication-and-network-topology-awareness"
+            }
+          ]
+        },
+        {
+          "question": "网卡和 GPU 都支持 GPUDirect RDMA，为什么换一张 GPU，跨机带宽就掉了一大截？",
+          "answer": "GPUDirect RDMA 允许网卡直接读写注册过的 GPU 显存，避开先拷到主机缓冲区、再由网卡读取的路径。它仍依赖设备之间的物理连接。GPU 和网卡若共用近端 PCIe 交换机，路径短。另一张 GPU 到同一网卡可能经过根端口，甚至跨 CPU 插槽，带宽和可用的点对点路径都会不同。\n\n我会先把每张 GPU 对应的 PCIe 地址、网卡和 NUMA 节点列出来，固定对端与消息大小，逐一测不同 GPU 到同一网卡的读写。再对照通信库日志确认实际选中哪个接口、是否启用了直接路径。若只有远端组合变慢，优先调整进程与近端网卡的匹配，再复测整组同时传输。",
+          "research_query": "site:docs.nvidia.com GPUDirect RDMA PCIe switches CPU root complex NUMA interconnect topology read performance",
+          "references": [
+            {
+              "title": "GPUDirect RDMA",
+              "url": "https://docs.nvidia.com/cuda/archive/12.3.2/pdf/GPUDirect_RDMA.pdf#page=29"
+            }
+          ]
+        },
+        {
+          "question": "调小 DDP 梯度桶就能更早发起归约。为什么桶越小，整步训练反而可能越慢？",
+          "answer": "一个桶里的参数梯度都就绪后，这个桶才可以归约。大桶可能把很早算出的梯度拖到反向末尾。拆小后，前面的桶能够趁后面层还在算时发出去。但每个桶都要付调度和通信启动成本，太小还容易用不满带宽。若通信队列的积压不断增长，最后一个桶就算很早就绪也得排队。\n\n假设 100 MiB 梯度从 4 个桶拆成 100 个，若每次额外启动 10 微秒，仅多出的 96 次启动就约 0.96 毫秒。我会按实际梯度就绪顺序记录每桶的就绪、启动和完成时间，调整 `bucket_cap_mb`。目标是缩短整步，尤其是反向结束后还没完成的尾部通信。",
+          "research_query": "site:docs.pytorch.org DDP distributed bucket_cap_mb overlap gradient reduction reverse order asynchronous hook",
+          "references": [
+            {
+              "title": "DistributedDataParallel — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.parallel.DistributedDataParallel.html"
+            }
+          ]
+        },
+        {
+          "question": "手写分布式训练循环时，`async_op=True` 放在哪儿才有机会重叠？给一段看得出数据依赖的代码。",
+          "answer": "设 bucket 是已经完整算好的梯度缓冲区，下一层反向使用独立的输入，不读写这块存储。以下是手工同步的情形，未再让 DDP 对同一个桶重复归约。\n\n```python\nwork = dist.all_reduce(bucket, op=dist.ReduceOp.SUM,\n                       group=dp, async_op=True)\nother_grad = backward_earlier_layer(saved, upstream)\nwork.wait()\nbucket.div_(dist.get_world_size(dp))\n```\n\n这里按各副本有效样本数相同、需要梯度平均来写。`wait` 放在第一次消费结果之前，后面的除法沿等待所建立的流依赖执行。若刚提交就等待，中间没有可覆盖的计算。若在等待前把 bucket 清零或借给其他操作，通信还可能读到错误数据。真正有没有重叠要看设备时间线。",
+          "research_query": "site:docs.pytorch.org torch.distributed async_op Work wait cuda current stream synchronization result modification before complete all_reduce",
+          "references": [
+            {
+              "title": "Distributed communication package - torch.distributed — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/distributed"
+            }
+          ]
+        },
+        {
+          "question": "时间线上通信和计算重叠了 80%，为什么我测到的训练加速连 10% 都不到？",
+          "answer": "先比较相同工作在单独执行和并发执行时各自的时长。假设单独计算 10 毫秒、通信 5 毫秒，串行为 15 毫秒。并发后两者争抢显存带宽与计算资源，计算拉长到 13 毫秒，通信仍需 5 毫秒，其中 4 毫秒与计算重叠。合计 `13+5−4=14` 毫秒，虽然通信区间的 80% 被覆盖，整步只省了 1 毫秒。\n\n我会在 Nsight Systems 中看设备内核的起止时间和等待关系，把同类区间取并集后再算交集，避免多个通信流被重复计时。最后比较从反向开始到可更新参数的时间。只看主机上异步接口返回得多快，更无法证明 GPU 实际并发。",
+          "research_query": "site:docs.nvidia.com nsight systems NCCL trace GPU kernels collective overlap computation timeline exposed communication",
+          "references": [
+            {
+              "title": "User Guide — Nsight Systems",
+              "url": "https://docs.nvidia.com/nsight-systems/UserGuide/"
+            }
+          ]
+        },
+        {
+          "question": "0 号卡的 AllReduce 耗时最长，网络同事却说问题在 7 号卡。怎么判断是谁让整个组等了？",
+          "answer": "同一次集合通信中，先到的进程可能在等最后一位。比如对齐时钟后，0 号在第 5 毫秒进入，7 号到第 12 毫秒才提交，所有卡在第 14 毫秒附近结束。0 号记录了 9 毫秒，7 号只有 2 毫秒。前者包含了 7 毫秒的到达差，不能全算在链路传输上。\n\n我会按进程组和操作序号把记录对齐，核对各卡输入就绪、主机提交、设备实际开始和结束时间。不同主机先校正时钟，或者用共同事件对齐。若 7 号总是在进入通信前多出长数据加载、长序列或密集专家计算，就先查这段。若大家同时就绪仍慢，再按相同拓扑做独立通信测试。",
+          "research_query": "site:docs.pytorch.org distributed debugging stragglers NCCL flight recorder timeout arrival rank collective imbalance slow",
+          "references": [
+            {
+              "title": "PYTORCH ProcessGroupNCCL Environment Variables — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/torch_nccl_environment_variables.html"
+            }
+          ]
+        },
+        {
+          "question": "两台机器各 4 卡，每卡有 64 MiB 梯度。能先在机内做些工作，把跨机发送控制在每台 64 MiB 吗？",
+          "answer": "可以按数据所在的层级分三步做。第一步在每台机器的 4 卡之间 ReduceScatter，把 64 MiB 梯度分成四段，每张卡拿到一段 16 MiB 的机内和。第二步把两台机器上负责相同分片的卡配成一对。每对交换自己的 16 MiB 并相加，各自就有这段的全局和。第三步在机内 AllGather 还原完整梯度。\n\n两台机器之间实际有四对发送者，每台共发 `4×16=64 MiB`，接收量相同。这里假定两端直接交换，不重复中转。机内仍要承担首尾两次集合通信。若机内互联快、跨机链路紧张，这样做很有价值。若消息极小，增加的阶段启动和同步可能比少发的数据更贵。",
+          "research_query": "site:developer.nvidia.com hierarchical allreduce reduce scatter inter node allreduce allgather hierarchical data parallel GPUs nodes network | site:arxiv.org hierarchical allreduce reduce-scatter intra-node inter-node allreduce allgather multi-gpu 2D | site:arxiv.org BlueConnect decomposing allreduce reduce scatter allgather GPU hierarchical bandwidth deep learning nodes",
+          "references": [
+            {
+              "title": "Configurable and Hierarchical Allreduce",
+              "url": "https://arxiv.org/abs/2608.02884"
+            },
+            {
+              "title": "NVIDIA Collective Communications Library (NCCL) | NVIDIA Developer",
+              "url": "https://developer.nvidia.com/nccl"
+            }
+          ]
+        },
+        {
+          "question": "日志里能看到 IB，能据此断定网卡在直接读 GPU 显存吗？缺少 `nvidia-peermem` 又说明什么？",
+          "answer": "IB 描述的是网络传输路径，GPUDirect RDMA 还要求网卡能够注册和访问 GPU 缓冲区。使用 IB 也可能经过主机缓冲区中转。反过来，系统里没加载 `nvidia-peermem` 也不足以判定直接路径不可用。在满足条件的 Linux 内核和 NVIDIA 开源驱动环境里，NCCL 可以使用 DMA-BUF 来支持 GPU 内存注册。\n\n我会查看实际通信器初始化时的网络设备和直接访问相关记录，再保持同一对端、消息大小和网卡，比较 GPU 缓冲区与主机缓冲区测试。若 GPU 路径异常，再核对驱动、内存注册方式、设备可见性和 PCIe 拓扑。单看一个模块名或网卡型号，无法说明这轮数据实际怎么走。",
+          "research_query": "site:docs.nvidia.com NCCL net GPU Direct RDMA network log NET IB GDRDMA verification nvbandwidth nccl test network diagnostics | site:docs.nvidia.com NCCL troubleshooting networking performance GPU Direct RDMA PCI ACS peer memory DMA-BUF",
+          "references": [
+            {
+              "title": "GPU troubleshooting — NCCL 2.32.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html"
+            },
+            {
+              "title": "NVIDIA NCCL — Vera-Rubin NVL72",
+              "url": "https://docs.nvidia.com/dccpu/vera-mn-perf-tuning-guide/nccl.html"
+            }
+          ]
+        },
+        {
+          "question": "网络已经打满，把 FP32 梯度压到 FP16 再通信，能把整步时间也减半吗？",
+          "answer": "梯度元素数不变，传输缓冲区从每元素 4 字节变成 2 字节，带宽相关的时间有机会接近减半。集合通信的启动、分桶等待和转换时间却不会一起减半。假设一轮训练 100 毫秒，只有 20 毫秒是露在计算之外的带宽开销，其他完全不变时，理想也只降到 90 毫秒。若转换又占 3 毫秒，最终只省 7 毫秒。\n\nPyTorch DDP 有半精度压缩通信钩子，可以在桶内转换、归约后恢复原数据类型。我会检查转换前后的最大值和非有限值，再在同一批样本上比较梯度偏差与收敛。FP16 的范围有限，恢复到 FP32 无法找回已经溢出或舍入的信息。",
+          "research_query": "site:docs.pytorch.org DDP comm hook fp16_compress_hook compressed allreduce gradient divide process_group loss accuracy",
+          "references": [
+            {
+              "title": "DDP Communication Hooks — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/ddp_comm_hooks.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:github.com NVIDIA nccl-tests performance AlltoAll AllReduce normalization (n-1) bus bytes | site:docs.nvidia.com GPUDirect RDMA network PCIe switch GPU host memory topology data transfer | site:docs.pytorch.org distributed DDP bucket gradient computation communication overlap asynchronous allreduce",
+      "references": [
+        {
+          "title": "NCCL Tests 的集合通信流量换算",
+          "url": "https://raw.githubusercontent.com/NVIDIA/nccl-tests/master/doc/PERFORMANCE.md"
+        },
+        {
+          "title": "GPUDirect RDMA and GPUDirect Storage — NVIDIA GPU Operator",
+          "url": "https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-operator-rdma.html"
+        },
+        {
+          "title": "DDP Communication Hooks — PyTorch main documentation",
+          "url": "https://docs.pytorch.org/docs/main/distributed/ddp_comm_hooks.html"
+        }
+      ],
+      "spoken": "我会先按每卡实际输入大小估算发送量，再把这些字节放回物理链路。p 卡环形 AllReduce 每卡发 `2(p−1)M/p`，均匀 All-to-All 若 M 包含发给自己的那份，每卡向其他卡发 `(p−1)M/p`。跨机耗时要看哪些数据真正经过网卡，最后看多少通信落在计算的关键路径上。",
+      "detail": "假设 2 台机器各 4 卡，8 卡等分 All-to-All，每卡总输入 64 MiB。每个目的地 8 MiB，留给自己 8 MiB，发给同机其他卡 24 MiB，发给另一台 32 MiB。一台机器的 4 张卡总共向外发送 128 MiB。若共享一个单向有效带宽 25 GB/s 的出口，仅传这些字节就至少约 5.37 毫秒。\n\n要隐藏通信，可以在某一梯度桶就绪后立刻发起异步求和，让后面不依赖它的反向计算继续，更新参数前再等结果。GPUDirect RDMA 能让网卡直接访问 GPU 缓冲区，减少主机内存中转，但网卡共享、PCIe 路径和其他卡晚到仍可能主导耗时。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0831"
+      ]
+    },
+    {
+      "prompt": "用 NCCL 同步梯度再更新一次参数，到底算几次通信？怎样区分训练步骤、集合通信调用和环上的传输轮次？",
+      "title": "从一次参数更新数到 NCCL 的传输轮次",
+      "probes": [
+        {
+          "question": "设了半 MiB 的梯度桶，模型梯度总共 2 MiB。为什么第一步只看到一次梯度归约，第二步才变成四次？",
+          "answer": "DDP 可以在观察第一轮的梯度就绪顺序之后重建桶。初始化时的桶布局和稳定训练时不一定相同。`bucket_cap_mb` 用于控制分桶策略，不能只拿总字节数除以它，就断言每一轮的调用次数。\n\n我在 PyTorch 2.8 下用两个 CPU Gloo 进程训练 8 个无偏置的 `Linear(256,256)`。每层 FP32 权重梯度占 256 KiB，合计 2 MiB。设置 `bucket_cap_mb=0.5`，用通信钩子记录每桶字节数，再调用标准求均值钩子。每个进程首轮都记录了一个 2,097,152 字节的桶，之后连续三轮各有四个 524,288 字节的桶。这个实验测的是 DDP 分桶行为，底层传输算法还要另外看。",
+          "research_query": "site:docs.pytorch.org DDP gradient bucket rebuild first iteration bucket_cap_mb static_graph find_unused_parameters parameters torch register_comm_hook GradBucket index",
+          "references": [
+            {
+              "title": "DDP Communication Hooks — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/ddp_comm_hooks.html"
+            }
+          ]
+        },
+        {
+          "question": "能贴出你统计桶数的钩子吗？我自己写完后，梯度突然大了两倍。",
+          "answer": "下面假设 `model` 已由 DDP 包装，使用默认全局进程组。把记录逻辑放在标准钩子前面，返回的 Future 仍由标准实现提供。\n\n```python\nfrom torch import distributed as dist\nfrom torch.distributed.algorithms.ddp_comm_hooks.default_hooks import allreduce_hook\n\ndef count(sizes,bucket):\n    t=bucket.buffer()\n    sizes.append((bucket.index(), t.numel()*t.element_size()))\n    return allreduce_hook(dist.group.WORLD,bucket)\n\nsizes=[]\nmodel.register_comm_hook(sizes,count)\n```\n\n每步反向之前清空 sizes，完成后就能看到每个桶的编号和字节数。自定义通信钩子收到的桶没有预先除以组大小。若两张卡的局部梯度是 2、6，直接 SUM 返回 8，而普通等权数据并行期望 4。要么像这里一样调用标准平均钩子，要么自己在正确的进程组里只做一次归一化。",
+          "research_query": "site:docs.pytorch.org DDP register_comm_hook gradients not predivided world size hook buffer divide allreduce",
+          "references": [
+            {
+              "title": "DistributedDataParallel — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.parallel.DistributedDataParallel.html"
+            }
+          ]
+        },
+        {
+          "question": "说每步只同步梯度，可我在 DDP 前向之前还看见了 Broadcast，它是不是在偷偷同步模型参数？",
+          "answer": "先看发生的时间和张量名。默认建 DDP 时会做初始状态同步，确保各副本从相同参数出发。正常训练迭代中，梯度归约后每个进程执行相同优化器更新，就能保持参数一致，无需每步再把所有权重从 0 号发出去。\n\n模型还有不属于可训练参数的缓冲区，例如 BatchNorm 的运行均值和方差。启用 `broadcast_buffers` 时，DDP 可以在前向开始时从组内源进程广播这些状态。它不会把各张卡当前小批量的统计量自动求成全局均值。若要跨卡计算这一批的归一化统计量，还得看 SyncBatchNorm 等操作。统计通信时，我会把初始化、前向缓冲区和反向梯度分开。",
+          "research_query": "site:docs.pytorch.org torch nn DDP broadcast_buffers parameters never broadcast initialization sync gradients buffers batchnorm",
+          "references": [
+            {
+              "title": "DistributedDataParallel — PyTorch 2.8 documentation",
+              "url": "https://docs.pytorch.org/docs/2.8/generated/torch.nn.parallel.DistributedDataParallel.html"
+            }
+          ]
+        },
+        {
+          "question": "如果连算 3 个微批再 `optimizer.step()`，稳定阶段到底是 4 次还是 12 次梯度归约？",
+          "answer": "单纯把 `optimizer.step()` 放到第三次反向之后，前两次反向仍会触发 DDP 的梯度同步。稳定阶段每次 4 桶，3 个微批就是 12 次。若前两个微批都把前向和反向整个包在 `model.no_sync()` 里，第三个微批恢复正常，才会只在末次同步累计后的梯度。\n\n我在前面的两进程实验里加入 3 次等大小微批，损失各除以 3，整组只清一次梯度。重建桶之后，逐微批查看钩子累计触发次数，两进程都得到 `[0,0,4]`，更新后两边参数逐元素相同。这个计数仅限数据并行的梯度桶。若模型内部还调用其他集合算子，它们仍可能每个微批执行。",
+          "research_query": "site:docs.pytorch.org DDP gradient accumulation no_sync forward backward synchronize gradient steps first microbatch pytorch",
+          "references": [
+            {
+              "title": "DistributedDataParallel — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.parallel.DistributedDataParallel.html"
+            }
+          ]
+        },
+        {
+          "question": "ZeRO-2 为什么常把一次 AllReduce 换成一次 ReduceScatter 和一次 AllGather？这样真能少发数据吗？",
+          "answer": "ZeRO-2 让不同进程负责不同的梯度和优化器状态。反向时每个进程只需要自己负责那段的全局梯度，ReduceScatter 正好把求和与分片一起完成。本地优化器更新对应参数后，下一轮前向还需要完整权重，所以再收集所有人更新后的参数。前一个操作传的是梯度，后一个传的是新权重。\n\n假如梯度与权重各 M 字节、使用相同的环形模型，每卡发送量是 `M(p−1)/p+M(p−1)/p`，与一次 AllReduce 相当。收益主要来自缩小常驻梯度和优化器状态。若通信时梯度用 FP32、收集的参数用 BF16，就要分别带入两个大小，不能直接套用一个 M。",
+          "research_query": "site:deepspeed.readthedocs.io zero optimization stage 2 reduce scatter gradient partition allgather updated weights stage 3",
+          "references": [
+            {
+              "title": "ZeRO — DeepSpeed 0.20.1 documentation",
+              "url": "https://deepspeed.readthedocs.io/en/latest/zero3.html"
+            }
+          ]
+        },
+        {
+          "question": "既然 ReduceScatter 和 All-to-All 都把数据送到指定进程，能否用 All-to-All 替代优化器分片前的 ReduceScatter？",
+          "answer": "可以用 All-to-All 再加本地归约来构造相同结果，但两者本身语义不同。设每卡有 4 段、每段 100 个梯度。4 卡等分 All-to-All 后，2 号卡分别拿到四个来源的第 2 段，共 400 个数。ReduceScatter 求和后，2 号卡应该只有 100 个数，每个数已经合并四份对应贡献。\n\n所以用 All-to-All 实现时，接收区要按来源拆成 `[4,100]`，再沿来源维求和。这样要保留未合并的四份值。专用归约则可以在传输过程中不断累加。在 MoE 中恰好相反，送给同一专家的 token 仍是不同样本，不能因为它们目的地相同就把向量提前相加。",
+          "research_query": "site:docs.nvidia.com NCCL ReduceScatter vs alltoall recvcount sendcount each peer semantics output",
+          "references": [
+            {
+              "title": "Collective Communication Methods — NCCL 2.32.3 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/nccl4py/communicator/collectives.html"
+            }
+          ]
+        },
+        {
+          "question": "我们的模型没有 MoE，为什么注意力前后也各有一次 All-to-All？用 AllGather 全部收齐有什么区别？",
+          "answer": "一种可能是 Ulysses 风格的序列并行。设 4 卡、全长 4096、32 个注意力头。进入注意力之前，每卡持有 1024 个位置、全部 32 个头的 QKV。它按头切成四份，交换后每张卡得到 4096 个位置、其中 8 个头。现在对自己负责的头就能直接算完整序列注意力。\n\n注意力结束后再做反方向 All-to-All，恢复成每卡 1024 个位置、32 个头的布局。两次交换都没有把不同 token 的值相加。若一开始直接 AllGather 全部 QKV，每卡都会拿到 4096 个位置的 32 个头，即使只计算 8 个头，也暂时持有了四倍规模的数据。看通信前后的形状就能辨认这种布局变换。",
+          "research_query": "site:arxiv.org DeepSpeed Ulysses attention all to all scatter sequence gather heads two alltoalls training",
+          "references": [
+            {
+              "title": "DeepSpeed Ulysses: System Optimizations for Enabling Training of Extreme Long Sequence Transformer Models",
+              "url": "https://arxiv.org/abs/2309.14509"
+            }
+          ]
+        },
+        {
+          "question": "把四个 AllReduce 放进一次 `ncclGroupStart/End`，和把四个张量拼成一个桶再做一次 AllReduce，是同一件事吗？",
+          "answer": "前者把多个通信调用放进一个提交组，有机会降低启动开销。每个调用仍有自己的缓冲区、元素数量和操作语义。比如前两个张量求和，第三个求最大值，第四个又求和，组提交并不会把它们改成同一类归约。各进程还是要遵守一致的调用顺序。\n\n拼桶则是先把能一起处理的张量排成一个连续区间，再发起一次更大的同类型归约。四个 1 MiB 的 FP32 求和可以拼成 4 MiB，完成后用偏移找回各张量。还要看原梯度能否直接写入桶视图，否则打包和解包也要花时间。比较时我会同时看逻辑调用数、实际启动和复制开销。",
+          "research_query": "site:docs.nvidia.com NCCL groupstart groupend aggregation operations one launch grouping calls reduction fusion",
+          "references": [
+            {
+              "title": "Group Calls — NCCL 2.3.4 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/nccl/archives/nccl_237/nccl-developer-guide/docs/usage/groups.html"
+            }
+          ]
+        },
+        {
+          "question": "最后一轮有个进程提前读完数据，它明明没算反向，为什么日志里还会继续出现归约？",
+          "answer": "如果使用了 DDP 的 `join()` 上下文，提前结束的进程会参与匹配的集合通信，让仍有数据的进程能继续训练。否则一边已经退出循环，另一边还在等待它参加下一个桶的 AllReduce，训练可能一直卡住。日志中看得到通信，并不意味着该进程又处理了真实样本。\n\n还有梯度缩放的区别。假设初始 4 卡，最后只剩 2 卡有数据，按最初的 4 卡还是当前活跃的 2 卡求平均，会改变尾批样本权重。`divide_by_initial_world_size` 控制这个选择。模型内部若还有 `join()` 无法匹配的额外集合通信，例如 SyncBatchNorm，要考虑设置提前终止并由各进程一起处理。",
+          "research_query": "site:docs.pytorch.org DDP join uneven inputs exhausted ranks shadow communications divide_by_initial_world_size",
+          "references": [
+            {
+              "title": "DistributedDataParallel — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html"
+            }
+          ]
+        },
+        {
+          "question": "做完梯度同步又看到一次很小的求和，打开梯度裁剪才出现。这次到底在传什么？",
+          "answer": "如果参数梯度已经按进程分片，每张卡只能算出自己那段梯度的平方和。全局 L2 范数是 `√(Σᵢ‖gᵢ‖²)`，所以各卡可以只交换一个平方和标量，得到相同范数后按同一系数缩放各自分片。比如两段局部范数分别为 3 和 4，全局就是 5。阈值为 2.5 时，两段都应乘约 0.5。\n\n若换成普通 DDP，梯度归约后每张卡已经有相同的完整梯度，本地就能算范数。再跨副本把平方和相加会重复计数。混合分片与复制参数时更要确认每个参数只计一次，所以 FSDP 分片模型应使用理解分片布局的裁剪接口，并让所需进程都参加。",
+          "research_query": "site:docs.pytorch.org clip_grad_norm_ FSDP all ranks norm sharded communication all_reduce gradients full vector double count replica",
+          "references": [
+            {
+              "title": "FullyShardedDataParallel — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/distributed/fsdp.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com NCCL collective communication functions broadcast reduce allreduce allgather reducescatter alltoall gather scatter send recv | site:docs.pytorch.org DDP optimizer step synchronize gradients bucket allreduce gradient update identical parameters | site:github.com NVIDIA nccl-tests PERFORMANCE.md allreduce reduce scatter allgather bus bandwidth",
+      "references": [
+        {
+          "title": "Collective Communication Functions — NCCL 2.32.3 documentation",
+          "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/api/colls.html"
+        },
+        {
+          "title": "Distributed Data Parallel — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/notes/ddp.html"
+        }
+      ],
+      "spoken": "以普通 DDP 为例，若全部梯度放进一个桶，每个进程调用一次 AllReduce 就能同步这一桶。若底层选的是 p 卡环形算法，可以分成两个阶段、共 `2(p−1)` 轮传输。同步后各副本各自更新参数，不需要再广播整套权重。实际每步有多个桶，调用次数就随桶数增加。",
+      "detail": "比如 8 卡、4 个梯度桶、每桶 16 MiB。默认每桶一次求和，组内共 4 个逻辑 AllReduce，每个进程都参与这 4 个操作。环形模型里每桶 14 轮，每轮每卡发 2 MiB。整步每卡发送 `4×14×2=112 MiB`。不同桶能与计算交叠，所以这 56 个逻辑传输步骤不等于 56 次全局停顿。\n\nNCCL 还提供 Broadcast、Reduce、AllGather、ReduceScatter、All-to-All 等集合通信以及 Send、Recv。该用哪个取决于下一步谁要结果。参数或优化器状态分片以后，可以只对梯度分片求和，再按需收集更新后的参数，不能照搬整份复制时的调用次数。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG005-Q11",
+        "infra:IG011-Q03",
+        "infra:IG071-Q25",
+        "infra:IG138-Q04"
+      ]
+    },
+    {
+      "prompt": "小消息 AllReduce 时，为什么有人用 NVSHMEM 让每张 GPU 直接读其他卡的数据、自己求和？和 Ring、Tree 比，省在哪里，代价又是什么？",
+      "title": "小消息归约的远端读取、环和树",
+      "probes": [
+        {
+          "question": "每个进程都调用一次 `cudaMalloc`，然后把指针值告诉其他进程，就能让 NVSHMEM 在别的卡上读了吗？",
+          "answer": "普通进程里的设备指针只描述当前地址空间如何访问这段内存，单独传递它的数值并不会给其他进程建立访问映射。用 NVSHMEM 的标准对称堆时，我会让所有参与的处理单元 PE 按相同顺序、用相同大小调用 `nvshmem_malloc`，各自获得对应的本地对称对象。\n\n假设本地分配返回 `float* x`，想读 3 号 PE 的第 7 个元素，就用本地对称地址 `x+7` 配目标 PE 编号 3 交给相应访问接口。库利用这对信息找到对端的对应元素。对称性说的是对象和偏移的对应关系，代码不应该假定各进程打印出来的指针数值必须相同。",
+          "research_query": "site:docs.nvidia.com NVSHMEM symmetric heap nvshmem_malloc collective collective same size PE symmetric address remote pointer | site:docs.nvidia.com nvshmem symmetric address local address same object remote address not same PE symmetric address local",
+          "references": [
+            {
+              "title": "Memory Management — NVSHMEM 2.4.1 documentation",
+              "url": "https://docs.nvidia.com/nvshmem/archives/nvshmem-241/api/docs/gen/api/memory.html"
+            },
+            {
+              "title": "Memory Model — NVSHMEM 2.2.1 documentation",
+              "url": "https://docs.nvidia.com/nvshmem/archives/nvshmem-221/api/docs/gen/mem-model.html"
+            }
+          ]
+        },
+        {
+          "question": "`nvshmem_ptr` 返回了空指针，是不是说明这张 GPU 完全不能和对端通信？",
+          "answer": "它说明当前 PE 不能通过取到的普通地址直接解引用那个远端对象。只要对称对象和目标 PE 合法、传输路径受支持，仍可使用 NVSHMEM 的远端读接口。例如对一个只读的 FP32 元素，在输入已就绪的前提下，可以这样表达两条设备端路径。\n\n```cpp\n__device__ float read_one(const float* x,int i,int pe){\n    auto p=static_cast<const float*>(nvshmem_ptr(x,pe));\n    return p ? p[i] : nvshmem_float_g(x+i,pe);\n}\n```\n\n这里 `x+i` 是本地对称对象中的偏移。这个示例用标量读说明语义，批量取数时还要测试连续 get 或协作加载。若不同对端的可达方式差异很大，整个归约也可能改用另一套算法。",
+          "research_query": "site:docs.nvidia.com nvshmem_ptr returns NULL device remote PE accessible direct memory get scalar nvshmem_float_g | site:docs.nvidia.com nvshmem_float_g remote scalar nvshmem_TYPENAME_g get PE returns value",
+          "references": [
+            {
+              "title": "Library Setup, Exit, and Query — NVSHMEM 2.8.0 documentation",
+              "url": "https://docs.nvidia.com/nvshmem/archives/nvshmem-280/api/gen/api/setup.html"
+            },
+            {
+              "title": "Remote Memory Access — NVSHMEM APIs",
+              "url": "https://docs.nvidia.com/nvshmem/api/latest/gen/api/rma.html"
+            }
+          ]
+        },
+        {
+          "question": "远端读取是单边操作，对面又不需要显式 `recv`，为什么还得专门通知输入写完了？",
+          "answer": "单边只意味着读取这件事不要求对端同时发起配对接收。假设 0 号卡已经开始第 12 步，1 号卡的缓冲区里还是第 11 步的数据。0 号可以顺利完成读取，却把两轮贡献相加了。设备内的 `__syncthreads()` 只能管同一个线程块，无法证明另一个 PE 已经写完。\n\n一个便于检查正确性的基线是让所有 PE 在各自的同一条流里依次提交写输入的内核、`nvshmemx_barrier_all_on_stream`、读取并求和的内核。这样读取要等所有成员到达发布点。若输入由另一条流产生，应先用事件接好本地依赖。之后才能考虑按块发布信号，把等待缩小到真正需要的数据。",
+          "research_query": "site:docs.nvidia.com nvshmem barrier_all_on_stream sync_all_on_stream stream ordered kernels memory visibility ready inputs CUDA stream | site:docs.nvidia.com nvshmemx_barrier_all_on_stream cudaStream_t wait barrier all nvshmem",
+          "references": [
+            {
+              "title": "NVSHMEM and the CUDA Model — NVSHMEM APIs",
+              "url": "https://docs.nvidia.com/nvshmem/api/latest/cuda-interactions.html"
+            },
+            {
+              "title": "Collective Communication — NVSHMEM APIs",
+              "url": "https://docs.nvidia.com/nvshmem/api/latest/gen/api/collectives.html"
+            }
+          ]
+        },
+        {
+          "question": "输入发布前已经同步过了。我在本地算完就把下一批写到同一地址，怎么还是偶发错误？",
+          "answer": "前面的同步只解决“什么时候可以开始读”。0 号卡已经读完所有对端，无法推出其他卡也已经读完 0 号卡。假如 3 号还在读，0 号先覆盖自己的输入，3 号看到的就是前后两批混杂的值。同理，也不能随意把局部结果直接写回其他人仍在读的输入缓冲区。\n\n最简单的版本采用独立输出，并在读内核完成之后再做一次全组同步才复用输入。若改成双缓冲，复用同一个槽之前仍要知道上一轮所有目标读者都已完成。可以按轮次记录消费确认。仅在写端调用 `fence` 只能约束相关操作的顺序，不能证明别的 PE 已读完自己的输入。",
+          "research_query": "site:docs.nvidia.com nvshmem signal wait until put_signal memory ordering completion quiet fence PE operations | site:docs.nvidia.com NVSHMEM memory ordering nvshmem_quiet nvshmem_fence nonblocking get completion PE",
+          "references": [
+            {
+              "title": "Memory Ordering — NVSHMEM 1.0 documentation",
+              "url": "https://docs.nvidia.com/nvshmem/archives/nvshmem-101/api/docs/gen/api/ordering.html"
+            },
+            {
+              "title": "Point-To-Point Synchronization — NVSHMEM 1.0 documentation",
+              "url": "https://docs.nvidia.com/nvshmem/archives/nvshmem-202/api/docs/gen/api/sync.html"
+            }
+          ]
+        },
+        {
+          "question": "每张卡先把自己的值放进累加器，再循环读取其他卡，读取量没变，为什么各卡最后的结果可能不同？",
+          "answer": "从自己的值开始会让各卡按不同顺序做浮点加法。比如三份 FP32 输入分别是 `10⁸、−10⁸、1`。一张卡先合并两个大数，再加 1 得到 1。另一张卡先用 1 加 `10⁸`，小量在舍入时丢失，再加 `−10⁸` 得到 0。各卡读到的数据都正确，累加顺序却变了。\n\n可以提前或并发发起读取，但真正执行加法时使用固定的进程编号顺序或相同的归约树，同时统一累加类型。vLLM 的单阶段自定义归约在处理指针顺序时就专门考虑了这一点。它是可对照的直接读取实现，这个例子不依赖 vLLM 必须使用 NVSHMEM。",
+          "research_query": "site:github.com vllm-project custom_all_reduce.cuh cross_device_reduce_1stage cross_device_reduce_2stage rank order bitwise results",
+          "references": [
+            {
+              "title": "vllm/csrc/custom_all_reduce.cuh at main · vllm-project/vllm · GitHub",
+              "url": "https://github.com/vllm-project/vllm/blob/main/csrc/custom_all_reduce.cuh"
+            }
+          ]
+        },
+        {
+          "question": "消息一变大，能不能还用远端直接读，却让每张卡不再把整个向量重算一遍？",
+          "answer": "让每张卡负责最终向量的一个区间。第一阶段只读取其他所有卡在这个区间的输入，算出完整和，放进本地临时区。等对应结果可见后，第二阶段从其他卡收集它们算好的区间，拼成完整输出。每个元素只在一个负责它的进程上完成全量归约。\n\n等分时，第一阶段每卡远端读 `(p−1)M/p`，第二阶段也读 `(p−1)M/p`。8 卡时总量从单阶段的 `7M` 降到 `1.75M`。换来的代价是临时写入、阶段间同步和一次结果收集。vLLM 的两阶段源码还强调了阶段之间的线程索引对应关系，不能随便换一套线程去读取尚未对它可见的结果。",
+          "research_query": "site:github.com vllm-project custom_all_reduce 2stage first stage reduce scatter second stage all gather tmp buffer size",
+          "references": [
+            {
+              "title": "vllm/csrc/custom_all_reduce.cuh at main · vllm-project/vllm · GitHub",
+              "url": "https://github.com/vllm-project/vllm/blob/main/csrc/custom_all_reduce.cuh"
+            },
+            {
+              "title": "vLLM 两阶段自定义归约的临时结果与收集循环",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/main/csrc/custom_all_reduce.cuh"
+            }
+          ]
+        },
+        {
+          "question": "直接调用 NVSHMEM 里名字带 `reduce` 的集合操作，和自己实现逐卡读取是同一回事吗？",
+          "answer": "得先看接口承诺的结果分布。常规 NVSHMEM team 归约会把结果交给组内每个 PE，语义对应许多通信库里的 AllReduce。NCCL 的 `ncclReduce` 则是把结果交给指定根进程。只根据名字一一替换，很容易让部分进程拿不到后续需要的输出。\n\n即使两边都要求每个成员得到和，也没有规定必须采用哪种算法。库可以根据团队大小、设备连接和数据规模选择实现。手写远端读取是在固定一种数据交换方案，还要自己处理输入发布、归约顺序和复用同步。比较时应该给两边相同的参与组、输入大小和可见性要求，并检查每个 PE 上的输出。",
+          "research_query": "site:docs.nvidia.com nvshmem collective global reduction nvshmem_float_sum_reduce team world warp block API symmetric buffers",
+          "references": [
+            {
+              "title": "Collective Operations — NVSHMEM APIs",
+              "url": "https://docs.nvidia.com/nvshmem/api/latest/api/language_bindings/python/collectives.html"
+            },
+            {
+              "title": "Collective Communication — NVSHMEM APIs",
+              "url": "https://docs.nvidia.com/nvshmem/api/latest/gen/api/collectives.html"
+            }
+          ]
+        },
+        {
+          "question": "把跨卡等待直接写进 CUDA 内核，小网格跑得通，线程块一多就挂住。为什么增加并行度反而可能卡死？",
+          "answer": "GPU 同时能驻留的线程块数量有限。假设先驻留的块都在等对端信号，对端恰好要由尚未调度的块发信号。等待中的块占着寄存器、共享内存和执行槽，后面的块一直没有机会运行，就形成循环等待。单卡数据竞争检查未必能看出这种跨设备依赖。\n\n对使用 NVSHMEM 同步或集合接口的内核，要遵守对应版本的集体启动要求。可以用 `nvshmemx_collective_launch_query_gridsize` 按真实内核、线程块大小和动态共享内存量查可启动规模，再通过集体启动安排。还要检查各 PE 进入同步的次序。把跨卡同步移到两个内核之间的流操作，也是一种便于排错的基线。",
+          "research_query": "site:docs.nvidia.com NVSHMEM GPU collective launch deadlock resident blocks thread block collective kernel launch occupancy | site:docs.nvidia.com nvshmemx_collective_launch_query_gridsize occupancy grid size collective kernels deadlock",
+          "references": [
+            {
+              "title": "Using NVSHMEM — NVSHMEM APIs",
+              "url": "https://docs.nvidia.com/nvshmem/api/latest/using.html"
+            },
+            {
+              "title": "Kernel Launch Routines — NVSHMEM 2.8.0 documentation",
+              "url": "https://docs.nvidia.com/nvshmem/archives/nvshmem-280/api/api/launch.html"
+            }
+          ]
+        },
+        {
+          "question": "一个 warp 有 32 个线程，8 张卡时该让相邻线程读不同卡的同一位置，还是读同一卡的相邻位置？",
+          "answer": "我会先试让相邻线程负责连续的输出元素。在同一轮里，32 个线程读同一张远端卡的相邻位置，然后换下一张卡。这样每个线程在寄存器里保留自己的部分和，连续地址有利于合并访存，最后也不需要让多条线程再为同一输出做一次归约。\n\n若向量短到只有一两个元素，这种分配会留下大量空闲线程。此时可以让多个线程各取一个对端贡献，再在 warp 内按确定的顺序归约。数据稍大时，还可以对照 NVSHMEM 的 warp 或 block 协作传输接口。比较时同时改变向量长度和对端数，看瓶颈落在远端请求延迟、可用并发还是链路带宽。",
+          "research_query": "site:docs.nvidia.com nvshmem GPU warp block RMA performance coalesced access remote get fine grain API best practice",
+          "references": [
+            {
+              "title": "Device APIs — NVSHMEM",
+              "url": "https://docs.nvidia.com/nvshmem/release-notes-install-guide/best-practice-guide/apis.html"
+            }
+          ]
+        },
+        {
+          "question": "有没有真实框架会按卡数和消息大小切换直接读与两阶段归约？阈值能直接拿来用吗？",
+          "answer": "有。以 vLLM 0.10.0 的 `custom_all_reduce.cuh` 为例，在已经满足自定义路径条件后，两卡使用单阶段。全连接的四卡情况下，小于 512 KiB 时选单阶段。六卡或八卡时，界线降为 256 KiB。达到对应界线就进入两阶段。比如同一条 384 KiB 消息，在该版本的全连接四卡和八卡上会选不同实现。\n\n这些是特定版本针对其自定义内核的选择条件。迁移到自己的 NVSHMEM 实现时，我会固定数据类型、拓扑与输入发布方式，在候选阈值两侧测完整调用。尤其两卡时，直接法和两阶段法每卡远端读取量都是 M，但后者多一次中间结果交换和同步，没必要假定它在大消息下一定获胜。",
+          "research_query": "site:github.com vllm custom all reduce full_nvlink message size two GPUs cross device reduce 1stage 2stage thresholds",
+          "references": [
+            {
+              "title": "vLLM 0.10.0 自定义归约的单阶段和双阶段选择逻辑",
+              "url": "https://raw.githubusercontent.com/vllm-project/vllm/v0.10.0/csrc/custom_all_reduce.cuh"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com nvshmem device API get peer GPU symmetric memory ptr one-sided latency small messages | site:github.com vllm custom_all_reduce.cuh one stage allreduce small messages multi GPU reads peers local reduce | site:developer.nvidia.com double binary trees ring latency algorithm NCCL | site:docs.nvidia.com nvshmem ptr API direct load store null symmetric address",
+      "references": [
+        {
+          "title": "Using NVSHMEM — NVSHMEM APIs",
+          "url": "https://docs.nvidia.com/nvshmem/api/latest/using.html"
+        },
+        {
+          "title": "vllm/csrc/custom_all_reduce.cuh at main · vllm-project/vllm · GitHub",
+          "url": "https://github.com/vllm-project/vllm/blob/main/csrc/custom_all_reduce.cuh"
+        },
+        {
+          "title": "Massively Scale Your Deep Learning Training with NCCL 2.4 | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/?p=13452"
+        },
+        {
+          "title": "Library Setup, Exit, and Query — NVSHMEM 2.4.1 documentation",
+          "url": "https://docs.nvidia.com/nvshmem/archives/nvshmem-241/api/docs/gen/api/setup.html"
+        }
+      ],
+      "spoken": "小消息常常来不及把链路跑满，时间就花在轮次和等待上。若几张 GPU 能高效互访，可以让每张卡直接读所有人的输入，自己算出完整结果。这样不用等部分和沿环逐站传递，也省去了后半段的结果分发。代价是每张卡都要读更多远端数据，并重复同样的加法。",
+      "detail": "设 p 张卡每卡输入 M 字节，普通点对点直接读取时，每卡读入 `(p−1)M` 个远端字节。理想环形算法每卡接收 `2(p−1)M/p` 字节，要走 `2(p−1)` 轮。8 卡各 4 KiB 时，直接法每卡读 28 KiB，环形法约 7 KiB，但后者有 14 轮依赖。树形归约和广播可以把路径深度降到对数级，又不用每卡读所有输入。\n\nNVSHMEM 提供从 GPU 发起远端访问的工具。要让直接读取成立，得先保证各卡输入已经就绪，在最后一个远端读完成前不能覆盖输入。选型时我会在实际拓扑上扫消息大小，比较包含发布、读取和缓冲区复用的完整延迟。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG005-Q12",
+        "infra:IG034-Q07",
+        "infra:IG071-Q26"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "NVIDIA NCCL · Operations",
+      "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/operations.html"
+    ],
+    [
+      "vLLM · Architecture Overview",
+      "https://docs.vllm.ai/en/latest/design/arch_overview/"
+    ],
+    [
+      "PyTorch · DTensor",
+      "https://docs.pytorch.org/docs/main/distributed/tensor.html"
+    ]
+  ]
+}

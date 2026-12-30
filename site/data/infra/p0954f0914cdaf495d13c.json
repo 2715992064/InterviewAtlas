@@ -1,1 +1,445 @@
-@site/data/infra/p0954f0914cdaf495d13c.json
+{
+  "id": "point:p0954f0914cdaf495d13c",
+  "title": "CUDA 执行模型",
+  "questions": [
+    {
+      "prompt": "CUDA 的 thread、warp、block、grid 和 SM 分别是什么关系？一个 block 会被拆到几个 SM 上吗？哪些资源决定能同时驻留多少线程？",
+      "title": "从 CUDA 线程层级到 SM 的实际驻留",
+      "probes": [
+        {
+          "question": "已知 `blockDim=(16,8,2)`、`blockIdx=(3,2,0)`、`threadIdx=(5,4,1)`，这个线程处理哪个坐标，属于哪个 warp？",
+          "answer": "按常见的逐维映射，全局 x 是 `3×16+5=53`，y 是 `2×8+4=20`，z 是 `0×2+1=1`。`blockIdx` 给的是当前块在网格里的坐标，`blockDim` 给的是每个块在各方向的线程数，所以要先乘出块的起点，再加块内偏移。\n\n判断 warp 则只看块内线性线程号，x 变化最快，`tid=x+Dx(y+Dy·z)=5+16(4+8)=197`。按零基编号，`197//32=6`，`197%32=5`，也就是块内第 6 号 warp 的第 5 号 lane。其他块里可以有相同的局部编号，要构造全网格唯一编号还需要把块坐标一起纳入。",
+          "research_query": "site:docs.nvidia.com CUDA programming gridDim blockDim blockIdx threadIdx flatten 3D indexing warp thread dimension order",
+          "references": [
+            {
+              "title": "2.1. Intro to CUDA C++ — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/intro-to-cuda-cpp.html"
+            }
+          ]
+        },
+        {
+          "question": "面试官问“这张 GPU 最多能跑多少线程”，你会用哪些 API，为什么不能只回答 1024？",
+          "answer": "要先明确问的是单块能启动多少线程、单个 SM 可以同时驻留多少线程，还是整个网格允许提交多大规模。主机端可查询当前设备，再查看具体内核的资源限制。下面假设已定义目标内核 `my_kernel`，省略返回码处理。\n\n```cuda\nint dev;\ncudaGetDevice(&dev);\ncudaDeviceProp p{};\ncudaGetDeviceProperties(&p, dev);\ncudaFuncAttributes f{};\ncudaFuncGetAttributes(&f, my_kernel);\n```\n\n`p.maxThreadsPerBlock` 限制单块线程总数，`p.maxThreadsDim` 还分别限制三个维度。`f.maxThreadsPerBlock` 是该内核在这台设备上的上限。每个 SM 的驻留线程上界看 `p.maxThreadsPerMultiProcessor`，再结合资源占用估算实际值。网格维度则查 `p.maxGridSize`，提交的线程远多于同时活跃的线程完全正常。",
+          "research_query": "site:docs.nvidia.com cuda runtime cudaDeviceProp maxThreadsPerBlock maxThreadsDim maxGridSize maxThreadsPerMultiProcessor cudaFuncGetAttributes | site:docs.nvidia.com cudaFuncAttributes maxThreadsPerBlock function device maximum number threads CUDA runtime",
+          "references": [
+            {
+              "title": "CUDA Runtime API",
+              "url": "https://docs.nvidia.com/cuda/pdf/CUDA_Runtime_API.pdf#page=644"
+            },
+            {
+              "title": "7.30. cudaFuncAttributes — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/structcudaFuncAttributes.html"
+            }
+          ]
+        },
+        {
+          "question": "一个 block 恰好有 33 个线程，另一个也有 33 个。硬件能把两个块剩下的线程拼成同一个 warp 吗？",
+          "answer": "不会跨块拼接。第一个块的线程 0 到 31 形成一个完整 warp，线程 32 单独占用下一个 warp 的一个有效 lane，其他 lane 不参与工作。第二个块也按自己的线程号独立划分。所以总共 66 个真实线程要占四个 warp 名额，即使它们同时在同一个 SM 上也一样。\n\n如果所有线程执行相同数量的标量指令，单看有效槽位比例是 `66/(4×32)≈51.6%`。这解释了为什么经常先试 32 的倍数。也不必为了补满而启动 64 个线程后让 31 个立即返回，那并没有凭空增加有效工作。更有用的改动是让空余线程承担别的有效元素。",
+          "research_query": "site:docs.nvidia.com cuda hardware multithreading warps block 33 threads warp partially populated inactive threads ceil number warps occupancy",
+          "references": [
+            {
+              "title": "3.2. Advanced Kernel Programming — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html?hl=en-US"
+            }
+          ]
+        },
+        {
+          "question": "Hopper 支持线程块集群，还能访问另一个 SM 上的共享内存，这算不算一个 block 跨了多个 SM？",
+          "answer": "集群把几个仍然独立的线程块组成更高一级的协作单位。在支持这项能力的架构上，同一 cluster 的块可以在同一个 GPU 处理集群 GPC 内协同调度。每个普通 block 仍有自己的线程、共享内存和执行位置，只是集群提供了访问其他块共享内存及更大范围同步的机制。\n\n例如两个块各自分配 16 KiB 共享内存，集群内可以通过分布式共享内存访问对方的部分，但不能把它直接当作一个普通 block 自带的 32 KiB 数组。开始远端访问前要确保对应块已经就绪，块退出前也要保证别人已完成对它的访问。普通块内屏障无法替代集群同步。",
+          "research_query": "site:docs.nvidia.com CUDA programming model thread block cluster GPC co-scheduled multiple SM distributed shared memory Hopper cluster.sync",
+          "references": [
+            {
+              "title": "1.2. Programming Model — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html"
+            }
+          ]
+        },
+        {
+          "question": "既然现在有独立线程调度，同一个 warp 里的 32 个线程能像 32 个 CPU 核那样各跑一段分支吗？",
+          "answer": "独立线程调度让硬件能更细地保存各个线程的执行状态，并在更小的线程子集上安排前进与重新汇合。它仍然利用一组能执行同一条指令的线程来获得吞吐。若偶数线程执行一条很长的路径，奇数线程执行另一条，很多指令发射时就只有部分 lane 在做有效工作。\n\n相比之下，如果整个 warp 一起走同一分支，哪怕相邻 warp 选择不同路径，也不会在这个分支点造成 warp 内分歧。另一个变化是旧代码不能再假定同 warp 线程天然同步到每条内存操作。若通过共享内存交换结果，应按参与范围使用 `__syncwarp` 或更大范围的屏障。",
+          "research_query": "site:docs.nvidia.com CUDA SIMT architecture independent thread scheduling warp divergence Volta sub warp reconvergence __syncwarp",
+          "references": [
+            {
+              "title": "3.2. Advanced Kernel Programming — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html"
+            }
+          ]
+        },
+        {
+          "question": "能否让每个 block 算完后累加一个全局计数器，等计数器达到网格块数，再一起进入下一阶段？",
+          "answer": "普通启动没有保证所有 block 都能同时驻留。假设整个设备一次只能放 80 个块，却启动了 200 个。前 80 个块都在等待计数器达到 200，又一直占着资源不退出，剩余块可能根本没有机会开始。即使用原子计数保证数值不丢失，也解决不了这种调度上的相互等待。\n\n简单的实现是把两阶段写成同一执行流里的两个内核，后一个内核在前一个结束后再运行。确实需要内核内部的全网格屏障时，可检查设备是否支持协作启动，按驻留容量约束网格，使用 Cooperative Groups 的 `grid.sync()`。单独的内存栅栏只能约束访问顺序，也无法让尚未调度的块开始执行。",
+          "research_query": "site:docs.nvidia.com cuda programming grid block independent arbitrary order block id waiting deadlock cooperative grid.sync cooperative groups",
+          "references": [
+            {
+              "title": "4.4. Cooperative Groups — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cooperative-groups.html"
+            }
+          ]
+        },
+        {
+          "question": "一个 SM 最多支持 2048 个线程、64 个 warp、16 个块，某个内核每块 256 线程、32 KiB 共享内存。最先卡住的是哪一项？",
+          "answer": "还缺两类输入，共享内存实际可分配总量，以及每线程寄存器数和每个 SM 的寄存器预算。先按已知条件算，256 线程对应 8 个 warp。线程和 warp 限制各允许 `2048/256=8`、`64/8=8` 个块，硬件的 16 块上限暂时没碰到。\n\n若再给出可用共享内存 100 KiB、65536 个寄存器、每线程 64 个寄存器，忽略额外对齐，前者允许 3 块，后者允许 4 块。最小值为 3，所以最多 24 个 warp 驻留，理论占用率 `24/64=37.5%`。这时只把寄存器从 64 压到 48 还不会多出一块，因为共享内存先满了。",
+          "research_query": "site:docs.nvidia.com CUDA occupancy best thread block size cudaOccupancyMaxPotentialBlockSize active blocks max resource shared threads",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html?highlight=bank+conflict"
+            }
+          ]
+        },
+        {
+          "question": "Profiler 里 Active Warps 很多，Eligible Warps 却很少，调度器为什么还会空转？",
+          "answer": "Active 说明 warp 已经分到执行资源、还没有完成。Eligible 表示当前需要的操作数已经准备好、同步条件也满足，可以进入调度器的候选集合。Issued 是实际被选中发射了指令的 warp。正在等全局内存返回的 warp 仍然处于活跃状态，却不能拿一个还没到手的值做乘法。\n\n如果同一批 warp 都在载入数据后马上使用结果，它们可能在相近的周期一起等待，形成很高的驻留率和很少的可发射工作。先看空发射周期是否明显，再检查是长访存依赖、块内屏障还是指令依赖。若是第一种，提前加载并交错独立计算可能比继续堆驻留线程更有效。",
+          "research_query": "site:docs.nvidia.com Nsight Compute SchedulerStats Eligible warps active issued warp occupancy issue slots skipped",
+          "references": [
+            {
+              "title": "Kernel Profiling Guide",
+              "url": "https://docs.nvidia.com/nsight-compute/pdf/ProfilingGuide.pdf#page=9"
+            }
+          ]
+        },
+        {
+          "question": "写一个一维向量内核处理 100 万个元素，怎样在 128、256、512 个线程一块之间选择？",
+          "answer": "若一线程负责一个元素，三个配置分别启动 7813、3907、1954 个块。先确认三者都满足线程与共享内存限制，再把实际动态共享内存字节数传给 `cudaOccupancyMaxActiveBlocksPerMultiprocessor`，估算每个 SM 能同时容纳多少块。若每个线程都要一段临时空间，改变块大小时这个参数也要跟着改。\n\n然后固定输入和输出，预热后用设备事件多次计时。纯带宽型向量内核要看三种配置能否达到相近的持续读写带宽，以及每块过大时是否减少了并发任务。若吞吐接近，可以再测较小输入，观察网格尾部与启动成本。只凭一个大样本的理论占用率无法选出通用最优值。",
+          "research_query": "site:docs.nvidia.com cuda occupancy cudaOccupancyMaxPotentialBlockSizeVariableSMem cudaOccupancyMaxActiveBlocksPerMultiprocessor blocksize kernel launch calculator | site:docs.nvidia.com/cuda/cuda-runtime-api \"cudaOccupancyMaxActiveBlocksPerMultiprocessor\" dynamicSMemSize blockSize",
+          "references": [
+            {
+              "title": "6.27. Occupancy — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__OCCUPANCY.html"
+            }
+          ]
+        },
+        {
+          "question": "面试官问“CUDA 有哪些编程方式”，SPMD、SIMT、Runtime API 和 Driver API 应该放在一起列吗？",
+          "answer": "这些词分别回答不同层面的问题。从写算法的角度，常见做法是启动许多线程运行同一个 kernel，通过线程编号选择不同数据，这可以用 SPMD 描述。执行时硬件把一组线程组织成 warp，以 SIMT 的方式发射指令。主机还负责准备数据、提交工作和协调执行流，构成 CPU 与 GPU 的异构程序。\n\n如果问的是怎样调用 GPU，可以直接使用 cuBLAS 等现成库，也可以写 CUDA C++ 自定义内核。从主机接口看，Runtime API 提供较高层的内存、执行流和启动管理，Driver API 则能显式操作上下文、模块和函数。使用不同接口不会把同一份内核的线程层级换成另一套模型。",
+          "research_query": "site:docs.nvidia.com CUDA programming model host device SPMD SIMT CUDA runtime driver API libraries directives OpenACC parallel programming languages",
+          "references": [
+            {
+              "title": "NVIDIA CUDA Compiler Driver",
+              "url": "https://docs.nvidia.com/cuda/archive/12.8.1/pdf/CUDA_Compiler_Driver_NVCC.pdf#page=11"
+            },
+            {
+              "title": "1.3. The CUDA platform — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/13.3.0/cuda-programming-guide/01-introduction/cuda-platform.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com CUDA programming guide thread block grid SM one multiprocessor warps hardware multithreading SIMT resident blocks",
+      "references": [
+        {
+          "title": "1.2. Programming Model — CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html"
+        },
+        {
+          "title": "3.2. Advanced Kernel Programming — CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html?hl=en-US"
+        }
+      ],
+      "spoken": "一次普通 CUDA 内核启动提交一个 grid，里面有许多 block，每个 block 又包含若干 thread。前面这些是程序里定义的工作。SM 是实际执行它们的硬件单元。普通线程块整体分配到一个 SM，块内按连续的线性线程号划成每组 32 个线程的 warp，再由 SM 上的调度器选择就绪的 warp 发射指令。",
+      "detail": "一个 block 不会为增加并行度而拆到多个 SM 上运行，但一个 SM 可以同时驻留多个 block。这样同一块里的线程能通过块内共享内存和屏障协作。warp 是调度执行的分组，线程仍然有自己的下标、寄存器状态和控制流，SIMT 分支路径不一致时还可能只开启部分线程。\n\n若一个块有 T 个线程，它需要 `ceil(T/32)` 个 warp 名额。再分别看每个 SM 能容纳多少线程、warp、块，以及每块实际占用多少寄存器与共享内存，最先耗尽的资源决定驻留上限。整个 grid 的块通常分批执行，不能据此假设某个块一定先开始。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0829",
+        "infra:IG016-Q04",
+        "infra:IG049-Q03",
+        "infra:IG085-Q02",
+        "infra:IG112-Q25",
+        "infra:IG119-Q13",
+        "infra:IG144-Q06"
+      ]
+    },
+    {
+      "prompt": "什么是 CUDA kernel，`__global__` 有什么作用？请用向量加法写出线程到数据的映射和启动配置，再解释多出的线程及跨线程同步该怎么处理。",
+      "title": "从向量加法写出 CUDA kernel 和启动配置",
+      "probes": [
+        {
+          "question": "`blockDim.x` 和 `gridDim.x` 最大各是多少？既然 x 和 y 都允许 1024，能启动 `1024×1024` 的线程块吗？",
+          "answer": "在 NVIDIA 当前计算能力表列出的常见现代设备上，普通线程块的 x 方向上限为 1024，普通网格的 x 方向上限为 `2³¹−1` 个块。一个数是每块这条轴有多少线程，另一个是网格这条轴有多少块。它们既不表示同一个量，也不代表这些工作会同时驻留。\n\n线程块除了各轴限制，还要满足 `Dx×Dy×Dz≤maxThreadsPerBlock`。若上限是 1024，`32×32×1` 在数量上合法，`1024×1024` 就远超限制。实际启动还受该函数资源需求和编译时约束影响，可运行时读取 `maxThreadsDim[0]`、`maxGridSize[0]` 及函数的最大线程数。",
+          "research_query": "site:docs.nvidia.com \"Maximum x-dimension\" grid 2^31 1024 x dimension thread block CUDA compute capabilities physical limits",
+          "references": [
+            {
+              "title": "5.1. Compute Capabilities — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/13.5.0/cuda-programming-guide/05-appendices/compute-capabilities.html"
+            }
+          ]
+        },
+        {
+          "question": "我想把 `a[i]+b[i]` 抽成一个能返回 float 的函数，可以给它也加 `__global__` 然后在内核里普通调用吗？",
+          "answer": "每个线程要直接调用并取得返回值的辅助函数可以写成 `__device__ float add(float a,float b) { return a+b; }`。编译器可以把这段计算内联到当前线程的执行路径中，不需要启动新网格。若同一段纯计算还要用于 CPU 参考实现，可以考虑 `__host__ __device__`，让两个目标各编译一份。\n\n`__global__` 声明的是内核入口，返回类型必须是 `void`。在支持动态并行且满足相应编译条件时，设备端也能发起新的内核启动，但这会创建额外的执行任务，不能把它当成一个同步返回标量值的普通函数。向量加法的单元素运算也没有必要再发起一轮并行。",
+          "research_query": "site:docs.nvidia.com __host__ __device__ __global__ qualifiers callable return void device functions CUDA language extensions",
+          "references": [
+            {
+              "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+            }
+          ]
+        },
+        {
+          "question": "`kernel<<<grid,block,bytes,stream>>>` 后面两个参数能省略吗？这里传的字节数是整张卡共用的吗？",
+          "answer": "第三个参数指定每个线程块启动时申请多少字节的动态共享内存，对应设备代码里的 `extern __shared__` 区域，默认是 0。比如 256 个线程各要一个临时 float，每块传 1024 字节。若同一个 SM 同时驻留三个这样的块，它们分别拥有自己的存储，动态部分合计占用 3072 字节，还要另加静态共享数组。\n\n第四个参数指定提交到哪条 CUDA 流，省略时使用默认流。若只想指定流、不需要动态共享内存，可以写 `add_vec<<<blocks,threads,0,s>>>(...)`。同一流中的后续消费者可以依赖既定顺序，若转到另一条流处理结果，需要显式建立依赖或确认适用的同步规则。",
+          "research_query": "site:docs.nvidia.com cuda kernel launch triple grid blocks threads dynamic shared memory stream cuda programming guide execution configuration optional arguments",
+          "references": [
+            {
+              "title": "3.1. Advanced CUDA APIs and Features — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-host-programming.html"
+            }
+          ]
+        },
+        {
+          "question": "网格只开 4096 个块，向量再长也不会漏算吗？能证明每个元素恰好被一个线程处理一次吗？",
+          "answer": "设整个一维网格有 G 个线程，线程号 t 位于 `[0,G)`。它处理的下标是 `t,t+G,t+2G,…`。任意合法下标 i 都能唯一写成 `i=qG+r`，其中 `0≤r<G`。因此它恰好由线程 r 在第 q 次迭代处理，其他线程不可能再写同一个元素，前提是地址和步长计算没有整数溢出。\n\n例如只开 6 个线程处理 14 个元素，线程 0 负责 0、6、12，线程 1 负责 1、7、13，其余线程各领两项。这个映射还保留了同一轮相邻线程访问相邻元素的性质。调试时甚至能用 `<<<1,1>>>` 让一个线程顺序执行整个循环，方便对照 CPU 结果。",
+          "research_query": "site:developer.nvidia.com CUDA grid-stride loop arbitrary number of threads modulo indexing reproducible debug serial kernel launch",
+          "references": [
+            {
+              "title": "CUDA Pro Tip: Write Flexible Kernels with Grid-Stride Loops | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/cuda-pro-tip-write-flexible-kernels-grid-stride-loops"
+            }
+          ]
+        },
+        {
+          "question": "既然结果变量已经是 `size_t`，为什么还要在乘法前写 `size_t(blockIdx.x)`？",
+          "answer": "右边的表达式会先按操作数自己的类型完成运算，最后才把结果赋给左边。CUDA 的这些 x 分量通常是 32 位无符号整数。若 `blockIdx.x=16777216`、`blockDim.x=256`，数学上的乘积为 `2³²`，用 32 位无符号数计算会绕回 0。此时再赋给 64 位变量也已经丢失了高位。\n\n先把一个乘数提升为足够宽的类型，乘法和后面的加法才能在宽类型里进行。步长 `gridDim.x*blockDim.x` 同理，若溢出成零，跨步循环甚至可能无法推进。主实现的示例网格很小，不会碰到这个乘积上限，但去掉网格限制或展开多维地址时就值得提前处理。",
+          "research_query": "site:docs.nvidia.com CUDA built-in blockIdx.x unsigned int dim3 vector multiplication integer promotion 64 bit array indexing",
+          "references": [
+            {
+              "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+            }
+          ]
+        },
+        {
+          "question": "CPU 上 `std::vector<float>` 的 `data()` 能直接传给这个 kernel 吗？统一地址空间是不是已经解决这个问题？",
+          "answer": "把指针数值作为参数传过去，和 GPU 能安全解引用这段存储是两回事。普通主机分配能否直接被设备访问，取决于硬件、操作系统和统一内存支持。统一虚拟地址空间有助于统一识别地址，但不能据此断定当前平台的任意主机指针都能在内核里使用。\n\n可移植的常见做法是用 `cudaMalloc` 准备设备数组，把两个输入从主机复制过去，执行内核，再把输出取回。也可以按平台能力使用 `cudaMallocManaged`、映射的页锁定内存或支持系统分配访问的路径。即使位置可访问，还要考虑页面迁移、互连带宽以及 CPU 与 GPU 同时读写时的同步。",
+          "research_query": "site:docs.nvidia.com CUDA host pointers malloc device cudaMalloc cudaMallocManaged mapped page locked memory system pageableMemoryAccess kernel GPU pointers",
+          "references": [
+            {
+              "title": "2.6. Unified and System Memory — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/understanding-memory.html?highlight=CUDA"
+            }
+          ]
+        },
+        {
+          "question": "最后几个元素让部分线程不进入循环，这种分支分歧值得专门写一个无边界判断的内核吗？",
+          "answer": "以 1000 个元素、每块 256 个线程为例，启动 4 个块，共 1024 个线程。前面 31 个 warp 覆盖 992 项，最后一个 warp 只有 8 个有效线程。绝大部分工作都在完整 warp 中进行，只有最后这一组内部有效性不同。短判断还可能被编译器转换为带谓词的指令。\n\n对于很长的一维向量，单独再发射一个内核处理尾部通常要付出额外启动开销。如果是许多条极短的变长向量，每一行都有一个低利用率尾部，就可能值得把多行打包或改变线程映射。判断依据是受影响的 warp 比例和分支内部的工作量，不能只凭代码出现条件就要求去掉检查。",
+          "research_query": "site:docs.nvidia.com CUDA SIMT branch predication compiler conditional execution short branches warp divergence off active tail element",
+          "references": [
+            {
+              "title": "CUDA C++ Best Practices Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/11.5.2/pdf/CUDA_C_Best_Practices_Guide.pdf#page=69"
+            }
+          ]
+        },
+        {
+          "question": "如果改成让每个线程写 `c[i]` 后再读相邻线程的 `c[i−1]`，加一句 `__threadfence()` 就能保证读到新值吗？",
+          "answer": "不能。内存栅栏约束的是调用线程自身的内存操作顺序，无法保证左边那个线程已经执行过它的写入。若相邻位置恰好跨了线程块，消费者甚至可能在生产者所属的块开始之前就已经读完了。向量加法本来没有依赖，引入这一步后算法的同步需求已经变了。\n\n如果只在同一块内交换，可以在所有参与线程完成写入后使用块内屏障，并保证它们都到达相同的同步点。若需要跨块的完整上一阶段结果，通常拆成两个有先后依赖的内核更直接。这个例子还可以让每个线程从原始 a、b 自行重算邻居的和，用少量额外算术换掉跨线程的数据依赖。",
+          "research_query": "site:docs.nvidia.com CUDA memory model threadfence vs syncthreads ordering visibility atomic sync threads barrier grid programming | site:docs.nvidia.com cuda programming guide \"Memory fence functions\" \"ordering\" __threadfence() thread synchronization C++",
+          "references": [
+            {
+              "title": "CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/11.7.0/pdf/CUDA_C_Programming_Guide.pdf#page=164"
+            }
+          ]
+        },
+        {
+          "question": "计算和结果拷贝放在两条流上，怎样让第二条流只等这次向量加法，又不让 CPU 一直卡在这里？",
+          "answer": "可以在提交计算的流上记录一个事件，让拷贝流等这个事件，再把异步拷贝排在等待操作后面。这样主机可以继续提交其他工作，设备端会遵守生产者和消费者之间的依赖。\n\n```cuda\nadd_vec<<<blocks, threads, 0, compute>>>(a, b, c, n);\ncudaEventRecord(ready, compute);\ncudaStreamWaitEvent(copy, ready, 0);\ncudaMemcpyAsync(host_c, c, n*sizeof(float),\n                cudaMemcpyDeviceToHost, copy);\ncudaEventRecord(done, copy);\n```\n\n这里两条流和两个事件都已创建，主机输出使用适合异步传输的页锁定缓冲区。CPU 要真正读取 `host_c` 时再查询或等待 done。ready 只代表前面的计算已经完成，不能拿它来判断后面的拷贝也已经结束。",
+          "research_query": "site:docs.nvidia.com cuda stream event record wait asynchronous kernel copy device to host synchronization cudaEventSynchronize stream wait event",
+          "references": [
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            }
+          ]
+        },
+        {
+          "question": "向量加法只有一次加法，怎么判断线程配置是否高效？应该看多少 TFLOPS 还是多少 GB/s？",
+          "answer": "每个元素需要读两个 FP32 数、写一个 FP32 数，理想有效流量是 12 字节，只有一次加法，算术强度约 `1/12` FLOP/字节。对大数组，这种运算的主要工作往往是搬数据。因此更直接的指标是有效带宽 `12n/t`，t 是设备端执行时间，不包含主机到设备的输入拷贝。\n\n比如处理一千万个元素用了 0.2 毫秒，有效带宽就是 `120000000/0.0002=600 GB/s`。可用相近读写模式的基准判断还剩多少空间。若反复测一个很小的数组，数据可能留在缓存里，有效带宽就不能直接当成实际显存带宽。小任务还需要单独看启动时间占比。",
+          "research_query": "site:docs.nvidia.com cuda best practices guide effective bandwidth vector addition total bytes read write GB seconds copy",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com CUDA programming guide __global__ void kernel grid block vector addition host triple chevron execution configuration | site:developer.nvidia.com grid stride loop vector addition CUDA scalable large array bounds flexible kernel",
+      "references": [
+        {
+          "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+        },
+        {
+          "title": "CUDA Pro Tip: Write Flexible Kernels with Grid-Stride Loops | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/cuda-pro-tip-write-flexible-kernels-grid-stride-loops"
+        }
+      ],
+      "spoken": "CUDA kernel 是提交给 GPU 并行执行的入口函数。用 `__global__` 声明后，常见用法是从 CPU 端指定网格和线程块来启动它。每个线程执行同一份函数体，通过自己的块号和块内编号选择数据。普通 kernel 返回 `void`，结果写进调用方提供的设备可访问缓冲区。",
+      "detail": "下面每个线程从唯一的全局编号开始，按整个网格的线程总数跨步。输入是两个长度 n 的向量，输出使用独立缓冲区。\n\n```cuda\nextern \"C\" __global__ void add_vec(const float* a, const float* b,\n                                    float* c, size_t n) {\n    size_t first = size_t(blockIdx.x) * blockDim.x + threadIdx.x;\n    size_t step = size_t(gridDim.x) * blockDim.x;\n    for (size_t i = first; i < n; i += step)\n        c[i] = a[i] + b[i];\n}\n```\n\n主机端示例先把块数限制在 4096 以内，超过一轮覆盖范围时由同一批线程继续处理。这里的 4096 是示例设置。\n\n```cuda\nif (n != 0) {\n    unsigned threads = 256;\n    size_t need = 1 + (n-1) / threads;\n    unsigned blocks = need > 4096 ? 4096 : unsigned(need);\n    add_vec<<<blocks, threads>>>(a, b, c, n);\n}\n```\n\n每个输出只被一个线程写入，线程间没有数据交换，所以不用块内屏障。尾部无效线程不进入循环。主机读取结果前仍要等相关 GPU 操作完成。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG002-Q01",
+        "infra:IG016-Q05",
+        "infra:IG054-Q14",
+        "infra:IG097-Q01",
+        "infra:IG113-Q25",
+        "infra:IG131-Q10",
+        "infra:IG161-Q05"
+      ]
+    },
+    {
+      "prompt": "写一个 CUDA 归约内核时，怎样为不同规模的输入选择 `blockSize` 和 `gridSize`？block 是软件划分还是硬件实体，为什么不同配置会改变性能？",
+      "title": "用并行求和推导 blockSize 和 gridSize",
+      "probes": [
+        {
+          "question": "每个线程读 4 个数时，是读连续的四项，还是隔着整个 block 的线程数去读？",
+          "answer": "若用普通标量指令，块里有 256 个线程，可以让编号 t 的线程读 `base+t`、`base+t+256`、`base+t+512` 和 `base+t+768`。每一次加载时，同一个 warp 的线程正好读取相邻元素。对求和而言，先拿哪四项都能参与归约，所以这种分条方式不需要把数据重新排成连续小段。\n\n若直接让线程读 `base+4t+j`，固定 j 的一次标量加载会让相邻线程相隔四项。另一条可行路径是在地址对齐且四项都有效时一次用向量指令取完四项。哪种更快取决于指令形式、寄存器使用和尾部处理，不能只凭单线程看到的地址连续性判断。",
+          "research_query": "site:docs.nvidia.com CUB BlockReduce NumItems per thread array ThreadLoad blocked striped memory coalesced cuda reduction | site:github.com NVIDIA cccl cub block_load striped block_load_direct striped coalesced items per thread",
+          "references": [
+            {
+              "title": "NVIDIA CUB · BlockLoad 与分条加载实现",
+              "url": "https://raw.githubusercontent.com/NVIDIA/cccl/main/cub/cub/block/block_load.cuh"
+            }
+          ]
+        },
+        {
+          "question": "能写一个第一阶段的归约内核吗？为什么 256 个线程只需要 8 个共享内存槽位？",
+          "answer": "每个 warp 先用寄存器交换得到一个局部和，只让 lane 0 把它写进共享内存。256 个线程共有 8 个 warp，所以此时只需跨 warp 传递 8 个数。下面固定使用一维的 256 线程块，每个块输出一个 FP32 部分和。\n\n```cuda\n__device__ float warp_sum(float x) {\n    for (int d=16; d; d>>=1)\n        x += __shfl_down_sync(0xffffffffu, x, d);\n    return x;\n}\nextern \"C\" __global__ void sum256(const float* in,\n                                  float* part, size_t n) {\n    __shared__ float shared[8];\n    int t = threadIdx.x, lane = t%32, w = t/32;\n    float x = 0.f;\n    for (size_t b=size_t(blockIdx.x)*1024; b<n;\n         b+=size_t(gridDim.x)*1024) {\n        #pragma unroll\n        for (int j=0; j<4; ++j) {\n            size_t i=b+t+256*j;\n            if (i<n) x+=in[i];\n        }\n    }\n    x=warp_sum(x);\n    if (lane==0) shared[w]=x;\n    __syncthreads();\n    if (w==0) {\n        x=warp_sum(lane<8 ? shared[lane] : 0.f);\n        if (lane==0) part[blockIdx.x]=x;\n    }\n}\n```\n\n第二轮由第一个 warp 完成，另外 24 个 lane 提供加法单位元零。即使输入很短，所有线程也会到达同一个块内同步点。",
+          "research_query": "site:developer.nvidia.com CUDA warp reduction block reduce shared memory warpSum full mask __shfl_down_sync block all warp leaders",
+          "references": [
+            {
+              "title": "Faster Parallel Reductions on Kepler | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/faster-parallel-reductions-kepler/"
+            }
+          ]
+        },
+        {
+          "question": "第二轮只有 8 个有效数，把 `if (w==0)` 改成 `if (t<8)`，再把 shuffle 掩码改成 `0xff` 就行了吗？",
+          "answer": "原函数的第一轮交换距离为 16。若只有 lane 0 到 7 参加，lane 0 会尝试读取 lane 16，后者并没有提供一个有效的参与值。掩码描述哪些线程参加这次交换，不会自动把所有没有参加的来源值补成零，也不会把归约树自动改成 8 项。\n\n保留整个第一个 warp 参与，超出的 24 个线程传入零，是直接又清晰的做法。如果确实只用连续的前 8 个 lane，就要把距离改成 4、2、1，设置匹配的子组宽度和参与掩码，并保证这些线程执行对应的交换。若参与者散落在 warp 各处，简单改成 8 项的连续归约也不适用。",
+          "research_query": "site:docs.nvidia.com CUDA __shfl_down_sync mask lane source inactive full warp conditional reduction undefined participants",
+          "references": [
+            {
+              "title": "CUDA C Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/9.2/cuda-c-programming-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "第一轮得到 9,766 个部分和，能在原来的数组里继续归约吗？是不是每轮都得让 CPU 等一次？",
+          "answer": "用同一条流依次提交三个 kernel 就行。第一轮从原数组读，写入 A 的 9,766 个槽位。第二轮用 10 个块读 A、写 B，因为 `ceil(9766/1024)=10`。第三轮用一个块读 B，写最终输出。同一条流保证前一轮的结果可供下一轮使用，CPU 可以连续提交，取回结果时才需要等它就绪。\n\n中间若让输入输出都指向 A，块 1 可能先把部分和写到 A[1]，块 0 还没来得及读这个输入。块内屏障挡不住这种竞争。这个内核还支持另一种收尾方式，第二轮只发一个块，让它跨步读完 9,766 项。这样省一次发射，代价是最后一轮只用一个 SM。",
+          "research_query": "site:docs.nvidia.com NVIDIA cub DeviceReduce Sum temp storage large inputs reduction compare gpu device reduction multi pass",
+          "references": [
+            {
+              "title": "Faster Parallel Reductions on Kepler | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/faster-parallel-reductions-kepler/"
+            }
+          ]
+        },
+        {
+          "question": "让每个 warp 的第一个线程直接 `atomicAdd` 到最终结果，连共享内存都省了，什么时候反而会更慢？",
+          "answer": "这里有 `9766×8=78128` 次原子加，而且目的地址完全相同。warp 内部求和很快，但最后的更新要保证没有两次修改互相覆盖，热点地址能承受的更新速率可能限制整个内核。若先在块内合并，每块只做一次原子加，次数降到 9,766，代价是 8 次共享写入及一次块同步。\n\n我会把这两种写法与多轮归约放在同一批输入上测。原子版记得在同一条流里先把目标清零，也要计入这笔时间。小网格可能省下后续 launch，大网格则可能为冲突付出更多。浮点原子加的先后顺序也不固定，调用方如果需要逐位复现，这一点会直接影响选择。",
+          "research_query": "site:developer.nvidia.com CUDA reduction warp atomic block atomicAdd performance permutations floating point",
+          "references": [
+            {
+              "title": "Faster Parallel Reductions on Kepler | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/faster-parallel-reductions-kepler/"
+            }
+          ]
+        },
+        {
+          "question": "一张卡有 80 个 SM。如果只发 320 个块，原来 9,766 个块才能覆盖的输入真能读完吗？",
+          "answer": "把输入按 1,024 项切成 9,766 段。块号为 `b` 的线程块依次负责第 `b、b+320、b+640…` 段。任意段号 `s` 都能唯一写成 `s=320q+b`，所以没有重读或漏读。前 166 个块要跑 31 轮，余下的跑 30 轮，最后一段按下标判断边界。\n\n这样只需输出 320 个部分和，一个块就能合完。但每个线程累加的依赖链更长了。320 个块也只意味着平均每个 SM 分到 4 个块的工作量，能同时驻留多少还看内核资源。我会逐步加大网格直到读带宽接近饱和，再看继续增加块数是否只增加收尾时间。",
+          "research_query": "site:developer.nvidia.com cuda grid stride loops limit blocks multiple number SM thread reuse reduce overhead",
+          "references": [
+            {
+              "title": "CUDA Pro Tip: Write Flexible Kernels with Grid-Stride Loops | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/cuda-pro-tip-write-flexible-kernels-grid-stride-loops"
+            }
+          ]
+        },
+        {
+          "question": "我把启动配置从 256 线程改到 512，结果偶尔还会越界。不是说一个块可以容纳 1,024 个线程吗？",
+          "answer": "设备容许的线程数和这段代码能正确处理的线程数是两回事。这里 `t=256,j=0` 和 `t=0,j=1` 读了同一个数。最后一组读数还跨到下一段。更严重的是，一块有了 16 个 warp，后 8 个 warp 会写到 `shared[8]` 以外，第二轮却仍然只取 8 个数。\n\n可以把块宽改为模板参数 B，限制 B 是 32 的倍数并且不超过设备和内核上限。段长用 `4B`，组内偏移用 `jB`，共享槽数和第二轮参与的数据量都改为 `B/32`。由同一个启动函数传入 B。`__launch_bounds__(B)` 只声明线程上限，无法阻止调用方误用更小的块。",
+          "research_query": "site:docs.nvidia.com cuda programming guide __launch_bounds__ maxThreadsPerBlock compiler shared memory warp size CUDA block size template",
+          "references": [
+            {
+              "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+            }
+          ]
+        },
+        {
+          "question": "把求和改成求最大值，短数组里明明全是负数，为什么跑出了 0？",
+          "answer": "有两个地方往归约树里补了零。每个线程在读数据前把局部累加器初始化为零，第二轮还有 24 个 lane 会补零。对 `[-7,-3]` 来说，只要其中一处留下了零，取最大值就会得到零。我会把两处都改成负无穷，同时把线程内合并、两级 shuffle 和跨块合并全都换成最大值操作。\n\n还得规定空数组和 NaN 的含义。若接口要求空输入报错，就在计算网格前返回。若约定空集结果为负无穷，可以直接写这个值。CUDA 的 `fmaxf` 遇到一个 NaN 会保留另一个数，要求只要出现 NaN 就返回 NaN 的接口还要额外归约一个标记。",
+          "research_query": "site:nvidia.github.io cccl cub DeviceReduce Max initial value empty sequence Sum output zero num_items | site:docs.nvidia.com CUDA Math API fmaxf infinity NaN missing data",
+          "references": [
+            {
+              "title": "6. Single Precision Mathematical Functions — CUDA Math API Reference Manual 13.1 documentation",
+              "url": "https://docs.nvidia.com/cuda/archive/13.1.2/cuda-math-api/cuda_math_api/group__CUDA__MATH__SINGLE.html"
+            }
+          ]
+        },
+        {
+          "question": "不用原子加，换个网格大小结果的末位还是变了。固定一棵加法树，能保证跨型号 GPU 一模一样吗？",
+          "answer": "举个会放大差异的例子。FP32 下先算 `1e8+1` 会把 1 舍掉，再加 `-1e8` 得到 0。把正负两个大数先相消，最后再加 1 就得到 1。网格变了，每个线程拿到的数、局部部分和之间的分组都会变，即使完全没有数据竞争也会出现差异。\n\n同一编译配置、相同运算语义和固定归约树有助于重复运行得到相同结果。跨设备时库可能按架构换分块策略，所以要看它承诺的范围。支持该选项的 CUB 浮点求和可选择 `gpu_to_gpu`，用按指数分桶的可复现累加器控制顺序影响。复现性与误差大小要分开验证。",
+          "research_query": "site:developer.nvidia.com CUB determinism GPU to GPU reproducible floating point accumulator run to run reduction sum",
+          "references": [
+            {
+              "title": "Controlling Floating-Point Determinism in NVIDIA CCCL | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/controlling-floating-point-determinism-in-nvidia-cccl/"
+            }
+          ]
+        },
+        {
+          "question": "把手写版本和 CUB 放在一起测，怎样判断到底是归约慢，还是分配临时空间拖了后腿？",
+          "answer": "对于显式管理临时存储的 CUB 接口，先传空指针调用 `cub::DeviceReduce::Sum` 得到所需字节数，分配一次，再把指针和可用大小传回同一个接口。手写版也提前准备好两块中间数组。只要同一片临时空间没有被两条流同时占用，满足容量要求的分配就可以复用。\n\n我会先检查 1、1023、1024、1025 项等边界，用全 1 向量检查覆盖，再用带正负数的输入对照高精度和。预热后把首轮到最终标量写回放在同一对 CUDA 事件之间，多次测量。最后单独加上分配和释放测一次性调用，两个时间的差额就能说明复用空间值不值得。",
+          "research_query": "site:github.com NVIDIA cccl cub device_reduce.cuh DeviceReduce Sum temp_storage_bytes cudaMalloc example non-overlap",
+          "references": [
+            {
+              "title": "cccl/cub/cub/device/device_reduce.cuh at main · NVIDIA/cccl · GitHub",
+              "url": "https://github.com/NVIDIA/cccl/blob/main/cub/cub/device/device_reduce.cuh"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:developer.nvidia.com optimized parallel reduction CUDA grid size thread count grid stride blocks first reduction second kernel | site:docs.nvidia.com occupancy maxactiveblocks per sm grid size thread block kernel resource limitation CUDA programming guide",
+      "references": [
+        {
+          "title": "Faster Parallel Reductions on Kepler | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/faster-parallel-reductions-kepler/"
+        },
+        {
+          "title": "2.3. Writing SIMT Kernels — CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html"
+        }
+      ],
+      "spoken": "block 是编程时定义的线程协作单位，SM 才是执行硬件。`blockSize` 决定多少线程一起共享数据、同步并产生一个部分和。`gridSize` 决定提交多少个这样的任务。并行求和时，先让每个线程累计若干输入，再在块内合成一个数，最后由下一次归约合并所有块的结果。",
+      "detail": "以一千万个输入为例，若每块 256 个线程、每线程第一轮读 4 个数，完整覆盖需要 `ceil(10000000/1024)=9766` 个块。也可以用网格跨步循环把块数限制为 SM 数的若干倍，让每个线程继续处理更多数据，从而减少最后需要合并的部分和。\n\n选择时先看候选块能否让 warp 连续访问输入，块内归约要做几次同步。再结合具体内核的寄存器、共享内存和设备上限估算驻留量。网格太小会让 SM 闲着，太大则增加部分结果和后续工作。最终比较从输入向量到单个输出的完整耗时。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG008-Q02",
+        "infra:IG017-Q04",
+        "infra:IG071-Q17",
+        "infra:IG112-Q24",
+        "infra:IG113-Q26",
+        "infra:IG132-Q04",
+        "infra:IG161-Q08"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C Programming Guide",
+      "https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html"
+    ],
+    [
+      "PyTorch · AOT Compilation",
+      "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_aot_compile.html"
+    ],
+    [
+      "Ray Serve LLM",
+      "https://docs.ray.io/en/latest/serve/llm/"
+    ]
+  ]
+}

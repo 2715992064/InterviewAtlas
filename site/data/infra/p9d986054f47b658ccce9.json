@@ -1,1 +1,1137 @@
-@site/data/infra/p9d986054f47b658ccce9.json
+{
+  "id": "point:p9d986054f47b658ccce9",
+  "title": "多头注意力与实现",
+  "questions": [
+    {
+      "prompt": "自注意力和多头注意力是什么关系？从同一个输入开始，各头怎样拿到不同的 Q、K、V，位置信息又是在哪一步加进去的？",
+      "title": "自注意力与多头注意力的区别",
+      "probes": [
+        {
+          "question": "如果我先把 768 维输入切成 12 份，再让每个头只用自己的 64 维做投影，和标准实现有什么区别？",
+          "answer": "标准实现中，一个头的查询投影是 `768×64`。例如第一个查询坐标可以同时读取原始输入的第 1 维、第 500 维和第 768 维。先把输入切开再各自做 `64×64` 的小投影，第一个头只能看前 64 维。把 12 个小矩阵拼回大矩阵，得到的是分块对角结构，块外大量连接被强制设为零。\n\n参数数目也能说明差别。标准查询矩阵有 `768²=589824` 个参数，后一种只有 `12×64²=49152` 个。两种方案最后都能整理出 12 个 64 维的头，但能学习的线性组合不同。若要复现原模型，应切投影的输出通道，不要把输入特征提前隔离。",
+          "research_query": "site:docs.pytorch.org multiheadattention linear projection before reshape head_dim unflatten transpose input projection self attention",
+          "references": [
+            {
+              "title": "PyTorch · 多头注意力的输入投影与拆头",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/transformer_building_blocks.html"
+            }
+          ]
+        },
+        {
+          "question": "把已经训练好的第 1 个头和第 8 个头交换，模型会变吗？怎么交换才能保证函数不变？",
+          "answer": "如果只交换两份头输出，后面的输出投影仍按原来的通道顺序读入，结果一般会变。要保持等价，需要把对应的 Q、K、V 投影和偏置整组交换，并且同步交换输出矩阵里接收这两组头的输入通道。若存在每个头独有的位置偏置或门控参数，也得随头移动。\n\n用行向量约定，记拼接结果为 O，交换通道的矩阵为 P，新结果就是 `OP`。把输出权重改成 `PᵀW_O`，就有 `(OP)(PᵀW_O)=OW_O`。在关闭随机失活的标准多头实现里，这个等式可以作为检查权重转换代码的测试。只交换查询却保留原来的键，连每个头算的分布都会变。",
+          "research_query": "site:arxiv.org transformers attention head permutation symmetry output projection preservation functional invariance permutation | transformer \"head permutations\" weights symmetries attention heads site:arxiv.org | site:docs.pytorch.org MultiHead concat head_1 head_h W^O MultiheadAttention",
+          "references": [
+            {
+              "title": "MultiheadAttention — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.MultiheadAttention"
+            }
+          ]
+        },
+        {
+          "question": "文本隐藏状态是 768 维，图像编码器给出的每个图块是 1,024 维。能直接组成 12 头交叉注意力吗？",
+          "answer": "原始特征宽度可以不同，真正要配对的是投影后的查询与键。让文本使用 `768×768` 的查询投影，图像各用一个 `1024×768` 的键和值投影。这样每个头的 Q 和 K 都有 64 个坐标，可以直接计算点积。PyTorch 的 `MultiheadAttention` 也允许通过 `kdim`、`vdim` 指定键值输入的原始宽度。\n\n假设有 20 个文本位置、196 个图块，每头得到的是 `20×196` 的分数表。每个文本位置从图像中取回一个 64 维向量，12 个头拼起来是 768 维，正好能经过输出投影加回文本分支。只有文本的 20 个位置被更新，图像分支并不会因为这次读取就自动获得反向的文本表示。",
+          "research_query": "site:docs.pytorch.org torch nn MultiheadAttention kdim vdim embed_dim query output different key value dimensions",
+          "references": [
+            {
+              "title": "MultiheadAttention — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.MultiheadAttention"
+            }
+          ]
+        },
+        {
+          "question": "两个模型的 Q 和 K 数值差得很远，算出来的注意力图却几乎相同。这可能只是头内的坐标系不同吗？",
+          "answer": "可以。在普通点积注意力中，先忽略后续位置旋转，给 Q 的第一列乘 10，同时给 K 的第一列除以 10。每一对查询和键在这个坐标上的乘积都没变，其他坐标也没动，所以整张分数表保持不变。只对比投影向量的范数，会把这种变化误判为匹配行为差异。\n\n一般地，对任意可逆矩阵 R，令 `Q′=QR`、`K′=K(R⁻¹)ᵀ`，就有 `Q′K′ᵀ=QKᵀ`。只要 V 和后续操作相同，单头输出也相同。若在变换后还要做 RoPE 或向量归一化，则要重新验证这些操作能否保留等式。低精度下过度放大一边也可能损害数值稳定性。",
+          "research_query": "site:arxiv.org attention multi-head multihead low rank matrix Q K inverse transpose gauge symmetry GL head value output",
+          "references": [
+            {
+              "title": "多头注意力中每个头的 Q、K、V 投影公式",
+              "url": "https://arxiv.org/pdf/2504.13220#page=7"
+            }
+          ]
+        },
+        {
+          "question": "位置关系一定只能改 Q 和 K 的匹配分数吗？能不能让读回来的内容也带上“从哪边读到”的信息？",
+          "answer": "可以。Shaw 等人的相对位置注意力会为位置对 `(i,j)` 引入相对关系表示。给键增加 `rᴷᵢⱼ` 后，查询和 `kⱼ+rᴷᵢⱼ` 打分，决定这个位置是否容易被选中。还可以把内容写成 `vⱼ+rⱽᵢⱼ`，再按权重求和，让输出里显式携带来源与当前查询之间的距离或方向。\n\n例如左右两边恰好都是同一个词，两个 V 也一样。普通加权只要两者总权重相同，就分辨不出主要读的是哪一边。加入方向不同的值侧关系向量后，结果可以保留这项差别。实现时通常让多个位置对共享有限的相对距离表示，避免给所有位置对各学一套独立参数。",
+          "research_query": "site:arxiv.org relative position representations relation aware self attention Shaw relative keys values embeddings formula",
+          "references": [
+            {
+              "title": "Self-Attention with Relative Position Representations",
+              "url": "https://arxiv.org/abs/1803.02155"
+            }
+          ]
+        },
+        {
+          "question": "mT5 里相对位置偏置表只有几十行，序列却有几千个位置，各头怎样查这张小表？",
+          "answer": "先算键位置减去查询位置，得到相对距离。距离很近时给不同偏移单独的编号，距离变远以后把越来越宽的一段范围放到同一个桶里，超出上限的偏移共用最远一档。双向注意力还要区分正负方向，因果解码时则只需考虑允许的历史距离。\n\n假设有 32 个桶、12 个头，偏置表可以只有 `32×12` 个标量。对某个位置对算出桶号以后，查出 12 个值，分别加到 12 个头的内容匹配分数上。它们共享距离分桶规则，各头对同一档距离的偏好仍可不同。这种压缩省了参数，但仅靠这张偏置表无法区分落在同一桶里的两个精确距离。",
+          "research_query": "site:github.com/huggingface/transformers T5 relative_attention_bias position bucket logarithm exact relative position num_heads",
+          "references": [
+            {
+              "title": "transformers/src/transformers/models/mt5/modeling_mt5.py at main · huggingface/transformers · GitHub",
+              "url": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/mt5/modeling_mt5.py"
+            }
+          ]
+        },
+        {
+          "question": "移植 RoPE 时，两边的频率和 position ID 完全相同，却从第二个位置开始结果就对不上。还要检查哪一维？",
+          "answer": "我会看每个头内部是怎么把坐标配成一对的。用 8 维向量举例，交错布局把 `(0,1)、(2,3)、(4,5)、(6,7)` 配对，前后半区布局则把 `(0,4)、(1,5)、(2,6)、(3,7)` 配对。即使每对使用相同的频率表，参与混合的两个数也已经变了。\n\n位置 0 的旋转角为零，两种布局都原样返回，因此只测第一个位置发现不了错误。可以让某个查询只有第 0 维非零，在非零位置旋转后，观察另一个非零值出现在第 1 维还是第 4 维。若转换布局，还要同步调整每个头的 Q、K 投影输出顺序，并保证旋转范围与训练时一致。",
+          "research_query": "site:github.com/Dao-AILab/flash-attention rotary_interleaved GPT-J GPT-NeoX half split sin cos dimensions headdim",
+          "references": [
+            {
+              "title": "flash-attention/flash_attn/layers/rotary.py at main · Dao-AILab/flash-attention · GitHub",
+              "url": "https://github.com/Dao-AILab/flash-attention/blob/main/flash_attn/layers/rotary.py"
+            }
+          ]
+        },
+        {
+          "question": "BERT 会遮住一些词来训练，为什么又说它的自注意力是双向的？它和解码器的“遮住”是一回事吗？",
+          "answer": "要区分输入里保留了什么，以及注意力允许从哪些位置读信息。BERT 做掩码语言建模时，会挑出某些词作为预测目标，其中一部分会被替换成特殊标记。即便原词被换掉，该位置的查询仍然可以读左、右两侧的有效上下文。例如“他把信投进了 [MASK] 里”，两边词都能为猜测提供线索。\n\n自回归解码器训练时即使整句都在内存里，也会在每一层的注意力图上限制读边，让每个位置只能依赖当前和过去的信息。两种机制都可以用多个头实现。输入替换、允许的读写方向、使用几个头，分别由训练目标、可见性规则和结构配置决定。",
+          "research_query": "site:arxiv.org attention is all you need self attention encoder decoder self attention masked bidirectional BERT inputs distinguish | site:arxiv.org BERT pre-training bidirectional transformers both left and right context mask tokens",
+          "references": [
+            {
+              "title": "Attention Is All You Need",
+              "url": "https://arxiv.org/abs/1706.03762"
+            },
+            {
+              "title": "BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding",
+              "url": "https://arxiv.org/abs/1810.04805"
+            }
+          ]
+        },
+        {
+          "question": "模型明明配了 12 个头，PyTorch 返回的注意力权重却只有 `[B,L,L]`。是不是运行时退化成单头了？",
+          "answer": "先看返回的是每个头的权重还是对头取过平均的结果。`nn.MultiheadAttention` 在请求权重时默认可以把头维平均掉。要逐头查看，可以指定 `need_weights=True, average_attn_weights=False`。对带批次的自注意力，通常会得到 `[B,12,L,L]`，交叉注意力的最后两维则分别是查询和键的长度。\n\n例如两个头对同一行分别给出 `[0.9,0.1]` 和 `[0.1,0.9]`，平均图会变成 `[0.5,0.5]`，看起来毫无偏好。实际前向仍然是各头用自己的权重读取对应的值，最后拼接和投影。为了观察权重，还可能切换到额外存储分数的执行路径，所以应把这种调试和性能测量分开。",
+          "research_query": "site:docs.pytorch.org MultiheadAttention average_attn_weights need_weights unaveraged per-head weights N num_heads L S",
+          "references": [
+            {
+              "title": "MultiheadAttention — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.MultiheadAttention.html?highlight=multiheadattention"
+            }
+          ]
+        },
+        {
+          "question": "把 12 个头里不重要的 3 个头输出乘零，准确率几乎没变，但速度也没变。还要改什么才能真正少算？",
+          "answer": "只在输出端乘零，前面的投影、分数计算和读值都已经完成，稠密内核仍按 12 个头执行。若确认能去掉 3 个头，就要在标准多头结构里连同它们的 Q、K、V 输出通道一起裁掉，再删除输出投影里对应的输入通道，保持投影后的残差宽度不变。\n\n例如原来每头 64 维，剩下 9 个头，中间宽度变成 576。查询投影从 768 到 576，输出投影从 576 回到 768。只改配置里的头数，某些实现会重新计算头宽，甚至因为不能整除直接报错。最后还要测新形状的矩阵乘效率，减少四分之一的头并不保证整层同样提速。",
+          "research_query": "site:arxiv.org transformer head pruning redundancy attention heads mask structured speedup pruning attention projection rank | site:github.com huggingface prune_heads query key value self.output.dense prune_linear_layer dim=1 attention bert",
+          "references": [
+            {
+              "title": "Transformers 4.44.2 · BertAttention.prune_heads 的矩阵裁剪",
+              "url": "https://raw.githubusercontent.com/huggingface/transformers/v4.44.2/src/transformers/models/bert/modeling_bert.py"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org MultiheadAttention self attention query same key value projections heads jointly attend representations | site:arxiv.org Attention Is All You Need multi head attention learned projections positions positional encoding | site:github.com huggingface transformers llama attention q_proj k_proj v_proj apply_rotary_pos_emb",
+      "references": [
+        {
+          "title": "PyTorch · Transformer 构建模块与嵌套张量",
+          "url": "https://docs.pytorch.org/tutorials/intermediate/transformer_building_blocks.html?highlight=transformer"
+        },
+        {
+          "title": "Attention Is All You Need",
+          "url": "https://arxiv.org/abs/1706.03762"
+        },
+        {
+          "title": "transformers/src/transformers/models/llama/modeling_llama.py at main · huggingface/transformers · GitHub",
+          "url": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/llama/modeling_llama.py"
+        }
+      ],
+      "spoken": "“自注意力”说的是查询和被读取的内容来自同一段序列，“多头”说的是同时学习几组不同的匹配与汇总。两者可以同时成立。解码器在已经读到的词之间做的是多头自注意力，翻译模型用译文去读源文时还可以用多头交叉注意力。",
+      "detail": "假设每个位置宽度为 768，分成 12 个头。标准实现先把完整的 768 维输入分别乘 Q、K、V 投影矩阵，再把每份结果的 768 个通道按 12 组、每组 64 维解释。第 h 个头的投影对应大矩阵中的一组输出列，这些列都能读取原始输入的全部特征。每个头独立做缩放点积、掩码和归一化，取回的 12 组结果拼接后再由输出投影混合。\n\n位置关系在哪里进入取决于模型。原始 Transformer 在投影前把位置向量加入词嵌入。常见 Llama 实现先得到每头 Q、K，再按位置旋转它们后计算相似度。两种做法都能让内容相同、位置不同的词产生不同的匹配结果。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q03446",
+        "local:Q13317",
+        "local:Q38961",
+        "local:Q48491",
+        "local:Q52933"
+      ]
+    },
+    {
+      "prompt": "不用现成的注意力模块，手写一个 PyTorch 多头自注意力层。输入为一批序列，要求支持因果掩码，并验证输出和梯度。",
+      "title": "手写与测试批量多头自注意力",
+      "probes": [
+        {
+          "question": "怎样把手写模块和 nn.MultiheadAttention 放到完全相同的条件下比较？只设同一个随机种子够吗？",
+          "answer": "两个模块的参数初始化顺序和分布可能不同，设同一个种子也不保证得到相同权重。这里投影按 Q、K、V 的顺序拼接，可以直接把官方模块的合并权重、偏置和输出层复制过来。\n```python\ntorch.manual_seed(7)\nm = MHA(12, 3).double()\nr = nn.MultiheadAttention(12, 3, batch_first=True).double()\nwith torch.no_grad():\n    m.qkv.weight.copy_(r.in_proj_weight)\n    m.qkv.bias.copy_(r.in_proj_bias)\n    m.out.load_state_dict(r.out_proj.state_dict())\nx = torch.randn(2, 5, 12, dtype=torch.double, requires_grad=True)\nz = x.detach().clone().requires_grad_()\nmask = torch.ones(5, 5, dtype=torch.bool).triu(1)\ny = m(x, causal=True)\ny_ref, _ = r(z, z, z, attn_mask=mask, need_weights=True)\ntorch.testing.assert_close(y, y_ref)\n```\n批量为 2、长度为 5、头数为 3，几个维度故意不同。这样即使两个轴放反后仍能进行某些运算，也更容易在结果对照中暴露出来。",
+          "research_query": "site:github.com/pytorch/pytorch MultiheadAttention in_proj_weight in_proj_bias out_proj _in_projection_packed query key value order",
+          "references": [
+            {
+              "title": "pytorch/torch/nn/functional.py at main · pytorch/pytorch · GitHub",
+              "url": "https://github.com/pytorch/pytorch/blob/main/torch/nn/functional.py"
+            }
+          ]
+        },
+        {
+          "question": "两边的前向输出已经很接近。怎样查出有没有哪条分支在反向时被意外截断？",
+          "answer": "沿用上一问的两个计算图，生成一份与输出同形的上游梯度 g。两边分别反向，相当于比较同一个标量 `Σᵢ gᵢyᵢ` 对输入和每一组参数的导数。随机 g 比把所有输出直接相加更容易发现不同通道被错位的情况。\n```python\ng = torch.randn_like(y)\ny.backward(g)\ny_ref.backward(g)\npairs = [(x, z), (m.qkv.weight, r.in_proj_weight),\n         (m.qkv.bias, r.in_proj_bias),\n         (m.out.weight, r.out_proj.weight),\n         (m.out.bias, r.out_proj.bias)]\nfor a, b in pairs:\n    assert a.grad is not None and b.grad is not None\n    torch.testing.assert_close(a.grad, b.grad)\n```\n若误把某份投影结果 `detach()`，前向数值仍然正确，梯度却可能只在 QKV 矩阵的某一段出错。重复测试前要清空梯度或重新构造模块和输入，避免旧梯度累加影响判断。\n\n这组代码在 PyTorch 2.8.0 的 CPU 双精度环境中，输出最大绝对差为 0，上述五组梯度的最大绝对差约为 `8.88×10⁻¹⁶`。",
+          "research_query": "site:docs.pytorch.org torch Tensor.backward gradient argument non scalar accumulates leaf grads torch.testing assert_close",
+          "references": [
+            {
+              "title": "torch.autograd.backward — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.autograd.backward.html"
+            }
+          ]
+        },
+        {
+          "question": "参考层打开了 `add_zero_attn`，我给 K、V 各补一行零再屏蔽掉，结果为什么对不上？",
+          "answer": "这个选项在投影后的 K、V 末尾各加入一个可参与注意力的零向量。新键跟任意查询点积都是零，指数为 1。若原先某行的指数和为 Z、加权输出为 y，那么多出这一个候选以后，原来的分子不变，分母却变成 `Z+1`，输出会变成 `Zy/(Z+1)`。模型因此有机会少从真实位置读取一些内容。\n\n实现时要同步扩充掩码的最后一列，并允许读取新增位置。把它当作填充遮住，就相当于没有追加。还要注意补零的位置，在带偏置的线性投影之前给输入加一行零，投影出来的 K、V 可能是非零偏置，与这个选项也不等价。",
+          "research_query": "site:docs.pytorch.org torch nn MultiheadAttention add_zero_attn zeros key value sequence dim add_bias_kv",
+          "references": [
+            {
+              "title": "MultiheadAttention — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.MultiheadAttention.html"
+            }
+          ]
+        },
+        {
+          "question": "如果不用一个合并的 qkv 投影，改成三个 nn.Linear，权重究竟沿哪一维切？",
+          "answer": "PyTorch 里 `nn.Linear(D,3D)` 的权重形状是 `[3D,D]`，因为前向实际执行 `x @ weight.T + bias`。代码中的三段按 Q、K、V 依次排在输出通道，所以用 `m.qkv.weight.chunk(3,dim=0)` 得到三块 `[D,D]` 的权重，偏置也沿第 0 维分成三段。若已经完成投影，激活是 `[B,T,3D]`，这时要切最后一维。\n\n我会先用三个 `F.linear` 分别算出结果，与合并层沿末维的三段逐项比对，再继续检查分头。若拿到的权重是按“头 0 的 QKV、头 1 的 QKV”交错排列，就得先按实际顺序重排输出通道，否则尺寸全对也会把几种投影混在一起。",
+          "research_query": "site:docs.pytorch.org nn.Linear stores weight shape out_features in_features y x A transpose linear packed reshape",
+          "references": [
+            {
+              "title": "torch.nn.functional.linear — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.functional.linear.html"
+            }
+          ]
+        },
+        {
+          "question": "输入右侧有补齐词，传入形状 `[B,T]` 的 padding 标记以后，为什么补齐位置的输出还有非零值？",
+          "answer": "假设 `pad[b,j]` 为 True 表示第 j 个位置是补齐。给分数加 `s=s.masked_fill(pad[:,None,None,:],-torch.inf)`，它按列禁止把补齐项当成键。补齐位置自己仍然可以作为查询读取前面的真实词，因此得到非零加权和是正常的。即使把加权和清零，后面 `self.out` 的偏置还可能再产生非零值。\n\n如果下游明确要求补齐行全零，我会在输出投影之后再用 `result.masked_fill(pad[...,None],0)` 处理，同时让损失忽略这些行。上述写法假定每条右补齐序列至少有一个有效词。对空样本或全被遮住的查询，还得在 softmax 之前单独处理空行，避免把无效值带进梯度。",
+          "research_query": "site:docs.pytorch.org nn multiheadattention key_padding_mask shape N S boolean mask prevent key positions queries output zero rows",
+          "references": [
+            {
+              "title": "MultiheadAttention — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.MultiheadAttention.html"
+            }
+          ]
+        },
+        {
+          "question": "要给这段 MHA 补上 attention dropout，应该放在 softmax 前还是后？为什么切到 eval 以后结果还可能变化？",
+          "answer": "常规的 attention dropout 施加在归一化后的权重上，再去乘 V。手写时可用 `a=F.dropout(s.softmax(-1),p=self.p,training=self.training)`。训练中被保留的项会按保留概率倒数放大，使每项在期望上不变。某一次采样得到的行和不一定等于 1，不要为了凑成 1 又重新除一遍。\n\n如果把实现换成 `F.scaled_dot_product_attention`，它会根据实际传入的 `dropout_p` 决定是否执行失活。模块 `eval()` 只改变模块的训练标志，传给函数的常数不会自动变成零。调用时应显式写 `dropout_p=self.p if self.training else 0.0`。做前向一致性测试时，两边都应关闭随机失活。",
+          "research_query": "site:docs.pytorch.org scaled_dot_product_attention dropout_p evaluation always applies dropout softmax probabilities training nn.dropout",
+          "references": [
+            {
+              "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html"
+            }
+          ]
+        },
+        {
+          "question": "检查反向结果时，qkv.bias 中间那一段的梯度几乎全是零，另外两段却很明显。是不是 K 分支忘记接到计算图了？",
+          "answer": "对这段没有额外位置旋转的实现，中间那段正是 K 的公共偏置。每个键都加同一个 `b_K`，固定查询 i 后，所有可见分数就增加同一个 `qᵢ·b_K/√d`。逐行 softmax 把这项抵消了，所以损失通过这条路径对键偏置的导数在精确算术里就是零。有限精度下可能只剩很小的舍入误差。\n\n我会另外检查 K 投影权重的梯度，再给中间那段偏置加一个明显的常量，看前向输出是否保持不变。若权重也始终没有梯度，才需要继续查是否错误地截断了分支。这个判断依赖键偏置对每个位置完全相同，若加偏置后再按位置旋转，就不能直接套用。",
+          "research_query": "site:docs.pytorch.org nn.Linear key bias softmax translation invariance gradient zero key projection bias transformer attention | site:arxiv.org \"key bias\" redundant attention softmax bias gradients zero transformer | site:docs.pytorch.org Softmax exp formula denominator Softmax",
+          "references": [
+            {
+              "title": "Linear — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.Linear.html"
+            },
+            {
+              "title": "Softmax — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.modules.activation.Softmax.html"
+            }
+          ]
+        },
+        {
+          "question": "如果不借用官方 MHA 的梯度，能不能用 PyTorch 自己做一次独立的数值梯度检查？",
+          "answer": "可以把模型缩到一个批次、三个位置、四个通道、两个头，使用双精度和固定掩码。让输入参与求导，用数值微扰得到的雅可比与自动求导的结果比较。维度取得小是因为完整的数值检查要反复执行前向，每增加一批元素都会增加次数。\n```python\nsmall = MHA(4, 2).double().eval()\nu = torch.randn(1, 3, 4, dtype=torch.double, requires_grad=True)\nassert torch.autograd.gradcheck(\n    lambda z: small(z, causal=True), (u,))\n```\n这里显式传给 `gradcheck` 的只有 u，所以它只核对输入方向的梯度。想核对投影参数，也需要把参数作为待测函数的显式输入传入，或使用前面参考模块的参数梯度对照。不要把这一条通过就当成整个模块的参数都已验证。",
+          "research_query": "site:docs.pytorch.org torch autograd gradcheck self attention double precision jacobian numerical gradcheck check_undefined_grad",
+          "references": [
+            {
+              "title": "torch.autograd.gradcheck.gradcheck — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.autograd.gradcheck.gradcheck.html"
+            }
+          ]
+        },
+        {
+          "question": "我把 `[T,T]` 的掩码直接 repeat 成 `[B,H,T,T]`。输出一样，为什么长序列会突然撑爆显存？",
+          "answer": "所有样本和头都用同一张因果掩码时，`masked_fill` 可以按广播规则使用 `[T,T]`。若用 `repeat` 真的复制，`B=8,H=32,T=4096` 时，按每个布尔元素 1 字节计，原来只要 16 MiB，复制后就变成 4 GiB。若又转换成 FP32 的加性掩码，整张表要 16 GiB。\n\n按样本变化的有效键掩码可以保留 `[B,1,1,T]`，让算子按需广播。还要留意两个小掩码若提前做逐元素合并，结果也可能被实际展开。纯因果、等长场景可以使用支持因果标志的融合注意力实现，避免手工构造整张分数掩码。最终以实际分配的峰值为准。",
+          "research_query": "site:docs.pytorch.org MultiheadAttention mask throughput expand broadcast attention mask memory mask shape batch heads causal scaled_dot_product_attention kernels",
+          "references": [
+            {
+              "title": "MultiheadAttention — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.MultiheadAttention.html?highlight=multiheadattention"
+            }
+          ]
+        },
+        {
+          "question": "手写版本已经验过了。想改用 SDPA 做融合加速，哪些代码可以删，哪些还必须自己保留？",
+          "answer": "保留输入投影、分头和输出投影。`q,k,v` 已经是 `[B,H,T,d]` 后，原先从计算 s 到 `softmax @ v` 的几行可以替换成 `y=nn.functional.scaled_dot_product_attention(q,k,v,is_causal=causal,dropout_p=0.0)`。默认会按最后一维做缩放，因此传入尚未缩放的 q。之后仍须把各头移回正确位置并拼接。\n\n我会先比较相同输入下的前向和反向，再在目标设备上用 profiler 检查实际走的是哪一个内核。SDPA 是统一的调用入口，支持的精度、头宽和掩码形式会影响后端选择。若手写路径还需要返回逐头概率，直接替换就丢掉了这项输出，调试时可以保留原实现专门计算需要观察的行。",
+          "research_query": "site:docs.pytorch.org torch.nn.functional.scaled_dot_product_attention sdpa_kernel math flash attention fallback support backend precision accuracy",
+          "references": [
+            {
+              "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org tutorial transformer building blocks multiheadattention unflatten batch first embed_dim packed input projection PyTorch | site:docs.pytorch.org scaled_dot_product_attention equivalent implementation softmax mask fill torch scaled dot product attention",
+      "references": [
+        {
+          "title": "MultiheadAttention — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.MultiheadAttention"
+        },
+        {
+          "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch 2.16 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention"
+        }
+      ],
+      "spoken": "我用 `[B,T,D]` 表示批量、序列长度和模型宽度。先把每个位置投影成三份 D 维向量，再把每份的最后一维拆成 H 个头，每头 `d=D/H` 维。把头维移到序列之前后，矩阵乘自然会对每条样本、每个头独立执行。最后按原顺序把各头合回 D 维。",
+      "detail": "下面实现等长序列的标准多头自注意力，输入已经带有所需的位置特征。为便于和参考实现核对，先不加 dropout。\n```python\nimport torch\nfrom torch import nn\n\nclass MHA(nn.Module):\n    def __init__(self, dim, heads):\n        super().__init__()\n        if heads <= 0 or dim <= 0 or dim % heads:\n            raise ValueError(\"dim must be divisible by heads\")\n        self.h, self.d = heads, dim // heads\n        self.qkv = nn.Linear(dim, 3 * dim)\n        self.out = nn.Linear(dim, dim)\n\n    def forward(self, x, causal=False):\n        b, t, c = x.shape\n        z = self.qkv(x).reshape(b, t, 3, self.h, self.d)\n        q, k, v = z.permute(2, 0, 3, 1, 4).unbind(0)\n        s = (q @ k.transpose(-2, -1)) * (self.d ** -0.5)\n        if causal:\n            future = torch.ones(t, t, device=x.device,\n                                dtype=torch.bool).triu(1)\n            s = s.masked_fill(future, -torch.inf)\n        y = s.softmax(dim=-1) @ v\n        return self.out(y.transpose(1, 2).reshape(b, t, c))\n```\n这里 `s` 的形状是 `[B,H,T,T]`，每行只沿最后一个轴归一化。验证时要固定相同的输入、权重、掩码和上游梯度，逐项对比输出、输入梯度和投影参数梯度。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q28255",
+        "local:Q53090",
+        "local:Q53968",
+        "local:Q54322",
+        "local:Q54564",
+        "local:Q54902",
+        "local:Q54961",
+        "local:Q55525",
+        "local:Q55872",
+        "local:GQ0508",
+        "infra:IG004-Q10",
+        "infra:IG088-Q09",
+        "infra:IG168-Q06"
+      ]
+    },
+    {
+      "prompt": "总隐藏宽度不变，一个宽头和多个窄头到底差在哪里？如果把所有头的 Q、K、V 拼起来只做一次注意力，能得到相同的结果吗？",
+      "title": "一个宽头能否替代多个窄头",
+      "probes": [
+        {
+          "question": "把一个 512 维头换成 8 个 64 维头，参数量、点积次数和 softmax 次数各变了多少？",
+          "answer": "标准等宽多头里，8 个查询投影各是 `512×64`，总共仍是 `512×512` 个参数。K、V 同理，输出投影也保持 `512×512`。不计偏置，四个投影合计都是 1,048,576 个参数。分头没有平白多出八套完整模型宽度的权重。\n\n令序列长度为 L，双向注意力原来要算 L² 个 512 维点积，改后算 8L² 个 64 维点积。点积数量乘了八，每个点积的长度变成八分之一，总乘加量基本不变。但按行做 softmax 的次数会从 L 变成 8L，每行仍有 L 个位置。如果显式保存所有概率，空间也会随头数增加八倍。",
+          "research_query": "site:arxiv.org transformer similar total computational cost multi-head attention reduced dimension each head heads parameter flops calculated",
+          "references": [
+            {
+              "title": "Attention Is All You Need · 多头注意力的投影与计算成本",
+              "url": "https://arxiv.org/pdf/1706.03762#page=5"
+            }
+          ]
+        },
+        {
+          "question": "两个头的偏好正好相反，能否调一下宽头的温度，把两个小头的结果都还原出来？",
+          "answer": "让两个一维头对同样两个位置分别打出 `[3,0]` 和 `[0,3]`。两个头拿到的值都设成第一位置为 1、第二位置为 0。那么独立做 softmax 后，第一头输出约 0.953，第二头输出约 0.047，拼接起来保留了两种截然不同的判断。\n\n把这两个查询和键拼成宽头，两列未缩放的总分都变成 3。无论除以什么正温度，两项仍然相等，归一化后都是 0.5，最终得到 `(0.5,0.5)`。换一个例子让两个头的偏好互换，宽头仍会给出同一个结果。只凭已经合并的表示，后面的固定线性层无法同时恢复这两种原始情形。",
+          "research_query": "site:docs.pytorch.org softmax normalized exponential sum logits formula temperature pytorch",
+          "references": [
+            {
+              "title": "Softmax — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.Softmax.html"
+            }
+          ]
+        },
+        {
+          "question": "反过来，如果所有小头的注意力图都一模一样，是不是就能无损地合成一个头？",
+          "answer": "假设对所有需要处理的输入，各头在同一可见集合上都给出相同的概率矩阵 A。值的聚合可以严格合并，因为 `Concat(AV₁,…,AVₕ)=A·Concat(V₁,…,Vₕ)`。只需算出一次 A，拼接各头的值通道就能得到原来的结果，再接回相同的输出投影。\n\n要小心的是，直接拼 Q 和 K 后按总头宽缩放，未必还能产生原来的 A。比如每个头的分数矩阵都是 S，拼起来按标准系数缩放后会得到 `√H·S`，分布通常更尖。可以保留其中一套打分，或重新校正尺度。若只是在几条样本上看到热力图相似，也无法证明对所有输入都能无损合并。",
+          "research_query": "site:arxiv.org multihead attention redundant identical attention maps shared attention weights multi-head collaborative attention",
+          "references": [
+            {
+              "title": "Multi-Head Attention: Collaborate Instead of Concatenate",
+              "url": "https://arxiv.org/abs/2006.16362"
+            }
+          ]
+        },
+        {
+          "question": "每个头的 softmax 权重都非负，那多头注意力能不能表达“取当前位置减去上一个位置”这种带负号的关系？",
+          "answer": "一个头在输出投影前是对值向量的凸组合。两个头可以先分别形成不同的加权结果，再由输出投影对一组取正系数、另一组取负系数。比如第一头给当前位置和前一位置的权重是 `[0.9,0.1]`，第二头用 `[0.1,0.9]`，两头读取同一组值。把前者减去后者就得到 `0.8(v当前−v前一项)`，再乘 1.25 就是所需的差。\n\n这说明单头内部的非负约束并不会延续到多头组合之后。也有模型显式构造两张 softmax 图的差，例如 Differential Transformer。它把相减直接放进注意力结构，和普通多头通过输出投影学习这种组合，在参数约束上有区别。",
+          "research_query": "site:arxiv.org Differential Transformer difference two softmax attention maps negative weights noise cancellation",
+          "references": [
+            {
+              "title": "Differential Transformer",
+              "url": "https://arxiv.org/abs/2410.05258"
+            }
+          ]
+        },
+        {
+          "question": "能不能把几个头训练成类似卷积核的东西，让它们只看固定偏移的位置？",
+          "answer": "设一维卷积要计算 `yᵢ=W₋xᵢ₋₁+W₀xᵢ+W₊xᵢ₊₁`。一个直观构造是给三个头不同的相对位置偏好，让它们分别主要读取左邻、当前位置和右邻，再用各自的值投影与输出投影组合出对应的三个通道变换。若内容分数不影响选择，所有位置就会使用同一套偏移规则。\n\n有限的 softmax 分数通常只能让某项接近 1，精确选择还需要合适的掩码或极限构造，边界也要按相同填充方式处理。论文中的表达能力结论还有位置表示和头数等前提，不能推出任意固定宽度、任意头数都能精确复现所有卷积。因果模型更不能用这种方法直接读取右邻。",
+          "research_query": "site:openreview.net relationship self attention convolutional layers expressivity multi-head positional encoding emulate convolution Cordonnier",
+          "references": [
+            {
+              "title": "On the Relationship between Self-Attention and Convolutional Layers · ICLR 2020",
+              "url": "https://openreview.net/pdf?id=HJlnC1rKPB#page=1"
+            }
+          ]
+        },
+        {
+          "question": "两个头总在看同一批词，能据此判定它们学重复了，删掉一个吗？",
+          "answer": "同一张注意力图只能说明取值的比例相似。设两个头都以九成权重读主语，头 A 的值投影可能保留单复数，头 B 保留语义类别，最后还会经由输出矩阵的不同分块写入残差流。删掉一个头，模型就可能丢掉其中一种信号。\n\n我会分开比较值表示、位置权重和取回的向量，再看各头经过输出投影后真正贡献了什么。可以在同一批例子上单独屏蔽某个头，检查对应词的预测概率和任务表现，再做联合屏蔽，排除其余头补偿的影响。论文里分别对三个层面鼓励差异，也说明只看热力图不足以判断冗余。",
+          "research_query": "site:aclanthology.org multi head attention disagreement regularization subspace representation position disagreement attention heads",
+          "references": [
+            {
+              "title": "Multi-Head Attention with Disagreement Regularization",
+              "url": "https://aclanthology.org/D18-1317/"
+            }
+          ]
+        },
+        {
+          "question": "如果我希望一个头决定看哪里时，能参考另一个头打的分，只在最后加一层输出投影够吗？",
+          "answer": "常规输出投影接收的是各头已经读出来的向量。比如第二个头把两个候选词等权平均后，输出矩阵通常无法从平均值还原出两个原值，再根据第一个头的判断改成只拿其中一个。要改变选择过程，得让信息更早交换。\n\nTalking-Heads 在每对查询和键上，把不同头的分数组成向量，先沿头维做线性组合，再对各行做 softmax。这样一个头对某个词的强偏好能改变其他头的相对排序。它还可以在归一化后再次混合各头的权重，再与 V 相乘。后一次混合若无额外约束，系数就未必非负或和为一，两次投影作用不同。",
+          "research_query": "site:arxiv.org Talking Heads Attention logits weights before after softmax projections",
+          "references": [
+            {
+              "title": "Talking-Heads Attention",
+              "url": "https://arxiv.org/abs/2003.02436"
+            }
+          ]
+        },
+        {
+          "question": "既然注意力权重上已经做了 dropout，训练时再随机关掉整个头还有什么区别？",
+          "answer": "假设一个头专门从前文寻找与当前代词对应的人名。对注意力权重做 dropout 时，少数查询到键的连接被随机清零，很多位置仍然能靠这个头找到人名。关掉整个头意味着在这次屏蔽覆盖的样本和位置上，这条信息通路完全用不了，其他通路必须承担更多预测工作。\n\nDropHead 想缓解的是模型过度依赖少数头的问题。它也可能使多个头学出部分重叠的能力，以便某个头缺席时还能完成任务。所以训练后看到某个头单独被关掉影响不大，不能直接推断当初用一个宽头训练就能达到同样效果。推理时常规做法仍是启用全部头。",
+          "research_query": "site:aclanthology.org scheduled DropHead attention heads dropout structured whole attention heads",
+          "references": [
+            {
+              "title": "Scheduled DropHead: A Regularization Method for Transformer Models",
+              "url": "https://aclanthology.org/2020.findings-emnlp.178/"
+            }
+          ]
+        },
+        {
+          "question": "固定 512 维，把一个头拆成八个，为什么有的实现显存突然增加，有的几乎没变？",
+          "answer": "关键看算子有没有把每个头的整张分数表写进显存。以单条 4096 个词元的序列为例，一张稠密的半精度分数表需要 `4096²×2=32 MiB`，八张就要 256 MiB。若还单独保存 softmax 结果，或者训练时保留中间量，峰值会更高。这个例子只计算一份方阵。\n\nQ、K、V 的总通道数仍是 512，普通多头结构的 KV 缓存元素数也没增加。FlashAttention 分块读入 K、V，在线维护每行的归一化统计量和输出，省去完整方阵的显存占用。这时头数仍会影响行统计量、分块选择和硬件利用率，但不必为八个头分别常驻一张大表。",
+          "research_query": "site:arxiv.org multi head attention number of heads memory materializing attention matrix FlashAttention memory HBM length",
+          "references": [
+            {
+              "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+              "url": "https://arxiv.org/abs/2205.14135"
+            }
+          ]
+        },
+        {
+          "question": "一层单头做不到的事，多叠几层单头能不能补回来？怎样把这个实验做公平？",
+          "answer": "能补上一部分。第一层可以把某个实体的信息写进当前位置，残差保留原输入，下一层用更新后的表示去找与它有关的动作。这样同一个位置最终也能利用多个来源，甚至能让第二次检索依赖第一次的结果。代价是层与层必须串行执行，计算过程与同层并行取值不同。\n\n要研究单层分头的作用，先固定深度、总宽度、训练数据和预算，只换头数。若研究能否用深度换头数，还要单列一组控制总参数和训练计算量，给深模型合适的初始化，比较收敛、任务质量和实际延迟。训练完剪掉若干头只说明已有模型能容忍这次删减，回答不了从头训练会怎样。",
+          "research_query": "site:arxiv.org single headed attention multi-head attention deep transformers single head shallow comparisons initialization",
+          "references": [
+            {
+              "title": "Are Sixteen Heads Really Better than One?",
+              "url": "https://arxiv.org/abs/1905.10650"
+            },
+            {
+              "title": "Multi-head or Single-head? An Empirical Comparison for Transformer Training",
+              "url": "https://arxiv.org/abs/2106.09650"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org multi head attention versus single head attention expressivity number heads attention patterns single head bottleneck | site:arxiv.org/abs/1706.03762 attention Vaswani original Transformer attention heads",
+      "references": [
+        {
+          "title": "Attention Is All You Need",
+          "url": "https://arxiv.org/abs/1706.03762"
+        },
+        {
+          "title": "Are Sixteen Heads Really Better than One?",
+          "url": "https://arxiv.org/abs/1905.10650"
+        },
+        {
+          "title": "Multi-head or Single-head? An Empirical Comparison for Transformer Training",
+          "url": "https://arxiv.org/abs/2106.09650"
+        }
+      ],
+      "spoken": "差别出在先把不同特征的证据合起来，还是让每组特征自己决定到哪里取值。宽头把所有通道的点积加成一个分数，每个查询只做一次 softmax，所有值通道共用同一组位置权重。多头在每个头里单独归一化，因此同一位置能同时按几套不同的比例读取上下文。",
+      "detail": "设 H 个头各宽 d，先忽略偏置，记 `Sₕ=QₕKₕᵀ/√d`。多头第 h 组输出是 `softmax(Sₕ)Vₕ`。若直接把 Q、K 的通道拼在一起，宽头分数变为 `ΣₕSₕ/√H`。它只会产生一张权重表，再用它去加权所有的 V。各头的偏好可能互相抵消，而且 softmax 与求和一般不能交换。\n\n因此哪怕总投影宽度、参数数目和主要乘加量都接近，两个结构也不等价。反过来，头数多了，每个头用于匹配的特征维度就少了。选头数要同时看任务需要几种独立关系、单个关系需要多少特征，以及目标硬件能否高效处理这种头宽。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q30647",
+        "local:Q54279",
+        "local:Q55103",
+        "infra:IG061-Q10"
+      ]
+    },
+    {
+      "prompt": "请用 PyTorch 手写多头交叉注意力。查询和来源序列的长度、特征宽度都可以不同，怎样保证形状正确并过滤掉补齐位置？",
+      "title": "手写支持不同长度和宽度的交叉注意力",
+      "probes": [
+        {
+          "question": "翻译时解码器不能偷看未来，为什么上面的交叉注意力没有给分数表加下三角掩码？",
+          "answer": "离线翻译里，翻译开始前整句原文已经给定。生成第一个译词时，原文末尾的动词可能就决定了怎么翻，允许它读取所有有效源词很合理。需要限制的是目标端的自注意力。训练时目标输入右移，再配合因果掩码，当前预测才看不到要预测的词和后面的译文。\n\n交叉注意力的行是译文位置，列是原文位置，两个下标并不代表同一条时间轴。硬套下三角会让第一个译词只能看第一个源词。即使原文和译文恰好一样长，也没有这种逐词对齐的保证。只有任务另有信息到达顺序时，才需要按实际可见范围限制源端。",
+          "research_query": "site:arxiv.org Attention is all you need encoder decoder attention queries previous layer keys values all positions",
+          "references": [
+            {
+              "title": "Attention Is All You Need · §3.2.3",
+              "url": "https://arxiv.org/pdf/1706.03762#page=5"
+            }
+          ]
+        },
+        {
+          "question": "如果改做同声传译，先听三个词再边听边译，只屏蔽交叉注意力里还没听到的列够不够？",
+          "answer": "按最简单的 wait-3 策略，目标位置从 1 计数，预测第 i 个词前最多读到源端 `g(i)=min(i+2,S)` 个词。交叉注意力中应遮掉 `j>g(i)` 的列，第一行可以看前三个源词，第二行可以看前四个。不同样本还要分别叠加真实长度限制。\n\n但如果训练时先把完整原句送进双向编码器，前三个词的向量早就混入了后文，遮掉后面的列仍会泄漏信息。可以只编码已到达的前缀，或让编码器本身遵守流式可见范围。检查时固定前三词，替换后半句，第一步译词的概率分布应该保持不变。",
+          "research_query": "site:aclanthology.org STACL wait-k simultaneous translation prefix encoder future words",
+          "references": [
+            {
+              "title": "STACL: Simultaneous Translation with Implicit Anticipation and Controllable Latency using Prefix-to-Prefix Framework",
+              "url": "https://aclanthology.org/P19-1289/"
+            }
+          ]
+        },
+        {
+          "question": "我想用 64 维的键做匹配，却只取回 32 维的值，`chunk(2)` 这段该怎么改？",
+          "answer": "点积只涉及 Q 和 K，二者最后一维都用 64，缩放因子仍为 `1/√64`。对每个头来说，`[L,S] @ [S,32]` 完全成立，所以 V 可以用 32 维。需要一致的是 K 和 V 的来源位置数和顺序，分数表第 j 列必须对应要读出的第 j 行值。\n\n实际改代码时把 Q 投影宽度设成 `64h`，KV 联合投影宽度设成 `96h`，随后用 `split([64*h,32*h],dim=-1)` 按指定长度切。拆头函数对 V 单独用 32，合头后张量最后一维也改成 `32h`，再由 `Linear(32*h,dx)` 映回残差所需的宽度。",
+          "research_query": "site:docs.pytorch.org scaled_dot_product_attention value embedding dimension Ev different query key embedding E",
+          "references": [
+            {
+              "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html"
+            }
+          ]
+        },
+        {
+          "question": "整条来源都被遮住时，为什么在 softmax 前后各处理了一次？简单把负无穷换成负一万行吗？",
+          "answer": "普通 softmax 会先减掉行最大值。全是负无穷的行会算出 `−∞−(−∞)`，于是出现 NaN。即使事后强行把输出改成零，反向传播时也可能用到已经损坏的中间值。先把这种特殊行改成有限的零，让 softmax 和它的反向都有定义。\n\n这一步会得到均匀分布，所以还要再把被遮住的权重清零，保证没有有效来源时不会读出所有 V 的均值。统一填负一万也会遇到均匀分布的问题。最终若使用了带偏置的输出层，零向量仍会被映成偏置，需要根据接口约定再清零或禁用偏置。",
+          "research_query": "site:docs.pytorch.org MaskedTensor safe softmax padding fully masked nan softmax input",
+          "references": [
+            {
+              "title": "Safe Softmax — MaskedTensor main documentation",
+              "url": "https://docs.pytorch.org/maskedtensor/main/notebooks/safe_softmax.html"
+            }
+          ]
+        },
+        {
+          "question": "两张图片穿插在一段文本中，怎样让每个词只读它前面最近的那张图？普通的来源填充掩码够吗？",
+          "answer": "先给图片从 1 开始编号，每个视觉向量记录所属图片 `image_id`。文本侧对图片占位符做前缀计数，得到每个查询已经遇到的图片数 `count[i]`。只有 `count[i]>0` 且 `image_id[j]=count[i]` 的有效来源才允许被它读取。比如第二张图出现之前的描述只能读图一，图二之后的描述改读图二。\n\n这条规则会随查询位置改变，要把主实现的共享列掩码扩展成 `[B,1,L,S]` 的逐行条件。第一张图之前的文字没有可读图片，让交叉分支贡献零，保留语言模型自己的残差。若需求是能回看之前所有图片，等号就应改成 `image_id[j]≤count[i]`。",
+          "research_query": "site:arxiv.org Flamingo cross attention image preceding text token masked interleaved images media previous cross-attention | site:github.com mlfoundations open_flamingo only_attend_immediate_media text_time media_time cross attention",
+          "references": [
+            {
+              "title": "OpenFlamingo · MaskedCrossAttention 源码",
+              "url": "https://raw.githubusercontent.com/mlfoundations/open_flamingo/main/open_flamingo/src/helpers.py"
+            }
+          ]
+        },
+        {
+          "question": "生成第二个译词时，交叉注意力的 K、V 也要像自注意力那样追加一行吗？",
+          "answer": "完整原文已经编码好、模型处于推理模式时，交叉注意力的来源没有变化。第 ℓ 个解码层第一次用自己的投影把编码器输出变成 `Kℓ,Vℓ` 后就可保存。下一步把新译词对应的隐藏状态投影成一个新查询，与原先 S 个键算分，再读取这 S 个值即可。此时增长的是目标侧自注意力缓存。\n\n如果反复把整句原文追加进去，会白白扩大缓存，部分位置被重复加入时还会改变概率质量。通常各解码层投影参数不同，不能直接混用层间缓存。流式输入到达后若编码器重新计算了旧词的表示，也不能只追加新词，必须更新受影响的旧键值。",
+          "research_query": "site:github.com huggingface transformers modeling_bart is_cross_attention is_updated cross_attention_cache K V encoder hidden states",
+          "references": [
+            {
+              "title": "transformers/src/transformers/models/bart/modeling_bart.py at main · huggingface/transformers · GitHub",
+              "url": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/bart/modeling_bart.py"
+            }
+          ]
+        },
+        {
+          "question": "拿 32 个可学习向量去读 1024 个图像块，为什么就能把图像变成 32 个表示？把两路输入对调会怎样？",
+          "answer": "每个可学习向量产生一个查询，对 1024 个图像块分别打分，在这一行内归一化，再读回一份加权和。32 个查询就输出 32 份表示。它们可以在训练中学会提取不同线索，不要求每个查询固定负责一块区域，也不保证 32 个查询一定各不相同。图像块的位置编码决定了模型能否知道某个特征来自哪里。\n\n对调后每个图像块都变成提问者，它从 32 个向量里取信息，输出恢复为 1024 行。即使两种做法的分数元素数都是 32768，归一化方向和被加权的内容也不同。想让后续深层网络只处理短序列，就该让较短的那组向量做查询。",
+          "research_query": "site:arxiv.org Perceiver IO output queries cross attention length latent bottleneck different outputs",
+          "references": [
+            {
+              "title": "Perceiver IO: A General Architecture for Structured Inputs & Outputs",
+              "url": "https://arxiv.org/abs/2107.14795"
+            }
+          ]
+        },
+        {
+          "question": "把手写的分数计算换成 PyTorch 的 SDPA，为什么结果刚好都在看填充词？",
+          "answer": "这里的 `pad=True` 代表要忽略的列，函数式 SDPA 的布尔掩码却把 True 视作可以参与注意力。直接传过去就会把选择完全反过来。对至少有一个有效来源的样本，可以这样替换，传入的 k、v 先拆成 `[B,H,S,d]`。\n\n```python\nkeep = None if pad is None else (~pad)[:, None, None, :]\ny = torch.nn.functional.scaled_dot_product_attention(\n    q, self.split(k), self.split(v), attn_mask=keep,\n    dropout_p=0.0, is_causal=False)\n```\n\nSDPA 默认已做缩放，不要再把 q 除一次。若训练启用 dropout，评估时要显式传零。整条来源都无效的情况也要单独测试，保留主实现的零输出约定。",
+          "research_query": "site:docs.pytorch.org torch.nn.functional.scaled_dot_product_attention mask dropout_p is_causal non square upper left training",
+          "references": [
+            {
+              "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention"
+            }
+          ]
+        },
+        {
+          "question": "用官方多头注意力核对这份实现时，联合投影的参数该怎么拷？怎么让转置写反的错误暴露出来？",
+          "answer": "让目标宽度和来源宽度不同，这时参考层会分别保存三个投影。`Linear` 的权重布局是 `[输出,输入]`，手写的 KV 要沿第零维切开。再故意让 L 和 S 不等，各条样本的有效来源长度也不同。\n\n```python\ntorch.manual_seed(7)\nm = CrossAttention(12, 7, 3).double()\nr = nn.MultiheadAttention(12, 3, kdim=7, vdim=7,\n        batch_first=True, bias=False).double()\nwith torch.no_grad():\n    wk, wv = m.kv.weight.chunk(2, 0)\n    r.q_proj_weight.copy_(m.q.weight)\n    r.k_proj_weight.copy_(wk)\n    r.v_proj_weight.copy_(wv)\n    r.out_proj.weight.copy_(m.out.weight)\nx = torch.randn(2, 3, 12, dtype=torch.double)\nmem = torch.randn(2, 5, 7, dtype=torch.double)\npad = torch.arange(5)[None, :] >= torch.tensor([[2], [4]])\nref, _ = r(x, mem, mem, key_padding_mask=pad, need_weights=False)\ntorch.testing.assert_close(m(x, mem, pad), ref)\n```\n\n这里的两份实现读同一组参数和输入，所以逐元素比较才有意义。输出合头前忘记把头维和目标维换回来，即使形状凑巧匹配，数值也会偏离。",
+          "research_query": "site:docs.pytorch.org MultiheadAttention in_proj_weight q_proj_weight kdim vdim separate projections github pytorch",
+          "references": [
+            {
+              "title": "MultiheadAttention — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.MultiheadAttention"
+            }
+          ]
+        },
+        {
+          "question": "两份实现如果恰好都把掩码写反了，怎样不用参考层也能测出错误？",
+          "answer": "直接检验“无论怎么修改被遮住的来源，结果都不应改变”。再检查损失相对这些输入的梯度为零。因为同一个来源向量既生成键又生成值，这个试验同时检验了两条路径。沿用上一段的 `m、x、mem、pad`，在无 dropout 的条件下运行。\n\n```python\nmem.requires_grad_()\na = m(x, mem, pad)\nchanged = mem.detach().clone()\nchanged[pad] = 1e4\ntorch.testing.assert_close(a, m(x, changed, pad))\na.square().sum().backward()\nassert mem.grad[pad].eq(0).all()\nempty = torch.ones_like(pad)\nz = m(x, mem, empty)\nassert z.eq(0).all()\nm.zero_grad()\nmem.grad = None\nz.sum().backward()\nassert mem.grad.eq(0).all()\nassert all(torch.isfinite(p.grad).all() for p in m.parameters())\n```\n\n把补齐向量改成很大的有限数，比一直填零更容易暴露误读。还可以只留下一个有效词，此时所有查询都应读回它的值投影，再经过输出投影。用这个正例可以排除函数始终返回零却通过前面测试的情况。",
+          "research_query": "site:docs.pytorch.org torch autograd grad compare gradients masked_fill masked source differentiable derivative",
+          "references": [
+            {
+              "title": "torch.autograd.backward — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.autograd.backward.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org torch nn MultiheadAttention cross attention kdim vdim L S key padding mask | site:docs.pytorch.org scaled_dot_product_attention attn_mask True take part in attention shape broadcastable",
+      "references": [
+        {
+          "title": "MultiheadAttention — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.MultiheadAttention.html"
+        },
+        {
+          "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html"
+        }
+      ],
+      "spoken": "我把输入分成两路。目标序列 `x` 投影出 Q，来源序列 `mem` 投影出 K 和 V。每个目标位置都要在来源序列里选取信息，所以分数表是 `L×S`，沿来源长度 S 归一化，结果保留目标长度 L。两边输入特征数可以不同，点积只要求投影后的 Q、K 头宽相同。",
+      "detail": "下面让输出宽度等于目标宽度。`pad[b,s]=True` 表示来源位置不可见，假设输入有限、来源长度大于零。约定整条来源都是填充时输出零，因此这里的输出投影不带偏置。\n\n```python\nimport torch\nfrom torch import nn\n\nclass CrossAttention(nn.Module):\n    def __init__(self, dx, dm, h):\n        super().__init__()\n        if h <= 0 or dx % h:\n            raise ValueError(\"invalid head count\")\n        self.h, self.d = h, dx // h\n        self.q = nn.Linear(dx, dx, bias=False)\n        self.kv = nn.Linear(dm, 2 * dx, bias=False)\n        self.out = nn.Linear(dx, dx, bias=False)\n\n    def split(self, x):\n        b, t, _ = x.shape\n        return x.reshape(b, t, self.h, self.d).transpose(1, 2)\n\n    def forward(self, x, mem, pad=None):\n        b, l, dx = x.shape\n        s = mem.size(1)\n        if mem.size(0) != b or s == 0:\n            raise ValueError(\"invalid source\")\n        q = self.split(self.q(x))\n        k, v = self.kv(mem).chunk(2, dim=-1)\n        z = q @ self.split(k).transpose(-2, -1) * self.d**-0.5\n        if pad is not None:\n            if pad.shape != (b, s) or pad.dtype != torch.bool:\n                raise ValueError(\"expected bool [B, S]\")\n            mask = pad[:, None, None, :]\n            z = z.masked_fill(mask, -torch.inf)\n            z = z.masked_fill(mask.all(-1, keepdim=True), 0.)\n        a = z.softmax(-1)\n        if pad is not None:\n            a = a.masked_fill(mask, 0.)\n        y = a @ self.split(v)\n        return self.out(y.transpose(1, 2).reshape(b, l, dx))\n```\n\n例如 `x=[2,3,12]`、`mem=[2,5,7]`、3 个头，分数形状为 `[2,3,3,5]`。每行读完五个候选位置后得到四维向量，拼回三个头就是 `[2,3,12]`。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q52965",
+        "local:Q53760",
+        "infra:IG004-Q10"
+      ]
+    },
+    {
+      "prompt": "多头注意力和单头注意力的计算量与显存开销怎么比？请把输入投影、注意力和输出投影都算进去，说明你固定了哪些维度。",
+      "title": "单头和多头的计算量与显存账",
+      "probes": [
+        {
+          "question": "大家总说注意力是平方开销。宽度 4096、长度 2048 时，这部分已经比四个线性投影更贵了吗？",
+          "answer": "把两个矩阵乘的 FLOPs 和四个投影相除就能看出量级。对完整方阵，`4BT²D / (8BTD²)=T/(2D)`，代入后等于 1/4。因此只看这六次矩阵乘，分数计算和读值加起来占五分之一。长度增加到 8192，二者才在这个口径下持平。\n\n这解释了为什么短序列把分数计算加快一倍，整层速度可能只变一点。即使假设耗时完全按 FLOPs 分配，其余部分不变，理想加速也只有 `1/(0.8+0.2/2)≈1.11` 倍。实际还要考虑内存流量和 softmax，整块 Transformer 还包含前馈网络，不能把这里的五分之一直接当作实测时间。",
+          "research_query": "site:arxiv.org transformer attention projection FLOPs 8 b s h squared 4 b s squared h sequence length cost megatron",
+          "references": [
+            {
+              "title": "Efficient Transformers: A Survey",
+              "url": "https://arxiv.org/pdf/2009.06732#page=5"
+            }
+          ]
+        },
+        {
+          "question": "因果掩码挡掉将近一半位置，算量报表里能把整层 FLOPs 直接除以二吗？",
+          "answer": "长度 T 的每一行分别能读 1 到 T 个位置，合计 `T(T+1)/2` 对。只计算有效配对时，注意力的两次乘法需要 `2BDT(T+1)` FLOPs。四个线性投影依然对所有词元做一遍，`8BTD²` 这项没有减半。比如 T 为 4，实际可见的是 10 对，连分数部分都还占完整方阵的 62.5%。\n\n还要问实现有没有跳过被挡掉的配对。先算完整方阵再填负无穷，矩阵乘几乎没省。分块实现能跳过整个上三角区域中的块，但跨对角线的块可能仍做完整块乘法。报告理论有效 FLOPs 和算子真实执行量时应讲清这层差别。",
+          "research_query": "site:arxiv.org FlashAttention-2 causal masking skip half blocks triangular FLOPs speedup",
+          "references": [
+            {
+              "title": "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+              "url": "https://arxiv.org/abs/2307.08691"
+            }
+          ]
+        },
+        {
+          "question": "为什么在一个库里把头数翻倍，参数量没变，换一个库却也跟着翻倍了？",
+          "answer": "先查接口里的维度参数指总宽度还是单头宽度。以 Keras 的 `MultiHeadAttention` 为例，`key_dim` 指每头的键和查询宽度，默认值宽度也跟着它走。输入输出都保持 512 维、`key_dim=64` 时，8 头的内部宽度为 512，16 头则为 1024。忽略偏置，四个投影的权重数从 `4×512×512` 增至 `4×512×1024`。\n\n如果目标是在相同参数预算下试 16 个头，就应把每头宽度改成 32。还有一种实验连残差宽度也从 512 涨到 1024，此时投影矩阵的两条边一起变长，参数量会变成四倍。只报头数不足以复现实验。",
+          "research_query": "site:keras.io MultiHeadAttention key_dim per head output_shape input query feature dim value_dim num_heads",
+          "references": [
+            {
+              "title": "MultiHeadAttention layer",
+              "url": "https://keras.io/api/layers/attention_layers/multi_head_attention/"
+            }
+          ]
+        },
+        {
+          "question": "交叉注意力只有 16 个查询，却有 4096 个来源位置。这时缩短查询能省掉绝大部分计算吗？",
+          "answer": "先假设两边宽度都是 D，所有投影都现算。目标长度 L 决定 Q 和输出投影，二者共 `4BLD²`。来源长度 S 决定 K、V 投影，共 `4BSD²`。两次注意力矩阵乘才是由长度乘积决定的 `4BLSD`。把 16 个查询减成 8 个，来源的 4096 行投影一行也不会少。\n\n例如 D 等于 1024，注意力乘法和来源投影的算量比为 `L/D=1/64`，第一次读入来源时后者会很突出。但若同一份来源连续被使用很多轮，缓存了各层的 K、V，后续每轮就能省掉这项。对比节省比例前要区分首次编码和复用期间的开销。",
+          "research_query": "site:docs.pytorch.org MultiheadAttention source target shape kdim vdim cross attention L S keys values",
+          "references": [
+            {
+              "title": "MultiheadAttention — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.MultiheadAttention.html"
+            }
+          ]
+        },
+        {
+          "question": "32 个查询头只配 8 个 KV 头，能把多头注意力的每一项开销都降到四分之一吗？",
+          "answer": "设 32 个查询头各宽 d，`D=32d`，8 个 KV 头只投影到 `D/4`。K、V 权重和持久缓存都变为原来的四分之一，Q 和输出矩阵仍为 `D×D`。四个投影合计从 `4D²` 个权重变成 `2.5D²`，实际保留了 62.5%，并没有降到 25%。\n\n每组四个查询共享一套键和值，但四个查询向量不同，仍然各自算分、归一化、读值。分数表的头维仍是 32，两次注意力矩阵乘的有效 FLOPs 基本不变。若内核能把同一份 K、V 读入片上后供四个查询使用，解码时还有机会减少显存流量，这部分与参数量要分开算。",
+          "research_query": "site:arxiv.org GQA grouped query attention key value heads fewer parameters attention query memory bandwidth",
+          "references": [
+            {
+              "title": "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints",
+              "url": "https://arxiv.org/abs/2305.13245"
+            }
+          ]
+        },
+        {
+          "question": "同样 4096 个有效词元，一条长句和四条各 1024 的短句算量能差多少？拼到一起训练又怎样？",
+          "answer": "忽略补齐，四个投影都处理 4096 行，算量一样。完整自注意力的配对数却从 `4096²` 变成 `4×1024²`，只有四分之一，因为短句之间不需要相互读值。一般地，变长批次的有效配对数是 `ΣᵢTᵢ²`，若统一补齐后跑普通稠密内核，就可能实际计算 `B×Tmax²` 对。\n\n把短句串在一个张量里能节省填充，但必须把序列边界交给算子。例如累计长度 `[0,1024,2048,3072,4096]` 让变长内核分别计算四个块。仅仅在一张 4096 的大方阵上补块对角掩码，语义可以正确，配对计算却可能一点没少。",
+          "research_query": "site:docs.nvidia.com transformer engine packed sequences attention sum of squares seqlen padding variable sequences",
+          "references": [
+            {
+              "title": "bridge.data.megatron_mimo.sequence_pack — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/latest/apidocs/bridge/bridge.data.megatron_mimo.sequence_pack.html"
+            }
+          ]
+        },
+        {
+          "question": "训练时只看前向结束留下的张量，哪些保存下来最占空间？如果只能重算一部分，会先选什么？",
+          "answer": "在显式注意力里，后向计算 `dV=PᵀdY` 要用到概率 P，softmax 求导也依赖归一化结果。若使用 dropout，还可能保存相应的掩码和丢弃后的概率。每份大小都与 `BHT²` 成正比。以头宽 64、长度 4096 为例，一份概率元素数与整个 Q 的比值就是 `T/d=64`，两者精度相同时字节数也相差 64 倍。\n\n因此优先考虑不保存这些大方阵，保留 Q、K、V 和必要的行统计量，在后向分块重建概率。若带随机丢弃，还得能重现原先的随机选择。对于已经采用融合内核的模型，先看实际保留的张量，再决定是否值得重复检查点里的投影计算。",
+          "research_query": "site:arxiv.org reducing activation recomputation large transformer models attention saved activations softmax dropout heads memory 5asb",
+          "references": [
+            {
+              "title": "Reducing Activation Recomputation in Large Transformer Models",
+              "url": "https://arxiv.org/abs/2205.05198"
+            }
+          ]
+        },
+        {
+          "question": "计算量公式把 softmax 放在次要项，为什么拆出很多窄头以后，它反倒可能成为瓶颈？",
+          "answer": "对一个查询和一个键的配对，每头要用大约 `4d` 次浮点运算完成点积与读值，此外还要为一个分数做最大值比较、指数、求和与缩放。把头宽从 128 减到 32，固定总宽度，矩阵乘的总工作量不变，参与归一化的分数却多了四倍。每一份分数能分摊的乘加工作变少了。\n\n硬件执行这些工作的速度也不同。低精度矩阵乘常走 Tensor Core，指数、行规约和线程间同步用的是其他执行资源。即使把指数粗略记作一次操作，它的时间也不等于一次矩阵乘加。要判断哪个因素主导，可以对照内核里矩阵指令占比、规约等待和分块形状的变化。",
+          "research_query": "site:arxiv.org FlashAttention 2 non matmul FLOPs expensive rescaling softmax max reduce tensor cores",
+          "references": [
+            {
+              "title": "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+              "url": "https://arxiv.org/abs/2307.08691"
+            }
+          ]
+        },
+        {
+          "question": "同样的乘加量放到四张卡上，为什么八个头通常比一个宽头更容易拆？",
+          "answer": "八个头能按完整的头切成四份，每张卡通过列并行的 QKV 投影生成两个头。每个头的匹配维度和来源位置在本卡都齐全，所以算分、softmax 和读值都能独立完成。输出投影按输入通道切开，各卡生成对完整输出的部分贡献，最后把这些贡献相加即可。\n\n若把一个宽头直接沿匹配维切给四张卡，每张卡只得到点积的一部分。在应用非线性的 softmax 前，需要先合并这些部分分数。朴素做法可能要通信一张 `B×T×T` 的表。单头也能按查询位置等方式并行，但数据摆放和所需通信就不同了。",
+          "research_query": "site:docs.nvidia.com tensor parallel attention head number divided by tensor parallel size column parallel row parallel megatron core attention | site:arxiv.org Megatron-LM self attention partitioning local attention heads output projection all reduce",
+          "references": [
+            {
+              "title": "Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism",
+              "url": "https://arxiv.org/pdf/1909.08053"
+            }
+          ]
+        },
+        {
+          "question": "我把手写注意力换成融合算子后，Profiler 显示的 FLOPs 少了一大截，能说明分头减少了运算吗？",
+          "answer": "先核对统计工具认识哪些算子。PyTorch 的 `with_flops` 根据特定算子的输入形状估算，显式写成两次矩阵乘时可能都被计入，改成一个融合注意力调用后，内部乘法未必会被分别列出来。此时表格少了一行，不等于设备少做了那些点积。\n\n我会用同样的 B、T、D、因果设置手算有效配对数，确认是否真跳过了填充或上三角，再看两次运行选中的内核。若数学工作量一致，耗时下降同时显存读写量也降低，就更符合减少中间张量搬运的解释。报告时把理论有效 FLOPs、工具覆盖到的 FLOPs 和实测时间分开列。",
+          "research_query": "site:docs.pytorch.org torch profiler with_flops specific operators matrix multiplication attention fused operators benchmark cuda events",
+          "references": [
+            {
+              "title": "Automatic differentiation package - torch.autograd — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/autograd.html?highlight=detect_anomaly"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org attention is all you need total computational cost similar single-head dimension multi-head O n2 d projection | site:docs.nvidia.com attention num attention heads quadratic sequence memory activations self attention sequence parallelism 5 attention",
+      "references": [
+        {
+          "title": "Attention Is All You Need",
+          "url": "https://arxiv.org/abs/1706.03762"
+        },
+        {
+          "title": "Attention Is All You Need! — Transformer Engine 2.8.0 documentation",
+          "url": "https://docs.nvidia.com/deeplearning/transformer-engine-releases/release-2.8/user-guide/examples/attention/attention.html"
+        }
+      ],
+      "spoken": "同一条序列、同一层，先约定模型宽度是 D，H 个头各宽 `d=D/H`，乘加计两次浮点运算。这样拆头只改变了矩阵的形状，四个投影和两次注意力矩阵乘的总浮点运算数都不变。增加的是每个查询要单独归一化的行数，以及显式保存分数时需要的空间。",
+      "detail": "对批量 B、长度 T 的稠密自注意力，Q、K、V 和输出四个 `D×D` 投影共 `8BTD²` FLOPs。一个头的 `QKᵀ` 用 `2BT²d`，用概率乘 V 又是 `2BT²d`，合计 `4BHT²d=4BT²D`。另外 softmax 要处理 `BHT²` 个元素，指数、规约和访存开销没有算进上述矩阵乘。\n\n只看前向张量，四组权重共 `4D²` 个元素，QKV 共 `3BTD` 个，显式分数为 `BHT²` 个。是否保存概率、是否分块和是否需要反向会改变峰值。若固定的是每头宽度 d，增加头数让内部宽度 `Hd` 同时增大，之前的等量结论就不成立。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q53376"
+      ]
+    },
+    {
+      "prompt": "Q、K、V 投影并拆成多个头后，为什么通常还要做 `transpose(1, 2)`？它改变了哪些元素的对应关系，是否真的搬动了数据？",
+      "title": "分头后为什么要交换序列轴和头轴",
+      "probes": [
+        {
+          "question": "我能把投影结果直接 `view(B,H,T,d)`，省掉中间的转置吗？你能举个形状完全正确却算错的例子吗？",
+          "answer": "取一个样本，两个词、两个头、每头两个通道。投影结果按词连续存储，第一行是 `[0,1,2,3]`，第二行是 `[4,5,6,7]`。第零个头应该拿每个词的前两个数，也就是 `[[0,1],[4,5]]`。直接按 `[1,2,2,2]` 连续切块，第零个头却拿到 `[[0,1],[2,3]]`，把第一个词的另一个头当成了第二个词。\n\n因为 H 和 T 都等于 2，连打印形状都看不出错。普通 `view` 只能按现有的逻辑顺序重解释元素。除非上游已经按头优先的顺序写好数据，否则要通过换轴来表达原有下标与新下标的对应。",
+          "research_query": "site:docs.pytorch.org torch.Tensor.view shape stride contiguous order transpose example view different order",
+          "references": [
+            {
+              "title": "torch.Tensor.view — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/2.15/generated/torch.Tensor.view.html"
+            }
+          ]
+        },
+        {
+          "question": "原张量是连续的 `[2,3,4,5]`，换轴后某个头要读下一个词，内存指针该往后挪多少？",
+          "answer": "把四维依次解释为批、词、头、通道。连续布局的步长是 `(60,20,5,1)`，同一个词占 `4×5=20` 个元素。交换词和头后，形状是 `[2,4,3,5]`，步长也跟着换成 `(60,5,20,1)`。因此同一个头换到下一个词，仍然跨 20 个元素。若是半精度，每个元素两字节，就跨 40 字节。\n\n拿下标 `[1,2,1,3]` 检查，假设存储起点偏移为零，元素地址偏移是 `60+2×5+20+3=93`。转置前查 `[1,1,2,3]` 也得到 93。算子读非连续张量时，必须按实际步长算地址，不能只根据新形状猜连续步长。",
+          "research_query": "site:docs.pytorch.org torch Tensor stride jump go from one element next memory storage_offset",
+          "references": [
+            {
+              "title": "torch.Tensor.stride — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.Tensor.stride.html"
+            }
+          ]
+        },
+        {
+          "question": "注意力算完要合头，`transpose` 后调用 `view` 报错，换成 `reshape` 就跑通了。它偷偷做了什么？",
+          "answer": "假设算子输出是连续的 `[B,H,T,d]`。换成 `[B,T,H,d]` 后，最后两维步长是 `(T×d,1)`。要把它们无拷贝合成一维，非退化情形要求相邻两个头的起点相差 d。现在相差 `T×d`，中间隔着其他词的数据，`view` 无法用一个固定步长描述这个新轴。\n\n`reshape` 遇到这种不兼容就允许先复制，再给出所需形状。主动写 `transpose(...).contiguous().view(...)` 也能明确表达这次整理。若内核原本返回的步长恰好能在换轴后直接合头，`reshape` 又可能零拷贝，所以要检查实际输出布局，不能一概断言。",
+          "research_query": "site:docs.pytorch.org torch reshape returns view possible copy contiguous Tensor Views reshape flatten",
+          "references": [
+            {
+              "title": "torch.reshape — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.reshape"
+            }
+          ]
+        },
+        {
+          "question": "相同的换轴代码，在单词元解码时 `is_contiguous()` 为真，处理整段提示词时却为假，怎么解释？",
+          "answer": "长度为 1 的维度没有第二个合法下标，沿这条维度跨多少元素都不会真正发生。对原先连续的 `[B,1,H,d]`，换成 `[B,H,1,d]` 后，忽略长度为 1 的轴，剩下的批、头、通道仍是连续的。此时再调用默认的 `contiguous()` 可以直接返回原张量。\n\n当 T 和 H 都大于 1，固定头再读下一个词通常要跨过其他头，整体就不再连续。还有一个容易漏掉的条件是上游存储方式。若 Q 是从联合 QKV 缓冲区切出的窄视图，不同样本之间可能隔着 K、V，即使 T 为 1，也不能只凭形状判定连续。",
+          "research_query": "site:docs.pytorch.org torch contiguous returns self tensor memory format storage data_ptr contiguous check",
+          "references": [
+            {
+              "title": "torch.Tensor.contiguous — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.Tensor.contiguous.html"
+            }
+          ]
+        },
+        {
+          "question": "同样是联合 QKV 投影，`[B,T,3,H,d]` 和 `[B,T,H,3,d]` 能靠改个 `view` 互相切换吗？",
+          "answer": "拿两个头为例，前一种排法在每个词内依次写 `Q₀,Q₁,K₀,K₁,V₀,V₁`，后一种写 `Q₀,K₀,V₀,Q₁,K₁,V₁`。把相同的存储直接解释成后一种，读取第零头的 K 时就会读到第一头的 Q。联合投影矩阵的输出行顺序决定了哪种解释才正确，偏置也得采用相同顺序。\n\n转换逻辑布局可以交换 3 和 H 这两轴，若消费方要求物理连续再做整理。也可以在加载权重时一次性重排输出行。比如 FlashAttention 的 QKV 打包接口约定三路在头维之前，喂入前应先对齐这个约定，再谈能否省去拆分和拼接。",
+          "research_query": "site:github.com Dao-AILab flash-attention flash_attn_qkvpacked_func qkv shape batch seqlen 3 nheads headdim",
+          "references": [
+            {
+              "title": "flash-attention/README.md at main · Dao-AILab/flash-attention · GitHub",
+              "url": "https://github.com/Dao-AILab/flash-attention/blob/main/README.md?plain=1"
+            }
+          ]
+        },
+        {
+          "question": "如果代码里完全不写 `transpose`，能直接从 `[B,T,H,d]` 算出正确的多头注意力吗？",
+          "answer": "可以用 `einsum` 把每个下标的去向写出来。令 t 是目标位置，s 是来源位置，h 是头，d 是匹配通道，v 是值通道。第一步保留 t 和 s，只把重复的 d 求和。第二步保留 t 和 v，把来源位置 s 求和。\n\n```python\nz = torch.einsum(\"bthd,bshd->bhts\", q, k)\np = (z * q.size(-1)**-0.5).softmax(dim=-1)\ny = torch.einsum(\"bhts,bshv->bthv\", p, v)\n```\n\n这个无掩码版本很适合当作小张量的参考答案。下标顺序清楚，连合头前想要的 `[B,T,H,v]` 也直接写出来了。底层实现仍可能选择换轴、复制或批量矩阵乘，不能从源码里少写一次转置就推断速度更快。",
+          "research_query": "site:docs.pytorch.org torch einsum equation batch dimension transpose output subscript order matrix multiplication",
+          "references": [
+            {
+              "title": "torch.einsum — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.einsum.html"
+            }
+          ]
+        },
+        {
+          "question": "换成 `[B,H,T,S]` 的分数后，我传入 `[B,T,S]` 的掩码，为什么只有某些批量大小能跑通？",
+          "answer": "广播从最右边开始对齐。`[B,T,S]` 实际会被当成 `[1,B,T,S]`，这个 B 正好去对齐分数的头数 H。两者不同且都大于 1 时通常会报错。更麻烦的是批量碰巧等于头数，代码顺利执行，却把第 b 个样本的掩码分给了每条样本的第 b 个头。\n\n每条样本一张、所有头共用的掩码应显式写成 `mask[:,None,:,:]`，得到 `[B,1,T,S]`。只有来源列需要屏蔽时用 `[B,1,1,S]`。测试时除了让 B 和 H 取不同值，也要故意取相同值，再让两条样本分别屏蔽相反的列，检查每个头实际读了哪里。",
+          "research_query": "site:docs.pytorch.org broadcasting semantics tensor trailing dimensions torch broadcast mask attention B H T S",
+          "references": [
+            {
+              "title": "Broadcasting semantics — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/broadcasting.html?highlight=broadcasting"
+            }
+          ]
+        },
+        {
+          "question": "分组查询里把两个 KV 头扩成八个，先 `expand` 再 `reshape` 一定不占新内存吗？",
+          "answer": "从 `[B,2,S,d]` 在头后插入大小为 1 的组内维，再扩成 `[B,2,4,S,d]`，新增这一维的步长可以是零。四个查询头通过同一个地址读同一套键，此时没有真的存四份。问题出在想把 2 和 4 合并成一个连续编号的 8 头维度。\n\n新头编号依次应引用 `0,0,0,0,1,1,1,1`。相邻头的地址有时不动，有时跨过一整套键，无法用一个固定的步长表达。普通 `reshape` 在这种情况下通常会复制。要真正避免展开，可以保留组维做广播计算，或让支持分组查询的内核根据查询头编号直接找对应的 KV 头。",
+          "research_query": "site:docs.pytorch.org torch.Tensor.expand stride 0 repeat interleave gqa memory allocation",
+          "references": [
+            {
+              "title": "torch.Tensor.expand — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.Tensor.expand.html"
+            }
+          ]
+        },
+        {
+          "question": "我打印出 Q 和 K 的 `data_ptr()` 不同，这能证明它们已经各自拷贝了一份吗？",
+          "answer": "它只能说明这两个张量第一个元素的地址不同。联合投影结果若是连续的 `[B,T,3,H,d]`，沿第三个轴取出 Q 和 K，K 的第一个元素本来就比 Q 晚 `H×d` 个元素。二者完全可以共享同一个底层缓冲区，只有起点偏移和后续可访问的元素集合不同。\n\n对于普通稠密张量，我会一起看 `untyped_storage().data_ptr()`、`storage_offset()` 和 `stride()`。前者比较存储起点，偏移量以元素计，配合每个元素的字节数就能还原实际地址。共享一块存储不一定意味着两个视图访问的元素重叠，也不能靠最终地址判断计算中途是否申请过临时空间。",
+          "research_query": "site:docs.pytorch.org torch.Tensor.storage_offset untyped_storage data_ptr tensor same storage offset",
+          "references": [
+            {
+              "title": "torch.Tensor.storage_offset — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.Tensor.storage_offset.html"
+            },
+            {
+              "title": "torch.Storage — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/storage"
+            }
+          ]
+        },
+        {
+          "question": "我只改了转置前的张量，为什么反向传播却提示转置后的 Q 已经被原地修改？",
+          "answer": "转置视图和原张量共享数据。设 `q=x.transpose(1,2)`，损失是 `q.square().sum()`，求导时需要前向那一刻的 q 才能算出 `2q`。如果在求导前改写 x，q 看到的数值也会一起改变。自动求导系统保存了版本信息，发现所需张量已被更改就可能报错。\n\n`no_grad()` 只能停止记录这次操作，无法把共用的存储分开。需要保留原值时，可以用非原地表达式，或在明确需要独立写入的分支上使用 `clone()`。`detach()` 仍可共享数据，`contiguous()` 在原本连续时也可能返回自身，都不能当成无条件复制。",
+          "research_query": "site:docs.pytorch.org autograd in place operations view transpose backward version counter saved tensors gradients",
+          "references": [
+            {
+              "title": "Autograd mechanics — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/notes/autograd.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org torch transpose stride shares storage view tensor strided | site:docs.pytorch.org torch matmul batched first N-2 dimensions last two matrix",
+      "references": [
+        {
+          "title": "torch.transpose — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/generated/torch.transpose.html"
+        },
+        {
+          "title": "torch.matmul — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/generated/torch.matmul.html?highlight=torch+matmul"
+        }
+      ],
+      "spoken": "拆头后每个词的所有头还排在一起，形状是 `[B,T,H,d]`。我希望每个头在整段序列上独立做注意力，就把它换成 `[B,H,T,d]`。PyTorch 的批量矩阵乘把最后两维当矩阵，把前两维当批次。这样固定样本和头以后，手里恰好是一张 `T×d` 的表。",
+      "detail": "令 `q[b,t,h,c]` 表示第 t 个词、第 h 个头的第 c 个通道。转置后 `qt[b,h,t,c]=q[b,t,h,c]`，数值没变，变的是下标含义。普通稠密张量的这次转置只调整形状和步长，仍然引用同一块存储。接着把 K 的最后两轴再换一次，`qt @ kt.transpose(-2,-1)` 得到 `[B,H,T,T]`。\n\n如果直接拿 `[B,T,H,d]` 去做同样的最后两维乘法，算出来的是 `[B,T,H,H]`，变成了同一词内部各头之间的相似度。底层算子若本来就接收序列轴在前的布局，完全可以省掉显式的换轴操作。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q54542"
+      ]
+    },
+    {
+      "prompt": "请实现一个数值稳定的缩放点积注意力函数。半精度输入、特别大的分数和一整行都被屏蔽时，怎样避免结果出现 NaN？",
+      "title": "实现数值稳定的缩放点积注意力",
+      "probes": [
+        {
+          "question": "既然减掉行最大值已经能防止指数溢出，为什么还得除以根号 d？",
+          "answer": "平移一行不会改变任意两个分数的差。若两个候选的分数是 1000 和 990，减去最大值后就是 0 和 −10，前者概率依旧超过 0.9999。除以 10 则把分差缩到 1，前者概率约为 0.731，梯度也会明显不同。这是两种操作解决的不同问题。\n\n在每个分量独立、零均值、单位方差的简化假设下，点积里 d 项的方差相加得到 d，典型波动尺度是 `√d`。除以这个尺度可以缓和头宽增加引起的过早饱和。训练后的 Q、K 可能相关，范数也会变，这个推导并不保证所有行的分数方差永远等于 1。",
+          "research_query": "site:arxiv.org attention is all you need sqrt dk dot product variance softmax gradients independent footnote keys queries",
+          "references": [
+            {
+              "title": "Attention Is All You Need · §3.2.1 与脚注 4",
+              "url": "https://arxiv.org/pdf/1706.03762"
+            }
+          ]
+        },
+        {
+          "question": "先算 `Q @ K.T` 再除以 8，和先把 Q 除以 8 再乘，在 FP16 里能差到什么程度？",
+          "answer": "让头宽为 64，Q 和 K 的分量全是 40。未经缩放的点积为 `64×40×40=102400`，超出 FP16 最大有限值 65504。如果中间矩阵先以 FP16 写出，即使乘法内部用 FP32 累加，这一步也可能得到正无穷。后续再除以 8 仍是无穷，转成 FP32 也找不回原值。\n\n若先把 Q 除以 8，点积结果就是 12800，可以表示。也可以让中间矩阵保持 FP32，缩放完成后再做下一步。提前缩放对这个例子有效，但特别小的分量可能丢失精度，所以高精度参考实现仍有必要，不能把运算顺序当成通用的范围保证。",
+          "research_query": "site:docs.nvidia.com mixed precision training fp16 maximum 65504 overflow accumulator single precision output",
+          "references": [
+            {
+              "title": "Train With Mixed Precision",
+              "url": "https://docs.nvidia.com/deeplearning/performance/mixed-precision-training/"
+            }
+          ]
+        },
+        {
+          "question": "我已经对 Q 和 K 调了 `.float()`，开着自动混合精度时，矩阵乘为什么还会输出半精度？",
+          "answer": "自动混合精度按运算选择执行类型。比如在 CUDA 的 FP16 autocast 区域内，符合条件的矩阵乘可以把传入的 FP32 张量再转成 FP16。只在调用前打印 `q.float().dtype`，看到的是入参类型，无法说明分数矩阵以什么类型写回。内部累加精度又是另一件事。\n\n调试时把点积、归一化和读值包在局部 `autocast(...,enabled=False)` 里，并显式把从外层传进来的半精度张量升精度。再检查点积的实际返回类型和有限性。若异常在进入该区域前已出现，就要继续向前查生成 Q、K 的线性投影，晚一步转型无法恢复溢出的数。",
+          "research_query": "site:docs.pytorch.org torch amp autocast disabled subregion float32 input float16 matmul cuda op eligibility",
+          "references": [
+            {
+              "title": "Automatic Mixed Precision package - torch.amp — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/amp.html?highlight=mixed+precision"
+            }
+          ]
+        },
+        {
+          "question": "我写了 `where(den>0, w/den, 0)`，输出看起来全对，反向为什么还有 NaN？",
+          "answer": "作为 `where` 的参数，`w/den` 已经先执行了。空行上 w 和分母都是零，于是计算图里留下 `0/0`。前向选到另一个分支，肉眼看到的是零。反向给未选分支传回零梯度，也无法保证除法的梯度公式是有限的，仍可能遇到零除零。\n\n应当在运算之前构造安全的分母，例如 `safe_den=torch.where(has_key,den,1.)`，再算 `w/safe_den`。同样的思路也适用于行最大值，先替换空行的负无穷，再去做减法。测试时要真正对损失调用反向传播，分别看 Q、K、V 的梯度，单看输出没有异常还不够。",
+          "research_query": "site:docs.pytorch.org autograd division by zero where masking before division gradients NaN",
+          "references": [
+            {
+              "title": "Autograd mechanics — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/autograd"
+            }
+          ]
+        },
+        {
+          "question": "被遮住的缓存槽里原本有 NaN，既然权重已经是零，为什么结果还会被污染？",
+          "answer": "分数掩码控制的是某个位置分到多少权重，普通稠密矩阵乘仍会访问 V 的每一行。即使概率是 `[1,0]`，若值向量是 `[3,NaN]`，加权求和里仍会出现 `0×NaN`，得到的结果可能就是 NaN。K 的异常还可能在反向计算 Q 的梯度时通过类似路径传播。\n\n对于已知无效的存储槽，应保证不会把未初始化的数据当成有效输入。可以在写缓存时填入有限值，或利用真正跳过这些槽的索引布局。只有确认某个位置对所有查询都无效时才能整行清掉它。若有效位置已出现异常，要找到首次产生它的算子，统一替换成零会掩盖错误。",
+          "research_query": "site:docs.pytorch.org torch masked_fill attention NaN values propagation zero times nan numerical accuracy nonfinite matmul",
+          "references": [
+            {
+              "title": "Numerical accuracy — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/notes/numerical_accuracy.html"
+            }
+          ]
+        },
+        {
+          "question": "长序列分块算，后一块的最大分数突然大了 20，前面累加的权重和输出要怎么变？",
+          "answer": "保存旧最大值 m、以它为基准的指数和 l，以及尚未除以 l 的加权值和 u。新最大值变成 `m′=m+20` 时，所有旧项原来是 `exp(s−m)`，现在应改为 `exp(s−m′)`，所以 l 和 u 都要乘 `exp(−20)≈2.06×10⁻⁹`。随后把新块按 m′ 算出的两份和加进来，最后再取 `u/l`。\n\n如果只更新分母，旧值会被错误放大。若保存的是已归一化输出，就要先乘旧的 l 才能恢复分子。整块都被遮住时可以跳过该块，第一块有效数据到来前单独维护空状态，避开两个负无穷相减的情况。",
+          "research_query": "site:arxiv.org online normalizer calculation softmax denominator maximum long sequence blocks exact attention rescale",
+          "references": [
+            {
+              "title": "Online normalizer calculation for softmax",
+              "url": "https://arxiv.org/abs/1805.02867"
+            }
+          ]
+        },
+        {
+          "question": "最大值减完以后，每个指数都不超过 1。长度 65536 的一行，分母还可能溢出吗？",
+          "answer": "让 65536 个键的分数全部相等。减完最大值每个指数都是 1，精确和为 65536。单个项当然安全，但若把这个和写成 FP16，就超过了 65504 的最大有限值。即使用宽精度累加，最后再把分母转回半精度，问题也可能出在这次写回。\n\n可以用 `w.sum(-1,keepdim=True,dtype=torch.float32)` 保留宽精度分母，并在归一化及乘 V 时继续使用它。这个例子的正确概率是每个位置 `1/65536`，值向量若都相同，输出就应等于该值。用这个简单性质做长序列回归测试，比只检查程序是否报溢出更容易发现整行悄悄变零的错误。",
+          "research_query": "site:docs.pytorch.org softmax dtype prevent overflows fp16 long sequence summation precision upcast torch.sum",
+          "references": [
+            {
+              "title": "torch.sum — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.sum.html"
+            }
+          ]
+        },
+        {
+          "question": "干脆把每个 Q、K 都归一化为单位向量，点积最大只有 1，能直接替换原来的缩放吗？",
+          "answer": "归一化后匹配分数变成余弦相似度，向量长度携带的信息也被移除了。若不引入额外尺度，即使某个键达到 1、其余全是 −1，S 个候选中最高概率也只有 `e²/(e²+S−1)`。当 S 为 1024 时还不到 0.8%，很难实现只从一个位置读值的尖锐分布。再除以根号 d 会更平坦。\n\nQKNorm 的做法是配合可学习的尺度，让模型能调整分布的尖锐程度，实际归一化还要保护接近零的范数。这属于改变注意力参数化的训练选择。拿一个普通点积模型，推理时直接改成余弦匹配，即使数值更规整，语义也会变。",
+          "research_query": "site:arxiv.org Query Key Normalization transformers scaled cosine attention learnable scale length softmax saturation",
+          "references": [
+            {
+              "title": "Query-Key Normalization for Transformers",
+              "url": "https://arxiv.org/abs/2010.04245"
+            }
+          ]
+        },
+        {
+          "question": "模型给注意力分数加了 `c·tanh(s/c)` 的软上限，能不能先把未来位置填成负无穷，再一起做这个变换？",
+          "answer": "这样会把被挡住的位置重新变成有限分数。因为 `tanh(−∞)=−1`，原本的负无穷会变成 `−c`。假如合法位置的原始分数也非常负，经过同一个函数后接近 `−c`，被遮住的词就可能分到与合法词几乎相等的权重，因果性被破坏。\n\n应先按模型定义处理有效分数，再在 softmax 前落实可见性限制，或让内核彻底排除无效项。空行仍要单独约定。软上限也会改变有效分数之间的间隔，和减去一个共同常数的效果不同。复现带这项设计的权重时，要核对上限、缩放和掩码的先后次序。",
+          "research_query": "site:arxiv.org transformer attention softmax LSE sink logit soft capping gemma 2 tanh logits attention cap | site:github.com huggingface transformers gemma2 attention softcapping tanh attention_mask attn_weights",
+          "references": [
+            {
+              "title": "Gemma 2 · Logit soft-capping",
+              "url": "https://arxiv.org/pdf/2408.00118"
+            }
+          ]
+        },
+        {
+          "question": "怎么用一个很小的例子同时测普通行、空行和只有一个可见键的行，还能发现反向传播写错了？",
+          "answer": "用三行掩码分别表达这三种情况。第一行能检查非平凡的归一化，第二行输出及它对所有输入的梯度应为零，第三行则必须原样返回唯一可见的值。再用双精度有限差分核对整个函数的导数。\n\n```python\ntorch.manual_seed(1)\nq, k, v = [torch.randn(1, 1, 3, 2, dtype=torch.double,\n                      requires_grad=True) for _ in range(3)]\nkeep = torch.tensor([[True, True, False],\n                     [False, False, False],\n                     [False, False, True]])\nf = lambda a, b, c: safe_attention(a, b, c, keep)\nassert torch.autograd.gradcheck(f, (q, k, v))\ny = f(q, k, v)\nassert y[..., 1, :].eq(0).all()\ntorch.testing.assert_close(y[..., 2, :], v[..., 2, :])\ngrads = torch.autograd.grad(y[..., 1, :].sum(), (q, k, v))\nassert all(g.eq(0).all() for g in grads)\n```\n\n这里特意只对空行求一次梯度，避免其他有效行给同一组 K、V 贡献的梯度干扰判断。半精度的范围问题应另用大数样例测试，有限差分本身对舍入很敏感。",
+          "research_query": "site:docs.pytorch.org torch.autograd.gradcheck double precision gradient numerical tests differentiable",
+          "references": [
+            {
+              "title": "PyTorch · torch.autograd.gradcheck",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.autograd.gradcheck.gradcheck.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org numerical accuracy scaled dot product attention fp16 bf16 upcast intermediate math backend overflow | site:docs.pytorch.org MaskedTensor safe softmax fully masked rows NaN all infinity",
+      "references": [
+        {
+          "title": "Numerical accuracy — PyTorch 2.16 documentation",
+          "url": "https://docs.pytorch.org/docs/2.16/notes/numerical_accuracy.html"
+        },
+        {
+          "title": "Safe Softmax — MaskedTensor main documentation",
+          "url": "https://docs.pytorch.org/maskedtensor/main/notebooks/safe_softmax.html"
+        }
+      ],
+      "spoken": "要先保证点积本身能表示，再保证指数运算稳定。这里用高精度中间量算 `QKᵀ/√d`，按可见位置取每行最大值，减去它之后再求指数并归一化。没有可见键的查询没有概率分布可算，函数约定返回零向量，并让这一行对输入的梯度也为零。",
+      "detail": "下面是用于核对结果的实现。Q、K、V 是同精度的四维张量，`keep` 是可广播到 `[B,H,L,S]` 的布尔张量，True 表示可见。假定 S 和头宽为正，输入有限且中间运算在所用精度的范围内。\n\n```python\nimport torch\n\ndef safe_attention(q, k, v, keep):\n    dt = torch.float64 if q.dtype == torch.float64 else torch.float32\n    with torch.autocast(device_type=q.device.type, enabled=False):\n        s = (q.to(dt) * (q.size(-1) ** -0.5)) @ k.to(dt).transpose(-2, -1)\n        valid = torch.broadcast_to(keep, s.shape)\n        s = s.masked_fill(~valid, -torch.inf)\n        has_key = valid.any(-1, keepdim=True)\n        m = s.amax(-1, keepdim=True)\n        m = torch.where(has_key, m, 0.)\n        w = (s - m).exp()\n        denom = torch.where(has_key, w.sum(-1, keepdim=True), 1.)\n        return ((w / denom) @ v.to(dt)).to(q.dtype)\n```\n\n有效行最大项的指数是 1，分母至少为 1。空行则把最大值替换成 0，所有指数都是 0，再用 1 作分母。两条路径都不会执行无穷减无穷或零除零。这份实现会显式保存分数矩阵，长序列可用它分段核验融合算子。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q54736"
+      ]
+    },
+    {
+      "prompt": "手写多头自注意力时，屏蔽矩阵应该加在哪一步？请实现一个能同时处理因果关系和左右填充的版本，并解释掩码怎么广播到每个头。",
+      "title": "手写带因果与填充掩码的多头自注意力",
+      "probes": [
+        {
+          "question": "我在 softmax 之前把分数矩阵乘一个 0/1 下三角矩阵，未来位置的分数全都成了零，为什么还会读到未来的词？",
+          "answer": "零分对应的指数是 `exp(0)=1`，所以这个位置仍参与概率分配。只看一行，合法位置的分数为 −2，未来位置被乘成 0，未来位置反而能分到 `1/(1+exp(−2))≈88%` 的权重。即使合法位置的分数是正数，这种方法也不能保证未来权重为零。\n\n真正要清零的是归一化前的指数项。实现时常用 `masked_fill(~allowed,-torch.inf)`，因为负无穷的指数为零。若用数值型加法掩码，允许处填 0，禁止处填负无穷。不要用普通的 0/1 矩阵直接乘负无穷来构造它，零乘无穷本身就会产生 NaN。",
+          "research_query": "site:docs.pytorch.org torch masked_fill boolean mask fill negative infinity attention logits score 0 meaning",
+          "references": [
+            {
+              "title": "torch.Tensor.masked_fill_ — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.Tensor.masked_fill_.html"
+            }
+          ]
+        },
+        {
+          "question": "如果希望模型少看某个来源，却又允许证据足够强时选中它，应该怎样改掩码？",
+          "answer": "可以在缩放后的分数上加有限偏置。设同一行有两个位置，原分数为 `s₁,s₂`，则概率比是 `p₁/p₂=exp(s₁−s₂)`。给第一个位置加 `−ln 4`，它相对第二个位置的概率比就变为原来的四分之一。若原来两者等分且只有这两个候选，新的概率分别是 0.2 和 0.8。\n\n这里控制的是相对偏好，最终概率还会被其他候选共同归一化。需要严格禁止的位置仍要用硬掩码。框架接受浮点掩码时常按加法偏置解释，直接把布尔可见矩阵转为 0 和 1 的浮点矩阵，只会把两组位置的相对比值调整 e 倍。",
+          "research_query": "site:docs.pytorch.org attention sdpa mask float added to scores vs boolean allowed 0 1 float bias",
+          "references": [
+            {
+              "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html"
+            }
+          ]
+        },
+        {
+          "question": "加了 ALiBi 以后，距离偏置也要和 QK 的点积一起除以根号 d 吗？它和因果掩码谁先加？",
+          "answer": "按常见的 ALiBi 定义，对允许访问的位置，头 h 的分数是 `qᵢ·kⱼ/√d − mₕ(i−j)`。距离惩罚施加在缩放后的内容分数上。若头宽 64，先把距离偏置加进点积再整体除以 8，实际斜率就缩小到原来的八分之一，远处词受的惩罚会比预期弱。\n\n因果约束负责把 `j>i` 的位置排除，不能靠距离偏置代替。有限偏置与负无穷相加仍是负无穷，所以普通加法下先后对合法项没有影响。代码中可以先加 `[1,H,T,T]` 的距离项，再用共享的布尔掩码清除不可见位置，避免把斜率设置和可见性规则混在一起。",
+          "research_query": "site:arxiv.org ALiBi train short test long bias before softmax attention heads distance slopes scaled query key",
+          "references": [
+            {
+              "title": "Train Short, Test Long: Attention with Linear Biases Enables Input Length Extrapolation",
+              "url": "https://arxiv.org/abs/2108.12409"
+            }
+          ]
+        },
+        {
+          "question": "我想让一半头只能看最近 16 个词，另一半看全部历史，怎么把这个四维掩码交给 `nn.MultiheadAttention`？",
+          "answer": "先在 `[B,H,T,T]` 上定义每个头允许的下标。全局头要求 `j≤i`，局部头再要求 `i−j<16`，这里的 16 包括当前词。所有头都要结合真实来源的有效性。若有被补齐的查询行，先按约定给它保留一个临时可读位置，输出后再排除这些行。\n\n`nn.MultiheadAttention` 的三维布尔掩码以 True 表示禁止访问，所以可把 `~allowed` 重排为 `[B*H,T,T]`。第 `b*H+h` 张对应第 b 条样本的第 h 个头，不能先按头再按批排列。验证时设置 `average_attn_weights=False`，直接看局部头在距离恰好为 16 的位置是否为零。",
+          "research_query": "site:docs.pytorch.org nn.MultiheadAttention 3D attn_mask N*num_heads L S per head different mask shape",
+          "references": [
+            {
+              "title": "MultiheadAttention — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.MultiheadAttention.html"
+            }
+          ]
+        },
+        {
+          "question": "两个掩码都屏蔽了 90% 的位置，为什么一个能让稀疏内核快很多，另一个却几乎没用？",
+          "answer": "分块注意力通常按整块调度。假设把分数表分成 `64×64` 的块，局部窗口会在对角线附近留下连续的一条带，远离它的许多块完全不可见，可以直接跳过。如果把同样数量的有效位置均匀打散，几乎每个块里都还有若干有效项，内核仍要进入这些块做运算。\n\n因此比较时要数完全可跳过的块、完全可见的块，以及还需要逐元素判断的边界块。PyTorch FlexAttention 的 `BlockMask` 就是在块层面描述这种结构。块越小，越容易精确贴合可见区域，但索引、调度和小矩阵计算的开销也会变化，要结合掩码的实际分布挑选。",
+          "research_query": "site:docs.pytorch.org flex_attention mask_mod create_block_mask score_mod block sparsity causal sliding window mask",
+          "references": [
+            {
+              "title": "torch.nn.attention.flex_attention — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/nn.attention.flex_attention.html"
+            }
+          ]
+        },
+        {
+          "question": "能不能让每个词都读句首的汇总词，再让汇总词读整句，给因果模型补一条全局通路？",
+          "answer": "在双向编码任务中，类似 Longformer 的全局位置可以把局部信息汇总，再传播回各处。自回归预测中如果原样照搬，第一层的句首汇总词就能读到句尾。第二层的早期词虽然只读自己和句首，也可以通过这个汇总词间接拿到未来内容。只盯着普通词之间的掩码会漏掉这条路径。\n\n一种可行设计是在若干段末放汇总位置，让它只读取已经结束的段，后续词再读取这些历史摘要。另一种是保留一段在生成之前就完全已知的前缀，禁止前缀回读生成段。两种方案都要分别规定汇总位置能读谁、哪些位置能读它。",
+          "research_query": "site:arxiv.org Longformer global attention symmetric local attention mask autoregressive global tokens causal leakage",
+          "references": [
+            {
+              "title": "Longformer: The Long-Document Transformer",
+              "url": "https://arxiv.org/abs/2004.05150"
+            }
+          ]
+        },
+        {
+          "question": "训练时右补齐没有问题，批量生成却只有短提示词的第一步预测错了。注意力掩码没错，还能查哪里？",
+          "answer": "先看采样代码是不是统一取了 `logits[:,-1,:]`。对 `[A,B,PAD,PAD]`，最后一列对应的是填充查询，真正用于预测下一个词的应该是 B 那一行。掩码能限制每行读到哪些键，却不会把第 2 行的预测结果自动搬到第 4 行。训练按有效标签逐位置计算损失时，这个问题容易被忽略。\n\n若生成循环固定取最后一列，可以使用左补齐，让每条非空样本的末尾都是真实词。自行实现循环时，也可以按有效位置选出最后一行。纯右补齐时用 `valid.sum(-1)-1` 就够了，若允许左右混合则要取最后一个真实下标，并同步处理后续位置编号和缓存写入。",
+          "research_query": "site:huggingface.co docs transformers generation decoder only right padding left padding logits last token position ids attention mask",
+          "references": [
+            {
+              "title": "Text generation · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/llm_tutorial"
+            }
+          ]
+        },
+        {
+          "question": "同一句话放进不同批次，左边补齐的个数不同。怎样让真实词的绝对位置编号始终从零开始？",
+          "answer": "对布尔有效标记做累计计数即可。比如 `[0,0,1,1,1]` 累计得到 `[0,0,1,2,3]`，减一后真实词的位置刚好是 0、1、2。再把补齐位置改成模型允许的占位索引，避免用负数索引位置嵌入。可以写成 `pos=(valid.long().cumsum(-1)-1).masked_fill(~valid,0)`。\n\n这样使用绝对位置嵌入时，同一组真实词就不会因为多补了两个位置而换一套位置向量。增量生成时计数要包含过去已经出现的有效词，再截取本次新增的部分。这里算出的是模型需要的逻辑位置，和一块预分配缓存中的物理列号可能不同。",
+          "research_query": "site:github.com huggingface transformers generation attention_mask long cumsum - 1 position_ids masked_fill padding",
+          "references": [
+            {
+              "title": "Transformers 4.49 · prepare_inputs_for_generation 源码",
+              "url": "https://raw.githubusercontent.com/huggingface/transformers/v4.49.0/src/transformers/generation/utils.py"
+            }
+          ]
+        },
+        {
+          "question": "指令微调时只希望模型学习助手的回答，可以把用户问题对应的 `valid` 也置为 False 吗？",
+          "answer": "这样做会让回答部分无法读取用户问题。比如输入是“把苹果翻译成英文”，答案是 apple。若用户词都被当作无效键，预测 apple 就失去了它本该依赖的条件。用户输入属于真实上下文，应在注意力里可见，同时仍遵守因果关系。\n\n只在回答上计算损失，通常把提示词对应的目标标签设成损失函数的忽略索引，例如 `−100`。要核对框架如何移位标签，确保最后一个提示词产生的输出仍参与预测第一个回答词。提示词没有自己的直接预测损失，也可能通过后续回答对其键值的依赖接收到梯度，这是条件学习所需要的。",
+          "research_query": "site:docs.pytorch.org cross entropy loss ignore_index targets contribution gradients attention mask prompt completion fine tuning | site:huggingface.co docs trl sft trainer completion_only_loss prompt completion only",
+          "references": [
+            {
+              "title": "CrossEntropyLoss — PyTorch 2.14 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.CrossEntropyLoss.html?highlight=crossentropyloss"
+            },
+            {
+              "title": "SFT Trainer · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/v1.9.1/en/sft_trainer"
+            }
+          ]
+        },
+        {
+          "question": "能不能用同一组词，一次检查左补齐、右补齐、全空样本和因果方向？",
+          "answer": "把完全相同的三个词放在两行相反的补齐位置，第三行留空。对每个真实词再单独运行一次只含它和过去词的短前缀，取最后一行当作预期输出。这样参考计算中根本不存在未来词和补齐词。\n\n```python\ntorch.manual_seed(9)\nnet = CausalMHA(12, 3).double().eval()\ntokens = torch.randn(3, 12, dtype=torch.double)\nx = torch.randn(3, 5, 12, dtype=torch.double)\nvalid = torch.tensor([[0,0,1,1,1], [1,1,1,0,0], [0,0,0,0,0]],\n                     dtype=torch.bool)\nx[0, 2:] = x[1, :3] = tokens\ny = net(x, valid)\nassert y[~valid].eq(0).all()\nfor i in range(3):\n    prefix = tokens[None, :i+1]\n    mask = torch.ones(1, i+1, dtype=torch.bool)\n    expected = net(prefix, mask)[0, -1]\n    torch.testing.assert_close(y[0, i+2], expected)\n    torch.testing.assert_close(y[1, i], expected)\n```\n\n如果仅有左补齐失败，优先检查列掩码和位置编号。如果两种补齐都在中间位置偏离短前缀，却在最后一个位置对齐，优先核查下三角方向。这个示例直接输入词向量，不额外引入位置编码或随机失活。",
+          "research_query": "site:docs.pytorch.org torch.testing.assert_close tensor compare individual unpadded output padded batch masked multihead attention | site:docs.pytorch.org docs stable testing assert_close torch.testing.assert_close rtol atol",
+          "references": [
+            {
+              "title": "torch.testing — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/testing.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.pytorch.org scaled_dot_product_attention boolean bias masked_fill negative infinity softmax attention weights causal attention | site:docs.pytorch.org torch nn MultiheadAttention attention mask padding mask combined merge_masks logical or",
+      "references": [
+        {
+          "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html"
+        },
+        {
+          "title": "MultiheadAttention — PyTorch 2.15 documentation",
+          "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.modules.activation.MultiheadAttention.html"
+        }
+      ],
+      "spoken": "先算缩放后的 QK 点积，再把禁止访问的位置设为负无穷，最后沿键所在的维度做 softmax。这样被禁止的键不会分走归一化分母。把可见记为 True 时，有效查询 i 只能读同时满足 `j≤i` 和 `valid[b,j]` 的键 j。所有头共用这个条件，头轴留成 1 就可以。",
+      "detail": "这里 `x` 为 `[B,T,D]`，`valid` 为 `[B,T]` 的布尔张量，True 代表真实词元。示例用同精度的有限输入，假设点积可表示。填充查询可能一个合法键都没有，给它临时保留对角线，最终清零输出。有效查询永远读不到这些填充键。\n\n```python\nimport torch\nfrom torch import nn\n\nclass CausalMHA(nn.Module):\n    def __init__(self, width, heads):\n        super().__init__()\n        if heads <= 0 or width % heads:\n            raise ValueError(\"invalid head count\")\n        self.h = heads\n        self.qkv = nn.Linear(width, 3 * width)\n        self.out = nn.Linear(width, width)\n\n    def forward(self, x, valid):\n        b, t, w = x.shape\n        if valid.shape != (b, t) or valid.dtype != torch.bool:\n            raise ValueError(\"expected boolean [B,T]\")\n        d = w // self.h\n        parts = self.qkv(x).reshape(b, t, 3, self.h, d)\n        q, k, v = parts.permute(2, 0, 3, 1, 4).unbind(0)\n        i = torch.arange(t, device=x.device)\n        causal = i[:, None] >= i[None, :]\n        allowed = causal & valid[:, None, None, :]\n        active = valid[:, None, :, None]\n        eye = torch.eye(t, dtype=torch.bool, device=x.device)\n        allowed = torch.where(active, allowed, eye)\n        z = (q @ k.transpose(-2, -1)) * d**-0.5\n        p = z.masked_fill(~allowed, -torch.inf).softmax(-1)\n        y = (p @ v).transpose(1, 2).reshape(b, t, w)\n        return self.out(y).masked_fill(~valid[..., None], 0.)\n```\n\n左补齐和右补齐只改变哪些下标有效，真实词之间的先后关系保持不变。若还要加位置编码，位置编号也要按有效词元对齐。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG136-Q08"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "Attention Is All You Need",
+      "https://arxiv.org/abs/1706.03762"
+    ],
+    [
+      "PyTorch scaled_dot_product_attention",
+      "https://docs.pytorch.org/docs/2.16/generated/torch.nn.functional.scaled_dot_product_attention.html"
+    ],
+    [
+      "Triton Tutorials",
+      "https://triton-lang.org/main/getting-started/tutorials/"
+    ],
+    [
+      "vLLM · Metrics",
+      "https://docs.vllm.ai/en/latest/design/metrics/"
+    ]
+  ]
+}

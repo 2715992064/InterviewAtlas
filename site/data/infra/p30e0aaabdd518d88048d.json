@@ -1,1 +1,723 @@
-@site/data/infra/p30e0aaabdd518d88048d.json
+{
+  "id": "point:p30e0aaabdd518d88048d",
+  "title": "CUDA Stream 与硬件队列",
+  "questions": [
+    {
+      "prompt": "CUDA Stream 如何实现异步执行？多个流中的计算和拷贝什么时候能并发，跨流访问同一块内存怎样同步？",
+      "title": "跨流生产、消费与缓冲区复用",
+      "probes": [
+        {
+          "question": "`cudaMemcpyAsync` 名字里有 Async，为什么有时调用本身就要等很久？它返回后我能马上改写源数组吗？",
+          "answer": "后缀表达的是接口形式，实际主机行为还取决于内存类型和传输方向。普通可分页主机内存可能需要先把数据复制到驱动管理的锁页中转区，过程中还可能等前面的流工作。运行时资源不足也会使提交阻塞。若目标是稳定地流水传输，我会预先用 `cudaMallocHost` 分配可复用的锁页缓冲区。\n\n对于真正异步的主机到设备复制，调用返回时 DMA 仍可能在读源数组。应在复制后立即记录一个事件，等该事件完成再让 CPU 覆盖源数组。设备内核若只读取已经复制好的设备缓冲区，就不必等到整个内核结束才能回收主机源。反方向的异步复制同理，CPU 要等复制完成后再读目标数组。",
+          "research_query": "site:docs.nvidia.com cuda runtime api synchronization behavior async kernel launches cudaMemcpyAsync pageable memory staging blocking host",
+          "references": [
+            {
+              "title": "CUDA Runtime API",
+              "url": "https://docs.nvidia.com/cuda/archive/12.3.1/pdf/CUDA_Runtime_API.pdf#page=35"
+            }
+          ]
+        },
+        {
+          "question": "两条流本来互不依赖，中间插了一个没有指定流的库调用，怎么突然串行了？",
+          "answer": "先确认这个库调用实际向哪条流提交。如果采用 legacy 默认流语义，而 s1 和 s2 都是普通 blocking 流，按主机顺序提交 `A(s1) → B(默认流) → C(s2)`，B 要等待之前相关流的工作，C 又要等 B，于是 A 和 C 之间出现了原来没有的数据依赖之外的执行顺序。\n\n可以让库句柄绑定明确的流，或在合适时用 `cudaStreamNonBlocking` 创建显式流，避免它与 legacy 默认流发生这类隐式同步。每线程默认流模式也有不同语义。改动之前要检查原程序有没有依靠隐式顺序保护共享内存。若确有依赖，先补事件，再解除多余等待。",
+          "research_query": "site:docs.nvidia.com CUDA streams legacy default stream implicit sync blocking stream nonblocking per thread default stream semantics",
+          "references": [
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            }
+          ]
+        },
+        {
+          "question": "我先在消费流上提交 `wait`，过一会儿才在生产流上记录同一个事件。消费流会一直等到那次记录吗？",
+          "answer": "不会。`cudaStreamWaitEvent` 等的是调用当时这个事件最近一次记录所捕获的工作。若事件自创建起一次都没记录，等待面对的是空的工作集合，相当于没有需要等的内容。若事件上一轮已经用过，提前提交的新等待就可能只等到旧一轮。\n\n因此主机应该按“提交本轮生产 → 记录本轮事件 → 提交消费流等待”的顺序调用。记录时不需要 GPU 已完成生产，只要相应工作已经排入正确的流。等待提交之后，再次记录同一事件不会把旧等待重新绑定到新一轮。若多个 CPU 线程分别提交两条流，还要安排好线程之间的发令顺序。",
+          "research_query": "site:docs.nvidia.com cudaEventRecord repeated same event cudaStreamWaitEvent subsequent recordings do not affect unrecorded empty set",
+          "references": [
+            {
+              "title": "6.15. Event Management — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__EVENT.html"
+            }
+          ]
+        },
+        {
+          "question": "我只想知道一块结果能不能交给 CPU，`cudaStreamWaitEvent`、`cudaEventSynchronize` 和 `cudaDeviceSynchronize` 应该选哪个？",
+          "answer": "先保证结果已经排好从设备到主机的复制，再把事件记在这次复制之后。CPU 现在就要读，用 `cudaEventSynchronize` 等这个事件即可。如果还有其他事情可做，用 `cudaEventQuery` 检查，遇到 `cudaErrorNotReady` 就稍后再看，其他错误另行处理。只把事件放在计算完成的位置，不能证明数据已拷回主机。\n\n`cudaStreamWaitEvent` 限制的是目标流后续工作的执行时机，并不会让发起调用的 CPU 等到结果可读。`cudaStreamSynchronize` 还会等到这条流先前提交的其他操作完成。`cudaDeviceSynchronize` 范围更大，可能把无关流也等进来。只关心某一份输出时，标记这份输出的最后一步最直接。",
+          "research_query": "site:docs.nvidia.com cudaStreamWaitEvent cudaStreamSynchronize cudaEventSynchronize cudaDeviceSynchronize query cudaErrorNotReady API difference",
+          "references": [
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/13.4.3/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            }
+          ]
+        },
+        {
+          "question": "每一批上传 2 毫秒，计算 3 毫秒，下载 2 毫秒。四批数据放进多条流，理论上最短能跑多久？",
+          "answer": "如果上传、下载各有可独立推进的复制资源，计算也能和两者重叠，有足够缓冲区，第一批仍需 `2+3+2=7` 毫秒。后续批次理想间隔由最慢阶段决定，也就是 3 毫秒。四批完成时间分别是 7、10、13、16 毫秒，串行则是 28 毫秒。\n\n如果上传下载共享一条一次只能服务一个方向的通路，每批就需要 4 毫秒的复制资源，无法维持 3 毫秒一个结果。实际还要看主机提交顺序，某个尚未等到计算完成的下载请求会不会影响后面的上传。可以对照设备复制能力，在时间线上分别看两个方向的复制和计算是否真的同时推进。",
+          "research_query": "site:developer.nvidia.com CUDA overlap data transfers kernels multiple streams asyncEngineCount pinned memory issue order H2D D2H",
+          "references": [
+            {
+              "title": "How to Overlap Data Transfers in CUDA C/C++ | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/how-overlap-data-transfers-cuda-cc"
+            }
+          ]
+        },
+        {
+          "question": "能给出一个只有两套缓冲区的流水循环吗？我最担心最后两批没有被读出来。",
+          "answer": "先给两条显式流各准备一个事件、独立的锁页主机输入输出和设备输入输出。用 `i%2` 找到本批的槽。假定 `take` 在返回前已消费或复制走结果，片段省略初始化和错误检查。\n\n```cpp\nfor(int i=0;i<n;i++){\n    int k=i%2;\n    if(i>=2){\n        cudaEventSynchronize(done[k]);\n        take(i-2,hout[k]);\n    }\n    fill(i,hin[k]);\n    cudaMemcpyAsync(din[k],hin[k],bytes,\n                    cudaMemcpyHostToDevice,s[k]);\n    run<<<grid,block,0,s[k]>>>(din[k],dout[k]);\n    cudaMemcpyAsync(hout[k],dout[k],bytes,\n                    cudaMemcpyDeviceToHost,s[k]);\n    cudaEventRecord(done[k],s[k]);\n}\nfor(int i=(n>2?n-2:0);i<n;i++){\n    cudaEventSynchronize(done[i%2]);\n    take(i,hout[i%2]);\n}\n```\n\n主循环每次覆盖一个旧槽之前，先等它最近一次下载结束。循环结束时，余下 `min(n,2)` 批还没有被下一轮复用触发消费，所以从 `max(0,n−2)` 开始收尾。两套槽保证了数据生命周期，这种整槽等待也会限制同时在途的批数，未必达到三段流水的理论上限。用 CPU 队列模拟延迟执行后，批数从 0 到 100 都能逐批按序取回且没有重复。",
+          "research_query": "site:docs.nvidia.com cuda asynchronous streams pinned double buffering multi stream cudaEventSynchronize input data chunks CUDA sample simpleStreams",
+          "references": [
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            }
+          ]
+        },
+        {
+          "question": "两个内核读写完全独立，各放一条流，为什么时间线还是首尾相接？",
+          "answer": "独立性消除了必须串行的数据依赖，硬件资源却可能容不下两批线程块。假设每个 SM 可用 64 KiB 共享内存，第一个内核每块用 48 KiB，且每个 SM 都已驻留这样的块。第二个内核每块要 24 KiB，剩余的 16 KiB 就不够。即使还有线程槽，它也得等某个 SM 腾出空间。\n\n我会先看两次主机提交是否足够接近，有没有默认流或同步调用隔开，以及设备是否支持并发内核。再查寄存器、共享内存和线程块上限。可以缩小第一个内核的网格或每块资源用量作对照。如果出现重叠却没缩短完成时间，还要检查两者是否已经把同一条显存通路用满。",
+          "research_query": "site:docs.nvidia.com CUDA concurrent kernels streams concurrentKernels resources registers shared memory occupancy concurrent execution",
+          "references": [
+            {
+              "title": "CUDA C++ Best Practices Guide",
+              "url": "https://docs.nvidia.com/cuda/archive//11.4.3/pdf/CUDA_C_Best_Practices_Guide.pdf#page=62"
+            },
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            }
+          ]
+        },
+        {
+          "question": "PyTorch 里已经调用了 `side.wait_stream(main)`，为什么示例又写 `x.record_stream(side)`？",
+          "answer": "前者安排执行顺序。假设 x 是主流上刚产生的张量，辅助流要等主流此前的写入完成才能读。后者是向缓存分配器说明这块存储还被辅助流使用。如果 Python 提前释放 x 的最后一个引用，分配器需要知道辅助流上的工作还没结束，才能避免过早把地址交给其他张量。\n\n```python\nmain=torch.cuda.current_stream()\nside=torch.cuda.Stream()\nx=torch.randn(4096,device=\"cuda\")\nside.wait_stream(main)\nwith torch.cuda.stream(side):\n    y=x.square()\n    x.record_stream(side)\n# 主流可先做无关工作\nmain.wait_stream(side)\nz=y.sum()\ny.record_stream(main)\n```\n\n这里 y 在辅助流创建、在主流使用，也要顾及它的存储生命周期。只登记存储使用关系不会替你建立读写依赖。",
+          "research_query": "site:docs.pytorch.org CUDA semantics stream wait_stream record_stream tensor lifetime caching allocator nondefault stream | site:docs.pytorch.org CUDA semantics s.wait_stream x.record_stream delayed caching allocator",
+          "references": [
+            {
+              "title": "CUDA semantics — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/notes/cuda.html"
+            },
+            {
+              "title": "torch.Tensor.record_stream — PyTorch 2.16 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.Tensor.record_stream.html"
+            }
+          ]
+        },
+        {
+          "question": "两条流各跑一个内核，单独计时是 4 毫秒和 6 毫秒。怎么量这两个内核一起完成到底花了多久？",
+          "answer": "我会在同一设备上准备一条计时流和两条工作流。先预热并清空无关工作，在计时流记录 start。让两条工作流都等待 start，然后各自提交内核，在末尾分别记录 `endA` 和 `endB`。计时流等这两个事件之后再记录 stop。主机同步 stop 后，用 `cudaEventElapsedTime` 读取 start 到 stop 的间隔。首尾事件需要启用计时。\n\n若各自耗时没有变化，充分重叠时接近 6 毫秒，完全串行时接近 10 毫秒。并发争用资源可能把单个内核拉长，所以真实结果还得测。只在 A 流末尾记录 stop 会漏掉 B 的尾部，直接相加又会把并行区间算两遍。",
+          "research_query": "site:docs.nvidia.com CUDA multi stream timings events elapsed time synchronization start stop streams measurement multiple streams",
+          "references": [
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            }
+          ]
+        },
+        {
+          "question": "客户端取消请求后，直接 `cudaStreamDestroy` 再把缓冲区交给下一个请求复用，能保证不会串数据吗？",
+          "answer": "销毁流句柄不会撤销此前已经排队的工作。即使 `cudaStreamDestroy` 已返回，原来的内核或复制也可能仍在执行。假如这时把锁页输出区交给下一个请求，上一轮晚到的设备到主机复制就可能覆盖新结果。\n\n我会先标记请求取消，停止继续提交，保留已有工作所引用的输入、输出和必要状态。对每个实际访问过缓冲区的流，在最后一次访问之后记录事件，或者先把依赖汇入一条回收流。等事件完成再把槽归还池中。客户端可以提前收到取消响应，资源释放独立推进。回收时还要区分事件未完成与异步执行错误，不能把错误当作正常完成。",
+          "research_query": "site:docs.nvidia.com cudaStreamDestroy returns immediately work pending lifetime resources destroy stream cudaError cudaGetLastError async",
+          "references": [
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com CUDA asynchronous execution streams events streamWaitEvent ordering overlap data transfer kernels | site:docs.nvidia.com cuda runtime api cudaStreamWaitEvent cudaEventRecord most recent capture order external completion",
+      "references": [
+        {
+          "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+        },
+        {
+          "title": "6.15. Event Management — CUDA Runtime API Reference Manual 13.5 documentation",
+          "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__EVENT.html"
+        }
+      ],
+      "spoken": "CUDA Stream 是有顺序的设备工作队列。普通内核提交后，主机通常可以继续执行，GPU 按流内依赖推进。不同流之间可以重叠执行，前提是数据允许独立处理，硬件也有空闲资源。若一个流写、另一个流读，就要显式接好生产和消费的顺序。",
+      "detail": "设显式创建的两条流分别为 `s1,s2`，两个事件已经创建。下面省略错误检查，展示同一块 buf 的两次使用。\n\n```cpp\nproduce<<<grid,block,0,s1>>>(buf);\ncudaEventRecord(ready,s1);\ncudaStreamWaitEvent(s2,ready,0);\nconsume<<<grid,block,0,s2>>>(buf,out);\ncudaEventRecord(done,s2);\ncudaStreamWaitEvent(s1,done,0);\nproduce<<<grid,block,0,s1>>>(buf);\n```\n\n`ready` 保护这轮输入，避免 s2 提前读。`done` 保护仍在被读的缓冲区，避免 s1 下一轮过早覆盖。两个等待都排在设备流里，主机不必逐步阻塞。单个 buf 的读写本来就互斥，若想边处理上一批边准备下一批，可以用两套独立缓冲区。如果还要重叠主机传输，通常会配锁页内存，并确认设备支持相应的复制和计算并发。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0861",
+        "infra:IG016-Q03"
+      ]
+    },
+    {
+      "prompt": "CUDA 面试里提到 shuffle、Hyper-Q、SM 和 slot，它们各指什么？从提交内核到线程交换数据，各自在哪一步起作用？",
+      "title": "从 Hyper-Q 到 warp 指令的四个术语",
+      "probes": [
+        {
+          "question": "已经有多条 CUDA Stream，为什么还要发明 Hyper-Q？能举个原本没依赖却被拖慢的例子吗？",
+          "answer": "假设流 A 先发一个长内核 A1，再发依赖 A1 的 A2，流 B 有个完全独立的短内核 B1。若硬件把这些命令挤进一条不能越过队首的工作队列，顺序恰好是 `A1,A2,B1`，A2 等 A1 时，后面的 B1 也可能跟着等。即使当前还有空闲计算资源，B1 也没机会用上。\n\nKepler GK110 引入的 Hyper-Q 让多个硬件工作队列独立推进。若两条流映射到不同队列，B1 就有机会和 A1 同时执行。它消除的是排队造成的额外约束。A2 仍必须等 A1，如果 A1 占满每个 SM 的资源，B1 也不会凭空获得驻留空间。",
+          "research_query": "site:docs.nvidia.com Kepler Hyper-Q false dependencies CUDA streams single queue independent interleaving serialize example",
+          "references": [
+            {
+              "title": "Tuning CUDA Applications for Kepler",
+              "url": "https://docs.nvidia.com/cuda/archive/11.7.0/kepler-tuning-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "我开 64 条流，是不是硬件就会开 64 条队列，再给我 64 个 SM？",
+          "answer": "这三个数没有一一对应关系。流是程序表达操作顺序的对象，驱动把活跃流映射到有限的硬件连接。同一条连接可能服务多个流。CUDA 环境变量文档中，`CUDA_DEVICE_MAX_CONNECTIONS` 的设置范围为 1 到 32，无 MPS 时默认值为 8。它控制的是可用工作队列相关的连接数，无法改变 GPU 上 SM 的数量。\n\n即使只用一条流，一个足够大的网格也能把线程块分给整台设备。反过来开很多流，如果各内核之间有等待关系，或第一个内核已耗尽 SM 资源，也不一定有额外吞吐。我会保持工作量不变，分别改变活跃流数与连接设置，查看是否减少了本来独立的内核之间的空档。",
+          "research_query": "site:docs.nvidia.com CUDA_DEVICE_MAX_CONNECTIONS range 1 32 compute copy connections stream multiple work queues aliasing",
+          "references": [
+            {
+              "title": "5.2. CUDA Environment Variables — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/13.5.0/cuda-programming-guide/05-appendices/environment-variables.html"
+            }
+          ]
+        },
+        {
+          "question": "一个 SM 能放几个线程块？512 线程的块会不会把两个 SM 各占一半？",
+          "answer": "普通 CUDA 线程块作为一个整体分给同一个 SM，块内线程能够使用这块共享内存和块级同步。512 个线程会组成 16 个 warp，它们可以分时发射，没必要在同一个周期完成 512 个线程的操作。不能因为一个块太大，就假定硬件会自动把它拆到两个 SM 上一起驻留。\n\n假设某个 SM 支持 2,048 个驻留线程和 64 个 warp，光看线程和 warp 数，最多能放 4 个这种块。如果每块还要 48 KiB 共享内存，而可用容量只有 100 KiB，最多只能放 2 个。还要检查寄存器分配粒度和硬件允许的最大块数。各项允许的数量取最小值，才是可同时驻留的上界。",
+          "research_query": "site:docs.nvidia.com cuda SM thread block assigned one SM scheduling execution warp streaming multiprocessor blocks SM cuda cores",
+          "references": [
+            {
+              "title": "3.2. Advanced Kernel Programming — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html?hl=en-US"
+            }
+          ]
+        },
+        {
+          "question": "一个块只比 32 多一个线程，为什么占了两个 warp slot？剩下 31 个位置能给下一个块吗？",
+          "answer": "warp 在一个线程块内部按连续的线性线程编号划分。33 个线程的块里，0 到 31 组成第一组，32 号单独占第二组。最后一组的其余 31 个 lane 没有对应线程，不能再拿另一个块的线程来填满。计算需要的 warp 数应对每个块单独做 `⌈threads/32⌉`。\n\n例如 16 个这样的块共 528 个有效线程，却要 32 个 warp slot，按 1,024 个 lane 位置计，有效线程只占约 51.6%。改为按 32 或 64 划块可能减少浪费，前提是重新映射后的数据访问和边界处理也合理。占用率描述的是驻留 warp 数，这个例子说明它不能直接代表参与计算的有效 lane 比例。",
+          "research_query": "site:docs.nvidia.com CUDA warp slots partially occupied last warp block size 33 threads warp occupancy warp size 32 rounding",
+          "references": [
+            {
+              "title": "3.2. Advanced Kernel Programming — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html?hl=en-US"
+            }
+          ]
+        },
+        {
+          "question": "Nsight Compute 里不少 warp 是 `not selected`，这和 issue slot 被浪费是一回事吗？",
+          "answer": "假设某个调度器当前有 4 个 warp 具备发射条件，这次选中其中一个。其余 3 个虽然已经就绪，却要等下次机会，因此可以出现 `not selected`。与此同时，这次发射机会已经被使用。很多就绪 warp 没被选中，有时恰好说明可供选择的独立工作很充足。\n\n真正需要追查的是调度器经常找不到能发射的指令。我会一起看活跃 warp、就绪 warp 和发射活跃度。如果有足够就绪工作、发射也很忙，就继续查指令组合和执行管线吞吐。若活跃很多但就绪很少，才去定位长访存依赖、等待屏障或过长的串行计算链。",
+          "research_query": "site:docs.nvidia.com nsight compute issue slot scheduler statistics skipped issue slot eligible warp no eligible stall not selected",
+          "references": [
+            {
+              "title": "3. Compute Triage Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/"
+            }
+          ]
+        },
+        {
+          "question": "完整 warp 中每个线程把自己的 lane 编号放在 v 里，执行 `__shfl_sync(0xffffffff,v,0,8)`，第 19 号线程拿到几？",
+          "answer": "拿到 16。最后一个参数 width 为 8，整个 warp 被划成四个互不跨越的逻辑小组，分别从 0、8、16、24 开始编号。19 号属于 16 到 23 这一组。第三个参数指定的是组内源编号 0，所以它拿到物理 lane 16 原来的 v。四组分别广播 0、8、16、24。\n\n`0xffffffff` 表示完整 warp 的参与掩码，和 width 控制的是不同事情。这里所有线程都参加同一次指令，只是取数范围被限制在各自小组内。若把掩码改为低 8 位，含义不会自动变成四个八线程广播。要保证接收者和实际提供数据的源线程都正确参与。",
+          "research_query": "site:docs.nvidia.com CUDA __shfl_sync width 8 16 warp subgroups source lane broadcast shuffle width semantics",
+          "references": [
+            {
+              "title": "CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.3.1/pdf/CUDA_C_Programming_Guide.pdf#page=216"
+            }
+          ]
+        },
+        {
+          "question": "只让偶数 lane 求和，把掩码写成 `0x55555555`，能直接沿用步长 8、4、2、1 的 shuffle 归约吗？",
+          "answer": "不能。掩码说明哪些线程要一起执行这条指令，lane 编号仍是原来的 0、2、4、…、30。最后一步 `__shfl_down_sync(m,v,1)` 会让 0 号读 1 号，1 号根本没参加，这个返回值没有定义。再看起始步长，把 16 个偶数隔一个排开，0 号和后半组对应位置的距离实际是 16。\n\n在计算能力 8.x 及以上做 32 位整数加法，可以让完整 warp 先执行 `m=__ballot_sync(0xffffffffu, (lane&1)==0)`，再让所有偶数 lane 执行 `__reduce_add_sync(m,v)`。每个参与者都能拿到和。取 `v=lane` 时结果应为 240。浮点求和还可以让奇数位补零，所有 32 个线程一起走完整的归约树。",
+          "research_query": "site:developer.nvidia.com CUDA warp level primitives ballot sync mask activemask divergence warp shuffle non contiguous lanes reduction | site:docs.nvidia.com __reduce_add_sync compute capability 8 mask warp reduce cuda",
+          "references": [
+            {
+              "title": "Using CUDA Warp-Level Primitives | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/using-cuda-warp-level-primitives/"
+            },
+            {
+              "title": "5.4. C/C++ Language Extensions — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html"
+            }
+          ]
+        },
+        {
+          "question": "每个线程把 v 写到共享内存，再读相邻线程的值。中间插一次带 `_sync` 的 shuffle，能保证读到新值吗？",
+          "answer": "不能靠这条指令保证。`__shfl_sync` 会等指定线程参加寄存器交换，但没有给普通的共享内存读写建立先后关系。比如一个完整 warp 独占数组 s，0 号执行 `s[0]=v`，1 号要读 `s[0]`，正确顺序是各自写完，执行 `__syncwarp(0xffffffffu)`，再读 `s[lane^1]`。这样每对相邻线程拿到对方的值。\n\n还要看这块内存什么时候复用。若紧接着要写下一轮的 v，可能有人刚读完就覆盖了邻居还没读的值，所以读完与下轮写入之间也要同步。假如只是为了交换一次寄存器值，可以直接用 `__shfl_xor_sync(0xffffffffu,v,1)`，整个过程去掉数组，也就没有这两次共享内存访问的冲突了。",
+          "research_query": "site:developer.nvidia.com syncwarp memory ordering shared memory race separate read write warp level primitives",
+          "references": [
+            {
+              "title": "Using CUDA Warp-Level Primitives | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/using-cuda-warp-level-primitives/"
+            }
+          ]
+        },
+        {
+          "question": "我调用 occupancy API 得到 4，实测占用率却只有 25%，这个 4 到底该怎么解释？",
+          "answer": "先确认调用的是 `cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b,kernel,threads,dynamicBytes)`。它把每个 SM 上最多能同时驻留的块数写进 b。`threads` 填每块总线程数，`dynamicBytes` 只填启动时额外申请的共享内存字节数。静态共享内存和寄存器由编译后的函数决定，重复加一次会算低。\n\n假如每块 128 个线程，b 为 4，就只有 `4×ceil(128/32)=16` 个驻留 warp。该 SM 上限若是 64 个 warp，理论占用率正好是 25%。如果实测比理论低，还要检查网格总块数是否够填满整张卡，以及最后几块的耗时是否特别长。API 既没有输入实际网格大小，也没有测各块执行了多久。",
+          "research_query": "site:docs.nvidia.com cudaOccupancyMaxActiveBlocksPerMultiprocessor block size dynamic smem number warps per SM occupancy example | site:docs.nvidia.com/cuda/cuda-runtime-api \"cudaOccupancyMaxActiveBlocksPerMultiprocessor\" dynamicSMemSize",
+          "references": [
+            {
+              "title": "6.1. C++ API Routines — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__HIGHLEVEL.html"
+            }
+          ]
+        },
+        {
+          "question": "同一张支持 Hyper-Q 的卡上跑两个 MPI 进程，每个都只发很小的 kernel，为什么时间线上还是轮流执行？",
+          "answer": "先查两个进程是不是各自在独立的 CUDA 上下文里提交。传统的多上下文调度会在它们之间切换，某个进程只用了一小部分 SM，另一个进程也未必能在这段空闲里发射工作。Hyper-Q 提供多条硬件工作队列，跨进程怎样共享这些执行资源还取决于上下文管理。\n\n对于这种每个进程都喂不满 GPU 的负载，可以让两个进程都接入同一张卡的 CUDA MPS，再看时间线上小网格是否重叠，同时比较完成相同一轮 MPI 计算的总时间。若两边本来都被 MPI 屏障错开，或单个内核已经占满显存带宽，MPS 也创造不出可利用的空档。",
+          "research_query": "site:docs.nvidia.com MPS CUDA Hyper-Q multiple processes context concurrent kernels without MPS MPI",
+          "references": [
+            {
+              "title": "Architecture — Multi-Process Service",
+              "url": "https://docs.nvidia.com/deploy/mps/latest/architecture.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com GPU Nsight compute issue slot warp scheduler resident warp slots SM shuffle warp | site:docs.nvidia.com Hyper-Q Kepler 32 work queues streams multiple CUDA_DEVICE_MAX_CONNECTIONS | site:docs.nvidia.com Nsight compute scheduler issue slots skipped eligible warp | site:docs.nvidia.com warp shuffle sync exchange variable warp lanes CUDA programming guide",
+      "references": [
+        {
+          "title": "Tuning CUDA Applications for Kepler",
+          "url": "https://docs.nvidia.com/cuda/archive/11.4.2/kepler-tuning-guide/index.html"
+        },
+        {
+          "title": "3. Compute Triage Guide — NsightCompute",
+          "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/"
+        },
+        {
+          "title": "KERNEL PROFILING GUIDE",
+          "url": "https://docs.nvidia.com/nsight-compute/2023.1.1/pdf/ProfilingGuide.pdf#page=9"
+        },
+        {
+          "title": "CUDA C PROGRAMMING GUIDE",
+          "url": "https://docs.nvidia.com/cuda/archive/10.1/pdf/CUDA_C_Programming_Guide.pdf#page=147"
+        },
+        {
+          "title": "腾讯 AI Infra 实习二面高性能计算原题",
+          "url": "https://raw.githubusercontent.com/caomaolufei/AIInfraGuide/c09d2914b82d7613b1460eff3e260c8bbc5df5bb/docs/interview/%E8%85%BE%E8%AE%AF-AI-Infra-%E5%AE%9E%E4%B9%A0-%E4%B8%80%E4%BA%8C%E9%9D%A2.md"
+        }
+      ],
+      "spoken": "按执行顺序看，Hyper-Q 让多个独立工作队列进入 GPU，减少无关任务被迫排队。SM 是接收线程块、调度 warp 并执行指令的硬件单元。warp 里的线程如果想直接交换寄存器中的值，可以用 shuffle。slot 要看上下文，讨论占用率时通常指驻留名额，讨论调度器时也可能指一次指令发射机会。",
+      "detail": "比如两个 CUDA 流分别提交互不依赖的内核。驱动把工作映射到硬件队列，前端有机会同时推进两组工作。某个 256 线程块分给一个 SM 后，要占用 8 个 warp 的驻留名额，还要分到寄存器和共享内存。此时如果各 warp 都在等访存，驻留名额用上了，调度器这一拍却可能选不出能发射的指令。\n\n等到执行 warp 内归约时，`__shfl_down_sync(mask,v,1)` 可以让参与的线程读取较高相邻 lane 的 v，省去一次通过共享内存交换的过程。它只解决同一个 warp 内的数据交换，不会给不同流建立执行顺序。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG137-Q14"
+      ]
+    },
+    {
+      "prompt": "CUDA Stream 里说的“同步流”和“异步流”到底指什么？用非阻塞流就能让拷贝和计算同时执行吗？",
+      "title": "流的阻塞属性与设备重叠执行",
+      "probes": [
+        {
+          "question": "两条流都是用 `cudaStreamCreate` 建的，既然都叫 blocking，第二条流是不是要等第一条流跑完？",
+          "answer": "两条显式创建的普通流之间没有这条等待规则。假设先往 s1 提交 A、再往 s2 提交 B，GPU 可以先推进 B，也可以让它和 A 同时执行。这里的 blocking 描述它们与传统默认流的关系。没有默认流工作参与时，不能从这个名称推导出 s1 和 s2 的顺序。\n\n可以拿数据依赖做判断。A 把输入翻倍，B 读取翻倍后的数组求和，两个调用即使是同一个 CPU 线程按顺序发出的，也可能读错。最简单的写法是把 B 放回 s1。若 s2 还要做与 A 无关的准备工作，就在 A 后记录事件，让 s2 完成准备工作后、真正读数组前再等该事件。",
+          "research_query": "site:docs.nvidia.com CUDA cudaStreamCreate flags cudaStreamDefault cudaStreamNonBlocking interaction other blocking streams independent",
+          "references": [
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            }
+          ]
+        },
+        {
+          "question": "两个 CPU 线程都省略了启动参数里的 stream。它们往同一块显存里先写后读，靠主机上的互斥锁够吗？",
+          "answer": "先看它们用的是哪一种默认流。假设在同一个上下文里，锁加条件变量已经保证先提交写内核再提交读内核。用传统默认流时，两次提交进入同一条流，设备也按这个顺序工作。只用互斥锁能保证提交互斥，谁先抢到锁是另一件事。\n\n开启每线程默认流后，两个线程各有自己的队列。写内核的启动调用返回并释放锁时，GPU 可能还没开始写。可以让生产线程先把写入和事件记录都提交完，再通知消费线程。后者在自己的流里等待这个事件再提交读取。若没有跨流工作的需要，直接把同一个显式流句柄交给两个线程，按生产、消费次序提交也行。",
+          "research_query": "site:docs.nvidia.com CUDA per thread default stream cudaStreamPerThread cudaStreamLegacy two host threads explicitly mix synchronization",
+          "references": [
+            {
+              "title": "CUDA Driver API",
+              "url": "https://docs.nvidia.com/cuda/archive/11.0/pdf/CUDA_Driver_API.pdf#page=26"
+            }
+          ]
+        },
+        {
+          "question": "主程序已经用 `--default-stream per-thread` 编译，为什么链接旧库后，库里的一次默认流操作还能挡住我的流？",
+          "answer": "这个开关按编译单元生效。主程序的 `.cu` 文件换了编译参数，已经编好的静态库不会跟着重新解释它里面的 0。若库仍向传统默认流提交工作，它会等待同一上下文中普通阻塞流之前的工作，后续普通流也要等它。每线程默认流在遇到显式的传统默认流时同样会参加这种同步。\n\n我会先找出库实际使用的流。如果库提供传入 `cudaStream_t` 的接口，就把当前的显式流传进去，调用方能直接控制前后依赖。如果能重编库，就统一编译选项。仅把自己的流全改成非阻塞流虽能绕开这次隐式等待，但库若依靠它读上游结果，就得先补好事件。",
+          "research_query": "site:docs.nvidia.com nvcc --default-stream per-thread CUDA_API_PER_THREAD_DEFAULT_STREAM implicitly includes cuda_runtime.h compilation units | site:developer.nvidia.com default stream CUDA 7 streams concurrency nvcc macro implicit include",
+          "references": [
+            {
+              "title": "CUDA Runtime API",
+              "url": "https://docs.nvidia.com/cuda/pdf/CUDA_Runtime_API.pdf#page=39"
+            },
+            {
+              "title": "GPU Pro Tip: CUDA 7 Streams Simplify Concurrency | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/gpu-pro-tip-cuda-7-streams-simplify-concurrency/"
+            }
+          ]
+        },
+        {
+          "question": "我用的是普通 `cudaMemcpy`。函数已经返回，能否说明目的地址里的数据一定准备好了？",
+          "answer": "要说清拷贝方向和谁要读。设备拷回主机的普通 `cudaMemcpy` 成功返回时，主机端结果已经可读。反过来，从普通可分页主机内存上传时，运行时可能先把数据搬到内部暂存区。返回时原主机缓冲区已经能复用，但暂存区到 GPU 的 DMA 还可能在进行。设备到设备的拷贝也不要求 CPU 一直等它做完。\n\n假设上传后立即在非阻塞流 s 上读目的地址。只看 CPU 上两个调用的返回顺序并不可靠。可以把上传改成在 s 上显式调用 `cudaMemcpyAsync`，接着在 s 上启动读取内核，保证设备侧的先后。如果上传本来就在另一个流，就在两边加事件依赖。",
+          "research_query": "site:docs.nvidia.com CUDA Runtime api synchronization behavior synchronous cudaMemcpy pageable host to device staging device to host pinned synchronous return",
+          "references": [
+            {
+              "title": "2. API Synchronization behavior — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/api-sync-behavior.html"
+            }
+          ]
+        },
+        {
+          "question": "设备属性里 `asyncEngineCount=2`，我往两条流各发一次上传，为什么没有得到两倍带宽？",
+          "answer": "先区分两次同向上传和一上一下。经典的双拷贝引擎配置能在执行内核时同时推进一次主机到设备、一次设备到主机的传输。计数为 2 不能推出有两条独立的满速上传路径。即使同方向的传输在时间上有重叠，两份数据还在争同一方向的链路带宽。\n\n我会用固定总字节数做对照。用页锁定缓冲区先测一次 256 MiB 上传，再把它拆成互不覆盖的两次 128 MiB 上传，最后改为 128 MiB 上传和 128 MiB 下载。比较两项都做完的时间，再看时间线里各方向的实际重叠。这样能区分链路本来就饱和、传输方向受限和主机没有及时发出第二个请求。",
+          "research_query": "site:docs.nvidia.com CUDA asyncEngineCount concurrent copy execution 2 H2D D2H page locked memory deviceOverlap concurrentKernels",
+          "references": [
+            {
+              "title": "CUDA C++ Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/12.2.1/cuda-c-programming-guide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "每条流里都是上传、计算、下载，为什么把所有上传先发出去，有时反而更快？",
+          "answer": "看只有一个拷贝引擎、按入队顺序处理传输的设备。按批提交两条流时，拷贝队列可能是 `上传 A → 下载 A → 上传 B → 下载 B`。上传 A 做完后，下载 A 要等计算 A，明明已经可以开始的上传 B 也被挡在后面。于是计算 A 期间拷贝引擎闲着。\n\n如果两批各有独立的缓冲区，主机可以先发两次上传，再发两次内核，最后发两次下载。每批内部依赖完全没变，上传 B 却能和计算 A 重叠。这个例子依赖具体的引擎和队列行为。若上下行各有引擎，或者首先要让 A 尽快返回，先发一大串上传可能没有收益，还会推迟第一个结果。",
+          "research_query": "site:developer.nvidia.com how overlap data transfers cuda for loop order C1060 C2050 asynchronous V1 V2 streams copy engine queued order",
+          "references": [
+            {
+              "title": "How to Overlap Data Transfers in CUDA C/C++ | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/?p=883"
+            }
+          ]
+        },
+        {
+          "question": "CPU 要一边收新请求一边捞已经算完的结果，能靠循环调用 `cudaStreamQuery` 判断吗？",
+          "answer": "如果一条流只承接一份在途任务，而且最后一项操作是把结果拷回主机，用它查询就很自然。返回 `cudaSuccess` 才取结果，`cudaErrorNotReady` 表示这次先跳过。其他错误可能来自之前异步执行的内核，要终止这份任务并检查错误。把所有非成功结果都当作没算完，程序可能一直空转。\n\n当一条流连续排进多批请求时，查询整个流会把后面几批也算进去。比如第一批已经下载完，第二批还在计算，查流仍然得不到成功。可以在每一批下载后记录独立的完成事件，按批查询。主机在两次检查之间处理新到的请求，让已完成的缓冲区尽早被消费。",
+          "research_query": "site:docs.nvidia.com cudaStreamQuery cudaErrorNotReady stream previously requested tasks implicit synchronization host polling",
+          "references": [
+            {
+              "title": "Stream Management",
+              "url": "https://docs.nvidia.com/cuda/archive/12.6.3/cuda-runtime-api/group__CUDART__STREAM.html"
+            }
+          ]
+        },
+        {
+          "question": "既然可以把 CPU 函数排进 CUDA 流，我在下载后接个回调，直接在里面启动下一批内核行不行？",
+          "answer": "`cudaLaunchHostFunc` 注册的主机函数等这条流此前的工作完成后才执行，而且它返回之前，同一条流后面的工作不能继续。CUDA 要求这个函数里别调用 CUDA API，所以不能在里面发下一个内核。也要避免在回调里等一个必须由后续 GPU 工作才能触发的信号，那样会形成循环等待。\n\n更合适的分工是把任务编号、结果地址和缓冲区所有权交给独立的 CPU 工作队列，回调发出通知后立刻返回。工作线程做解析，负责提交的线程决定何时再发新任务。若下一批要复用同一块主机内存，回调已经结束只说明通知发出了，还得等消费者确实读完。",
+          "research_query": "site:docs.nvidia.com cudaLaunchHostFunc no CUDA function stream subsequent work blocks host function synchronization | site:docs.nvidia.com/cuda/cuda-runtime-api \"cudaLaunchHostFunc\" host function CUDA API may not userData",
+          "references": [
+            {
+              "title": "6.17. Execution Control — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/archive/13.5.0/cuda-runtime-api/cuda_runtime_api/group__CUDART__EXECUTION.html"
+            }
+          ]
+        },
+        {
+          "question": "我把在线请求放进最高优先级的非阻塞流，离线任务还在占卡，在线请求会立刻插队吗？",
+          "answer": "优先级影响的是设备从待执行工作里挑谁先上，不能保证把已经运行的线程块赶下来。比如离线内核的长线程块占满了所有 SM 的可用资源，在线内核就算已经就绪，也得等有地方能放下它的块。非阻塞属性只是减少与传统默认流的隐式等待，不能腾出寄存器或共享内存。\n\n可以从时间线上分别看在线请求的上传何时结束、计算何时就绪、首个块何时能执行。若在等拷贝，流优先级对传输未必有效。若卡在长块占用资源，可以把离线工作切成较短的独立单元，限制一次提交的工作量，用在线等待时间和离线吞吐一起判断切得是否合适。",
+          "research_query": "site:docs.nvidia.com CUDA stream priorities data transfers preempt already running work high priority kernel lower number",
+          "references": [
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            }
+          ]
+        },
+        {
+          "question": "矩阵乘里也有“异步拷贝”。我已经把数据用 `cudaMemcpyAsync` 传到卡上了，内核里的 `cuda::memcpy_async` 还在搬什么？",
+          "answer": "这两次搬运经过的存储层次不同。主机调用的那次把矩阵从主机内存送到设备全局内存。进入矩阵乘内核以后，每个线程块还要把自己需要的一小片矩阵从全局内存搬进共享内存，让多个线程重复使用。满足架构、对齐和大小等条件时，这段搬运可以走硬件异步路径，省下经由通用寄存器中转的步骤。\n\n比如块内准备两块共享内存。线程先发出第 k+1 片的拷贝，接着读第 k 片做乘加。切换前要等新片就绪，覆盖旧片前还要确认其他读者已经用完。这里依靠块内的流水线或屏障协调。主机端流的先后只解决整个内核开始前的输入依赖，不会替线程块完成这两次协调。",
+          "research_query": "site:docs.nvidia.com CUDA programming guide cuda memcpy_async global shared memory cp.async pipeline wait group cudaMemcpyAsync host stream distinction",
+          "references": [
+            {
+              "title": "4.13. Asynchronous Data Copies — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com CUDA stream synchronization behavior blocking nonblocking legacy stream per thread default stream synchronization cudaStreamNonBlocking | site:docs.nvidia.com CUDA Runtime API legacy stream \"per-thread default stream\" not a non-blocking stream order explicit",
+      "references": [
+        {
+          "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+        },
+        {
+          "title": "CUDA Runtime API",
+          "url": "https://docs.nvidia.com/cuda/pdf/CUDA_Runtime_API.pdf#page=40"
+        }
+      ],
+      "spoken": "流是按提交顺序执行设备工作的队列。所谓“同步流”容易混淆两件事。一件是 CPU 发出请求后要不要等结果，另一件是这条流会不会和传统默认流隐式同步。`cudaStreamNonBlocking` 改的是第二件事。用普通流也能异步提交内核，换成非阻塞流，同一条流里先上传再计算仍然要按顺序执行。",
+      "detail": "比如在同一个 CUDA 上下文里，依次往普通流 s 提交 A、往传统默认流提交 B、再往 s 提交 C。即使三个内核没有数据依赖，也有 `A → B → C` 的执行顺序。给 s 设置非阻塞属性，这种隐式等待就消失了。A 和 C 仍有先后，B 如果读 A 的结果，就得补上显式依赖。\n\n要把上传和计算重叠起来，可以让一条流用页锁定主机内存异步上传下一批，同时另一条流计算已经就位的上一批。两批要有互不覆盖的存储，设备也要能边搬边算。若算的是刚上传的那批数据，计算必须等它传完，再多的流也消不掉这条依赖。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG002-Q05",
+        "infra:IG038-Q11"
+      ]
+    },
+    {
+      "prompt": "CUDA 的默认流是什么？在多流程序里省略 stream 参数，为什么有时拖慢性能，有时还会算错？",
+      "title": "默认流带来的隐式依赖和读写竞争",
+      "probes": [
+        {
+          "question": "PyTorch 扩展单测都过了，放进 `with torch.cuda.stream(side)` 却偶尔读到旧值。内核启动的第四个参数该传什么？",
+          "answer": "应该拿到调用方在输入设备上选中的当前流。`getDefaultCUDAStream()` 取的是该设备的默认流，进入 `side` 的作用域后它不一定等于当前流。扩展如果把输出写在默认流上，Python 后续在 side 上读取这个输出，光凭函数返回无法知道写操作已结束。\n\n比如 x 是 CUDA 张量，先用设备守卫切到 x 所在的设备，再取 `auto s=at::cuda::getCurrentCUDAStream(x.get_device())`，用 `op<<<grid,block,0,s.stream()>>>(...)` 提交。清零和其他辅助内核也要沿用 s。回归测试可以把构造 x、调用扩展和校验 y 都放在 side 上，只在取最终结果时同步，避免测试中间的主机读操作掩盖问题。",
+          "research_query": "site:docs.pytorch.org cpp CUDA getCurrentCUDAStream getDefaultCUDAStream CUDAStreamGuard current device stream custom operator",
+          "references": [
+            {
+              "title": "CUDA Streams — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/cppdocs/api/cuda/streams.html"
+            }
+          ]
+        },
+        {
+          "question": "前处理和后处理内核已经传了同一条流，中间的 `cublasGemmEx` 会自动跟着走吗？",
+          "answer": "经典 cuBLAS 的 GEMM 从 `cublasHandle_t` 里取流。它不知道上一个手写内核用了什么启动参数。新建句柄如果没设置流，会用默认的 NULL 流。可以用 `cublasGetStream` 读回实际绑定，在提交 GEMM 前调用 `cublasSetStream(handle,s)`，让准备数据、矩阵乘、处理结果三段都进 s。\n\n这里还有一个容易遗漏的副作用。`cublasSetStream` 会把用户设置的工作区重置回默认池，因此需要自备工作区时先设流，再调 `cublasSetWorkspace`。两条流水线若在不同主机线程里同时改同一句柄，设置与调用之间可能互相覆盖。给每条流绑定独立句柄和不重叠的工作区，执行顺序就清楚了。",
+          "research_query": "site:docs.nvidia.com cublasSetStream default stream workspace reset handle thread safety multiple streams cublasGetStream",
+          "references": [
+            {
+              "title": "1. Introduction — cuBLAS 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cublas/index.html"
+            }
+          ]
+        },
+        {
+          "question": "普通执行一直没问题，一开 CUDA Graph 捕获，库里查一下默认流就报隐式依赖错误。连查询也不允许吗？",
+          "answer": "如果同一上下文里有一条阻塞流正在捕获，传统默认流按原来的规则要依赖这条流。被捕获的内核此时只是在构图，并没有真正提交运行，默认流就无法像平时一样判断这些工作何时完成。比如这时对传统默认流调用 `cuStreamIsCapturing`，驱动可以直接返回 `CUDA_ERROR_STREAM_CAPTURE_IMPLICIT`。\n\n先确认库究竟查询的是传入的流，还是写死了 0。想知道当前操作是不是在构图，应当查询真正接收工作且支持捕获的流。同步拷贝、主机等结果之类必须依赖实际执行的动作应移出捕获区间。传统默认流本身也不能用作开始捕获的流。",
+          "research_query": "site:docs.nvidia.com CUDA stream capture prohibited legacy stream cudaErrorStreamCaptureImplicit per-thread capture blocking streams",
+          "references": [
+            {
+              "title": "Stream Management",
+              "url": "https://docs.nvidia.com/cuda/archive/12.1.1/cuda-driver-api/group__CUDA__STREAM.html"
+            },
+            {
+              "title": "4.2. CUDA Graphs — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html"
+            }
+          ]
+        },
+        {
+          "question": "一个库函数内部还要用辅助流，怎么让这部分工作也进入调用方正在捕获的图？",
+          "answer": "要把进入和回来的依赖都交给捕获过程。假设在 s 上开始捕获，先提交准备输入的 A，在 s 上记录 ready。辅助流 t 等待 ready 后再发 B，它通过这条边加入同一次捕获。此时 s 还可以提交只读同一份输入的 C，让 B 和 C 在图里保留并行的可能。\n\n接下来在 t 的 B 后记录 done，让 s 等待 done 后再发同时消费 B、C 的 D，最后在原来的 s 上结束捕获。这样图中会有 `A→B→D` 和 `A→C→D`。如果只是另建一条非阻塞流就把 B 发出去，它可能在构图时实际执行一次，重放图时却再也不会执行。",
+          "research_query": "site:docs.nvidia.com cuda graphs stream capture cross-stream dependencies rejoin origin stream cudaEventRecord cudaStreamWaitEvent fork join",
+          "references": [
+            {
+              "title": "Constraints — CUDA Graph Best Practices for PyTorch",
+              "url": "https://docs.nvidia.com/dl-cuda-graph/latest/cuda-graph-basics/constraints.html"
+            }
+          ]
+        },
+        {
+          "question": "捕获时用两条流并行算了两个分支，重放时只给 `cudaGraphLaunch` 传一条流，两个分支会被排成串行吗？",
+          "answer": "启动时传的流规定整次图执行跟外部工作的顺序。比如先在 s 上把输入更新好，再在 s 上启动图，接着在 s 上下载结果。图要等输入更新，下载要等图完成。至于图里哪两个节点可以并行，主要看图中记录的依赖边以及当时有没有可用资源，不需要在重放时重新指定捕获用过的每条流。\n\n还要区分图内的两个分支和两次图执行。即使分别往两条流提交同一个 `cudaGraphExec_t`，这个可执行实例的两次执行也要按顺序来。若要让两个请求同时跑同样的图，可以分别实例化，给它们配置各自的输入输出和临时存储，避免两份工作覆盖同一块内存。",
+          "research_query": "site:docs.nvidia.com CUDA CUDA graph launch stream order dependencies non default stream events graph launch ordering independent streams",
+          "references": [
+            {
+              "title": "4.2. CUDA Graphs — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html"
+            }
+          ]
+        },
+        {
+          "question": "我刚发完一次异步下载就调 `cudaEventRecord(done)`，等到 done 成功，CPU 为什么还能读到上批的结果？",
+          "answer": "看记录事件时有没有把下载用的流也传进去。`cudaEventRecord(done)` 省略的参数默认为 0，记录的是默认流在这一刻以前的工作。如果下载排在非阻塞流 s 上，默认流完全可能是空的。CPU 等到的只是默认流上的记录点，跟这次下载之间没有必然顺序。\n\n应当把两步放在一起写，先 `cudaMemcpyAsync(h,d,n,cudaMemcpyDeviceToHost,s)`，再 `cudaEventRecord(done,s)`。主机等这次记录完成后才能消费 h。多批并行时，事件和 h 最好一起随缓冲槽管理。否则主机正在检查第一批的事件，提交线程又用同一个事件记录第二批，就很难判断等的是哪次下载。",
+          "research_query": "site:docs.nvidia.com CUDA cudaStreamWaitEvent stream 0 future work default legacy nonblocking event record null stream timing cudaEventRecord | site:docs.nvidia.com cudaEventRecord captures stream contents default stream semantics cudaEventRecordWithFlags snapshot",
+          "references": [
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            },
+            {
+              "title": "6.15. Event Management — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__EVENT.html"
+            }
+          ]
+        },
+        {
+          "question": "统计直方图前已经调用 `cudaMemset` 清零了，每个计数也都用原子加，怎么还会漏数？",
+          "answer": "原子加能协调多个线程同时更新同一个桶，却不能让清零自动排在所有更新之前。对设备显存调用普通 `cudaMemset` 时，CPU 可能在操作完成前就返回。如果默认流清零、非阻塞流累加，两个操作之间缺少依赖。有些桶刚写入的计数可能被随后执行的清零覆盖。\n\n只有一个累加流时，先在该流提交 `cudaMemsetAsync(hist,0,bins*sizeof(int),s)`，再启动统计内核。多条流共用同一张表时，可以清零一次，记录事件，让每条累加流都等它。最后还要等所有分片完成再读取总数。一个简单的校验是每个有效输入恰好投一票时，所有桶的计数之和应等于有效输入数。",
+          "research_query": "site:docs.nvidia.com cudaMemset default stream asynchronous host cudaMemsetAsync stream concurrent kernel zeroing buffer memory memset",
+          "references": [
+            {
+              "title": "CUDA Runtime API",
+              "url": "https://docs.nvidia.com/cuda/pdf/CUDA_Runtime_API.pdf#page=236"
+            },
+            {
+              "title": "2. API Synchronization behavior — CUDA Runtime API Reference Manual 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/api-sync-behavior.html"
+            }
+          ]
+        },
+        {
+          "question": "默认流上 `cudaMallocAsync` 返回了指针，我交给另一条非阻塞流做临时区，最后在默认流释放。这里缺哪两条依赖？",
+          "answer": "第一条是分配完成到首次使用。主机已经拿到地址，只说明后面的启动参数可以填这个地址，不能保证另一条流此时已经能访问这段内存。可以在默认流的分配操作之后记录 allocated，让使用流等它再读写。\n\n第二条是最后一次访问到释放。在使用流最后一个读写这个临时区的内核后记录 finished，再让默认流等 finished，之后才排入 `cudaFreeAsync`。如果还分给了第三条流，就要把第三条流的最后一次访问也接回来。最省事的办法是让临时区的分配、使用和释放都归实际计算流负责，指针只在这段流内顺序所界定的范围里有效。",
+          "research_query": "site:docs.nvidia.com CUDA stream ordered allocator cudaMallocAsync cudaFreeAsync cross stream use before free allocation events lifetime null stream",
+          "references": [
+            {
+              "title": "4.3. Stream-Ordered Memory Allocator — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/stream-ordered-memory-allocation.html"
+            }
+          ]
+        },
+        {
+          "question": "我只有一个 CPU 线程，先在 GPU 0 的默认流上生产数据，再切到 GPU 1 的默认流消费。两次用的都是 0，顺序还能保证吗？",
+          "answer": "每张卡都有自己的默认流。切换当前设备以后，数值相同的 0 代表另一张卡上的队列。主机按顺序提交不代表第二张卡开始工作时第一张卡已经写完。即使两个设备都采用传统默认流，也没有一条跨卡共享的默认队列。\n\n可以在 GPU 0 上创建事件，在生产内核后用同卡的流记录它，再让 GPU 1 的目标流调用 `cudaStreamWaitEvent` 等这个事件。CUDA 允许等待另一张卡的事件，但这条依赖只管先后，数据仍要能被访问。若 GPU 1 不能直接访问源缓冲区，就要安排跨卡拷贝，并确保消费端等到拷贝完成。",
+          "research_query": "site:docs.nvidia.com CUDA multi gpu default streams distinct devices cudaStreamWaitEvent cross device cudaEventRecord current device default stream",
+          "references": [
+            {
+              "title": "3.4. Programming Systems with Multiple GPUs — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/multi-gpu-systems.html"
+            }
+          ]
+        },
+        {
+          "question": "打开 `CUDA_LAUNCH_BLOCKING=1` 之后错误消失了，能据此断定是默认流有问题吗？",
+          "answer": "还不能。这个选项让内核启动带上同步，会改变各流之间的时间关系。生产者没写完就读、临时内存提前复用、主机过早修改输入都可能因为串行化而暂时不再出现。它能帮忙定位异步报错，也可能掩盖原来的竞态。\n\n我会关掉这个开关，选一个出错的输出，沿着它的输入逐个标出最后一次写、第一次读、下一次覆盖分别在哪条流。先只在可疑的一对操作间补事件，再换不同批量重复对照。若问题确实来自漏传流，就把函数内部工作改到调用方的流上。`racecheck` 主要检查共享内存访问冲突，检查通过也不能证明跨内核的全局缓冲区使用顺序正确。",
+          "research_query": "site:docs.nvidia.com CUDA_LAUNCH_BLOCKING 1 kernel launches debugging race conditions asynchronous hide default stream tools Compute Sanitizer racecheck shared memory scope | site:docs.nvidia.com CUDA_LAUNCH_BLOCKING set to 1 debugging asynchronous kernel launches disable",
+          "references": [
+            {
+              "title": "Compute Sanitizer — Compute Sanitizer",
+              "url": "https://docs.nvidia.com/compute-sanitizer/ComputeSanitizer/"
+            },
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com CUDA default stream legacy default implicit synchronization per-thread default stream non blocking order",
+      "references": [
+        {
+          "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+        }
+      ],
+      "spoken": "默认流是调用没有指定流时，CUDA 用来接收内核等工作的隐式队列。传统模式下，同一上下文里的主机线程共用它。它会与普通阻塞流前后互等，空插一个很短的内核就可能让独立工作串行。换成每线程默认流，或者碰上显式非阻塞流，原先靠这种等待保证的读写顺序又可能消失。",
+      "detail": "设调用方在流 s 上计算向量 x，接着调一个归一化函数，最后还在 s 上消费 y。归一化实现漏写了启动参数里的流，工作就进了默认流。传统模式配普通流时，x 算完才开始归一化，y 也会按时被读到，但其他不相关的普通流可能一起被挡住。把 s 改成非阻塞流后，归一化甚至可能在 x 就绪前就读它。\n\n修复时沿着数据走一遍。让函数接收调用方的流，内部的清零、内核和库调用都用它。确实需要单独的工作流时，入口要等 x，出口也要把 y 的完成信号传回去。只接一头，另一头仍有竞争。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG008-Q03"
+      ]
+    },
+    {
+      "prompt": "`CUDA_DEVICE_MAX_CONNECTIONS` 控制的到底是什么？CUDA 流建得多，为什么还会受这个值影响？",
+      "title": "设备工作队列数与多流调度",
+      "probes": [
+        {
+          "question": "服务启动时预建了 64 条流，平时只有 3 个请求在跑。连接数只能设到 32，是不是已经不够用了？",
+          "answer": "要数的是同一个上下文在同一时段有哪些流持续提供可执行工作。池里闲置的句柄没有排队的操作，本身就不会挡住别人的内核。反过来，3 个请求也不一定只有 3 条活跃流。每个请求若同时跑两个模型分支，再加一条共享的预处理流，就已经有 7 条可能同时忙的计算流。\n\n我会在稳定负载下把每条流的提交和执行区间展开，尤其看有多少分支在同一时刻已经满足了数据依赖。如果长期只有两三个小分支，默认配置可以先保留。如果很多独立分支经常成串等待，再增加连接做对照。即便活跃流数超过上限，流依然可以创建和使用，只是需要共享底层队列。",
+          "research_query": "site:docs.nvidia.com CUDA_DEVICE_MAX_CONNECTIONS active streams per context stream pool dormant false dependencies minimum number of connections",
+          "references": [
+            {
+              "title": "5.2. CUDA Environment Variables — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html"
+            }
+          ]
+        },
+        {
+          "question": "CUDA 指南建议给活跃流多留些队列，为什么 Megatron 的张量并行线性层反而要求 `CUDA_DEVICE_MAX_CONNECTIONS=1`？",
+          "answer": "这段反向传播很在意通信和矩阵乘谁先开始。设前向 `Y=XWᵀ`，在列并行切分下，各卡先算出输入梯度的局部贡献 `dXᵢ=dYᵢWᵢ`。它们要跨卡求和，而本卡权重梯度 `dWᵢ=dYᵢᵀX` 不依赖求和结果。因此可以先发起异步 All-Reduce，再算 dW，让通信时间藏在矩阵乘里。\n\nMegatron Core 这条实现利用单连接让先提交的通信更有机会先被调度，避免大矩阵乘先占住资源，通信拖到尾部。这里追求的是发起次序，先发起不等于等通信结束才执行乘法。结果真正被下游使用前仍要等通信完成。这个设置服务于特定实现，不能直接推广到所有多流程序。",
+          "research_query": "site:docs.nvidia.com megatron core CUDA_DEVICE_MAX_CONNECTIONS=1 sequence parallel asynchronous allreduce before weight gradient wgrad performance correctness | \"CUDA_DEVICE_MAX_CONNECTIONS\" \"all-reduce\" linear_with_grad_accumulation_and_async_allreduce site:docs.nvidia.com/megatron-core tensor_parallel.layers",
+          "references": [
+            {
+              "title": "core.tensor_parallel.layers — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.20.1/apidocs/core/core.tensor_parallel.layers.html"
+            }
+          ]
+        },
+        {
+          "question": "如果同时开了序列并行，反向里既有 All-Gather 又有 Reduce-Scatter，单连接想让这两次通信分别抢在谁前面？",
+          "answer": "看需要立即计算权重梯度的那条路径。以两张卡、8 个 token、输入宽 5、输出宽 12 为例。每卡保留 `4×5` 的输入，却有 `8×6` 的本地输出梯度。先异步 All-Gather 拼回 `8×5` 的输入，同时拿本地输出梯度乘 `6×5` 的权重，算出 `8×5` 的输入梯度贡献。这个乘法用不到正在收集的输入。\n\n接着等输入收齐，异步 Reduce-Scatter 对输入梯度求和并按序列切回 `4×5`，同时用完整输入算 `6×5` 的权重梯度。返回前要等梯度分片就绪。两次都是让通信先出发，再用一段不依赖通信结果的计算覆盖它。单连接影响调度，代码里的两次等待负责数据正确。",
+          "research_query": "site:github.com NVIDIA Megatron-LM layers.py \"sequence_parallel\" async \"reduce_scatter\" CUDA_DEVICE_MAX_CONNECTIONS before gather grad_weight linear backward",
+          "references": [
+            {
+              "title": "Megatron-LM/megatron/core/tensor_parallel/layers.py at main · NVIDIA/Megatron-LM · GitHub",
+              "url": "https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/tensor_parallel/layers.py"
+            }
+          ]
+        },
+        {
+          "question": "设成 1 以后，梯度桶切得越细，通信和计算重叠反倒越差。小桶没能更早发出去吗？",
+          "answer": "小桶的确可能更早凑齐，问题在于发出去以后还有谁在排队。假设同一模型块的两组参数各触发一次通信，紧接着才提交下一段计算。若第二个通信内核需要等待第一个通信内核，又和后面的计算共用提交路径，计算也可能被压在后面。于是通信发起得早，真正重叠的时间却缩短了。\n\nMegatron Core 的梯度缓冲区文档给了一个例子。虚拟流水线里，一个模型块可能既有 FP8 权重又有 BF16 偏置，各自形成桶。框架可以把不同缓冲区里的桶编成组，合并发起通信。调优时应同时看第一个桶何时就绪、连续发了几次通信，以及下一段计算何时真正开始。",
+          "research_query": "site:docs.nvidia.com Megatron core bucket groups multiple back-to-back communications CUDA_DEVICE_MAX_CONNECTIONS 1 fp8 biases bf16 overlap",
+          "references": [
+            {
+              "title": "core.distributed.param_and_grad_buffer — Megatron Core",
+              "url": "https://docs.nvidia.com/megatron-core/developer-guide/0.17.0/apidocs/core/core.distributed.param_and_grad_buffer.html"
+            }
+          ]
+        },
+        {
+          "question": "计算希望走单连接，但我还有多路数据预取。有没有办法只把拷贝这边的连接数调大？",
+          "answer": "计算能力 8.0 及以上的设备支持单独设置 `CUDA_DEVICE_MAX_COPY_CONNECTIONS`。如果只配了 `CUDA_DEVICE_MAX_CONNECTIONS=1`，拷贝连接也会跟着收紧。两项都设置时，拷贝部分采用更具体的设置，所以可以在启动进程前把前者设成 8、后者保留 1，单独观察预取的排队时间有没有变化。\n\n还要看所谓预取实际走哪条路径。页锁定主机缓冲区到设备的异步 DMA 可以受拷贝队列影响，而一个 GPU 内核主动读取显存、解包并写到新位置，仍然是计算内核。增大拷贝连接既不能给后者多开计算入口，也不增加 PCIe 带宽。区分它们可以直接看时间线上记录的是 memcpy 还是 kernel。",
+          "research_query": "site:docs.nvidia.com CUDA_DEVICE_MAX_COPY_CONNECTIONS compute capability per async copy engine override copy connections independent CUDA_DEVICE_MAX_CONNECTIONS",
+          "references": [
+            {
+              "title": "5.2. CUDA Environment Variables — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/13.4.2/cuda-programming-guide/05-appendices/environment-variables.html"
+            }
+          ]
+        },
+        {
+          "question": "CPU 连续发几千个小内核后，启动调用突然变慢。这时该增加连接数，还是调 `CUDA_SCALE_LAUNCH_QUEUES`？",
+          "answer": "先看是不是主机把设备还没消化的命令堆满了。连接数决定能有多少条工作队列，`CUDA_SCALE_LAUNCH_QUEUES` 调整的是容纳待执行内核和拷贝命令的缓冲空间。即使只有一条流，只要 CPU 提交的速度长期高于 GPU 处理的速度，也可能出现提交端等空位的现象。\n\n可以把同样一段工作分别用默认值和 `2x` 跑，记录长启动调用从第几次开始出现，并且把最后一次同步也算进总耗时。如果阻塞只是推迟出现，最终完成时间几乎没变，说明加深队列只能吸收短时突发。若每步都是大量重复的小内核，还可以试着捕获成图，减少主机一次次提交的开销。",
+          "research_query": "site:docs.nvidia.com CUDA_SCALE_LAUNCH_QUEUES pending kernel queue depth 2x host blocked buffer full CUDA launches asynchronous",
+          "references": [
+            {
+              "title": "5.2. CUDA Environment Variables — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/13.4.3/cuda-programming-guide/05-appendices/environment-variables.html"
+            }
+          ]
+        },
+        {
+          "question": "单进程把连接数设到 16 有收益，换成 MPS 多进程共卡，为什么有些客户端反而起不来了？",
+          "answer": "MPS 下同一个服务端的客户端共用连接池。客户端环境里的值表示它希望分到多少连接，驱动最终能给多少还受硬件和其他分配影响。以 NVIDIA 文档里的 Volta MPS 为例，每个客户端独占划给它的连接，默认值是 2。把每个客户端的期望都提到 16，可能减少整个池子能容纳的客户端数。\n\n排查时先看服务端日志里的资源错误，固定每个进程的模型和流数量，把连接需求调回默认，再逐个拉起客户端。若可接入数量随连接需求变化，就需要用全机目标重新权衡。这里也不能拿 `32÷16` 直接算最多两个客户端，单个变量的允许范围并没有给出整个 MPS 池的容量。",
+          "research_query": "site:docs.nvidia.com MPS CUDA_DEVICE_MAX_CONNECTIONS clients pool exclusive default 2 Volta active client limit",
+          "references": [
+            {
+              "title": "Appendix: Environment Variables — Multi-Process Service",
+              "url": "https://docs.nvidia.com/deploy/mps/latest/appendix-environment-variables.html"
+            }
+          ]
+        },
+        {
+          "question": "Nsight Systems 里一个内核排了 200 微秒才启动，能不能据此判断底层队列太少？",
+          "answer": "单看排队时长不够。`cuda_kern_exec_trace` 把 CPU 上的启动调用、排队和 GPU 上的执行分开。启动调用结束到内核开始之间的间隔，可能正好是同流上一个内核运行的时间，也可能在等其他流的事件。如果 GPU 在这 200 微秒里一直有效地推进必要工作，提前把下一条命令排好反而是有益的。\n\n我会用关联编号找到主机提交点，把这条流之前的操作和它等待的事件一起展开。若依赖早已满足，再看别的流有没有长内核占满设备。最后只改变连接数重新采样，比较同一段独立工作的开始时刻和最后结果的完成时刻。排队变短但整轮没变快，往往只是换了工作顺序。",
+          "research_query": "site:docs.nvidia.com nsight systems report cuda_kern_exec_trace queue duration launch time api correlated kernel queued start",
+          "references": [
+            {
+              "title": "Post-Collection Analysis Guide — Nsight Systems",
+              "url": "https://docs.nvidia.com/nsight-systems/AnalysisGuide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "一条流的内核一直轮询标志位，另一条流稍后写这个标志。连接数从 8 改到 1 后卡死了，换回 8 就算修好吗？",
+          "answer": "这里把正确性押在了两个内核能同时取得进展上。先启动的等待内核如果占住可用资源，或者后发的生产内核排在一条无法继续推进的队列里，写标志的工作就可能一直没有机会执行。即使标志位用原子操作保证可见，也解决不了生产者根本没上设备的问题。\n\n只要逻辑上是生产完成再消费，就让生产流先提交写入、记录完成事件，消费流等到事件再启动内核。这样消费者在设备外的调度阶段等待，不用占着 SM 空转。若需要边生产边消费，可以按分块建立单向依赖，让第 k 块的消费者只等第 k 块的结果。提高连接数可能改变复现概率，不能给这种互等提供进展保证。",
+          "research_query": "site:docs.nvidia.com CUDA independent execution streams concurrent correctness not guaranteed inter-block synchronization deadlock concurrency streams",
+          "references": [
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            }
+          ]
+        },
+        {
+          "question": "把连接数从 1 调到 8，两个内核终于重叠了，为什么总时间反而从 8 毫秒涨到 9 毫秒？",
+          "answer": "设两段工作各需要从显存读写 4 GB，单独运行都能拿到约 1 TB/s 的有效带宽，各花 4 毫秒。若两者并发后共享的总带宽仍是 1 TB/s，8 GB 搬完至少还是 8 毫秒。再遇到缓存互相挤占、额外回读，或两边合计只拿到约 0.89 TB/s，整段就会拖到约 9 毫秒。\n\n我会先固定输入和输出，比较串行与并行时从第一次开始到最后一次结束的总跨度，再分开核对实际传输字节和持续带宽。若两段都在抢显存，可以尝试把其中一段和计算密集的内核配对，或者限制并发。调连接数能改变谁有机会同时开始，不能让同一组存储通道凭空多搬一份数据。",
+          "research_query": "site:docs.nvidia.com CUDA programming guide concurrent kernels overlap streams resource contention registers shared memory occupancy independent streams performance throughput",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com CUDA_DEVICE_MAX_CONNECTIONS 1 to 32 default 8 work queues CUDA_DEVICE_MAX_COPY_CONNECTIONS false dependencies",
+      "references": [
+        {
+          "title": "5.2. CUDA Environment Variables — CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html"
+        }
+      ],
+      "spoken": "`CUDA_DEVICE_MAX_CONNECTIONS` 控制主机向每个 CUDA 设备提交计算和拷贝工作时可用的连接数，可以把连接理解为底层工作队列。应用创建的流会映射到这些队列上。互相独立的流如果挤到同一个队列里，后面的工作可能得等队头，出现程序本来没要求的串行。",
+      "detail": "CUDA 编程指南给出的取值是 1 到 32，不启用 MPS 时默认值为 8。比如当前有 12 条流不断提交独立的小内核，只有 8 条计算连接，就会有流共用连接。把连接数调到 12 或 16，可以减少这种相互阻塞的机会。具体映射由运行时和驱动管理，程序不能靠编号指定某个内核占哪条队列。\n\n这个数也不能当成并行内核数。即便所有工作都有独立入口，单个内核如果用尽了 SM 资源，另一个内核仍得等。判断参数有没有作用，关键看原来被拖住的独立工作是否能更早开始，以及整个任务是否更早完成。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG085-Q06"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C Programming Guide",
+      "https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html"
+    ],
+    [
+      "Triton Tutorials",
+      "https://triton-lang.org/main/getting-started/tutorials/"
+    ],
+    [
+      "vLLM · Metrics",
+      "https://docs.vllm.ai/en/latest/design/metrics/"
+    ]
+  ]
+}

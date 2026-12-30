@@ -1,1 +1,265 @@
-@site/data/infra/paf2ef487d1d8b6017a16.json
+{
+  "id": "point:paf2ef487d1d8b6017a16",
+  "title": "Pooling 实现",
+  "questions": [
+    {
+      "title": "Pooling 实现：平均池化",
+      "prompt": "如何实现平均池化（Avg Pooling）？",
+      "spoken": "平均池化对每个输出位置取一个 kH×kW 窗口求和，再除以实际约定的 divisor。对输入 N×C×H×W，线程可以按 N、C、输出 h、输出 w 映射，每个线程独立累加一个输出元素。窗口起点是 `h*strideH-paddingH` 和 `w*strideW-paddingW`，越界元素按零 padding 处理。输出尺寸使用 floor 或 ceil 取决于 `ceil_mode`，`count_include_pad` 决定除数是否包含补零区域。",
+      "detail": "PyTorch AvgPool2d 的基本公式是 `out[n,c,h,w]=(1/(kH*kW)) Σ_{m=0}^{kH-1}Σ_{r=0}^{kW-1} input[n,c,h*strideH+m,w*strideW+r]`，padding 位置按零处理。实际实现先计算有效输入范围 `ih0=max(h*strideH-padH,0)`、`ih1=min(h*strideH-padH+kH,H)`，w 方向同理，再累加有效元素。若 `count_include_pad=True` 且没有 divisor_override，除数是 kH×kW；若为 False，除数是有效元素数。divisor_override 则直接指定除数。\n\n输出尺寸通常是 `floor((H+2P-kH)/S)+1`，`ceil_mode=True` 使用 ceil，并忽略从完全右侧 padding 开始的窗口。GPU 上可让一个线程负责一个输出 `(n,c,oh,ow)`，顺序遍历窗口。kernel 受输入访存重复、边界分支和输出规模影响。对于 kH/kW 较小且 stride 与 kernel 接近，线程映射简单；对窗口重叠较大，可用 shared-memory tile 复用输入，但要处理 halo、同步和 shared bank。\n\n数值上要明确 accumulator 类型，FP16/BF16 输入通常用 FP32 累加再转换输出。反向传播时，每个输出梯度按 `1/divisor` 分摊给窗口内有效输入，多个输出可能写同一 input，因此 CUDA backward 需要 atomicAdd 或分块归约。验证覆盖 padding、ceil_mode、count_include_pad、divisor_override、非整除尺寸、非 contiguous layout 和 forward/backward。",
+      "probes": [
+        {
+          "question": "平均池化的输出尺寸怎么计算？【题库索引:paf2ef487d1d8b6017a16.json-0-0】",
+          "answer": "单维度通常是 `floor((I+2P-K)/S)+1`，`ceil_mode=True` 使用 ceil，并忽略从右侧完全 padding 区域开始的窗口。H/W 两维分别计算，不能简单按输入比例取整。【题库索引:paf2ef487d1d8b6017a16.json-0-0】",
+          "interviewer_checks": "检查是否掌握平均池化公式、边界除数、GPU 映射和反向累加。",
+          "answer_route": "先给公式，再说明 kernel 数据访问和验证矩阵。",
+          "detail": "输出 shape 是边界语义的一部分。"
+        },
+        {
+          "question": "count_include_pad=True 和 False 区别是什么？【题库索引:paf2ef487d1d8b6017a16.json-0-1】",
+          "answer": "True 把补零也纳入 kH×kW 的固定除数，边缘值会被零拉低。False 只用窗口内有效输入数作为除数，边缘平均值不会因为补零而降低。实现要同时改变累加范围和 divisor。【题库索引:paf2ef487d1d8b6017a16.json-0-1】",
+          "interviewer_checks": "检查是否掌握平均池化公式、边界除数、GPU 映射和反向累加。",
+          "answer_route": "先给公式，再说明 kernel 数据访问和验证矩阵。",
+          "detail": "除数决定边界数值，不只是一个性能参数。"
+        },
+        {
+          "question": "padding 位置需要真的分配零填充张量吗？【题库索引:paf2ef487d1d8b6017a16.json-0-2】",
+          "answer": "不需要。kernel 可以计算有效输入范围，越界部分不参与累加，若 count_include_pad=True 仍按完整窗口大小除。显式 pad 会增加内存和带宽，边界判断通常更省。【题库索引:paf2ef487d1d8b6017a16.json-0-2】",
+          "interviewer_checks": "检查是否掌握平均池化公式、边界除数、GPU 映射和反向累加。",
+          "answer_route": "先给公式，再说明 kernel 数据访问和验证矩阵。",
+          "detail": "隐式边界处理能避免额外张量。"
+        },
+        {
+          "question": "为什么每个输出线程独立计算适合 AvgPool？【题库索引:paf2ef487d1d8b6017a16.json-0-3】",
+          "answer": "输出之间没有写依赖，每个线程只读取自己的窗口并写一个 output，映射简单且无需同步。窗口重叠会导致输入被重复读取，若这成为瓶颈再考虑 shared tile 或更高层融合。【题库索引:paf2ef487d1d8b6017a16.json-0-3】",
+          "interviewer_checks": "检查是否掌握平均池化公式、边界除数、GPU 映射和反向累加。",
+          "answer_route": "先给公式，再说明 kernel 数据访问和验证矩阵。",
+          "detail": "无写冲突是基础并行性。"
+        },
+        {
+          "question": "shared-memory tile 什么时候值得用？【题库索引:paf2ef487d1d8b6017a16.json-0-4】",
+          "answer": "窗口大、stride 小、输出相邻线程高度复用输入时，shared tile 能减少重复 global load。代价是 halo 加载、同步、shared memory 占用和边界分支。小 kernel 或低复用场景可能因额外开销变慢。【题库索引:paf2ef487d1d8b6017a16.json-0-4】",
+          "interviewer_checks": "检查是否掌握平均池化公式、边界除数、GPU 映射和反向累加。",
+          "answer_route": "先给公式，再说明 kernel 数据访问和验证矩阵。",
+          "detail": "复用收益要与同步和容量成本比较。"
+        },
+        {
+          "question": "FP16 平均池化为什么常用 FP32 累加？【题库索引:paf2ef487d1d8b6017a16.json-0-5】",
+          "answer": "多个半精度值相加会快速积累舍入误差，尤其窗口大或值域差异大时。用 FP32 accumulator 保持求和精度，最后按输出 dtype 转换，通常在性能与准确性之间更稳。【题库索引:paf2ef487d1d8b6017a16.json-0-5】",
+          "interviewer_checks": "检查是否掌握平均池化公式、边界除数、GPU 映射和反向累加。",
+          "answer_route": "先给公式，再说明 kernel 数据访问和验证矩阵。",
+          "detail": "累加类型和输出类型可以不同。"
+        },
+        {
+          "question": "AvgPool backward 为什么会有写冲突？【题库索引:paf2ef487d1d8b6017a16.json-0-6】",
+          "answer": "一个输入像素可能属于多个重叠窗口，多个输出梯度会同时贡献到同一 `grad_input`。实现需要 atomicAdd 或先在 block/warp 内归约，且每项乘以对应的 `1/divisor`。【题库索引:paf2ef487d1d8b6017a16.json-0-6】",
+          "interviewer_checks": "检查是否掌握平均池化公式、边界除数、GPU 映射和反向累加。",
+          "answer_route": "先给公式，再说明 kernel 数据访问和验证矩阵。",
+          "detail": "反向是多对一累加。"
+        },
+        {
+          "question": "divisor_override 会改变什么？【题库索引:paf2ef487d1d8b6017a16.json-0-7】",
+          "answer": "它直接替代默认的 kH×kW 或有效元素数，forward 的平均值和 backward 的梯度缩放都使用该 divisor。自定义 kernel 若只改 forward 不改 backward，会产生不一致。【题库索引:paf2ef487d1d8b6017a16.json-0-7】",
+          "interviewer_checks": "检查是否掌握平均池化公式、边界除数、GPU 映射和反向累加。",
+          "answer_route": "先给公式，再说明 kernel 数据访问和验证矩阵。",
+          "detail": "覆盖除数必须贯穿正反向。"
+        },
+        {
+          "question": "stride=None 时如何处理？【题库索引:paf2ef487d1d8b6017a16.json-0-8】",
+          "answer": "PyTorch AvgPool2d 的 stride 默认等于 kernel_size，窗口通常不重叠。实现入口应把 None 规范化成 `(kH,kW)`，再进入统一的 shape 和 kernel 路径。【题库索引:paf2ef487d1d8b6017a16.json-0-8】",
+          "interviewer_checks": "检查是否掌握平均池化公式、边界除数、GPU 映射和反向累加。",
+          "answer_route": "先给公式，再说明 kernel 数据访问和验证矩阵。",
+          "detail": "默认参数归一化要在计算前完成。"
+        },
+        {
+          "question": "如何验证自定义 AvgPool kernel？【题库索引:paf2ef487d1d8b6017a16.json-0-9】",
+          "answer": "与 PyTorch `avg_pool2d` 逐元素比较，覆盖不同 kernel/stride/padding、ceil_mode、count_include_pad、divisor_override、动态尺寸和非 contiguous 输入。backward 用 autograd 或 gradcheck 比较梯度，并记录误差和性能。【题库索引:paf2ef487d1d8b6017a16.json-0-9】",
+          "interviewer_checks": "检查是否掌握平均池化公式、边界除数、GPU 映射和反向累加。",
+          "answer_route": "先给公式，再说明 kernel 数据访问和验证矩阵。",
+          "detail": "参数组合回归比单个示例可靠。"
+        }
+      ],
+      "origins": [
+        "infra:IG008-Q24",
+        "infra:IG010-Q50"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "AvgPool 对窗口有效元素求和并按 count_include_pad/divisor_override 规则除法，输出尺寸由 stride、padding 和 ceil_mode 决定。"
+          },
+          {
+            "label": "原理链路",
+            "body": "线程映射输出位置，计算有效窗口范围，累加输入并写回；反向按 divisor 分摊梯度。"
+          },
+          {
+            "label": "工程落地",
+            "body": "处理隐式 padding、非整除尺寸、layout、FP32 累加、shared tile 和 atomic backward。"
+          },
+          {
+            "label": "性能证据",
+            "body": "比较 global load 重复、shared tile 命中、边界分支、kernel time、带宽和数值误差。"
+          },
+          {
+            "label": "故障边界",
+            "body": "ceil_mode、count_include_pad、divisor_override 和非 contiguous stride 会改变结果。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "简单线程映射易验证，shared tile 可减少访存但增加同步、容量和边界复杂度。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "kernel",
+      "review_status": "已联网逐题核对"
+    },
+    {
+      "title": "专家追问：Pooling 实现故障排查",
+      "prompt": "面试官围绕 Pooling 实现 的正确性与性能会怎么追问？",
+      "spoken": "我会先用极小输入手算一个边缘窗口，确认输出 shape、窗口起点、有效元素数和 divisor。结果偏差通常来自 ceil_mode、padding、count_include_pad、divisor_override 或 stride/layout 处理错误。性能问题再看 global load 重复、边界分支、shared-memory 复用、寄存器和 occupancy。反向则重点检查重叠窗口的梯度累加和除数缩放。",
+      "detail": "排查先固定一个 3×3 或 4×5 输入，设置非对称 kernel、stride 和 padding，逐输出打印窗口坐标与有效计数，和 PyTorch AvgPool2d 对照。若只在边缘错，检查 `ih0/ih1/iw0/iw1`、ceil_mode 允许的窗口起点和 count_include_pad 除数。若所有值按比例偏差，检查 divisor_override 或 stride 默认值。若只有非 contiguous 错，检查实际 stride。\n\n性能排查先把 kernel 分成 naive 与 shared-tile 两个版本，在相同 shape、dtype 和 GPU 时钟下比较。Nsight Compute 查看 global load transactions、L1/L2 命中、shared bank conflict、branch efficiency、寄存器、shared memory 和 occupancy。窗口小且 stride 大时，shared tile 的同步/halo 可能得不偿失；窗口重叠大时，输入复用才有收益。\n\n反向验证用 gradcheck 和重复窗口输入，检查每个输入像素是否收到所有窗口的梯度、是否按有效 divisor 缩放。对 FP16/BF16 比较 FP32 accumulator 版本与高精度 reference，设定误差阈值而不是 bitwise 相等。",
+      "probes": [
+        {
+          "question": "只在边缘输出错误，优先查什么？【题库索引:paf2ef487d1d8b6017a16.json-1-0】",
+          "answer": "先打印窗口起点和有效范围，检查 padding、ceil_mode 以及 count_include_pad 的 divisor。核心区域正确说明累加公式大概率没问题，边界 index 或除数更可疑。【题库索引:paf2ef487d1d8b6017a16.json-1-0】",
+          "interviewer_checks": "检查是否能从边界、除数、布局、访存和梯度证据定位问题。",
+          "answer_route": "先用手算样例复现，再给 profiler 或 gradcheck 证据。",
+          "detail": "边界专用样例能快速缩小问题。"
+        },
+        {
+          "question": "所有输出都按固定比例偏差，可能是什么？【题库索引:paf2ef487d1d8b6017a16.json-1-1】",
+          "answer": "检查 divisor_override、默认 stride 是否被错误当成 1、以及 count_include_pad 的除数。若输出都大一倍或小一倍，通常是除法因子错误，不是访存地址问题。【题库索引:paf2ef487d1d8b6017a16.json-1-1】",
+          "interviewer_checks": "检查是否能从边界、除数、布局、访存和梯度证据定位问题。",
+          "answer_route": "先用手算样例复现，再给 profiler 或 gradcheck 证据。",
+          "detail": "系统性比例偏差优先看 divisor。"
+        },
+        {
+          "question": "非 contiguous 输入结果错如何排查？【题库索引:paf2ef487d1d8b6017a16.json-1-2】",
+          "answer": "打印 tensor 的实际 stride，确认 offset 计算使用 N/C/H/W stride 而不是假定 contiguous。测试 transpose、permute 和 channels-last，并与 contiguous copy 结果比较。【题库索引:paf2ef487d1d8b6017a16.json-1-2】",
+          "interviewer_checks": "检查是否能从边界、除数、布局、访存和梯度证据定位问题。",
+          "answer_route": "先用手算样例复现，再给 profiler 或 gradcheck 证据。",
+          "detail": "布局假设是常见自定义 kernel bug。"
+        },
+        {
+          "question": "ceil_mode 为什么会多一个输出窗口？【题库索引:paf2ef487d1d8b6017a16.json-1-3】",
+          "answer": "ceil 使用向上取整允许窗口起点落在左 padding 或输入范围内，即使窗口右下部分越界。完全从右侧 padding 开始的窗口要忽略。实现若只套公式不检查起点，会多算一个全 padding 窗口。【题库索引:paf2ef487d1d8b6017a16.json-1-3】",
+          "interviewer_checks": "检查是否能从边界、除数、布局、访存和梯度证据定位问题。",
+          "answer_route": "先用手算样例复现，再给 profiler 或 gradcheck 证据。",
+          "detail": "ceil_mode 包含窗口起点规则。"
+        },
+        {
+          "question": "如何判断 shared tile 版本是否真的减少了访存？【题库索引:paf2ef487d1d8b6017a16.json-1-4】",
+          "answer": "Nsight Compute 比较 global load transactions、L1/L2 hit 和 shared load/store，确保相邻输出复用了输入。若 shared bank conflict、同步或 occupancy 代价变大，kernel time 可能不降，即使理论读取少了。【题库索引:paf2ef487d1d8b6017a16.json-1-4】",
+          "interviewer_checks": "检查是否能从边界、除数、布局、访存和梯度证据定位问题。",
+          "answer_route": "先用手算样例复现，再给 profiler 或 gradcheck 证据。",
+          "detail": "访存减少要用硬件计数器验证。"
+        },
+        {
+          "question": "FP16 输出误差变大怎么办？【题库索引:paf2ef487d1d8b6017a16.json-1-5】",
+          "answer": "将 accumulator 改为 FP32，比较绝对/相对误差和性能。对大窗口或大动态范围输入，半精度求和误差更明显。不要只把输出转成 FP32，关键是累加过程的精度。【题库索引:paf2ef487d1d8b6017a16.json-1-5】",
+          "interviewer_checks": "检查是否能从边界、除数、布局、访存和梯度证据定位问题。",
+          "answer_route": "先用手算样例复现，再给 profiler 或 gradcheck 证据。",
+          "detail": "累加器类型决定主要数值误差。"
+        },
+        {
+          "question": "backward 梯度少了通常是什么原因？【题库索引:paf2ef487d1d8b6017a16.json-1-6】",
+          "answer": "重叠窗口对同一 input 的贡献可能被普通写覆盖，或者只使用了一个窗口的 divisor。检查 atomicAdd/归约、边界有效元素和 `divisor_override`，用全 1 grad_output 手算每个像素应收到的贡献。【题库索引:paf2ef487d1d8b6017a16.json-1-6】",
+          "interviewer_checks": "检查是否能从边界、除数、布局、访存和梯度证据定位问题。",
+          "answer_route": "先用手算样例复现，再给 profiler 或 gradcheck 证据。",
+          "detail": "反向错误来自多对一累加或缩放。"
+        },
+        {
+          "question": "为什么 kernel 时间不长但端到端变慢？【题库索引:paf2ef487d1d8b6017a16.json-1-7】",
+          "answer": "可能是小 kernel launch、host-device 同步、layout 转换或额外的 pad/copy。用 Nsight Systems 看时间线，区分 AvgPool kernel 与前后转换的时间。【题库索引:paf2ef487d1d8b6017a16.json-1-7】",
+          "interviewer_checks": "检查是否能从边界、除数、布局、访存和梯度证据定位问题。",
+          "answer_route": "先用手算样例复现，再给 profiler 或 gradcheck 证据。",
+          "detail": "单 kernel 指标不能代表端到端。"
+        },
+        {
+          "question": "如何定位性能回归是 shape 变化还是代码变化？【题库索引:paf2ef487d1d8b6017a16.json-1-8】",
+          "answer": "固定同一版本和硬件，分别做 shape sweep 与版本 A/B。记录 kernel 时间、输出尺寸、窗口重叠、global transactions 和 occupancy，确认是否触发了不同 specialization。【题库索引:paf2ef487d1d8b6017a16.json-1-8】",
+          "interviewer_checks": "检查是否能从边界、除数、布局、访存和梯度证据定位问题。",
+          "answer_route": "先用手算样例复现，再给 profiler 或 gradcheck 证据。",
+          "detail": "shape 与代码版本要分开做对照。"
+        },
+        {
+          "question": "Pooling 回归测试应覆盖哪些组合？【题库索引:paf2ef487d1d8b6017a16.json-1-9】",
+          "answer": "至少覆盖 kernel/stride/padding 非对称、ceil_mode、count_include_pad、divisor_override、n=1、小尺寸、非 contiguous、FP16/BF16、重复窗口和 backward。每组与 PyTorch reference 比较结果和梯度。【题库索引:paf2ef487d1d8b6017a16.json-1-9】",
+          "interviewer_checks": "检查是否能从边界、除数、布局、访存和梯度证据定位问题。",
+          "answer_route": "先用手算样例复现，再给 profiler 或 gradcheck 证据。",
+          "detail": "参数组合矩阵比单个大输入更能发现边界问题。"
+        }
+      ],
+      "origins": [
+        "web:expert-108-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "先用小输入复现窗口和除数，再分别排查边界、布局、数值、访存和反向梯度。"
+          },
+          {
+            "label": "原理链路",
+            "body": "输出 shape、窗口起点、有效范围、divisor 和输入 stride 决定 forward；重叠窗口决定 backward 累加。"
+          },
+          {
+            "label": "工程落地",
+            "body": "用 PyTorch reference、gradcheck、Nsight Systems/Compute 建立定位链路。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录 global/shared transactions、缓存命中、bank conflict、分支、occupancy、kernel 与端到端时间。"
+          },
+          {
+            "label": "故障边界",
+            "body": "ceil_mode、count_include_pad、divisor_override、non-contiguous 和 FP16 累加会分别导致不同故障。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "shared tile 只在窗口复用足够大时有收益，FP32 累加提高精度但增加计算和带宽。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "kernel",
+      "review_status": "已联网逐题核对"
+    }
+  ],
+  "references": [
+    [
+      "PyTorch AvgPool2d",
+      "https://docs.pytorch.org/docs/stable/generated/torch.nn.AvgPool2d.html"
+    ],
+    [
+      "PyTorch avg_pool2d functional API",
+      "https://docs.pytorch.org/docs/main/generated/torch.nn.functional.avg_pool2d.html"
+    ],
+    [
+      "NVIDIA Nsight Compute Profiling Guide",
+      "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+    ]
+  ]
+}

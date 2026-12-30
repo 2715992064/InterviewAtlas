@@ -1,1 +1,1645 @@
-@site/data/infra/p513ce02dd20faad9eb46.json
+{
+  "id": "point:p513ce02dd20faad9eb46",
+  "title": "KV Cache 原理与显存优化",
+  "questions": [
+    {
+      "prompt": "KV Cache 在预填充和逐步解码时分别做什么，究竟省了哪些计算？",
+      "title": "增量解码的工作过程",
+      "probes": [
+        {
+          "question": "我给模型 100 个 token，让它再生成 3 个。最后拿到的序列有 103 个位置，为什么缓存里可能只有 102 个？",
+          "answer": "可以把每轮拆成“送进模型”和“从输出中选词”两件事。第一次送进去的是 100 个提示词 token，每层写入 100 对 K/V。最后一个位置给出词表分数，从中选出第 101 个 token，此时我们只知道它的编号，它还没穿过任何一层。\n\n第二轮送入第 101 个，缓存增长到 101，采样出第 102 个。第三轮再把第 102 个送进去，得到第 103 个，已经满足停止条件。普通单步生成到这里就退出了。因此返回序列长 103，实际参与前向的位置有 102 个。若要接着生成，应带上这份缓存再输入最后一个 token。静态缓存还得看逻辑写入长度，预分配的张量大小无法说明已经算到哪里。",
+          "research_query": "site:huggingface.co/docs/transformers generation generate sequences length past_key_values one less last generated token logits first prefill | site:github.com/huggingface/transformers \"next_token_logits\" \"input_ids = torch.cat\" generation/utils.py outputs.logits generation past_key_values",
+          "references": [
+            {
+              "title": "Transformers · 生成循环中前向与采样的先后顺序",
+              "url": "https://github.com/huggingface/transformers/blob/main/src/transformers/generation/utils.py"
+            },
+            {
+              "title": "Utilities for generation · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/en/internal/generation_utils"
+            }
+          ]
+        },
+        {
+          "question": "假设前面已经处理了 1,024 个位置。再送进一个 token，单个注意力头少做多少次 Q 和 K 的点积？",
+          "answer": "先选好比较对象。如果不用缓存，每次都把当前的 1,025 个位置从头跑一遍，按因果掩码数有效点积，第 1 行做 1 次，第 2 行做 2 次，一直到第 1,025 行。总数是 `1025 × 1026 / 2 = 525825`。用缓存只算最后一行，它仍要和 1,025 个键匹配，省下前面 524,800 次有效点积。\n\n这里数的是数学上可见的 Q、K 对。实现若先做完整的方阵乘法再掩码，实际执行量还会更大。反过来，如果基线已经跳过旧查询行，只是重新投影历史 K/V，那么两边最后一行的点积数相同，差别主要在旧位置的投影和前序各层计算。拿这个比例直接预测整机加速会高估收益。",
+          "research_query": "site:huggingface.co/docs/transformers kv cache complexity sequence length new token quadratic linear attention matrix",
+          "references": [
+            {
+              "title": "Transformers · 缓存前后的逐步注意力复杂度",
+              "url": "https://huggingface.co/docs/transformers/main/cache_explanation"
+            }
+          ]
+        },
+        {
+          "question": "32 层模型里，同一个词为什么要存 32 份 K/V？能不能把最上面那一层的缓存交给所有层用？",
+          "answer": "拿第二层来说，它接收的是第一层处理后的表示，已经融合了前面词的信息。再往上，每一层收到的向量都在变，生成键和值的投影权重也各不相同。第 ℓ 层的 q 要和这一层的 `Kℓ = Hℓ Wᴷℓ` 匹配，其中 Hℓ 是送入该层投影的历史表示。即便最后一层的键向量长度恰好相同，点积的含义也变了。\n\n看 Llama 的实现，更新缓存时还要传 `layer_idx`，就是为了取出同层的历史。若只留最后一层，下一步在第一层就缺少历史信息，想精确还原仍得重算。只有模型本身设计成跨层共享 K/V，才可以按那套共享关系存储。",
+          "research_query": "site:github.com/huggingface/transformers modeling_llama.py self.layers past_key_values.update layer_idx self.k_proj hidden_states",
+          "references": [
+            {
+              "title": "Transformers v4.55.4 · LlamaAttention 的投影与按层写入",
+              "url": "https://raw.githubusercontent.com/huggingface/transformers/v4.55.4/src/transformers/models/llama/modeling_llama.py"
+            }
+          ]
+        },
+        {
+          "question": "如果把 8,192 个提示词 token 分成四次预填充，后面三次也读取缓存。它们算解码吗？",
+          "answer": "这四次都在处理用户已经给定的输入。假设每块 2,048 个 token，第一块算完就有 2,048 个历史位置。第二块同时生成 2,048 个查询，键和值则来自前一块和本块，共 4,096 个位置。第二块第一个词能看完前一块再看自己，最后一个词能看全部 4,096 个位置。块内依旧有因果限制。\n\n到第四块结束才拿到整段提示词末尾的输出，开始为这条请求采样。普通逐步解码则要等上一步选出下一个输入，无法提前拿到后续的词。分块的价值是让调度器能在长输入间隙穿插其他请求的解码工作，同一请求的各块仍须按依赖顺序处理。",
+          "research_query": "site:docs.vllm.ai chunked prefill splits large prefills smaller chunks decode token budget",
+          "references": [
+            {
+              "title": "vLLM · 分块预填充的调度过程",
+              "url": "https://docs.vllm.ai/en/v0.32.0/configuration/optimization/"
+            }
+          ]
+        },
+        {
+          "question": "缓存里有 A、B、C，现在一次输入 D、E。直接对 2×5 的分数矩阵做普通下三角掩码，会发生什么？",
+          "answer": "把列按 A、B、C、D、E 排好。第一行查询来自 D，它应该能看到 A 到 D，第二行查询来自 E，可以看到所有位置。用 1 表示允许访问，两行分别是 `11110` 和 `11111`。如果从左上角画三角形，得到的却是 `10000` 和 `11000`。张量形状完全合法，结果却丢掉了大部分上下文。\n\n原因是查询的局部行号从 0 开始，但它对应的全局位置从 3 开始。这里正确的条件是 `列号 j ≤ 3 + 行号 i`。在 PyTorch 的 SDPA 中，非方阵的 `is_causal=True` 采用左上对齐，这种连续无填充的后缀应选择右下对齐的因果偏置。若还带有填充或预留空槽，就用实际位置和有效位共同构造掩码。",
+          "research_query": "site:docs.pytorch.org scaled_dot_product_attention is_causal non-square upper left causal_lower_right bias example",
+          "references": [
+            {
+              "title": "PyTorch · 两种因果掩码的对齐方式",
+              "url": "https://docs.pytorch.org/tutorials/intermediate/scaled_dot_product_attention_tutorial.html"
+            },
+            {
+              "title": "torch.nn.attention.bias.CausalBias — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/2.15/generated/torch.nn.attention.bias.CausalBias.html"
+            }
+          ]
+        },
+        {
+          "question": "手写生成循环时，我把历史缓存和完整的 input_ids 一起传给下一次 forward。为什么模型会开始重复说话？",
+          "answer": "要先看调用的接口会不会替你裁掉已处理的前缀。直接调用一个按输入追加缓存的 `forward` 时，假设 A、B、C 已经在缓存里，这次又送进 A、B、C、D，它就会尝试写入四个新位置。动态缓存可能变成 A、B、C、A、B、C、D，原本的四位掩码也对不上七个键。接口如果有形状检查，可能直接报错。\n\n按 Transformers 4.55 的手写循环，外部可保留完整的 token 列表供展示，但这次前向只传尚未处理的 D，传回上一轮的 `past_key_values`。在无填充示例里，新写入位置为 3，注意力掩码覆盖全部四个位置。逐步打印输入长度、缓存前后长度和掩码宽度，第一轮应看到 `1、3→4、4`。",
+          "research_query": "site:huggingface.co/docs/transformers cache_position position_ids attention_mask padding unprocessed input_ids generation loop",
+          "references": [
+            {
+              "title": "Transformers 4.55 · 自定义缓存循环",
+              "url": "https://huggingface.co/docs/transformers/v4.55.4/en/cache_explanation"
+            }
+          ]
+        },
+        {
+          "question": "用了 RoPE 以后，新词进来会改变它与每个旧词的相对距离。为什么不用把旧 K 全部重新旋转一遍？",
+          "answer": "设历史词的位置是 j，新词的位置是 t。标准 RoPE 对它们分别做旋转，得到 `Rⱼ kⱼ` 和 `Rₜ qₜ`。二者点积展开后是 `qₜᵀ Rₜᵀ Rⱼ kⱼ = qₜᵀ Rⱼ₋ₜ kⱼ`。相对距离是新查询和旧键一起算出来的，已经存下的旧键本身只和它原来的位置有关。\n\n例如 j=2，查询位置从 5 走到 6，只要把新查询按位置 6 旋转，点积里的偏移自然从 −3 变成 −4。对缓存中已旋转过的键再施加一次原位置旋转，反而会把位置算两遍。这里假设旋转频率和位置坐标约定保持一致。若运行中切换了频率缩放方案，就需要额外处理旧缓存的一致性。",
+          "research_query": "site:arxiv.org RoFormer rotation position query key relative position inner product rotary positional embeddings",
+          "references": [
+            {
+              "title": "RoFormer: Enhanced Transformer with Rotary Position Embedding",
+              "url": "https://arxiv.org/abs/2104.09864"
+            }
+          ]
+        },
+        {
+          "question": "同一句提示词单独跑没问题，跟长句凑成一批后第一个字就变了。已经传了 attention_mask，为什么还要看填充方向？",
+          "answer": "假设短句是 A、B，长句有四个词。右侧补齐后，短句那一行就成了 A、B、PAD、PAD。如果生成代码统一读 `logits[:, -1, :]`，短句用的是最后一个填充位置产生的分数。掩码能挡住作为键的填充项，却不会自动把取分数的位置从第 4 列移回第 2 列。即使此时缓存完全正确，第一个新词也可能选错。\n\n对这种按末列采样的解码器，最直接的做法是左填充，让每行的最后一列都是真实输入。若保留右填充，就按每行最后一个有效下标收集 logits，并处理好后续位置编号和掩码。验证时先对齐首步词表分数，再看生成文本，这样能排除后续采样带来的连锁差异。",
+          "research_query": "site:huggingface.co/docs/transformers text generation left padding right pad last token decoder-only attention mask logits | site:huggingface.co/docs/transformers \"left\" \"padding\" \"LLMs\" generation padding_side LLM tutorial",
+          "references": [
+            {
+              "title": "Transformers · 批量生成时的填充方向",
+              "url": "https://huggingface.co/docs/transformers/v4.51.3/en/llm_tutorial"
+            }
+          ]
+        },
+        {
+          "question": "用户只把前面一句的“上海”改成“北京”，后面几千个字一字没变。能不能只把改动的那几个 K/V 补上？",
+          "answer": "对普通全因果注意力，先把两段输入按相同方式分词，找出从开头起第一个不同的 token。此前各位置的可见上下文没变，仍可复用。此后即使词和位置都相同，第一层的查询也可能读到不同的城市信息。举例说，“当地天气”在第一层融合了不同的上文，送到第二层时表示已经变了，第二层为它投影出的 K/V 自然也可能变。\n\n所以不能把原来的多层后缀直接接回去。在按整块复用的系统里，假设每块 16 个位置，前 35 个 token 相同，遇到第 36 个才变化，那么能整块复用前 32 个。vLLM 把前一块的标识也纳入当前块的匹配条件，就是为了让后文相同但上文不同的两段内容分开。",
+          "research_query": "site:docs.vllm.ai prefix cache hash tokens parent hash block prefix changed subsequent blocks cache reuse",
+          "references": [
+            {
+              "title": "vLLM · 前缀块的匹配规则",
+              "url": "https://docs.vllm.ai/en/v0.15.0/design/prefix_caching/"
+            }
+          ]
+        },
+        {
+          "question": "整段提示词昨天已经算过，今天连最后一个 token 的 K/V 都能命中。为什么有的引擎还要再跑最后一段？",
+          "answer": "缓存里的键和值能让后来的查询阅读这段历史。要采样第一个新词，还需要提示词末尾经过最后一层、最终归一化和词表投影后的分数。即使拿到了末尾在各层的 K/V，也没有直接拿到这个位置经过注意力、残差和前馈计算后的最终输出。\n\n比如 vLLM 0.24 在查可复用块时把命中长度上限设为 `输入长度 − 1`，给获取 logits 留出最后一个位置。假设输入长 64，每块 16 个位置，只能重用完整块时，63 以内能取到的最大整块前缀是 48，末尾 16 个位置都要再跑一遍。若系统额外缓存了最后的隐藏状态或可用的词表分数，才有机会连这段计算一起省掉。",
+          "research_query": "site:docs.vllm.ai \"last token\" \"logits\" full prefix cache hit num_tokens - 1 kv_cache_manager",
+          "references": [
+            {
+              "title": "vLLM 0.24 · KVCacheManager.get_computed_blocks 的命中上限",
+              "url": "https://docs.vllm.ai/en/v0.24.0/api/vllm/v1/core/kv_cache_manager/"
+            }
+          ]
+        }
+      ],
+      "research_query": "KV cache transformer prefill first generated token decode avoid recomputing past hidden states Q K V attention incremental decoding site:huggingface.co OR site:pytorch.org OR site:developer.nvidia.com | site:huggingface.co/docs/transformers cache_explanation caching per layer attention mask new tokens KV cache computation past sequence length",
+      "references": [
+        {
+          "title": "Transformers 文档 · 逐层更新 K/V 与计算注意力",
+          "url": "https://huggingface.co/docs/transformers/cache_explanation"
+        },
+        {
+          "title": "Hugging Face · 从整段前向推导单 token 解码",
+          "url": "https://huggingface.co/blog/continuous_batching"
+        },
+        {
+          "title": "NVIDIA · 预填充和解码的工作量",
+          "url": "https://developer.nvidia.com/blog/?p=73739"
+        }
+      ],
+      "spoken": "假设提示词被分成 A、B、C 三个 token。预填充时，模型把三个位置一起送进每一层，算出各自的 Q、K、V。由于有因果掩码，A 只能看 A，B 能看 A、B，C 能看 A、B、C。每层把这三个位置的 K 和 V 存下来。最后一层在 C 位置的输出经过词表投影，就能采样出第一个新 token D。",
+      "detail": "接下来要预测 E，模型只需把 D 放在第四个位置送进去。拿某层的一个注意力头来说，先由 D 在这一层的输入算出 qᴅ、kᴅ、vᴅ，再把 kᴅ、vᴅ 接到本层缓存里。此时 qᴅ 要和 A 到 D 四个键分别做点积，得分除以 √d 后做 softmax，再按所得权重加权四个值。D 的结果经过输出投影、残差和前馈网络，传给下一层。每层都这样处理 D，最后用 D 的输出预测 E。\n\n为什么能跳过 A 到 C？追加 D 后，旧位置依旧看不见 D，所以它们每一层的结果都没变。与每步重跑整段前缀相比，旧位置的 Q/K/V 投影、旧注意力行、输出投影和前馈计算都省了。这里第四行的 4 个打分仍要算，前三行的 1+2+3 个有效打分可以全跳过。缓存换掉了历史位置的重复前向，代价是要保存逐层 K/V，而且完整注意力每走一步仍要读取越来越长的历史。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q05884",
+        "local:Q23716",
+        "local:Q28538",
+        "local:Q29754",
+        "local:Q30231",
+        "local:Q35741",
+        "local:Q45915",
+        "local:Q46067",
+        "local:Q53806",
+        "local:Q54624",
+        "infra:IG029-Q18",
+        "infra:IG050-Q01",
+        "infra:IG051-Q02",
+        "infra:IG057-Q04",
+        "infra:IG090-Q02",
+        "infra:IG157-Q03",
+        "infra:IG181-Q09"
+      ]
+    },
+    {
+      "prompt": "为什么缓存历史 K 和 V，却通常不保留历史 Q？",
+      "title": "为什么不缓存 Q",
+      "probes": [
+        {
+          "question": "假设两个历史位置的键分别是 (1,0) 和 (0,1)。换一个查询，原来算好的注意力权重还能接着用吗？",
+          "answer": "先只比较这两个可见位置。取查询 `(√2,0)`，头维度是 2，缩放后的分数就是 1 和 0。做 softmax 得到的权重约为 0.731 和 0.269。现在把查询换成 `(0,√2)`，键和值都没动，权重就对调了。如果两个值分别是 10 和 20，输出也从约 12.69 变成了 17.31。\n\n所以同一份历史可以服务不同查询，但每次要重新决定读多少。真实解码还会增加一个新键，即便新旧查询碰巧相同，归一化分母也可能变。把上一行权重原样接过来，就会同时漏掉新位置和旧权重应有的调整。",
+          "research_query": "site:docs.pytorch.org scaled_dot_product_attention computes query key transpose softmax value shape",
+          "references": [
+            {
+              "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.functional.scaled_dot_product_attention.html"
+            }
+          ]
+        },
+        {
+          "question": "Q、K、V 都是从同一个隐藏向量投影出来的，只存 K，到时候从 K 还原 V 行不行？",
+          "answer": "同源并不保证可以互相推导。假设输入是 `(x,y)`，键投影只取第一维，值投影只取第二维。那么 `(3,1)` 和 `(3,8)` 的键都是 3，值却分别是 1 和 8。现在只给我键 3，任何确定的还原函数都没法同时答对这两个输入。\n\n要想精确还原，就得保证被键投影丢弃的所有信息对值投影也没有影响。例如存在固定矩阵 M 满足 `Wᵥ = Wₖ M`，才可以写出 `V = K M`。普通多头注意力独立学习两套投影，没有这项保证。即使某个模型满足条件，也得考虑每轮对整段历史再乘一次 M 的成本。",
+          "research_query": "site:arxiv.org attention is all you need scaled dot product different learned linear projections values keys queries | site:papers.nips.cc 2017 \"Attention Is All You Need\" \"projections\" keys values queries linear",
+          "references": [
+            {
+              "title": "Attention is All you Need",
+              "url": "https://papers.nips.cc/paper/2017/file/3f5ee243547dee91fbd053c1c4a845aa-Paper.pdf#page=4"
+            }
+          ]
+        },
+        {
+          "question": "DeepSeek 的 MLA 能只缓存一个低维表示，跟“新查询还要读历史 K/V”这个说法矛盾吗？",
+          "answer": "要区分数学上需要的信息和显存里存的形式。DeepSeek-V2 把每个位置的隐藏状态先压到一个低维向量 c，内容键和值由这个共同表示经过不同的投影得到。另外还保留用于旋转位置编码的键分量。于是历史里不用逐头展开保存完整 K/V，仍然有足够的信息算出匹配和加权结果。\n\n以某个头的内容部分为例，若 `k = Uₖ c`，则 `qᵀk = (Uₖᵀq)ᵀc`，可以先变换当前查询，再与历史 c 做点积。值这一路也可先将 c 加权求和，随后再做线性映射。这个结构是模型训练时就设计好的，直接截断普通模型的缓存维度一般会改变输出。",
+          "research_query": "site:arxiv.org DeepSeek V2 multi head latent attention cache compressed latent low rank key value decoupled RoPE",
+          "references": [
+            {
+              "title": "DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model",
+              "url": "https://arxiv.org/abs/2405.04434"
+            }
+          ]
+        },
+        {
+          "question": "有 32 个查询头、8 个 KV 头时，四个头共用一对 K/V，最后算出来的结果会一样吗？",
+          "answer": "四个查询头看到的是同一组候选键和内容，但它们各有自己的查询向量。假设这组里有两个查询，一个更匹配地名，一个更匹配日期，那么它们的打分、归一化权重和最终取回的信息都可以不同。只要四个头分开计算注意力权重，就没有强制它们给出相同结果。\n\n这正是 GQA 对解码有用的地方。头维相同的情况下，一个历史位置每层只存 8 对 K/V，相当于 32 头普通 MHA 的四分之一。当前步依旧产生 32 个查询和 32 个头的结果。如果在显存里把每个 KV 头真的复制四份再计算，数学结果仍能对，读写量的收益却可能损失掉。",
+          "research_query": "site:arxiv.org GQA training generalized multi query transformer models query heads key value heads groups",
+          "references": [
+            {
+              "title": "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints",
+              "url": "https://arxiv.org/abs/2305.13245"
+            }
+          ]
+        },
+        {
+          "question": "我看模型里只有一个 QKV 线性层，一次就把三个张量都算出来了。丢掉 Q 真能省显存吗？",
+          "answer": "融合投影解决的是一次前向里怎么高效算出三个结果。把三套权重沿输出维拼起来，输入只需参与一次大矩阵乘法。算完以后，注意力读取当前 Q，缓存更新只写回 K 和 V。下一步需要的 Q 来自下一步的输入，这一轮的 Q 就能释放。\n\n有个实际的内存陷阱。如果用切片取出 K、V，又把这两个视图直接保留在列表里，背后的完整 QKV 存储可能一直无法释放。想得到预期的长期占用，可以将 K、V 写入专用缓存，使原始临时张量能在本轮结束后释放。判断是否节省要看跨步还活着的底层存储，光看变量名或切片形状容易误判。",
+          "research_query": "site:docs.nvidia.com TensorRT LLM GPT attention QKV fused input packed QKV projection cache attention",
+          "references": [
+            {
+              "title": "GEMM Profiling Tutorial — Transformer Engine 2.22.0",
+              "url": "https://docs.nvidia.com/deeplearning/transformer-engine/examples/gemm_profiling/gemm_profiling.html"
+            },
+            {
+              "title": "KV Cache — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/latest/inference-library/transformers-kv-cache.html"
+            },
+            {
+              "title": "PyTorch · 切片和底层存储共享",
+              "url": "https://docs.pytorch.org/docs/stable/tensor_view.html"
+            }
+          ]
+        },
+        {
+          "question": "怎么在 PyTorch 里证明缓存的 K 还占着整个 QKV 张量？我已经把 Q 的变量删了。",
+          "answer": "我会先在无梯度的小例子里构造一个形状为 `[3, 128]` 的 FP32 张量 `x`，取 `k = x[1]`。此时 `k.numel() * k.element_size()` 只有 512 字节，但 `k.untyped_storage().nbytes()` 是 1,536 字节。再比较 `k` 和 `x` 的 `untyped_storage().data_ptr()`，就能看到它们指向同一块存储。删除 `x` 这个名字也改变不了 k 的引用关系。\n\n换成 `k = x[1].clone()` 再观察，新存储就只覆盖这 128 个元素。这里用 `contiguous()` 未必有效，因为这一行本来就连续。真实推理中直接往提前分好的 K/V 缓冲写，可以避免每一步单独复制和分配。",
+          "research_query": "site:docs.pytorch.org tensor views share underlying storage narrow small tensor retained storage clone",
+          "references": [
+            {
+              "title": "Tensor Views — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/tensor_view.html"
+            }
+          ]
+        },
+        {
+          "question": "翻译模型的编码器已经读完整句原文了，为什么交叉注意力每生成一个译文词仍要算一次 Q？",
+          "answer": "假设要把一句英文翻成中文，编码器为英文各个位置生成的表示在整次翻译中保持不变。对解码器某一层的交叉注意力，这些表示经过本层的键、值投影后可以存好，长度等于原文长度。第一步翻主语和后一步翻宾语都能读这份缓存。\n\n变化的是译文前缀。当前解码器状态决定了这次需要找原文中的哪部分信息，因此要从当前状态重新投影查询。复用上一个查询会重复上一步的对齐方式。这里还有两种缓存要区分，解码器自注意力的 K/V 会随译文增长，交叉注意力的 K/V 在原文固定时长度不变。如果输入变成流式、编码器回头修订了原来的表示，就要重新判断哪些键值仍有效。",
+          "research_query": "site:huggingface.co/docs/transformers encoder decoder cache cross attention keys values queries reuse encoder output",
+          "references": [
+            {
+              "title": "Encoder Decoder Models · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/model_doc/encoder-decoder"
+            },
+            {
+              "title": "Cache strategies · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/en/kv_cache"
+            }
+          ]
+        },
+        {
+          "question": "我在 FlashAttention 代码里看到了 `save_for_backward(q, k, v, …)`。既然历史 Q 没用，为什么还要留它？",
+          "answer": "看谁会再读这份 Q。生成下一个词时只算新的查询行，但反向传播要求的是刚才那次前向里每个输入如何影响了损失。设打分矩阵 `S = QKᵀ/√d`，已知打分梯度 G，按链式法则就有 `∂L/∂K = GᵀQ/√d`。这次求导确实需要原来的 Q。\n\nFlashAttention 还会利用 Q、K 和按行保存的归一化信息，在反向时按块重建注意力概率，省掉长期保存完整概率矩阵的空间。这里 Q 的生命周期延续到对应的反向计算。关掉梯度的自回归推理根本没有这个消费者，所以无需把历史查询随生成长度一起保存。",
+          "research_query": "site:arxiv.org FlashAttention backward saves Q K V recomputation softmax normalization forward backward | site:github.com/Dao-AILab/flash-attention \"save_for_backward\" q k v out softmax_lse",
+          "references": [
+            {
+              "title": "FlashAttention 源码 · 反向传播用到的保存张量",
+              "url": "https://raw.githubusercontent.com/Dao-AILab/flash-attention/main/flash_attn/flash_attn_interface.py"
+            }
+          ]
+        },
+        {
+          "question": "投机解码一次验四个候选词，目标模型明明也算了四行 Q。这算不算复用了过去的查询？",
+          "answer": "四个候选词已经由草稿模型给出，目标模型可以把这段候选前缀同时送进网络，用因果掩码让每个位置只看自己和之前的词。这样算出的四行 Q 属于这一次新送入的四个位置。它们共同读取已确认前缀的 K/V，各自再读取可见的候选部分。\n\n还要注意预测会错一位。第一个候选的概率来自已确认前缀末尾，第一行候选的输出用于预测第二个候选，最后一行能给出接下来的分布。若第三个候选被拒绝，沿这条路径生成的第三、第四个位置的缓存都不能直接留给修正后的序列。下一轮真正延续的是已接受路径的状态，验算用的几行查询可以直接释放。",
+          "research_query": "site:arxiv.org speculative decoding verify draft multiple tokens parallel target model scoring distribution Leviathan",
+          "references": [
+            {
+              "title": "Block Verification Accelerates Speculative Decoding",
+              "url": "https://arxiv.org/abs/2403.10444"
+            }
+          ]
+        },
+        {
+          "question": "如果新查询只关心历史键和值的加权和，有没有办法把整段历史先累加好，每次只读一个固定大小的状态？",
+          "answer": "对于核函数能写成 `φ(q)ᵀφ(k)` 的线性注意力，可以维护两个累计量，`S = Σ φ(kⱼ)vⱼᵀ` 和 `z = Σ φ(kⱼ)`。每来一个位置，给 S 加一次外积，给 z 加一个向量，再用 `φ(q)ᵀS / (φ(q)ᵀz)` 得到归一化输出。只要特征维度固定，状态大小就不随序列增长，历史查询依然无需保留。\n\n普通 softmax 用的是指数点积，不存在对任意输入都精确等价的通用有限维分解。仅把所有 K 和 V 分别相加还会丢掉哪个键对应哪个值的信息。要走上面的递推路线，需要相应的模型结构或接受近似误差。",
+          "research_query": "site:arxiv.org linear attention transformers are RNNs recurrent key value state query prefix sums Katharopoulos",
+          "references": [
+            {
+              "title": "Transformers are RNNs: Fast Autoregressive Transformers with Linear Attention",
+              "url": "https://arxiv.org/abs/2006.16236"
+            }
+          ]
+        }
+      ],
+      "research_query": "attention cache keys values why past queries not needed single query incremental inference site:huggingface.co/docs/transformers OR site:arxiv.org OR site:developer.nvidia.com | site:arxiv.org Fast Transformer Decoding One Write Head is All You Need incremental queries keys values memory bandwidth",
+      "references": [
+        {
+          "title": "How caching works · Hugging Face",
+          "url": "https://huggingface.co/docs/transformers/main/cache_explanation"
+        },
+        {
+          "title": "Fast Transformer Decoding: One Write-Head is All You Need",
+          "url": "https://arxiv.org/abs/1911.02150"
+        }
+      ],
+      "spoken": "看注意力矩阵的一行就明白了。第 t 行回答的是“位置 t 要从哪些位置取多少信息”。这一行只用第 t 个查询 qₜ 和所有可见的键做匹配，再用匹配权重加权对应的值。到了下一步，要算的是新的一行。旧键和旧值还会被反复使用，旧查询负责的那一行已经算完了。",
+      "detail": "把一个头的运算写开，`sₜⱼ = qₜ·kⱼ / √d`，`aₜⱼ = exp(sₜⱼ) / Σ(i≤t) exp(sₜᵢ)`，输出是 `Σ(j≤t) aₜⱼ vⱼ`。从 t 走到 t+1，所有打分都换成了新查询与各个键的点积，包括它和自己键的点积。式子里没有 qₜ，也用不上上一步那组权重。旧查询造成的影响已经进入旧位置的输出，并参与了上层 K/V 的形成。\n\n因此普通因果推理仍会计算 Q，只需让它在当前注意力运算中存活。跨生成步骤保存的状态取决于后续计算还读什么。假如把所有历史 Q 也写进显存，就会为每层每个查询头多存一条向量，却省不掉下一步的任何一次新匹配。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q45915",
+        "local:Q55341",
+        "infra:IG115-Q04"
+      ]
+    },
+    {
+      "prompt": "自回归推理能用 KV Cache，为什么常规全序列训练不照搬？",
+      "title": "训练和推理的边界",
+      "probes": [
+        {
+          "question": "训练时把正确答案也送进模型了，它会不会直接抄下一个词？能用四个词说明白吗？",
+          "answer": "以“我、喜欢、喝、茶”为例，用“我”所在位置预测“喜欢”，用“喜欢”所在位置预测“喝”，用“喝”所在位置预测“茶”。看第二行时，虽然内存里已经有四个词，注意力只能读到“我”和“喜欢”。后两列会在 softmax 前被屏蔽，权重为零。\n\n这里有两个独立条件。标签要错开一位，否则模型看着“喜欢”就能回答“喜欢”。注意力还要屏蔽未来，否则它能直接读到下一列的“喝”。可以把后两个词换成别的输入，在关闭随机性的情况下检查前两行的词表分数是否保持不变。",
+          "research_query": "site:papers.nips.cc Attention is all you need masking subsequent positions offset by one position parallel training",
+          "references": [
+            {
+              "title": "Attention Is All You Need",
+              "url": "https://papers.nips.cc/paper/7181-attention-is-all-you-need.pdf#page=3"
+            }
+          ]
+        },
+        {
+          "question": "我在训练代码里看到 `labels = input_ids.clone()`，两边完全一样。预测目标究竟在哪一步移了一位？",
+          "answer": "要看计算损失的那一层。有些因果语言模型接收等长的输入和标签，内部再把 `logits[:, :-1]` 与 `labels[:, 1:]` 对齐。这样第一个位置的输出和第二个词比较，最后一行缺少下一个标签，就不参与这一段损失。数据整理器只需要复制标签，再把不计分的位置标成忽略值。\n\n如果上游手工移过一次，模型内部又移一次，就会拿第一个位置预测第三个词。排查时我会拿一条没有填充的短序列，用返回的 logits 手算一次错开一位的交叉熵，再和模型返回的 loss 对照，直接确认移位发生在哪儿。",
+          "research_query": "site:huggingface.co/docs/transformers causal LM collator mlm false labels same inputs padding -100 labels shifted internally GPT2",
+          "references": [
+            {
+              "title": "Data collator · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/en/main_classes/data_collator"
+            },
+            {
+              "title": "Language modeling · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/v4.20.1/tasks/language_modeling"
+            }
+          ]
+        },
+        {
+          "question": "我把长文分两段，第一段的缓存做了 `detach()`。两种实现算出的 loss 一模一样，为什么你还说梯度可能错了？",
+          "answer": "取第二段里一个查询，假设它给第一段某个值向量 v 的权重是 0.3，注意力输出接收到的梯度是 g。仅通过加权求和这一条路径，v 就该收到 `0.3g`。旧键也会通过分数和 softmax 收到梯度。`detach()` 保留原来的数值，所以前向输出可以完全相同，但切断了这些梯度回到第一段的路径。\n\n可以只保留第二段损失，给第一段的值投影输出调用 `retain_grad()`。完整图里能看到来自后段的梯度，断开后就没有了。两段共享同一套权重，第二段仍会给权重贡献梯度，因此只检查参数的 `.grad` 是否为空会漏掉这个错误。",
+          "research_query": "site:docs.pytorch.org torch.Tensor.detach result never require gradient shares storage autograd",
+          "references": [
+            {
+              "title": "torch.Tensor.detach — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.Tensor.detach.html"
+            }
+          ]
+        },
+        {
+          "question": "有些训练框架一开梯度检查点就自动关掉 `use_cache`。同时开这两个开关，具体可能在哪儿出问题？",
+          "answer": "激活检查点在前向少存一部分中间量，等反向需要时，再执行一次相应的前向计算。这里有个前提，重算看到的输入和状态应当与第一次相同。假设第一次进入某层时缓存长度为 64，处理 16 个位置后原地增长到 80。重算时如果又拿这同一份可变对象当输入，就可能从 80 开始再追加一次。\n\n轻则掩码长度对不上，重则两次计算读到了不同的历史，梯度不再对应原来的前向。普通训练不需要这份跨步状态，关闭最简单。如果任务确实要分段传状态，就得让重算读原始快照，并把对外更新缓存的动作移出可重放的计算区域。",
+          "research_query": "site:docs.pytorch.org checkpoint activation recomputation invocation differ global variable gradients warning preserve_rng_state",
+          "references": [
+            {
+              "title": "torch.utils.checkpoint — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/checkpoint.html"
+            }
+          ]
+        },
+        {
+          "question": "Transformer-XL 训练时也会把上一段的状态留到下一段。它和刚才把缓存截断的做法差在哪儿？",
+          "answer": "Transformer-XL 把分段递归直接写进了训练方法。当前段产生查询，上一段保留的隐藏状态和当前段表示拼在一起，提供更长的键和值来源。旧段表示经过停止梯度处理，后段可以利用它的内容，但不会沿这条连接把误差一路传回之前所有段。它还引入相对位置表示，区分不同片段里局部下标相同的词。\n\n这和截断梯度在机制上有共同点。区别是目标已经明确允许跨段依赖只在前向延续，训练显存因此能受控。如果目标是复现同一篇长文完整前向加反向的梯度，就不能把这种分段训练说成等价实现。",
+          "research_query": "site:arxiv.org Transformer XL cached hidden states recurrence stop gradient segment level relative positional encoding original paper",
+          "references": [
+            {
+              "title": "Transformer-XL: Attentive Language Models Beyond a Fixed-Length Context",
+              "url": "https://arxiv.org/abs/1901.02860"
+            }
+          ]
+        },
+        {
+          "question": "前缀微调冻结了整个主模型，为什么还要让传进 `past_key_values` 的那一小段向量参与求导？",
+          "answer": "前缀微调把一段可学习的连续向量放到注意力可读的历史里。某个查询能否注意到这段前缀，取决于前缀键。读出来的内容又取决于前缀值。损失就是沿着这两条路径告诉前缀如何变化。主模型权重冻结，只表示它们不需要更新，梯度仍需穿过使用这些权重的运算抵达前缀。\n\n如果预先算好前缀 K/V，再把它们当成固定推理缓存传入，前缀生成器就可能收不到梯度。训练时我会检查更新一步后前缀参数确实发生变化、主模型权重保持不变。训练结束、前缀也固定下来以后，才适合把它展开成可重复加载的缓存。",
+          "research_query": "site:huggingface.co/docs/peft prefix tuning virtual tokens past key values trainable prefix frozen parameters",
+          "references": [
+            {
+              "title": "Prefix tuning · Hugging Face",
+              "url": "https://huggingface.co/docs/peft/package_reference/prefix_tuning"
+            },
+            {
+              "title": "Cartridges · Hugging Face",
+              "url": "https://huggingface.co/docs/peft/v0.19.0/en/package_reference/cartridges"
+            }
+          ]
+        },
+        {
+          "question": "做 8 次梯度累积才更新一次参数，这 8 个微批里的权重没变，能不能直接共用 KV Cache？",
+          "answer": "相同权重只保证模型函数没变，不能保证输入历史相同。假设第一个微批是法律文书，第二个是外语对话。把前一批缓存接进后一批的注意力，后一批就能读到本不属于它的上下文，训练目标随之改变。梯度累积希望合并的是各个微批对参数的梯度，样本之间依旧独立。\n\n即使八批有完全相同的系统提示词，还要考虑训练时的随机掩码和反向图。若前缀依赖可训练参数，它理应收到各个后缀的梯度。直接拿第一次算出的无梯度缓存去复用，会漏掉这部分贡献。只有固定、确定且无需回传的前缀才适合按常量复用。",
+          "research_query": "site:docs.pytorch.org gradient accumulation effective batch backward optimizer step multiple iterations graphs",
+          "references": [
+            {
+              "title": "Automatic Mixed Precision examples — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/amp_examples.html"
+            }
+          ]
+        },
+        {
+          "question": "我已经调用了 `model.eval()`，逐词生成时显存却还在涨。怎么判断是缓存正常增长，还是保留了训练计算图？",
+          "answer": "`eval()` 切换 Dropout 等模块的行为，自动微分是否记录运算由另一个开关决定。即便不调用反向，只要参数需要梯度且仍在记录计算图，把每轮输出留在列表里就可能连同它依赖的中间结果一起保留。\n\n我会固定同一条输入和生成步数，先检查返回张量的 `grad_fn`，再用 `model.eval()` 配合 `torch.inference_mode()` 运行一次，只保留必要的缓存和词编号。动态缓存仍应按每个新位置的 K/V 大小增长。若原来额外的增长消失，再分别打开保存每步分数、保存隐藏状态等选项，区分计算图和显式留存的数据。",
+          "research_query": "site:docs.pytorch.org torch inference_mode no_grad eval dropout gradient autograd inference modes comparison",
+          "references": [
+            {
+              "title": "inference_mode — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.autograd.grad_mode.inference_mode.html"
+            }
+          ]
+        },
+        {
+          "question": "评估长文困惑度时窗口重叠了一半，能不能直接拿上一窗后半段的 K/V 来算下一窗？",
+          "answer": "要先明确评测想让模型看到哪些上下文。比如上一窗是 A、B、C、D，下一窗是 C、D、E、F。如果按独立窗口重新算，第二窗的 C 看不到 A、B。直接沿用旧缓存时，C、D 的深层表示却可能早就融合了 A、B 的信息。哪怕把 A、B 的缓存删掉，留下的状态也和重新计算的结果不一样。\n\n复现独立滑窗评测时，我会按每个窗口规定的上下文前向，重叠部分只作条件，用忽略标签避免重复计分。最后把各段的负对数似然相加，除以实际参与预测的总词数再取指数。若选择连续流式缓存，应明确那是另一种上下文条件。",
+          "research_query": "site:huggingface.co/docs/transformers perplexity sliding window causal language modeling stride past key values labels mask context",
+          "references": [
+            {
+              "title": "Perplexity of fixed-length models · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/v4.48.2/en/perplexity"
+            }
+          ]
+        },
+        {
+          "question": "做 GRPO 时，采样服务已经把整条回答算过一遍。训练进程为什么还要把这条回答再送进模型？",
+          "answer": "采样要解决的是“接下来选哪个词”。推理引擎会复用 K/V 逐步生成，可以记录每步选到的 token 和行为策略给它的对数概率。生成完成后，这条轨迹已经固定，训练进程要回答的是另一个问题，当前参数应该怎样调整，才会让高优势回答的概率上升。\n\n这需要当前策略对已选 token 的可求导对数概率。训练可以把提示词和回答拼起来，一次并行计算相应位置的分数，再按回答掩码取出参与损失的项。采样时留下的概率可作为旧策略比较值，推理缓存本身既缺少反向图，也可能对应更早的参数版本，无法代替这次前向。",
+          "research_query": "site:huggingface.co/docs/trl GRPO generation vllm training recompute log probabilities prompt completion gradients",
+          "references": [
+            {
+              "title": "Asynchronous GRPO Trainer · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/v1.18.1/en/async_grpo_trainer"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:huggingface.co/docs/transformers cache only inference training unexpected errors labels shifted causal language modeling OR site:docs.pytorch.org",
+      "references": [
+        {
+          "title": "transformers.models.ctrl.modeling_ctrl — transformers 4.7.0 documentation",
+          "url": "https://huggingface.co/transformers/v4.8.1/_modules/transformers/models/ctrl/modeling_ctrl.html"
+        },
+        {
+          "title": "Trainer · Hugging Face",
+          "url": "https://huggingface.co/docs/transformers/main_classes/trainer"
+        }
+      ],
+      "spoken": "训练和生成都要遵守因果顺序，差别在于输入是否已经知道。训练时整段原文就在手里，给模型 A、B、C，一次前向就能分别算出预测 B、C、D 的分数。推理时 D 是刚采样出来的，只有把它送回模型，才能继续预测 E，这时才会反复用到同一段历史。",
+      "detail": "训练的每层同样会算 K/V，靠三角掩码限制各行能读哪些位置。各行在同一次计算里共享这些 K/V，没有下一轮再把同一前缀从头输入的重复工作。为了缓存而把训练拆成逐词前向，反倒会把并行矩阵乘法拆成许多串行的小运算。\n\n还有一个区别是训练要求导。后面位置的损失会通过历史 K/V 传回早期位置和投影权重。把旧缓存当常量会截断这部分梯度，保留计算图又得承担相应的激活开销。优化器更新参数之后，之前存下的键值还可能对应旧权重。因此常规全序列训练通常关闭跨步缓存，由自动微分保留或重算反向所需的张量。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q46067",
+        "infra:IG171-Q02"
+      ]
+    },
+    {
+      "prompt": "给定模型结构、缓存精度和每条序列的实际长度，怎样算出 KV Cache 占了多少显存？",
+      "title": "每个 token 占多少显存",
+      "probes": [
+        {
+          "question": "配置里 `hidden_size=4096`，`num_attention_heads=32`，`num_key_value_heads=8`。算缓存时直接拿 4096 乘层数，错在哪儿？",
+          "answer": "拿这个 Llama 配置来说，32 个查询头各占 `4096/32=128` 维，8 个键值头各有同样的头维度。于是每个位置上，K 实际存 `8×128=1024` 个元素，V 也存 1,024 个。用 4,096 分别代表 K 和 V 的宽度，会把查询头共享的那部分重复算四次。\n\n我会先看模型配置有没有单列 `head_dim`，再核对 K/V 投影的输出宽度。若运行时拿到的是为计算临时扩展成 32 个头的视图，还要往前找缓存更新时写下的那份张量。决定长期容量的是实际保存的元素数。",
+          "research_query": "site:huggingface.co/meta-llama/Llama-3.1-8B config.json \"num_key_value_heads\" \"hidden_size\" head_dim",
+          "references": [
+            {
+              "title": "config.json · NousResearch/Meta-Llama-3.1-8B at main",
+              "url": "https://huggingface.co/NousResearch/Meta-Llama-3.1-8B/blob/main/config.json"
+            }
+          ]
+        },
+        {
+          "question": "只有 4 个 KV 头却开了 8 路张量并行，单卡的缓存还能按总量除以 8 来估吗？",
+          "answer": "如果实现沿完整 KV 头切分，8 个进程不可能各留半个头。以 vLLM 这套头分配规则为例，每个进程至少要有一个 KV 头，4 个头就要在 8 张卡之间复制，每个头供两个进程各存一份。此时单卡是逻辑总量的四分之一，全机合计是逻辑总量的两倍。\n\n例如单条序列的 4 个头一共需要 4 GiB，8 路并行后每卡仍需 1 GiB。把并行度从 4 加到 8 可以进一步切分别的权重，却不保证这一项继续下降。若后端另外按序列位置切分，就要根据实际保留的位置数重新计算。",
+          "research_query": "site:docs.vllm.ai get_num_kv_heads replicated tensor_parallel_size smaller than kv heads get_total_num_kv_heads",
+          "references": [
+            {
+              "title": "model - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.24.0/api/vllm/config/model/"
+            }
+          ]
+        },
+        {
+          "question": "32 层里有 8 层做全注意力，其余只看最近 4,096 个位置。上下文到 32K 时怎么估？",
+          "answer": "按每层一份 K/V 的大小相同、窗口层确实释放过期内容来算。全注意力层需要 `8×32768` 个层位置，另外 24 层最多保留 `24×4096` 个。合计 360,448 个。若每层每个位置为 4 KiB，整条序列需要 1,408 MiB，也就是 1.375 GiB。全按 32K 计算会报出 4 GiB。\n\n超过窗口后，每生成一个词，固定窗口里的旧词被替换，持续增长的主要是那 8 层。实际存储还要看后端会不会按层组分配统一大小的页，是否留有跨页的窗口尾部。有窗口掩码的模型如果仍然保留全长张量，显存并不会自动降到这个数。",
+          "research_query": "site:docs.vllm.ai hybrid kv cache manager sliding window full attention same page size cache groups",
+          "references": [
+            {
+              "title": "Hybrid KV Cache Manager - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/design/hybrid_kv_cache_manager/"
+            }
+          ]
+        },
+        {
+          "question": "两条请求长度分别是 17 和 31，加起来正好 48 个 token。每页放 16 个，为什么还得分 4 页？",
+          "answer": "普通分页缓存按每条序列的逻辑块分配物理页。17 个位置先装满一页，第二页只写 1 个。31 个位置也要两页，第二页写 15 个。两条序列的尾页分别空出 15 个和 1 个位置。它们没有相同前缀可共享，分配器也不会把无关序列的半截数据拼成一个逻辑块。\n\n所以有效数据是 `48×128 KiB=6 MiB`，分配空间是 `4×16×128 KiB=8 MiB`。这里浪费的 2 MiB 属于页内空隙。把所有请求长度相加再做一次向上取整，等于假设尾页可以随意混装，正好少算了一页。",
+          "research_query": "site:arxiv.org PagedAttention block internal fragmentation last block waste KV cache 2309.06180",
+          "references": [
+            {
+              "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+              "url": "https://arxiv.org/pdf/2309.06180"
+            }
+          ]
+        },
+        {
+          "question": "两个并发请求都是 80 个 token，前 50 个完全一样。每页 16 个位置，启用整页前缀复用后能省多少？",
+          "answer": "相同的前 50 个位置里有 3 个完整块，覆盖前 48 个位置。第 4 块里虽然开头还有两个相同词，后面的内容已经分叉，无法让两个请求共同引用这一整块。假定第一条请求的完整块已可用，第二条确实命中，那么总共需要 `3 + 2 + 2 = 7` 个物理块。\n\n没有共享时需要 10 块，所以节省 3 块。按每位置 128 KiB 计算，一块是 2 MiB，实际节省 6 MiB。要验证可以对照两条块表，前三个物理块编号应一致。若只是文本相似、分词结果不同或首条请求尚未产出这些块，就不能先把这笔空间扣掉。",
+          "research_query": "site:docs.vllm.ai automatic prefix caching full cache blocks reference counts partial requests reuse prefix 16 tokens",
+          "references": [
+            {
+              "title": "Automatic Prefix Caching - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/"
+            }
+          ]
+        },
+        {
+          "question": "把权重量化成 INT4 后，KV Cache 会跟着缩到原来的四分之一吗？如果只把缓存改成 FP8 呢？",
+          "answer": "权重是模型加载时保存的参数，K/V 是每次前向根据输入计算出来的中间状态。即使权重以 4 位存放，算子也可以用 BF16 输出 K/V，再按每元素两字节写入缓存。省下的权重空间可以多装几条请求，单个位置的缓存成本却没有变。\n\n如果明确让缓存从 BF16 改为 FP8，前面 128 KiB 的有效载荷才会下降到 64 KiB。实际占用还包括缩放系数和页对齐。每层每头共用一个系数时，额外空间随头数变化，每个位置分组存系数则会随长度增长。估容量时应查缓存张量的数据类型和系数布局。",
+          "research_query": "site:docs.vllm.ai quantized KV cache per attention head fp8 scaling factors per tensor dtype",
+          "references": [
+            {
+              "title": "Quantized KV Cache - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/features/quantization/quantized_kvcache/"
+            }
+          ]
+        },
+        {
+          "question": "一次只喂了 512 个词，为什么分配静态缓存时一下就多用了 4 GiB？",
+          "answer": "看静态张量的批大小和最大长度。假设为 4 条序列各留 8,192 个位置，每个位置 128 KiB，一旦所有层的缓存建好，分配就是 `4×8192×128 KiB=4 GiB`。此时哪怕只有一条序列写入 512 个位置，实际有效内容也只有 64 MiB。张量形状固定，未使用的槽不会因为被掩码遮住就归还给显存分配器。\n\n这种安排能让后续解码复用固定地址和形状，方便编译。若业务大部分是短输入，可以给短请求用较小的长度档位，把长请求送到更大档位。代价是要管理多种形状，且必须保证生成长度也装得下。",
+          "research_query": "site:huggingface.co/docs/transformers static cache maximum length torch compile dynamic wasted positions batch",
+          "references": [
+            {
+              "title": "Utilities for generation · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/en/internal/generation_utils"
+            }
+          ]
+        },
+        {
+          "question": "80 GiB 的卡把 `gpu_memory_utilization` 设成 0.9，能把其中的 72 GiB 都算作缓存吗？",
+          "answer": "72 GiB 是按这张卡总容量得出的引擎预算。权重、运行时常驻内存、推理过程中需要同时存活的临时张量等都要从同一预算里出。举例说，如果测得这些非缓存部分合计需要 32 GiB，留给 KV 池的大致是 40 GiB。按每个位置 128 KiB，理论上能容纳 327,680 个位置，还要按页数向下取整。\n\n在 vLLM 里可以查看启动时最终报告的 GPU KV 容量，再反算每个位置的成本。如果显式指定了每卡的 `kv_cache_memory_bytes`，就应以该配置为准。这个值也要给模型其他内存留出空间，配置过高仍可能在启动或执行时失败。",
+          "research_query": "site:docs.vllm.ai kv_cache_memory_bytes gpu_memory_utilization preallocate cache model weights memory pool",
+          "references": [
+            {
+              "title": "config - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/api/vllm/config/"
+            }
+          ]
+        },
+        {
+          "question": "一批长请求已经结束了，`nvidia-smi` 里的显存数字还没降。我要怎么判断是哪几页真的没释放？",
+          "answer": "首先区分引擎向 GPU 申请的整块内存和请求向引擎借走的页。服务如果提前分配了固定缓存池，请求结束只是把页还回池内。进程持有的显存可以一点不降，下一批仍能用这批页。缓存命中策略甚至可以保留旧内容，等需要复用空间时才覆盖。\n\n我会在无其他请求的条件下记录池的可用块数，运行一条长度已知的请求，等生成和清理完成再比较。若可用块数没有恢复，沿请求的物理页号查剩余引用、其他分支以及未完成的传输。连续重复同样的请求，可用容量一轮轮减少，才有理由进一步排查泄漏。",
+          "research_query": "site:docs.vllm.ai KV cache metrics kv_cache_usage_perc free blocks prefix cache eviction ref_cnt",
+          "references": [
+            {
+              "title": "Production Metrics - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.32.0/usage/metrics/"
+            }
+          ]
+        },
+        {
+          "question": "MLA 配置里 `kv_lora_rank=512`、`qk_rope_head_dim=64`。这个模型的每层缓存也要先乘 2 吗？",
+          "answer": "要以实际落盘到缓存的表示为准。在这类压缩 MLA 实现里，内容键和值共用一个 512 维的潜向量，位置编码还需要额外的 64 维键分量。每层每个位置合计 576 个元素，使用 BF16 就是 `576×2=1152` 字节。这里的 2 来自数据类型，不能再为键和值各乘一次。\n\n假设有 60 个这样的层，一条 8,192 个位置的序列需要 `1152×60×8192=540 MiB`。如果后端为了某条计算路径临时展开了多头 K/V，这部分应记入计算时的峰值。只有它确实把展开结果跨步保存，才要改变这份长期容量估算。",
+          "research_query": "site:docs.vllm.ai MLA DeepSeek kv_lora_rank qk_rope_head_dim page size latent cache head_size",
+          "references": [
+            {
+              "title": "perf - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.35.0/api/vllm/v1/metrics/perf/"
+            }
+          ]
+        }
+      ],
+      "research_query": "KV cache size formula bytes per token number of layers num_kv_heads head dimension batch sequence length site:huggingface.co OR site:developer.nvidia.com OR site:docs.vllm.ai | site:docs.vllm.ai kv_cache_interface real_page_size_bytes block_size num_kv_heads head_size dtype full attention | site:huggingface.co/docs/transformers dynamic cache key value tensors batch_size num_heads seq_len head_dim shape KV",
+      "references": [
+        {
+          "title": "How caching works · Hugging Face",
+          "url": "https://huggingface.co/docs/transformers/main/cache_explanation"
+        },
+        {
+          "title": "kv_cache_interface - vLLM",
+          "url": "https://docs.vllm.ai/en/v0.33.0/api/vllm/v1/kv_cache_interface/"
+        }
+      ],
+      "spoken": "先算一个 token 的成本。设模型有 L 个全注意力层，每层 H 个 KV 头，每头 d 维，每个元素 b 字节。一个位置在每层要存一份键和一份值，所以跨层成本是 `m = 2 × L × H × d × b` 字节。这里用的是实际保存的 KV 头数。多条互不共享的序列长度为 Tᵢ 时，有效载荷是 `m × Σ Tᵢ`。",
+      "detail": "例如 32 层、8 个 KV 头、每头 128 维，K 和 V 都用 BF16。每个位置是 `2 × 32 × 8 × 128 × 2 = 131072` 字节，即 128 KiB。两条请求各有 2,048 和 6,144 个已处理位置，两者合计 8,192，恰好 1 GiB。用最长序列乘二会得到 1.5 GiB，那对应给两条请求都留出 6,144 个槽的布局。\n\n实际部署要按分配方式换算。每页能放 S 个位置，独占页时各请求分别向上取整，合计 `Σ ceil(Tᵢ/S)` 页。共享前缀只按不同物理页计费。若分布到多张卡，就按本卡实际保存的层、头和页计算，再加对齐、量化参数和页表。引擎预留的空闲页也占显存，和当前请求已经用掉的空间要分开报。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q35741",
+        "local:Q53866",
+        "local:Q54867",
+        "local:Q56994",
+        "local:GQ0827",
+        "infra:IG034-Q02",
+        "infra:IG128-Q03",
+        "infra:IG157-Q02",
+        "infra:IG176-Q04"
+      ]
+    },
+    {
+      "prompt": "显存池固定，长短请求混在一起时，怎么决定下一条请求能不能进来，才能避免生成到一半被抢占？",
+      "title": "按 token 做准入",
+      "probes": [
+        {
+          "question": "配置类上明明写着 `GUARANTEED_NO_EVICT`，为什么 TensorRT-LLM 仍可能把运行中的请求挤出去？",
+          "answer": "先分清用了哪一代缓存管理器，以及这个字段有没有显式传入。TensorRT-LLM 的 V2 调度文档专门解释了兼容行为。虽然配置字段声明的默认值写着 `GUARANTEED_NO_EVICT`，V2 对未设置的字段仍沿用 `MAX_UTILIZATION`，防止升级后并发量突然下降。\n\n我会在当前版本显式设置 `scheduler_config.capacity_scheduler_policy`，再构造两条提示词都放得下、但生成到上限就会超过池容量的请求。按保证完成的策略，第二条应在外面等。若二者同时开始，先查实际生效配置和缓存复用情况，再判断是否违反了容量约束。",
+          "research_query": "site:nvidia.github.io/TensorRT-LLM \"GUARANTEED_NO_EVICT\" policy \"MAX_UTILIZATION\" explicit scheduler V2 default",
+          "references": [
+            {
+              "title": "KV Cache System — TensorRT LLM",
+              "url": "https://nvidia.github.io/TensorRT-LLM/features/kvcache.html"
+            }
+          ]
+        },
+        {
+          "question": "一条请求已经写了 33 个位置，后面最多再写 16 个。现有尾页还没满，新页应该怎么预留？",
+          "answer": "假定页大小是 16，已有 33 个位置占 3 页，其中前两页已满，第三页还可以写 15 个位置。接下来要写的 16 个里只有最后一个必须开新页，因此预留 1 页就够。通用算法是先把最终长度向上取整，再减去当前真正分配给它的可用页数，`ceil(49/16)−3=1`。\n\n若剩余只写 15 个，新增页数就变成零。这个边界能检验调度器有没有直接对剩余 token 数向上取整。还有个前提是尾页能原地写入。如果它被多个分支共同引用，第一次写入可能要先复制一页，必须再计入那笔开销。",
+          "research_query": "site:docs.vllm.ai \"num_new_blocks\" \"num_allocated_blocks\" block_size num_tokens single_type_kv_cache_manager | site:docs.vllm.ai \"get_num_blocks_to_allocate\" cdiv num_required_blocks block_size free blocks KVCacheManager",
+          "references": [
+            {
+              "title": "single_type_kv_cache_manager - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/api/vllm/v1/core/single_type_kv_cache_manager/"
+            }
+          ]
+        },
+        {
+          "question": "同一个 30 词的提示要并行采样四个答案，四条分支下一步各写一个不同的词。还空着两页，够不够？",
+          "answer": "按每页 16 个位置，并假设后端允许共享不满的尾页。分叉之前，四条分支能同时指向一张满页和一张写了 14 个位置的尾页。各自要写第 31 个词时，逻辑位置相同，内容却不同，不能都往原页的同一个槽写。\n\n用写时复制，原页最终可留给一条分支，另外三条各拿一张新页，复制已有的 14 个位置再追加。稳定状态是 1 张公共满页加 4 张私有尾页，至少还缺 3 张新页。只剩两页时不能让四条同时推进。若原尾页仍被别的前缀引用固定，瞬时需求还可能更高。",
+          "research_query": "site:arxiv.org \"PagedAttention\" \"copy-on-write\" beam search KV cache partial blocks",
+          "references": [
+            {
+              "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+              "url": "https://arxiv.org/pdf/2309.06180"
+            }
+          ]
+        },
+        {
+          "question": "我命中了 10 个前缀块，为什么调度器有时还会把空闲块数减掉 10？",
+          "answer": "要看命中前这些块是否已经计入了空闲集合。比如上一条请求已经结束，10 个块的引用计数回到零，旧内容还在，必要时却可以随时被覆盖。调度器把它们列为可分配块是合理的。新请求命中后，引用从零变成一，这些页必须移出空闲队列。\n\n反过来，如果另一条活跃请求仍持有这 10 页，它们原本就不在空闲集合里，再共享只增加引用计数。两种情况都省掉了前缀计算，只有后一种在当前容量账上无需新增占用。先把所有命中页从需求里减掉，同时又把它们算进空闲量，会高估可接入的请求数。",
+          "research_query": "site:docs.vllm.ai prefix caching free block queue touch evictable cached blocks reference count allocate slots",
+          "references": [
+            {
+              "title": "Automatic Prefix Caching - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.20.0/design/prefix_caching/"
+            }
+          ]
+        },
+        {
+          "question": "投机解码最后只接受了一个词，为什么调度器在开始验证前就要多申请一整页？",
+          "answer": "调度器必须在知道接受结果以前安排目标模型的那次前向。比如把本轮确定输入放好后已占 63 个位置，每页 16 个，第 4 页只剩一个槽。现在一次验证 4 个顺序草稿词，若这条路径把四个候选 K/V 都写入缓存，暂时就要容纳 67 个位置，第 5 页必须提前备好。\n\n验完若只留一个候选，逻辑长度退回 64，多出的页等这轮读写完成后可以回收。容量估算关心的是验证期间同时存在的状态。接受率能帮助预测平均收益，却不能代替单轮的最大写入量。还要确认后端的预留参数是否已经包含这几个候选槽，避免重复预留。",
+          "research_query": "site:docs.vllm.ai num_lookahead_slots speculative decoding allocate slots rejected tokens KV cache",
+          "references": [
+            {
+              "title": "speculative - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.11.2/api/vllm/config/speculative/"
+            }
+          ]
+        },
+        {
+          "question": "把 `max_num_batched_tokens` 调到 2,048，为什么一条 16K 的输入仍可能耗尽缓存？",
+          "answer": "这个参数约束一次迭代调度多少 token。开启分块预填充时，16,384 个位置可以分成八轮，每轮最多处理 2,048 个。对全注意力模型，第八轮结束时，前七轮的 K/V 仍得留着，后续生成也要继续追加。因此单轮计算量降下来了，整条序列的历史长度并没有跟着缩短。\n\n要决定能不能接下它，应另外核对整条请求的最大上下文、现有请求的保留量和 KV 池剩余页。若单条请求独占时都放不下，继续减小分块只会更晚遇到同一个问题。若只是某一轮临时工作区过大，减小分块才可能有直接帮助。",
+          "research_query": "site:docs.vllm.ai max_num_batched_tokens max_num_seqs chunked prefill scheduling KV capacity distinct tuning",
+          "references": [
+            {
+              "title": "Optimization and Tuning - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/configuration/optimization/"
+            }
+          ]
+        },
+        {
+          "question": "队首请求需要 120 页，整台机器的池子也只有 100 页。要让它继续排队，还是直接返回错误？",
+          "answer": "先按这台机器实际支持的执行方式核算一次最小独占需求。如果它要求完整上下文常驻、没有可用的分片或卸载路径，并且承诺最大输出时确实需要 120 页，那么即便清空其他请求也无法履约。一直排队会让后面的正常请求跟着等待。可以转到容量更大的实例，或者明确返回该实例支持的输入和输出上限。\n\n另一种情况是请求只需 80 页，机器总共 100 页，现在暂时空出 60 页。这时等已有请求完成就有可能满足，保留在队列里有意义。两个判断分别比较总可用容量和当下可用容量，不能共用一个“分配失败”分支。",
+          "research_query": "site:nvidia.github.io/TensorRT-LLM request never fit alone insufficient capacity guaranteed no evict reject prompt output KV",
+          "references": [
+            {
+              "title": "KV Cache System — TensorRT LLM",
+              "url": "https://nvidia.github.io/TensorRT-LLM/features/kvcache.html"
+            }
+          ]
+        },
+        {
+          "question": "长请求要等 30 页，短请求只要 2 页就能启动。一直让短请求先走，会不会导致长请求永远排不上？",
+          "answer": "会。只要短请求持续到达，每次回收的少量页立刻又被拿走，空闲量就可能始终达不到 30。可以允许有限次数的绕行，例如先让几个短输入用掉当前空余的计算预算。等队首请求超过等待阈值，就开始为它累计之后释放的页，直到凑够启动条件。\n\n在支持分块预填充的服务里，可以限制同时参与预填充的长请求数，给短请求留机会。这个限制本身无法保证长请求最终获准进入。要检查是否饥饿，我会在不断注入短请求时跟踪最早到达的长请求等了多久、保留页是否真的在增长。",
+          "research_query": "site:docs.vllm.ai long_prefill_token_threshold max_long_partial_prefills max_num_partial_prefills shorter prompts jump queue",
+          "references": [
+            {
+              "title": "config - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.22.0/api/vllm/config/"
+            }
+          ]
+        },
+        {
+          "question": "服务说可以抢占后重算。已经发给用户的那段回答需要再采样一遍吗？",
+          "answer": "只要服务保留了提示词和已经确认输出的 token 编号，就能用这串确定的输入重新跑前向，恢复每一层的 K/V。已经发送的内容无需再次采样。比如 2,000 个输入后已经发了 300 个输出，恢复时要重建的是这些已知位置的状态，下一次采样从此前结束的位置继续。\n\n重算的代价与丢失了多少历史有关。一个接近结束的长请求若反复被抢占，每次都可能重做大量预填充，客户端就会看到两个输出之间停顿很久。我会把重算 token 数和新生成 token 数放在一起比较，如果前者随并发增加得更快，就应减少同时在跑的序列。",
+          "research_query": "site:docs.vllm.ai preemption by recompute swap scheduler V1 cache insufficient max_num_seqs reduce preemptions",
+          "references": [
+            {
+              "title": "Performance and Tuning — vLLM",
+              "url": "https://docs.vllm.ai/en/v0.5.0/models/performance.html"
+            }
+          ]
+        },
+        {
+          "question": "客户端取消了一条长请求，调度器可以马上把它的所有页都给下一条请求吗？",
+          "answer": "取消意味着不再给它安排新的计算。尚未实际分配的未来预留可以解除，但已经发给 GPU 的这一轮可能还在写尾页，异步传输也可能尚未读完。若此时把同一页交给新请求，旧任务迟到的写入就有机会覆盖新内容。\n\n我会把请求移出调度队列，记录仍在使用这些页的最后一步，等相应完成信号到达再归还物理页。共享前缀还要扣掉这条请求自己的引用，保留其他请求仍需要的块。可用空间的统计也跟实际归还同步更新。这样取消能立即停止后续增长，又不会把暂时不能写的页提前承诺出去。",
+          "research_query": "site:docs.vllm.ai abort request free blocks scheduler in flight transfer delayed freeing KV connector",
+          "references": [
+            {
+              "title": "scheduler - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/api/vllm/v1/core/sched/scheduler/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:nvidia.github.io/TensorRT-LLM guaranteed_no_evict max utilization scheduling policy KV cache max output lengths capacity | site:docs.vllm.ai preemption recompute KV cache insufficient space performance scheduling",
+      "references": [
+        {
+          "title": "KV Cache System — TensorRT LLM",
+          "url": "https://nvidia.github.io/TensorRT-LLM/features/kvcache.html"
+        },
+        {
+          "title": "Optimization and Tuning - vLLM",
+          "url": "https://docs.vllm.ai/en/latest/configuration/optimization/"
+        }
+      ],
+      "spoken": "如果承诺请求开始后不会因为 KV 空间不足被抢占，我得先给已经接进来的请求留够后续增长空间。假设池里还空着 40 页，已有请求最多还要增长 24 页，另留 4 页给运行时，那么真正能承诺给新请求的就只有 12 页。",
+      "detail": "每页放 16 个位置，新请求带着 192 个输入 token 进来，光输入恰好占 12 页。它最多还要生成 64 个，按上限预留就需要 `ceil((192+64)/16)=16` 页。现在接进来，若其他请求也生成到上限，最坏会差 4 页。要兑现承诺就得先让它排队。\n\n一般地，先算每个活跃请求的最大页数，减去它已经拿到的页，只给尚未分配的部分记预留。新请求的最大新增页数加上这些预留和必要的临时空间，不能超过当前可分配页数。共享前缀要按物理页扣重，提前结束时也要释放没用完的预留。若只按眼下所需的页调度，可以提高并发，但必须接受最坏情况下暂停和重算的代价。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q54867",
+        "local:GQ0519",
+        "local:GQ0827"
+      ]
+    },
+    {
+      "prompt": "长文本生成时快要用完显存了。分页、KV 量化、滑动窗口和 FlashAttention，应该先试哪一个？",
+      "title": "长上下文优化选型",
+      "probes": [
+        {
+          "question": "8K 输入、32 个注意力头，只存一份半精度的注意力分数要多少显存？换 FlashAttention 后这部分去哪儿了？",
+          "answer": "按单条请求、单层、完整方阵算，分数就有 `32×8192×8192` 个元素，每个占 2 字节，合计 4 GiB。这个数字只算一份分数，没算后续概率、掩码和输出。若原实现根本没把方阵完整写到显存里，就不能再把这 4 GiB 当成可节省量。\n\nFlashAttention 把 Q、K、V 切成小块，逐块更新每行的最大分数、指数和以及加权输出。看完所有块就能完成归一化，中途不需要在显存中长期保留那张大表。后续生成依然要用各层的 K/V，它们有独立的生命周期。",
+          "research_query": "site:arxiv.org FlashAttention avoids materializing attention matrix quadratic memory tiling online softmax 2205.14135",
+          "references": [
+            {
+              "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+              "url": "https://arxiv.org/abs/2205.14135"
+            }
+          ]
+        },
+        {
+          "question": "已经调用 PyTorch 的 `scaled_dot_product_attention` 了，为什么换到某批长输入还是突然爆显存？",
+          "answer": "SDPA 是一个统一入口，具体执行路径由设备、数据类型、形状和掩码等条件共同决定。我会保留触发问题的那一批 Q、K、V 的形状和布局，在 `sdpa_kernel(SDPBackend.FLASH_ATTENTION)` 上下文里单独跑一次。若这个输入不满足融合内核条件，就能根据报错或警告缩小范围。\n\n再对比原调用的算子记录和内存时间线。如果调用前已经创建了 `[B,H,T,T]` 的稠密偏置，融合内核也无法替上游释放这笔分配。若是模型为了返回注意力权重改走另一条路径，则先关掉不需要的权重输出，再比较同一输入的峰值。",
+          "research_query": "site:docs.pytorch.org torch.nn.functional.scaled_dot_product_attention sdpa_kernel flash attention cannot run warning restrictions inputs",
+          "references": [
+            {
+              "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html"
+            }
+          ]
+        },
+        {
+          "question": "长输入已经用上了融合注意力，预填充还是放不下。把它切成小块还能省哪部分显存？",
+          "answer": "即使没有完整的注意力矩阵，同一轮送进去的所有位置仍要经过投影和前馈层。假设中间激活宽度为 14,336，每个元素两字节，32,768 个位置同时展开一份中间结果就要 896 MiB。把一轮限制在 2,048 个位置，同样一份张量缩到 56 MiB。这是单个假设张量的估算，实际实现还可能融合或复用缓冲。\n\n我会固定总输入长度，只改变每次预填充的位置数。如果尖峰随块大小下降，而预填充结束后的常驻量几乎没变，说明节省来自临时激活。块太小会多次启动计算，还可能降低矩阵乘效率，所以只需缩到留有足够空间。",
+          "research_query": "site:docs.vllm.ai chunked prefill limits activation memory peak token budget long context scheduling",
+          "references": [
+            {
+              "title": "Engine Arguments - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/configuration/engine_args/"
+            }
+          ]
+        },
+        {
+          "question": "我的服务只跑一条 64K 长文，也从没有提前预留多余长度。换分页注意力能把 8 GiB 的缓存压进 6 GiB 吗？",
+          "answer": "在长度、层数、头数和精度都不变的情况下不能。原来连续摆放的 K/V 换成一组可以分散存放的页，里面的数值仍然要一个不少地保存。64K 若刚好整除页大小，连最后一页的空隙都没有可省的，还会多一张记录页号的表。\n\n分页能帮到另一种场景。比如有 20 条请求，每条都先预留 64K，实际上平均只用 4K。改成按需分配就能释放大量未写入的槽。它也能绕过“总空闲够但找不到一大段连续空间”的问题。单条有效载荷本身超预算时，我会先考虑降精度、分片或卸载。",
+          "research_query": "site:arxiv.org 2309.06180 PagedAttention near zero waste memory fragmentation contiguous blocks sharing memory",
+          "references": [
+            {
+              "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+              "url": "https://arxiv.org/abs/2309.06180"
+            }
+          ]
+        },
+        {
+          "question": "如果坚持保留原精度，把 8 GiB 的 KV 都放到 CPU，需要用哪一层再搬哪一层，会慢到什么程度？",
+          "answer": "先算单方向传输下界。假设每生成一个 token 都要把合计 8 GiB 的历史从主机读回，实测有效带宽是 32 GiB/s，单是读入就需要 `8/32=0.25` 秒。哪怕计算都能藏在这段时间内，这条链路也只能支撑每秒约 4 次这样的完整读取。写回和其他任务抢带宽还会进一步影响速度。\n\n按层卸载时可以在计算当前层期间预取下一层，减少等数据的空隙。有些层只保留很短的窗口，搬动它们节省不了多少显存，还要付出传输启动开销。我会优先让这些小层常驻，并按实际跨链路字节量重新计算。",
+          "research_query": "site:huggingface.co/docs/transformers OffloadedCache asynchronous prefetch next layer CPU GPU previous layer offload",
+          "references": [
+            {
+              "title": "Cache strategies · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/main/kv_cache"
+            }
+          ]
+        },
+        {
+          "question": "同一套模型既服务几百个词的闲聊，也服务几万字的文档。为了防止显存溢出，所有请求都开低位 KV 合算吗？",
+          "answer": "短对话用到的历史少，真正能省下的读写字节往往有限。若后端还要为每次追加计算缩放系数、打包，再在读取时还原数据，额外工作可能比节省的时间更长。长文的情况不同，历史每增加一段都要在后续许多步重复读取，压缩还可能让原本放不下的请求完整留在 GPU 上。\n\n我会取线上有代表性的几档输入和输出长度，对同一批内容分别用原精度、低精度测完成时间和答案质量。若分界明显，可以把长文送到支持量化的实例，短请求留在原精度实例。需要先确认后端的缓存格式能否按请求切换。",
+          "research_query": "site:huggingface.co/docs/transformers quantized cache short context latency residual_length memory quantization",
+          "references": [
+            {
+              "title": "Cache strategies · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/kv_cache"
+            }
+          ]
+        },
+        {
+          "question": "每层窗口只有 4,096 个词，模型是不是一定回答不了 5,000 个词之前提到的事情？",
+          "answer": "单看最后一层当前查询，它确实不能直接和窗口外那个词的键做匹配。但多层模型会传递信息。假设某个位置比当前位置早 3,000 个词，前一层处理它时，可以看到再往前 2,000 个词的内容。当前层读到这个中间位置的表示，就有机会间接用到 5,000 个词以前的信息。\n\n这种传递扩大了理论感受野，却没有保证早期细节都保留下来。主题和语义可能通过中间状态传递，一个随机编号则容易丢失。评估窗口是否够用时，我会把编号和推理所需的条件放到不同距离，分别检查精确复述和跨段推理。",
+          "research_query": "site:arxiv.org Mistral 7B sliding window rolling buffer stacked layers information receptive field 4096",
+          "references": [
+            {
+              "title": "Mistral 7B · 滑动窗口与环形缓存",
+              "url": "https://arxiv.org/pdf/2310.06825"
+            }
+          ]
+        },
+        {
+          "question": "直接保留最近几千个词，模型滑过第一段以后突然开始胡说。为什么把最开头几个词加回来就可能好转？",
+          "answer": "StreamingLLM 观察到，一些注意力头会把大量概率放在序列开头的少数位置上，即使那些词本身并没有重要语义。只留下最近窗口时，这些位置突然消失，softmax 原来分给它们的权重会重新分配给窗口里的其他词，注意力输出可能因此大幅偏移。\n\n保留开头少数位置，再让剩下的缓存随时间滚动，可以给这部分注意力保留原先的去处。验证时要在相同总缓存预算下比较纯窗口和首尾保留两种方案，尤其看窗口刚滑动时的损失。即使生成变得连贯，中间被删掉的合同条款依旧无法直接取回。",
+          "research_query": "site:arxiv.org Efficient Streaming Language Models attention sinks initial tokens rolling cache perplexity StreamingLLM",
+          "references": [
+            {
+              "title": "Efficient Streaming Language Models with Attention Sinks",
+              "url": "https://arxiv.org/abs/2309.17453"
+            }
+          ]
+        },
+        {
+          "question": "不能量化，也不能丢上下文，但有第二张卡。把历史一分为二后，两张卡的注意力结果怎么合才正确？",
+          "answer": "每张卡拿到同一个查询，和自己持有的那部分键求分数。设第 i 张卡的局部最大分数为 mᵢ，局部指数和为 `lᵢ=Σ exp(s−mᵢ)`，局部未归一化输出为 `uᵢ=Σ exp(s−mᵢ)v`。两边先求统一的 `m=max(m₁,m₂)`，再用 `exp(mᵢ−m)` 同时缩放各自的 l 和 u。把两份 u 相加，除以两份 l 的和，就还原了全局 softmax 的输出。\n\n直接把两个局部结果平均，相当于强行给两半历史各一半权重。正确合并保留了两半实际的概率质量，代价是每层都要交换查询或键值块，以及必要的归约信息。",
+          "research_query": "site:arxiv.org ring attention blockwise transformers distributed long sequences attention KV shards exact inference context parallel decode | site:docs.flashinfer.ai merge_state attention logsumexp cascade attention merging segments output",
+          "references": [
+            {
+              "title": "Ring Attention with Blockwise Transformers for Near-Infinite Context",
+              "url": "https://arxiv.org/abs/2310.01889"
+            },
+            {
+              "url": "https://docs.flashinfer.ai/generated/flashinfer.cascade.merge_state.html",
+              "title": "flashinfer.cascade.merge_state - FlashInfer 0.7.6 documentation"
+            }
+          ]
+        },
+        {
+          "question": "优化后已经能把 128K 文本喂进去，做一次“大海捞针”也通过了，能说模型保住了原来的长文能力吗？",
+          "answer": "单条检索只能说明模型在那个位置找到了一个显眼的事实。我会把同一份材料做几种可核对的变化，例如把关键条款分别移到开头、中间和末尾，给不同版本写入相似的编号，再要求模型先找到有效版本，随后根据附表计算一个结果。这样能分清丢失了单个细节，还是没能把两处证据联系起来。\n\n用原精度完整注意力作对照，保持分词、输入和解码方式一致，按长度与证据位置分别统计结果。若低位缓存只在某组相似编号上出错，或者窗口策略只在证据跨段后失效，就能据此限定适用范围。能容纳的长度和能可靠使用的长度应该分开给出。",
+          "research_query": "site:arxiv.org RULER real context size long context multi hop tracing aggregation benchmark",
+          "references": [
+            {
+              "title": "RULER: What's the Real Context Size of Your Long-Context Language Models?",
+              "url": "https://arxiv.org/abs/2404.06654"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:huggingface.co/docs/transformers KV cache strategies long context sliding window quantized memory offload attention | site:arxiv.org FlashAttention exact tiling IO memory attention OR \"Efficient Memory Management for Large Language Model Serving with PagedAttention\"",
+      "references": [
+        {
+          "title": "Cache strategies · Hugging Face",
+          "url": "https://huggingface.co/docs/transformers/en/kv_cache"
+        },
+        {
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "url": "https://arxiv.org/abs/2205.14135"
+        },
+        {
+          "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+          "url": "https://arxiv.org/abs/2309.06180"
+        }
+      ],
+      "spoken": "我先看显存在哪一刻不够。刚读长文就出现尖峰，先查有没有把整张注意力分数矩阵存下来，有的话优先用 FlashAttention。单条能跑，混合长短请求就装不下，先查最大长度预留和空洞，分页能让请求按实际增长拿空间。若只有一条长请求，真实 K/V 已经超过预算，光换分配器就解决不了。",
+      "detail": "假设每个位置要 128 KiB，保留 64K 个位置就要 8 GiB。如果扣去权重和临时空间后只有 6 GiB，即使把每页填满仍然差 2 GiB。允许低精度时，可以试 FP8，把纯载荷压到约 4 GiB，再用依赖文档开头事实的长问答检验精度。要求保留原精度时，则要考虑分片或把部分层的缓存搬到主机，代价是增加传输。\n\n滑动窗口能直接限制单层保留的历史长度。模型本来就按窗口训练时，应先确认后端是否真的回收了过期位置。全注意力模型若强行只留最近一段，最后提出的问题可能再也读不到开头的证据，这一步改变了模型的可见上下文。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q53806",
+        "local:Q54867",
+        "local:GQ0519",
+        "infra:IG024-Q08",
+        "infra:IG036-Q07",
+        "infra:IG050-Q01",
+        "infra:IG051-Q02",
+        "infra:IG057-Q04",
+        "infra:IG082-Q01",
+        "infra:IG136-Q05",
+        "infra:IG154-Q02",
+        "infra:IG158-Q04",
+        "infra:IG166-Q03",
+        "infra:IG181-Q09"
+      ]
+    },
+    {
+      "prompt": "把 KV Cache 从 BF16 换成 FP8 或更低位宽，写入和读取要怎么改？如何校准并定位精度损失？",
+      "title": "KV 量化与校准",
+      "probes": [
+        {
+          "question": "校准出来某层 K 的最大绝对值是 14。用最大有限值为 448 的 E4M3，配置里应该填 32 还是 1/32？",
+          "answer": "这两个数互为倒数，先看接口定义的乘法方向。如果写入代码是 `cast_fp8(x × scale)`，那么放大倍数是 `448/14=32`。若配置存的是读取时的反量化系数，按 `cast_fp8(x/s)` 写、按 `s×x_fp8` 读，就应填 `14/448=1/32`。\n\n可以拿 7 做一次往返。它在编码前放大成 224，读取后乘 1/32 应当恢复成 7。再测负值、零和超过 14 的样本，确认符号与饱和行为。这个计算假设采用最大绝对值定标且没有额外余量，具体接口还要确认使用的 E4M3 变体。",
+          "research_query": "site:docs.nvidia.com transformer engine fp8 E4M3 maximum 448 E5M2 57344 scaling amax",
+          "references": [
+            {
+              "title": "FP8 Current Scaling — Transformer Engine 2.22.0",
+              "url": "https://docs.nvidia.com/deeplearning/transformer-engine/features/low_precision_training/fp8_current_scaling/fp8_current_scaling.html"
+            }
+          ]
+        },
+        {
+          "question": "引擎启动时已经拿随机 token 估过一遍 scale 了。要给中文合同审查做校准，你还会另外准备什么？",
+          "answer": "我会按真实调用方式准备完整会话。既保留系统指令、条款、表格和编号，也保留实际问题与后续生成的典型答案。长度上覆盖短合同、常见长度和接近上下文上限的附件，刻意放入金额相近、条款互相引用的例子。随机 token 能跑通计算路径，却未必复现这些结构下的激活分布。\n\n让同一个模型分别使用预热系数和这份数据估出的系数，在另一批合同上强制读相同的 token 序列，比较每层越界比例和关键位置词表分数。最后核对金额、日期、条款编号是否保持准确。只在校准用过的文档上比较，很难看出系数能否适应新合同。",
+          "research_query": "site:docs.vllm.ai kv cache fp8 calibration representative dataset random tokens warmup calculate_kv_scales default 1.0",
+          "references": [
+            {
+              "title": "Quantized KV Cache - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.23.0/features/quantization/quantized_kvcache/"
+            }
+          ]
+        },
+        {
+          "question": "一个注意力头的 K 幅值特别大，其他七个头都很小。把量化粒度改成按头，读缓存的代码也要动吗？",
+          "answer": "如果原先只读一个标量，现在每个 KV 头都要取自己的系数。以 32 个查询头、8 个 KV 头且按顺序分组的模型为例，查询头 12 到 15 共享编号 3 的键和值，读取时应使用 `k_scale[3]` 和 `v_scale[3]`。若查询本身也按头量化，它的系数仍按 12 到 15 分别取。\n\n按头调整可以让小幅值的头更充分地利用可表示范围，减少下溢。验证时故意给不同头设置相差明显的尺度，逐头和显式反量化的参考结果比较。还要先确认当前后端支持这种格式，仅读取到一组系数不代表内核按正确下标用了它们。",
+          "research_query": "site:docs.vllm.ai per attention head kv cache quantization H_q H_kv Flash Attention 3 tensor scale shape",
+          "references": [
+            {
+              "title": "Quantized KV Cache - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.35.0/features/quantization/quantized_kvcache/"
+            }
+          ]
+        },
+        {
+          "question": "KIVI 为什么把 K 按通道量化、V 按 token 量化？给两边共用一套分组不是更容易写吗？",
+          "answer": "把一个头的历史张量画成表，行是 token，列是特征通道。KIVI 观察到，键的一些极端值会反复出现在少数列里。如果每行用同一个低位整数步长，极端列把整行范围撑开，许多普通分量只能挤在少数几个量化级别里。固定列，在一段历史上单独定标，就能隔离这些异常通道。\n\n值向量最终按位置的注意力权重相加。逐行量化能避免其他位置的极端值拖累当前被重点读取的那一行。论文里的建议来自对低位 K/V 误差分布的实测。换一类模型或浮点格式，我会重新比较各分组在注意力输出上的误差。",
+          "research_query": "site:arxiv.org KIVI keys outliers same channels values per token attention matrix errors 2402.02750",
+          "references": [
+            {
+              "title": "KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache",
+              "url": "https://arxiv.org/abs/2402.02750"
+            }
+          ]
+        },
+        {
+          "question": "按通道定标要看一组历史 token，可解码每次只来一个。难道每来一个新词就重写前面整组 K？",
+          "answer": "可以把缓存拆成已经定标的完整组和仍在增长的高精度尾段。假设每 32 个位置成组，前 64 个已经量化，随后又来了 5 个，就让这 5 个暂时按原精度保存。等尾段凑满一组，再按各列统计范围、量化并写入，新数据不会改变前两组的系数。\n\n查询时要同时覆盖低位历史和高精度尾段。如果两边各自完成了局部 softmax，就必须根据各自的归一化因子加权合并，不能把两份输出直接相加。尾段留得长能减少频繁打包，还能保留近期精度，但峰值显存要把这部分原精度空间算进去。",
+          "research_query": "site:arxiv.org KIVI residual cache full precision incomplete group streaming new tokens grouping quantization",
+          "references": [
+            {
+              "title": "KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache",
+              "url": "https://arxiv.org/abs/2402.02750"
+            }
+          ]
+        },
+        {
+          "question": "校准脚本挂在 `k_proj` 后面，服务端却在 RoPE 之后才写缓存。这两个地方测出来的范围可以混用吗？",
+          "answer": "旋转保持一对分量的平方和，却会改变每个分量的值。拿 `(10,0)` 举例，转过 45 度后两维都约为 7.07。原来第二个通道几乎没有幅值，如果照搬旋转前的逐通道系数，旋转后写入的第二维就可能严重饱和。不同位置的旋转角还不一样。\n\n所以先确认保存的是旋转前还是旋转后的键，再在同一位置记录分布。KVQuant 专门研究了在 RoPE 前量化键，利用更稳定的通道特征。选择这种方式还要保证读取或打分时按历史词原本的位置补上旋转，不能直接拿未旋转的 K 去和旋转后的 Q 相乘。",
+          "research_query": "site:arxiv.org KVQuant pre RoPE key quantization outlier distribution rotary positions",
+          "references": [
+            {
+              "title": "KVQuant: Towards 10 Million Context Length LLM Inference with KV Cache Quantization",
+              "url": "https://arxiv.org/abs/2401.18079"
+            }
+          ]
+        },
+        {
+          "question": "K 和 V 的平均重建误差差不多，为什么只量化 K 时会把一段引用找错，只量化 V 时却还能找对？",
+          "answer": "固定同一个查询 q，键的误差会把第 j 个打分改动 `q·Δkⱼ/√d`。两段高度相似的引用原本只差 0.02 分，如果领先的一段下降 0.03 分，就可能交换顺序。经过 softmax，信息来源的比例会改变。这里重要的是误差沿查询方向的投影，整个张量的平均误差反映不出来。\n\n单独改变 V 时，这一层的匹配分数保持原样，输出变化是 `Σ aⱼ Δvⱼ`。被高度关注的位置若出错，同样可能很严重。排查时我会固定该层输入，比较分给正确引用的注意力权重和加权输出差异，再跟踪它们如何影响后续各层。",
+          "research_query": "site:arxiv.org key quantization errors attention scores values quantization error attention output KIVI KV cache sensitivity",
+          "references": [
+            {
+              "title": "KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache",
+              "url": "https://arxiv.org/abs/2402.02750"
+            },
+            {
+              "title": "Output-Aware Rotation for INT2 KV-Cache Quantization",
+              "url": "https://arxiv.org/abs/2608.02691"
+            }
+          ]
+        },
+        {
+          "question": "模型把 Q、K、V 合成了一个投影层，工具还在匹配 `k_proj` 和 `v_proj`。怎么确认它真的采到了缓存数据？",
+          "answer": "我先看实际模块名和前向拆分逻辑，在一次短输入里记录每个观测点触发了几次、输出形状是什么。只有 `qkv_proj` 的模型上，单独寻找 `k_proj` 和 `v_proj` 可能一次也不会触发。若要从融合输出中取值，要遵循模型自己的切分顺序。GQA 下查询和键值的宽度可能不同，不能简单切成三等份。\n\n再用一条已知输入，对照模型实际交给缓存的 K、V 和工具统计到的样本，检查位置旋转和头维排序是否一致。最后查看导出的系数是否覆盖各层，并在加载后读回。看到配置文件生成，只能说明流程结束，仍需确认运行时用了这些数。",
+          "research_query": "site:docs.vllm.ai LLM compressor FP8 KV cache Phi-3 fused QKV projection split hooks separate K V calibration",
+          "references": [
+            {
+              "title": "FP8 KV cache on Phi-3's fused QKV projection, calibrated and served - LLM Compressor Docs",
+              "url": "https://docs.vllm.ai/projects/llm-compressor/en/latest/research/fp8-kv-cache-phi3-fused-qkv-waynehacking8/"
+            }
+          ]
+        },
+        {
+          "question": "短文本的困惑度几乎没变，64K 文档里却经常把两个相似编号答反。下一步怎么查？",
+          "answer": "我会把同一个编号分别放在文档开头、中间和末尾，保持问题和干扰编号不变，再逐渐拉长无关段落。先确认原精度模型能区分这两个编号。然后给两条路径输入完全相同的历史，在第一个需要输出不同数字的位置比较两个候选的分数差，避免前面一次随机选词把后面整条轨迹带偏。\n\n若只量化 K 就让正确证据段的权重消失，检查相应层的按头范围、饱和位置和 RoPE 前后是否一致。若恢复 V 的精度就能纠正，重点检查高权重位置的值向量。编号只占全文很少几个预测位置，整体平均损失很容易掩盖这种局部失败。",
+          "research_query": "site:arxiv.org long context KV quantization evaluation perplexity retrieval tasks long context benchmark KVQuant LongBench",
+          "references": [
+            {
+              "title": "KVQuant: Towards 10 Million Context Length LLM Inference with KV Cache Quantization",
+              "url": "https://arxiv.org/abs/2401.18079"
+            }
+          ]
+        },
+        {
+          "question": "模型权重没变，只重新校准了一份 scale。昨天生成的低精度前缀缓存今天能直接复用吗？",
+          "answer": "读旧数据必须使用写入那一刻的解释方式。假设某个位置保存的数是 64，原来的反量化乘数是 0.125，还原结果是 8。新系数是 0.25，如果拿它解读昨天的同一页，结果就变成 16。对 K 来说，后续点积都会受影响，服务甚至不会报出任何形状错误。\n\n如果每个块自带完整的系数和格式信息，读内核也支持按块切换，可以继续按旧参数读取。若系数是模型实例全局共享的，我会给不同版本的缓存分开命名，旧块失效后重新计算。先解码旧块再重编码也可行，但会叠加一次舍入误差。",
+          "research_query": "site:docs.nvidia.com TensorRT LLM quantized KV cache INT8 FP8 scaling factor read write dequantize inverse",
+          "references": [
+            {
+              "title": "Dequantize - NVIDIA TensorRT for RTX Python API Documentation 1.8.2",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/operators/Dequantize.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.vllm.ai quantized KV cache per head FlashAttention3 calibration dataset llm compressor FP8 per tensor scales | site:arxiv.org KIVI key cache per channel value cache per token residual window 2-bit quantization",
+      "references": [
+        {
+          "title": "Quantized KV Cache - vLLM",
+          "url": "https://docs.vllm.ai/en/v0.35.0/features/quantization/quantized_kvcache/"
+        },
+        {
+          "title": "FP8 KV cache on Phi-3's fused QKV projection, calibrated and served - LLM Compressor Docs",
+          "url": "https://docs.vllm.ai/projects/llm-compressor/en/latest/research/fp8-kv-cache-phi3-fused-qkv-waynehacking8/"
+        },
+        {
+          "title": "KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache",
+          "url": "https://arxiv.org/abs/2402.02750"
+        }
+      ],
+      "spoken": "我会让写缓存和读缓存的两端先约定好数值格式、缩放系数的含义，以及每个系数管哪些元素。以静态 FP8 为例，若 s 表示反量化乘数，写入时把 K、V 分别除以自己的 s，再按目标浮点格式舍入并处理越界。读取时用相应系数恢复数值，或者让支持 FP8 的注意力内核在点积和加权求和中直接应用缩放。",
+      "detail": "校准时先固定权重、分词和位置编码，用有代表性的输入和续写经过实际缓存写入点，分别记录各层 K、V 的范围。先试每层各一组系数，再查是否少数头的极值挤占了其他头的有效精度。更低位的整数方案还涉及分组、零点、打包和尾组处理，不能把 FP8 的舍入规则直接套过去。\n\n我会给原精度和量化路径喂同一串 token，分别只量化 K、只量化 V、再同时量化。K 的误差会改变分数和注意力分布，V 的误差会改变读出的内容。对比第一个偏离的层和位置，再用独立长文样本检验答案，才能判断该改系数、分组还是存储位宽。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG082-Q01",
+        "infra:IG120-Q08",
+        "infra:IG128-Q03",
+        "infra:IG154-Q02"
+      ]
+    },
+    {
+      "prompt": "KV Cache 的容量已经减半，为什么单步解码可能几乎没提速？",
+      "title": "解码带宽与实际提速",
+      "probes": [
+        {
+          "question": "一个模型每步要读 14 GiB 权重，每条请求的历史有 1 GiB。单请求和 14 条一起跑，压缩缓存的收益能差多少？",
+          "answer": "暂时把每轮解码看成纯带宽问题，权重在同一批里只读一遍，各条请求的历史互不共享。单请求时要读 15 GiB，缓存减半后变成 14.5 GiB，理想加速比只有 `15/14.5≈1.034`。14 条一起跑时，原来读 28 GiB，压缩后读 21 GiB，对应 `28/21≈1.33` 倍。\n\n区别在于同一批里的请求可以共用一次权重读取，但每条请求还得读自己的历史。这个估算只用于判断哪一项更值得优化。如果增大批量后矩阵乘已经吃满算力，或者权重被反复加载，就得换成实际流量和计算耗时重新算。",
+          "research_query": "site:jax-ml.github.io scaling book inference generate batch size weight bandwidth kv cache batch arithmetic intensity",
+          "references": [
+            {
+              "title": "All About Transformer Inference | How To Scale Your Model",
+              "url": "https://jax-ml.github.io/scaling-book/inference/"
+            }
+          ]
+        },
+        {
+          "question": "常听人说单词解码的注意力容易卡在带宽上。你能从一个头的运算量推出来吗？",
+          "answer": "一个查询和 T 个 d 维键做点积，乘加各算一次浮点运算，约需 `2Td` 次。把 T 个权重乘到值向量上再求和，又是约 `2Td` 次。若 K、V 都以 BF16 存放并各读一次，主要读取量是 `2×T×d×2=4Td` 字节。忽略 softmax 等较小项，算术强度只有约 1 FLOP/字节。\n\n这意味着每取一字节能做的计算很少。把它和设备峰值算力除以可持续带宽得到的比值比较，就能判断带宽上限是否更低。若四个查询头在片上共享同一份 K/V，读取量相近而计算量变成四倍，理想算术强度也能到约 4 FLOP/字节。",
+          "research_query": "site:developer.nvidia.com attention decode arithmetic intensity GQA KV read FLOPs bytes memory bandwidth head groups",
+          "references": [
+            {
+              "title": "Co-Designing AI Model Attention for Fast, Interactive Long-Context Inference | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/co-designing-ai-model-attention-for-fast-interactive-long-context-inference"
+            }
+          ]
+        },
+        {
+          "question": "GQA 把 32 个 KV 头减成 8 个，为什么分析器里读出的字节量还是接近原来？",
+          "answer": "共享可以只发生在存储层。比如 4 个查询头分别交给 4 个线程块，各块都独立请求同一个 KV 头。长期存储只有一份，可是从缓存层到计算单元仍可能传四次。有的通用实现为了对齐头数，还会先做类似 `repeat_interleave` 的展开，产生一份临时的宽张量。\n\n我会先核对实际后端，找有没有展开或拷贝，再分别看 L2 和显存读取量。若 L2 读得多、显存读得少，说明缓存已经替重复请求挡掉一部分流量。若两者都高，可以尝试让同组查询在一个计算块内共同消费一块 K/V，再看耗时是否下降。",
+          "research_query": "site:docs.pytorch.org scaled_dot_product_attention enable_gqa repeat_interleave key value fallback FlashAttention",
+          "references": [
+            {
+              "title": "torch.nn.functional.scaled_dot_product_attention — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.functional.scaled_dot_product_attention.html"
+            }
+          ]
+        },
+        {
+          "question": "假设先用一个单独的内核把 FP8 历史还原成 BF16，再调用原来的注意力。这样会多出多少读写？",
+          "answer": "举一个所有中间结果都要经过显存的例子。原本直接读取 2 GiB 的 BF16 历史即可。压缩后先读 1 GiB 的 FP8，再把还原后的 2 GiB 写出去，接着注意力还得重新读 2 GiB。合计 5 GiB，还没把系数和新内核启动算进去。缓存常驻量明明降了，单步流量却可能更高。\n\n更合适的路径是把小块低位数据载入片上，在消费位置完成转换，或使用能直接处理低位输入的实现。这样避免把完整的还原结果写回显存。实际读写是否接近上述数字，要看中间张量能否命中缓存，以及这两个步骤有没有被融合。",
+          "research_query": "site:docs.vllm.ai FP8 kv cache latency no gains lack of kernel fusion dequantization Flash Attention 3",
+          "references": [
+            {
+              "title": "Quantized KV Cache - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.13.0/features/quantization/quantized_kvcache/"
+            }
+          ]
+        },
+        {
+          "question": "改成 FP8 以后 L2 命中率下降了十个百分点，能据此判断优化失败吗？",
+          "answer": "还得知道总共请求了多少数据。假设原来向 L2 请求 100 个等大的扇区，命中 90%，有 10 个未命中。优化后只请求 40 个，命中 80%，反倒只剩 8 个未命中。按每个扇区 32 字节算，在其他条件相同的简化读模型里，向下一级请求的数据从 320 字节降到了 256 字节。\n\n我会在同一段解码里对齐有效输出词数，用 Nsight Compute 分开看读取请求、L2 扇区数和实际 DRAM 字节，再和内核耗时对照。写回、压缩和其他访问也会影响显存流量，不能把未命中数直接当成设备总流量。",
+          "research_query": "site:docs.nvidia.com Nsight Compute profiling guide memory workload analysis L2 sectors DRAM bytes throughput memory chart",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html?highlight=cu+da+ProfilerStart"
+            }
+          ]
+        },
+        {
+          "question": "单请求、很长的上下文，算力和显存带宽却都没用满。这时还能怎么并行？",
+          "answer": "单步只有一行查询。如果实现只沿请求和查询头分工作，哪怕要扫描十万条历史，能同时工作的线程块数量也可能很少。每个块要串行扫很多键，其他 SM 却拿不到活，带宽自然也难打满。\n\nFlash-Decoding 会进一步沿历史长度切块，让同一个查询同时和多段 K/V 计算。每段产生局部输出和一个对数归一化量，再依据各段的相对权重归并，得到全历史的注意力结果。块数越多，临时结果和归并成本也越高。若上下文很短，或本来就有足够多的并发请求，额外拆分可能反而拖慢。",
+          "research_query": "site:pytorch.org flash decoding batch size 1 long sequence parallel split KV softmax logsumexp occupancy",
+          "references": [
+            {
+              "title": "Flash-Decoding for long-context inference - PyTorch",
+              "url": "https://pytorch.org/blog/flash-decoding/"
+            }
+          ]
+        },
+        {
+          "question": "我在 Python 里给两次 attention 调用前后打了时间戳，都是几十微秒。这个对比能说明两个内核一样快吗？",
+          "answer": "CUDA 调用通常只把工作提交到流里，CPU 计时结束时，GPU 可能还没开始执行。两个结果很接近，最多说明两条路径的提交开销近似。测设备时间时，我会先预热，在承载计算的同一条流上记录起止事件，等待结束事件完成后再读间隔。若有辅助流，应先让计时流等到相关工作完成。\n\n还要避免同一轮测试里历史不断变长。可以准备固定长度的缓存，用同一位置、相同的查询重复测两种路径。另测一次真实生成，不在每层强行同步，这样能把设备端加速和客户端实际收到词的间隔区分开。",
+          "research_query": "site:docs.nvidia.com CUDA best practices guide timing CUDA events asynchronous kernel launches CPU timer synchronization",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/"
+            }
+          ]
+        },
+        {
+          "question": "压缩以后每秒输出从 800 个词涨到 1,000 个，用户却说字出来得更慢。这两份数据能同时成立吗？",
+          "answer": "可以。假设原先长期有 8 条请求同时解码，每条每秒输出 100 个 token，合计 800 个，相邻两个 token 平均间隔约 10 毫秒。压缩后能同时跑 20 条，每条每秒 50 个，合计 1,000 个，但每条的间隔已经变成 20 毫秒。服务完成的总量上去了，单个用户确实会觉得慢。\n\n我会先在相同并发下比较，判断单步路径是否改善。再逐渐增加到达率，对照相同首字等待和后续间隔要求下两版各能接住多少请求。客户端若合并多个 token 再发一个数据包，还要把每次返回的 token 数一起记下来。",
+          "research_query": "site:docs.nvidia.com genai perf output token throughput inter token latency time to second token TTFT measurement request",
+          "references": [
+            {
+              "title": "GenAI-Perf — NVIDIA Triton Inference Server",
+              "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/archives/triton-inference-server-2610/user-guide/docs/perf_analyzer/genai-perf/README.html"
+            }
+          ]
+        },
+        {
+          "question": "时间线上每个注意力内核都短了一截，下一层开始的时刻却没变。空出来的那段时间在等谁？",
+          "answer": "我会把 GPU 上每次开工的时刻和 CPU 提交相邻内核的时刻对齐。如果上一层提前结束，但 CPU 仍在准备页表、处理 Python 逻辑或者读取设备上的标量，GPU 只能空等到下一条命令到达。省下的设备时间就变成了两次执行之间的空白。\n\n如果命令早就提交了，就要顺着流上的事件去找依赖，比如另一个流没更新完缓冲，或者某张卡还没完成集合通信。前一种提交受限的情况可以试固定形状、预分配和 CUDA Graph 重放。后一种情况要缩短阻塞它的工作，单纯减少启动次数解决不了。",
+          "research_query": "site:docs.nvidia.com nsight systems cuda graph launch overhead inference small kernels CPU gaps decode graphs",
+          "references": [
+            {
+              "title": "Performance Issues — CUDA Graph Best Practices for PyTorch",
+              "url": "https://docs.nvidia.com/dl-cuda-graph/latest/troubleshooting/performance-issues.html"
+            }
+          ]
+        },
+        {
+          "question": "如果只能做一组对照实验，你怎么找到这套服务从多长的上下文开始值得压缩 KV？",
+          "answer": "我会固定模型、请求数和每次生成的长度，把历史取成几档，例如 1K、4K、16K、64K。每档先把同一批前缀分别放进两种格式的缓存，预热后再计时接下来的同一段解码。必要时强制回放相同 token，排除一版提前结束或走到不同内容的影响。首轮预填充单独记时。\n\n把两条单步耗时曲线画在一起。如果短输入下低位版本多花固定的解包时间，长输入下却随长度增长得更慢，交叉点附近就值得加密测量。只有差异超过多次重复的波动，并且相应长度上的回答质量达标，我才会把它作为这台设备和这个并发量下的切换依据。",
+          "research_query": "site:docs.nvidia.com TensorRT-LLM benchmarking KV cache reuse prefix context generation latency input sequence output length benchmark warmup",
+          "references": [
+            {
+              "title": "Metrics | NVIDIA NIM Benchmarking Documentation",
+              "url": "https://docs.nvidia.com/nim/benchmarking/llm/metrics"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.vllm.ai fp8 kv cache latency gain dequantization overhead decode memory bandwidth OR site:developer.nvidia.com",
+      "references": [
+        {
+          "title": "Co-Designing AI Model Attention for Fast, Interactive Long-Context Inference | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/co-designing-ai-model-attention-for-fast-interactive-long-context-inference"
+        },
+        {
+          "title": "Quantized KV Cache - vLLM",
+          "url": "https://docs.vllm.ai/en/v0.12.0/features/quantization/quantized_kvcache/"
+        }
+      ],
+      "spoken": "假设生成一个词用 10 毫秒，其中有 2 毫秒花在无法被其他计算遮住的 KV 读取上。即使这一段恰好缩短一半，整步也要 9 毫秒，速度只提高约 11%。如果取缩放系数、解包和类型转换又多花了 1 毫秒，最终就看不到加速。",
+      "detail": "设原先可被加速的时间占比为 f，这一部分提速 r 倍，新增开销占原总时长的比例为 e。各段串行时，整体加速比为 `1 / (1−f+f/r+e)`。缓存变小只说明每个位置存的字节变少，不能直接代入 r。短上下文时可能主要在读模型权重，长上下文时还可能因为内核重复读取、低精度数据先展开再写回显存，实际搬运量并没有减半。\n\n我会先固定每轮请求数和历史长度，比较两版逐步耗时、注意力内核耗时和实际显存读写量。再让低位版本使用节省的空间增加并发，观察单位时间能完成多少输出。后一项提高、单条请求速度不变，说明主要收益来自多装请求。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q35741",
+        "infra:IG162-Q12"
+      ]
+    },
+    {
+      "prompt": "不重新训练模型，能不能直接删掉一部分历史 K/V？哪些删法能保持结果，哪些会改变答案？",
+      "title": "稀疏保留与有损淘汰",
+      "probes": [
+        {
+          "question": "一个位置只分到 1% 的注意力权重，删了它，输出误差是不是最多也只有 1%？",
+          "answer": "权重只说明混合比例，值向量的大小和方向同样重要。把输出简化成一个数，假设其余位置归一化后的平均值为 1，被删位置的值为 101，权重为 0.01。原输出是 `0.99×1+0.01×101=2`，删除后变成 1，相对误差达到 50%。\n\n更一般地，把被删集合的总权重记作 p，保留部分和删除部分各自的加权均值记作 u、v。删除前后差值就是 `p(v−u)`。两部分的内容接近时，删掉不少权重也可能影响小。要估计误差，就得同时看被删掉的概率总量和那部分值向量与其余内容的差异。",
+          "research_query": "site:arxiv.org KV cache eviction value norm attention output error attention weight bounds eviction",
+          "references": [
+            {
+              "title": "MomentKV: Closing the Directional Gap in KV Cache Eviction for Long-Context Inference",
+              "url": "https://arxiv.org/abs/2606.01563"
+            }
+          ]
+        },
+        {
+          "question": "如果始终保留累计得分最高的 32 个位置，为什么刚写进去的新词可能马上就被淘汰？",
+          "answer": "累计得分带着时间优势。一个旧位置出现了 200 步，平均每步只拿到 0.01 的权重，也已经积了 2 分。新位置刚加入，即便第一次就拿到 0.4 分，也可能挤不进前 32。这样做会过早丢掉尚未有机会被使用的新信息，例如刚开始输出的一段函数签名。\n\n可以把 32 个名额拆开，例如 8 个留给最近位置，24 个用于长期高分位置。新词先在近期区积累记录，离开近期区时再参与长期竞争。这个划分需要看任务，代码补全和跨段检索对局部连续性的需求就可能不同。",
+          "research_query": "site:arxiv.org H2O Heavy Hitter Oracle accumulated attention recent tokens eviction policy 2306.14048",
+          "references": [
+            {
+              "title": "H₂O · Heavy-Hitter Oracle",
+              "url": "https://arxiv.org/abs/2306.14048"
+            }
+          ]
+        },
+        {
+          "question": "用户先上传一本手册，十分钟后才开始提问。上传时就用 SnapKV 把手册压缩掉，和等问题到了再压有什么区别？",
+          "answer": "SnapKV 利用提示词末尾一小段查询观察各个注意力头更关注前文的哪些位置。如果问题已经放在手册后面，末尾的“如何重置设备”能帮助选出复位步骤。只有手册时，末尾可能是保修条款，挑出的内容更可能适合续写那一段。\n\n对未来问题未知的文档，我会保留原始文本或可恢复的完整缓存，把依赖问题的选择留到问题到达之后。为了判断能否提前压缩，可以固定同一份文档，分别追问开头、中间和结尾的不同细节，比较预先挑一次和每个问题重新挑的差距。",
+          "research_query": "site:arxiv.org SnapKV observation window prompt important KV selection before generation attention pooling",
+          "references": [
+            {
+              "title": "SnapKV: LLM Knows What You are Looking for Before Generation",
+              "url": "https://arxiv.org/abs/2404.14469"
+            }
+          ]
+        },
+        {
+          "question": "同一层里，一个头只看最近几句话，另一个头专门找很早的实体。两边都只保留最近 256 个位置，会有什么问题？",
+          "answer": "第一个头原本就集中读取近期信息，最近窗口很可能覆盖大部分有效内容。第二个头却会失去它负责的远距离匹配。例如最后一句问“上面这家公司成立于哪年”，早期公司名一消失，这个头就只能在最近几句里重新分配概率。按全层平均权重看，这种少数头的退化容易被淹没。\n\nFastGen 的思路是先观察不同头的注意力模式，给偏局部、偏特殊位置、需要长距离信息的头选择不同保留方式。实现时要确认底层缓存能按头回收空间。若多个头共用同一物理页，只做逻辑遮挡可能没有相应的显存收益。",
+          "research_query": "site:arxiv.org FastGen adaptive KV cache compression different attention heads special tokens local tokens",
+          "references": [
+            {
+              "title": "Model Tells You What to Discard: Adaptive KV Cache Compression for LLMs",
+              "url": "https://arxiv.org/abs/2310.01801"
+            }
+          ]
+        },
+        {
+          "question": "GQA 里四个查询头共用一份历史。每个头都只选了 25% 的位置，为什么实测一个位置也没省？",
+          "answer": "四个头可能挑了完全不同的四段历史。假设共有 1,024 个位置，每个头挑 256 个，四个集合恰好不重叠。共享的这一份 K/V 必须保留它们的并集，也就是全部 1,024 个位置。每个头的计算可以少做，但能释放的共同存储为零。\n\n若目标是把这份缓存真的压到 256 个位置，就要在共享组内合并重要性，再选一套共同的位置。可以比较取最大值和加权平均，前者更容易保护只被单个头关注的证据，后者偏向共同需要的内容。验证时要看每个头损失了哪些信息，以及最后释放的实际页数。",
+          "research_query": "site:arxiv.org GQA KV cache eviction shared KV heads union query group selection KV compression",
+          "references": [
+            {
+              "title": "Page-EntroKV: Hardware-Aligned, Entropy-Weighted KV-Cache Eviction under Grouped-Query Attention",
+              "url": "https://arxiv.org/abs/2610.03135"
+            }
+          ]
+        },
+        {
+          "question": "如果每次都要先读完所有 K 才知道该保留哪些页，那筛选本身还有意义吗？",
+          "answer": "可以先为每页维护一个比完整 K 小得多的摘要。以 Quest 为例，每个通道记下页内最小值 m 和最大值 M。给定查询 q，这一页里任意键的点积都不超过 `Σᵢ max(qᵢmᵢ, qᵢMᵢ)`。查询分量是负数时，小的键分量反而可能给出更大的乘积。先算这些上界，就能只对候选页做完整注意力。\n\n上界里的各个极值可能来自不同 token，所以它可能偏松。页越大，摘要相对越省，排序却可能越不准。这里没有选中的页下次仍可能被读到，收益主要来自当步少搬数据，不能直接把未选页算成已释放显存。",
+          "research_query": "site:arxiv.org Quest query aware sparsity page min max keys selected KV cache pages attention computation",
+          "references": [
+            {
+              "title": "Quest: Query-Aware Sparsity for Efficient Long-Context LLM Inference",
+              "url": "https://arxiv.org/abs/2406.10774"
+            }
+          ]
+        },
+        {
+          "question": "淘汰中间位置后，把原来第 1、10、100 个词紧挨着放进三个槽。下一个词的位置编号应该是 4 还是 101？",
+          "answer": "如果想保留原来的相对距离，在这个从 1 开始的例子里，下一个词仍是 101。槽号描述数据放在哪里，位置编号描述它在原始序列哪里。原来第 10 个词和新词相距 91，如果改成稠密编号 2 和 4，距离就只剩 2，RoPE 产生的匹配结果会跟着改变。\n\n我会给压实后的每个槽保留原位置映射。已经按原位置旋转过的键，移动时原样复制。若保存的是旋转前的表示，读取时按原位置补旋转。新词的计数则从已处理的逻辑长度继续，不能用当前保留的槽数来推断。",
+          "research_query": "site:arxiv.org KV cache eviction original position IDs RoPE positional shift sparse token pruning cache positions",
+          "references": [
+            {
+              "title": "IntentKV: Cross-Turn Intent-Aware KV Cache Pruning for Agent Inference",
+              "url": "https://arxiv.org/abs/2606.09916"
+            }
+          ]
+        },
+        {
+          "question": "线上预填充用的是 FlashAttention。为了选出重要位置，把所有头的注意力矩阵导出来再按列求和，成本有多高？",
+          "answer": "假设一层有 32 个头，输入长 16,384，把一整份半精度方阵写出来就是 `32×16384²×2=16 GiB`。最终每列也许只需要一个累计分数，中间却把本来可以在片上分块处理的矩阵完整写回了显存，可能在开始压缩以前就耗尽空间。\n\n如果只依据提示词末尾的少量查询做选择，可以重算这些查询行，再分块归约到列得分。如果要精确统计全体查询的归一化概率，要考虑每行的最终 softmax 分母，不能直接把局部块的概率相加。也可以用键范数等更便宜的代理分数，不过要比较由此改变的保留集合和回答质量。",
+          "research_query": "site:arxiv.org eviction KV cache attention scores flashattention materialization tracking overhead approximate prefill memory | site:arxiv.org \"FlashAttention\" \"attention scores\" \"KV cache\" eviction materialize memory overhead score extraction | site:arxiv.org \"FlashAttention: Fast\" HBM SRAM IO tiled attention matrix",
+          "references": [
+            {
+              "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+              "url": "https://arxiv.org/abs/2205.14135"
+            },
+            {
+              "title": "用键向量范数估计 KV 重要性的实验",
+              "url": "https://arxiv.org/abs/2406.11430"
+            }
+          ]
+        },
+        {
+          "question": "不能预知用户接下来问什么，有没有办法在第一次提问以前就判断文档里哪些 K/V 值得长期保留？",
+          "answer": "有一条思路是把“回答某个具体问题”换成“根据缓存重建原文”。KVzip 就利用模型重建上下文的过程给键值对估计重要性。希望保留下来的是让模型能恢复文档内容的信息，这样同一份压缩结果可以服务多个方向的问题，不会完全由第一次提问决定。\n\n它会增加一次前期计算，需要靠后续重复使用来摊薄。更重要的是，重建得流畅不代表所有细节都被记住，常见句子可能凭语言规律就能补全。实际验收时我会专门保留罕见名字、数字和跨段引用的问题，检查压缩后能不能准确回答。",
+          "research_query": "site:arxiv.org KV cache pruning multi turn query agnostic cache reuse KVzip future queries reconstruction",
+          "references": [
+            {
+              "title": "KVzip: Query-Agnostic KV Cache Compression with Context Reconstruction",
+              "url": "https://arxiv.org/abs/2505.23416"
+            }
+          ]
+        },
+        {
+          "question": "我删掉了一半 token，调度器却一条新请求也塞不进来。怎么证明问题出在页的回收粒度上？",
+          "answer": "构造 64 个位置，每页 16 个。第一组删除所有偶数位置，四张页各留下 8 个有效槽。第二组删除中间两个整页，也剩 32 个位置。若分配器只能按页回收，第一组释放 0 页，第二组能释放 2 页。把两组的有效位置数、块表和空闲页增量放在一起，就能看到这个差异。\n\n若选出的证据很分散，可以将保留项搬到更少的物理页里，更新位置映射，等旧页无人读取后再释放。或者直接把页当作选择单位，避免频繁搬动。前者要付出整理成本，后者可能为保留一个关键位置连同整页一起留下。",
+          "research_query": "site:arxiv.org KV cache eviction token pruning compact paged KV cache reclaim memory page granularity GPU fragmentation",
+          "references": [
+            {
+              "title": "PagedEviction: Structured Block-wise KV Cache Pruning for Efficient Large Language Model Inference",
+              "url": "https://arxiv.org/abs/2509.04377"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:arxiv.org KV cache eviction H2O heavy hitter tokens attention score approximation OR Scissorhands KV cache persistence | site:arxiv.org \"H2O\" \"Heavy-Hitter Oracle\" recent tokens KV attention",
+      "references": [
+        {
+          "title": "Scissorhands: Exploiting the Persistence of Importance Hypothesis for LLM KV Cache Compression at Test Time",
+          "url": "https://arxiv.org/abs/2305.17118"
+        },
+        {
+          "title": "H₂O · 重访问位置与近期位置的联合保留",
+          "url": "https://arxiv.org/abs/2306.14048"
+        },
+        {
+          "title": "Reformulating KV Cache Eviction Problem for Long-Context LLM Inference",
+          "url": "https://arxiv.org/abs/2605.07234"
+        }
+      ],
+      "spoken": "能在推理时直接做淘汰，但要先弄清这个位置以后还会不会被读。原生滑动窗口里，已经永远落到窗口外的键值可以回收。全注意力模型如果只是因为过去几步没关注某个词就把它永久删掉，后续问题一旦需要这个词，模型就失去了直接读取它的机会。",
+      "detail": "设某个查询原来的输出为 y，被删位置的权重为 p、值为 v。保留其他分数不变，且 p 小于 1，重新归一化后的输出是 `(y−pv)/(1−p)`。所以删除既拿走了该位置的贡献，也放大了其余位置的权重。上一轮 p 很小，并不保证下一轮也小。\n\nH₂O 这类方法会在有限预算里同时保留近期位置和历史上经常被关注的位置，不改模型权重就能运行。选择策略时，我会让模型先回答几个与文首无关的问题，再追问最初给过的一个编号。若完整缓存能答、淘汰后答不出，就要保留更多证据或留一条能把原文重新算回来的路径。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0519",
+        "infra:IG035-Q11",
+        "infra:IG082-Q01"
+      ]
+    },
+    {
+      "prompt": "文档库很大，多数文档很少再被访问。哪些前缀值得提前计算 KV，在线请求来了又该怎样从 CPU 或磁盘加载？",
+      "title": "离线预计算与回迁",
+      "probes": [
+        {
+          "question": "同一份手册，在客服助手前面加“请简洁回答”，在培训助手前面加“请解释原理”。文档的字一个没改，能共用整份缓存吗？",
+          "answer": "普通因果解码器里，文档中的词会读取它前面的系统指令。两条指令不同，某个文档词经过第一层注意力后就可能得到不同的表示，接着投影出的深层 K/V 也不同。如果两条指令分词长度不同，文档起始位置还会改变。只比较文档编号或文件内容就复用，可能读到另一个助手的上下文。\n\n要做精确共享，可以将真正相同且允许共享的部分保持在开头，把用户问题放到文档之后。若业务必须保留不同的前置指令，就为两种前缀各自缓存，或者只共享它们在第一个不同 token 以前的公共块。",
+          "research_query": "site:docs.vllm.ai prefix caching hash parent tokens extra hashes LoRA multimodal cache salt block",
+          "references": [
+            {
+              "title": "Automatic Prefix Caching - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.14.1/design/prefix_caching/"
+            }
+          ]
+        },
+        {
+          "question": "检索系统每次拿到的文档顺序都不同。如果 A 和 B 各自已经算过，可以把两份缓存直接拼成 A+B 吗？",
+          "answer": "直接拼接会漏掉 B 对 A 的依赖。例如 A 说“甲方指北方公司”，B 说“甲方享有优先权”。单独处理 B 时并没有接触到那个定义，顺序处理 A+B 时，B 的深层状态却可能已经吸收了 A 里的信息。把 B 的位置编号整体平移，也补不出缺失的注意力计算。\n\n如果要求与完整计算等价，可以精确复用匹配的 A，再在 A 的上下文里计算 B。CacheBlend 研究的是另一条路，加载各块的缓存后选择一部分位置重算，恢复部分跨块关联。采用时我会用答案必须同时依赖 A、B 两段的题来量化误差。",
+          "research_query": "site:arxiv.org CacheBlend selective recomputation non prefix chunks RAG KV cache concatenation cross attention",
+          "references": [
+            {
+              "title": "CacheBlend: Fast Large Language Model Serving for RAG with Cached Knowledge Fusion",
+              "url": "https://arxiv.org/abs/2405.16444"
+            }
+          ]
+        },
+        {
+          "question": "一份文档预填充要 180 毫秒，远端已有 2 GiB 的缓存，实测网络只有 8 GiB/s。命中后还值得去拉吗？",
+          "answer": "完整传输的理想时间就是 `2/8=0.25` 秒，已经超过 180 毫秒。如果必须等所有数据到齐才能开始后续计算，这次就直接重算。即便不考虑排队和解包，要在 180 毫秒里传完 2 GiB，也需要超过 11.1 GiB/s 的有效带宽。\n\n若能把传输量压到 0.5 GiB，纯传输约 62.5 毫秒，剩下 117.5 毫秒可用于编解码和其他开销。这时值得试验。另一种情形是检索阶段已经提前拉完大部分缓存，真正该比较的是从请求依赖它开始，到所需层可读之间仍要等多久。",
+          "research_query": "site:arxiv.org CacheGen KV cache streaming compression bandwidth recompute context loading latency",
+          "references": [
+            {
+              "title": "CacheGen: KV Cache Compression and Streaming for Fast Large Language Model Serving",
+              "url": "https://arxiv.org/abs/2310.07240"
+            }
+          ]
+        },
+        {
+          "question": "文档每周更新一次。预计算和写入花 12 个成本单位，一周存储花 3 个，正常预填充一次花 5 个，命中一次花 2 个。每周访问几次才划算？",
+          "answer": "如果每次都能命中，不缓存时一周要花 `5N`，提前缓存则花 `12+3+2N`。两边相等时 N 为 5，所以第 5 次刚好持平，从第 6 次才开始省。这里的 N 只算当前版本有效期内的访问，不能把几个月的历史访问量都加进来。\n\n如果预计只有一半请求的实际前缀能匹配，另一半仍需照常预填充，那么每次访问的期望节省降到 1.5 个单位，平均每周得超过 10 次才有收益。对于大部分只会被问一次的文档，我会让首次请求正常计算，达到重复访问条件再保留。",
+          "research_query": "site:docs.lmcache.ai kv cache lookup hit prefill latency cost store reuse expected time caching chunks | site:arxiv.org KV caching prefix cost benefit reuse frequency cost aware storage prefill optimal cache economics",
+          "references": [
+            {
+              "title": "Towards More Economical Context-Augmented LLM Generation by Reusing Stored KV Cache",
+              "url": "https://arxiv.org/abs/2503.14647"
+            }
+          ]
+        },
+        {
+          "question": "磁盘上明明有这段 KV，为什么读出来后还要在 CPU 留一块固定内存？什么时候开始预取比较合适？",
+          "answer": "常见路径是磁盘先读入主机缓冲，再把数据异步复制到 GPU。使用固定页的主机内存，设备传输期间这些页不会被操作系统换出，也更便于复用缓冲。可以用两组缓冲交替工作，上一块传到 GPU 时，下一块从磁盘读进来。已有直接存储到设备通路的系统则可以采用不同路径。\n\n预取时机取决于何时能比较可靠地预测将用到哪些块。比如检索已经选出少数候选，仍在重排时可以先预取公共部分。若对全部候选都提前读，落选的文档会消耗磁盘和主机带宽，反而延迟真正命中的那条请求。",
+          "research_query": "site:docs.lmcache.ai prefetch pinned CPU memory local storage disk retrieval KV async GPU cache",
+          "references": [
+            {
+              "title": "Local storage | LMCache",
+              "url": "https://docs.lmcache.ai/kv_cache/storage_backends/local_storage.html"
+            }
+          ]
+        },
+        {
+          "question": "模型有 32 层，每层旧缓存搬运用 2 毫秒，新输入在这一层计算用 3 毫秒。逐层加载理想能省多久？",
+          "answer": "假设传输和计算能独立进行，每层可用前一层的输出以及已经到达的本层 K/V 开始工作。全部加载后再算要 `32×2+32×3=160` 毫秒。逐层流水先花 2 毫秒等第一层，接着在每层计算的 3 毫秒里发起下一层的 2 毫秒传输，稳态下不会额外等待。总时长约 `2+32×3=98` 毫秒，节省 62 毫秒。\n\n要实现这个上限，下一层得有独立的落点，读之前要等它自己的传输完成。如果各层共用一个不能提前覆盖的缓冲，或者搬运和计算争用带宽，实际会比这个估算慢。",
+          "research_query": "site:docs.lmcache.ai layerwise pipelined transfer asynchronous KV loading layers compute overlap",
+          "references": [
+            {
+              "title": "Layerwise KV Transfer | LMCache",
+              "url": "https://docs.lmcache.ai/v0.3.7/kv_cache_optimizations/layerwise.html"
+            }
+          ]
+        },
+        {
+          "question": "只有前 128 个词命中了远端缓存，后面还有三千多个词要算。这一小段值得取回来吗？",
+          "answer": "先用相同的三千多个后缀做对照。比如全量预填充用 85 毫秒，假设前 128 个位置已经在 GPU 上，处理剩余部分仍要 82 毫秒，复用这段前缀最多只省 3 毫秒。如果远端查询、传输和写入共需 5 毫秒，而且不能和其他工作重叠，取回反而会让请求更晚开始输出。\n\n可以针对存储层级和模型设置最小取回长度。LMCache 的 `min_retrieve_tokens` 就用于这种取舍。统计时要分开记录查到了多少位置、实际取回多少位置，以及最终跳过多少计算，尤其要避免把主动放弃的小命中算成实际节省。",
+          "research_query": "site:docs.lmcache.ai KV cache chunk partial hit prefix consecutive lookup retrieve missing chunk",
+          "references": [
+            {
+              "title": "Performance Tuning | LMCache",
+              "url": "https://docs.lmcache.ai/legacy/production/performance_tuning.html"
+            }
+          ]
+        },
+        {
+          "question": "离线算缓存用了四张卡，线上只有两张卡。模型权重完全相同，直接把前两个分片装上去行吗？",
+          "answer": "假设共有 8 个 KV 头，离线按头均分，四个文件依次保存头 0–1、2–3、4–5、6–7。两卡线上如果每卡需要 4 个头，第一张卡要取前两个文件，第二张卡要取后两个。只加载前两个文件会丢掉一半信息，直接拼文件也未必对，因为页、层和 K/V 的排列次序可能不同。\n\n恢复时要按实际的层号、全局头编号、位置区间和存储格式重排。某些头在离线时已经复制到多个进程，不能把副本误当成新头。重排后我会给同一段前缀追加固定的词，对照线上原生预填充的各层输出和最终分数。",
+          "research_query": "site:docs.vllm.ai kv cache layout different tensor parallelism P D interop heterogeneous TP NIXL attention backend",
+          "references": [
+            {
+              "title": "Spec-Driven TP Slicing - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/design/spec_driven_tp_slicing/"
+            }
+          ]
+        },
+        {
+          "question": "底座模型和提示词都没动，只是换了一个 LoRA。假如它只改 Q 投影，旧 K/V 还能安全复用吗？",
+          "answer": "只改某层的 Q，确实不会直接改变这一层从相同输入投影出来的 K/V。问题出在下一层。新的查询会给历史位置分配不同的权重，当前层的注意力输出可能随之变化。下一层拿到的隐藏状态已经不同，即便它自己的 K/V 投影权重完全没动，也会算出不同的键和值。\n\n如果改动只影响最后的词表输出头，前面各层的缓存才有机会保持不变。通用服务通常以适配器身份和版本隔离缓存，因为逐层证明哪些结果可重用代价很高。更新同名适配器时，也要确保旧缓存无法被新版本误命中。",
+          "research_query": "site:docs.vllm.ai LoRA adapter id extra hashes multi modal input prefix caching invalidation model tags",
+          "references": [
+            {
+              "title": "kv_cache_utils - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.35.0/api/vllm/v1/core/kv_cache_utils/"
+            }
+          ]
+        },
+        {
+          "question": "CPU 缓存只能再留 1 GiB。一个大文档刚被读过一次，另一批小前缀每分钟都会用。你会先淘汰谁？",
+          "answer": "我会估算下一个时间窗口里，每 GiB 能省下多少等待时间。假设大文档占 1 GiB，预计再用一次，留在主机比从磁盘取回少等 60 毫秒。另一组小前缀合计也是 1 GiB，一分钟内预计命中 100 次，每次只省 2 毫秒，合计却能省 200 毫秒。按这个目标，应把大文档降到磁盘层。\n\n最近访问时间可以作为缺少历史时的初始依据，但一次大规模顺序扫描可能挤走真正频繁使用的前缀。还有一笔空间要留给正在回迁的临时缓冲。若固定页内存全被长期缓存占满，磁盘命中后也可能需要先等其他块腾位置。",
+          "research_query": "site:docs.lmcache.ai eviction LRU disk CPU cache capacity hot cold KV prefix tiers admission",
+          "references": [
+            {
+              "title": "CPU RAM | LMCache",
+              "url": "https://docs.lmcache.ai/kv_cache/storage_backends/cpu_ram.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.lmcache.ai CPU disk offloading storage backend KV cache prefill reuse prefix loading latency cache | site:docs.vllm.ai automatic prefix caching repeated document prefill long context same prefix limitations decode",
+      "references": [
+        {
+          "title": "Local storage | LMCache",
+          "url": "https://docs.lmcache.ai/kv_cache/storage_backends/local_storage.html"
+        },
+        {
+          "title": "CPU RAM | LMCache",
+          "url": "https://docs.lmcache.ai/kv_cache/storage_backends/cpu_ram.html"
+        },
+        {
+          "title": "Automatic Prefix Caching - vLLM",
+          "url": "https://docs.vllm.ai/en/v0.9.0/features/automatic_prefix_caching.html"
+        }
+      ],
+      "spoken": "我会先找“很多请求从开头就相同”的内容，比如固定系统指令和经常被整本提问的手册。普通前缀缓存只能复用从开头连续匹配的状态。一份文档即使很热门，每次都放在不同的用户问题后面，也很难直接共享它的整段 K/V。低频文档可以第一次被问到时正常预填充，之后根据再访问概率决定是否留下。",
+      "detail": "是否值得提前算，可以把一次建设成本记为 C，每次从头计算的成本为 P，命中并加载的成本为 R，有效期内预计命中 N 次。用同一成本单位比较，只有 `N(P−R) > C + 存储成本` 才能收回投入。若目标是减少首字等待，还要单独比较高负载时实际回迁时间和重算时间。\n\n在线时先匹配模型、分词结果和前缀块。GPU 上已有的块直接引用，缺的部分尝试从主机或磁盘取回，按层或块预取到目标缓冲，等读写完成再让注意力使用。没命中的后缀照常计算。请求结束后释放引用，优先留下经常复用且节省计算多的块。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0519",
+        "infra:IG074-Q04",
+        "infra:IG158-Q03"
+      ]
+    },
+    {
+      "prompt": "首字变慢、生成偶尔停顿，怎么从服务指标判断是 KV 容量不够、前缀没命中，还是缓存反复被回收？",
+      "title": "KV Cache 可观测性与回收策略",
+      "probes": [
+        {
+          "question": "100 条请求里有 99 条都命中过前缀，为什么面板上的命中率还不到 1%？",
+          "answer": "两边统计的单位不同。假设 99 条短请求各查询 16 个位置并全部命中，另一条长请求查询 160,000 个位置却一个都没命中。按“请求有没有复用过”统计是 99%，按 token 统计却只有 `1584/(160000+1584)≈0.98%`。长请求仍要完成大量预填充，首字可能很慢。\n\nvLLM 的前缀命中和查询计数器按 token 累加。我会把最近同一时间窗内两者的增量相除，再按输入长度拆开核对。如果还想知道多少用户体验到复用，就另外统计至少命中一个块的请求比例。",
+          "research_query": "site:docs.vllm.ai \"prefix_cache_hits\" \"prefix_cache_queries\" rate 5m Prometheus token hit ratio",
+          "references": [
+            {
+              "title": "Metrics - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/design/metrics/"
+            }
+          ]
+        },
+        {
+          "question": "两台实例命中率分别是 90% 和 10%，汇总成 50% 有问题吗？重启后怎么避免曲线跳变？",
+          "answer": "如果第一台查询了 9,000 个位置，第二台只查询 1,000 个，就应按查询量加权。总命中是 `9000×0.9+1000×0.1=8200`，整体命中率为 82%。取算术平均会让一台几乎空闲的机器和主力实例权重相同。\n\n用 Prometheus 时先对每条计数器时间序列各自求 `rate`，让重启归零在单实例上得到处理，再对命中速率求和、对查询速率求和，最后相除。以文档中的指标名为例，若采集端另加了 `_total` 则用其实际名称，表达式为 `sum(rate(vllm:prefix_cache_hits[5m])) / sum(rate(vllm:prefix_cache_queries[5m]))`。查询量为零时应显示无样本。",
+          "research_query": "site:prometheus.io rate first then aggregate counter reset sum rate histogram_quantile prometheus | prefix_cache_hits",
+          "references": [
+            {
+              "title": "Understanding metric types | Prometheus",
+              "url": "https://prometheus.io/docs/tutorials/understanding_metric_types/"
+            },
+            {
+              "url": "https://docs.vllm.ai/en/latest/design/metrics/",
+              "title": "Metrics - vLLM"
+            }
+          ]
+        },
+        {
+          "question": "排队的请求越来越多，可 KV 池看起来只用了六成。这时候加显存有用吗？",
+          "answer": "我会先挑一条已经在等的请求，看它到底卡在哪个条件上。比如它还在等远端 K/V 到达，本机空闲页再多也不能让内容提前可读。又或者当前已经达到最大运行序列数，或本轮可处理的 token 被预填充占满，调度器也只能把它留到下一轮。\n\n还有一种可能是那条请求本身需要的连续逻辑长度很大，算上最大输出，剩余四成不足以满足容量保证。把各实例的可分配页、请求所需页和实际等待原因对齐。只有在可用页数反复低于所需页，其他条件又都满足时，扩大缓存才有明确依据。",
+          "research_query": "site:docs.vllm.ai kv_cache_usage_perc num_requests_waiting_by_reason waiting capacity KV transfer deferred scheduler",
+          "references": [
+            {
+              "title": "scheduler - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/api/vllm/v1/core/sched/scheduler/"
+            }
+          ]
+        },
+        {
+          "question": "缓存块只活了两秒就被回收，能说明回收太激进吗？还得知道哪段时间？",
+          "answer": "先把两秒拆开。一个块被请求使用了 1.99 秒，刚空闲 10 毫秒就被覆盖，和它只被读过一次、随后闲置将近两秒才被覆盖，意义完全不同。前者说明它几乎没有等待下一次复用的机会，后者可能只是低频数据自然离开。\n\n我还会把空闲到逐出的间隔与同类前缀通常隔多久被请求一次放在一起看。比如热点每 100 毫秒来一次，空闲块只保留 10 毫秒，就容易出现刚删完又重算。只观察已命中的复用间隔会漏掉逐出后的访问，因此还需在请求侧统计相同前缀重新出现的时间。",
+          "research_query": "site:docs.vllm.ai KV block residency idle_before_evict lifetime reuse_gap metrics eviction --kv-cache-metrics",
+          "references": [
+            {
+              "title": "Engine Arguments - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/configuration/engine_args/"
+            }
+          ]
+        },
+        {
+          "question": "上线了第二级缓存，命中数上升了，首字却更慢。怎么查这批命中究竟来自哪儿？",
+          "answer": "先看命中的 token 是直接留在当前 GPU，还是从主机、磁盘、其他实例取回。vLLM 0.33 的 `vllm:prompt_tokens_cached_by_source` 可以区分这几种来源。设备命中通常只需要引用现有页，远端命中还要等待传输和写入。它们对“少做多少预填充”的贡献类似，对等待时间的影响却可能差很多。\n\n我会按命中长度相近的请求比较三条路径，分别记录本地命中、远端取回和直接重算从调度到首字的时间。若仅小块远端取回更慢，再提高最小取回长度。若所有来源都变慢，则回到排队和共享带宽上继续查。",
+          "research_query": "site:docs.vllm.ai production metrics prompt_tokens_cached_by_source cache tier host disk prefix hit TTFT remote",
+          "references": [
+            {
+              "title": "Production Metrics - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.33.0/usage/metrics/"
+            }
+          ]
+        },
+        {
+          "question": "每天都发生 100 次抢占，今天的生成停顿却明显更久。次数相同还能差在哪儿？",
+          "answer": "一次抢占可能只让 100 个位置重新计算，也可能使 32K 的长上下文需要恢复。先按同一窗口内的完成请求数归一化，再给每次事件关联被中断时的历史长度、能重新命中的前缀长度和恢复到再次输出的时长。100 次集中在少数已经接近结束的长请求上，和分散到短请求上，对用户的影响差别很大。\n\n还要区分重算与换回，两者一个消耗预填充算力，一个主要等待数据。如果计数器只给了累计次数，我会在调度事件里补上这些字段，检查停顿最久的请求有没有被反复选为抢占对象。",
+          "research_query": "site:docs.vllm.ai num_preemptions_total request_prefill_kv_computed_tokens recompute tokens metrics preemption cost",
+          "references": [
+            {
+              "title": "Production Metrics - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.9.0/usage/metrics.html"
+            }
+          ]
+        },
+        {
+          "question": "单条请求平均每个词只要 20 毫秒，用户却说中间卡了一秒。哪个指标能看出来？",
+          "answer": "假设一条回答有 101 个输出，首字以后共有 100 段间隔。99 段各 10 毫秒，另有一段 1,010 毫秒，合计 2,000 毫秒，平均正好是 20 毫秒。整条请求的平均值没错，但它把那一秒摊平了。定位这个投诉应该看该请求逐次输出的间隔和最大停顿发生的时刻。\n\nvLLM 区分每个流式输出事件的间隔，以及完成时按输出 token 数计算的平均时间。投机解码还可能一次送出多个词，事件数和词数未必相等。把服务端输出时刻和客户端收到数据包的时刻对照，还能判断停顿是否发生在中间代理。",
+          "research_query": "site:docs.vllm.ai production metrics inter_token_latency_seconds request_time_per_output_token_seconds histogram output tokens",
+          "references": [
+            {
+              "title": "Metrics - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/design/metrics/"
+            }
+          ]
+        },
+        {
+          "question": "排队 P99 是 300 毫秒，预填充 P99 是 200 毫秒，能说首字 P99 大约就是 500 毫秒吗？",
+          "answer": "两个尾部可能根本不落在同一批请求上。举例说，2% 的请求排队 300 毫秒、计算 10 毫秒，另有 2% 排队 10 毫秒、计算 200 毫秒，其余两项都是 10 毫秒。单看各阶段，P99 分别是 300 和 200。逐请求相加后，最长也只有 310 毫秒。\n\n要得到首字 P99，应对每条请求从到达至首字的实际时差做分布统计。跨实例合并时，要把同口径的直方图桶先汇总再取分位数。要解释这批慢请求，则按首字耗时筛选出对应记录，再拆开看每条记录里排队、回迁和执行各占多少。",
+          "research_query": "site:prometheus.io histograms quantiles aggregation sum p99 not average quantiles rate buckets histogram_quantile",
+          "references": [
+            {
+              "title": "Metric types | Prometheus",
+              "url": "https://next.prometheus.io/docs/concepts/metric_types/"
+            }
+          ]
+        },
+        {
+          "question": "要还原一次缓存抖动，能不能给每个监控指标都打上请求号和物理块号？",
+          "answer": "监控系统会把不同标签组合当作不同时间序列。每条请求又关联很多页，如果再叠加直方图桶，时间序列数量会随着流量不断增长。物理页还会被循环使用，只看页号就可能把两代完全无关的内容连起来。\n\n我会把稳定的维度放在指标里，例如模型、实例和缓存层级。请求号、块号、分配批次和事件时间放到可检索的跟踪记录。平时抽样记录块的生命周期，遇到异常长间隔时保留对应请求前后的分配、释放和传输事件。这样能沿一次停顿定位到具体的页，也能控制持续采集的成本。",
+          "research_query": "site:docs.vllm.ai production metrics kv_cache residency sampling rate label cardinality request id metrics",
+          "references": [
+            {
+              "title": "Engine Arguments - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/configuration/engine_args/"
+            }
+          ]
+        },
+        {
+          "question": "把同一前缀都路由到已经缓存它的实例，命中率上去了，首字 P99 反而变差。你会怎么改路由？",
+          "answer": "先比较命中能省下的计算与它额外造成的排队。假设实例 A 已经缓存了手册，预计等 500 毫秒，再花 20 毫秒处理新问题。实例 B 没有缓存，等 30 毫秒再花 180 毫秒重算，总共 210 毫秒。这一次把请求送去 B 会更快，后续还多了一份可以复用的手册。\n\n可以根据实例当前积压的工作量估算等待，再把未命中前缀的计算时间、跨实例取回时间加进去，选择预计首字更早的一台。检验时用同一批含热门文档的到达记录回放，同时看热点实例的队列和用户首字分布，防止只优化了命中比例。",
+          "research_query": "site:docs.vllm.ai prefix aware routing cache affinity multiple instances prefix caching load balancing kv events",
+          "references": [
+            {
+              "title": "Load Aware Routing — production-stack",
+              "url": "https://docs.vllm.ai/projects/production-stack/en/latest/use_cases/loadaware-routing.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.vllm.ai metrics kv_cache_usage_perc prefix_cache_hits prefix_cache_queries token preemptions request_queue_time_seconds block idle",
+      "references": [
+        {
+          "title": "Production Metrics - vLLM",
+          "url": "https://docs.vllm.ai/en/v0.33.0/usage/metrics/"
+        },
+        {
+          "title": "Metrics - vLLM",
+          "url": "https://docs.vllm.ai/en/latest/design/metrics/"
+        },
+        {
+          "title": "Production Metrics - vLLM",
+          "url": "https://docs.vllm.ai/en/latest/usage/metrics/"
+        }
+      ],
+      "spoken": "先把慢请求的时间线拆开。收到请求到第一次被调度，这段变长多半是排队。开始计算到吐出第一个词，这段变长要看多算了多少提示词、搬了多少历史。首字已经发出，中途却停了一下，就去对齐那一刻的抢占、重算和传输记录。",
+      "detail": "例如输入长度和到达率接近，前缀命中比例突然下降，实际预填充量随之上升，KV 池还有空闲，这更像是模板变化或路由把相同前缀送到了不同实例。反过来，如果命中比例稳定，池子长期接近满载，排队和抢占同时增加，降低活跃序列数后停顿消失，才更支持容量不足。\n\n反复回收还得看同一份数据被逐出多久又重新用到。若几个热门前缀轮流挤出对方，块刚释放不久就被重新计算或取回，瞬时使用率可能并不一直很高。我会跟踪这些前缀的复用间隔和回迁耗时，在相同输入下暂时固定路由或保留热点块，看停顿是否随之减少。",
+      "format": "independent-v2",
+      "origins": [
+        "web:aiinfra-more-014"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "Transformers · 增量缓存的计算过程",
+      "https://huggingface.co/docs/transformers/en/cache_explanation"
+    ],
+    [
+      "Transformers · 缓存策略和卸载",
+      "https://huggingface.co/docs/transformers/en/kv_cache"
+    ],
+    [
+      "PagedAttention · 页式显存管理",
+      "https://arxiv.org/abs/2309.06180"
+    ],
+    [
+      "GQA · 查询头分组",
+      "https://arxiv.org/abs/2305.13245"
+    ],
+    [
+      "vLLM · FP8 KV 与校准",
+      "https://docs.vllm.ai/en/stable/features/quantization/quantized_kvcache/"
+    ],
+    [
+      "KIVI · 非对称低比特 KV",
+      "https://arxiv.org/abs/2402.02750"
+    ],
+    [
+      "StreamingLLM · 注意力汇聚位置",
+      "https://arxiv.org/abs/2309.17453"
+    ],
+    [
+      "H₂O · 历史位置筛选",
+      "https://arxiv.org/abs/2306.14048"
+    ],
+    [
+      "FlashAttention · 注意力 IO",
+      "https://arxiv.org/abs/2205.14135"
+    ],
+    [
+      "Mooncake · 跨层级 KV 调度",
+      "https://arxiv.org/abs/2407.00079"
+    ],
+    [
+      "LMCache · Architecture",
+      "https://docs.lmcache.ai/developer_guide/architecture.html"
+    ],
+    [
+      "TensorRT-LLM · Paged Attention, IFB, and Request Scheduling",
+      "https://nvidia.github.io/TensorRT-LLM/features/paged-attention-ifb-scheduler.html"
+    ],
+    [
+      "AI-Infra-101 · 100 Questions",
+      "https://github.com/ShengxuanQiu/AI-Infra-101/blob/main/interview/100-questions.md"
+    ],
+    [
+      "vLLM · Architecture Overview",
+      "https://docs.vllm.ai/en/latest/design/arch_overview/"
+    ]
+  ]
+}

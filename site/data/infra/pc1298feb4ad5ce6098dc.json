@@ -1,1 +1,306 @@
-@site/data/infra/pc1298feb4ad5ce6098dc.json
+{
+  "id": "point:pc1298feb4ad5ce6098dc",
+  "title": "序列并行",
+  "questions": [
+    {
+      "title": "Megatron 序列并行",
+      "prompt": "Megatron 中序列并行怎样实现，和张量并行、上下文并行有何区别？",
+      "spoken": "Megatron 的 sequence parallel 是在 tensor parallel 已经切分层内计算的前提下，再沿 sequence 维切分部分激活，主要覆盖 LayerNorm、Dropout 等原本会在 TP rank 上复制的非张量并行区域。这样每个 rank 只保存一段 token 的激活，降低 activation memory。进入需要完整序列或下一段 TP 计算时，用 all-gather 或 reduce-scatter 交换张量。TP 切 hidden/heads，PP 切层深度，CP 更广泛地把长序列的 attention/context 计算拆到多卡，三者通信模式和适用场景不同。",
+      "detail": "设 hidden activation 形状为 [B,S,H]，sequence parallel degree 为 p 时，适合切分的激活可按 S/p 分给每个 TP rank。LayerNorm/Dropout 在本地 token shard 上计算，随后在需要跨 rank 的线性层或 attention 阶段进行 all-gather、reduce-scatter 或等价通信。它减少的是复制在每个 TP rank 上的序列维激活，不会自动切分所有中间张量，也不会消除 TP 的层内通信。\n\nTP 把单层矩阵按 hidden、head 或输出维切分，主要解决大层和单层显存。PP 按 layer depth 分 stage，靠 micro-batch 流水线传输 activation。CP/Context Parallel 以 sequence length 为主要切分对象，目标是长上下文 attention 和 activation，通常需要更复杂的 P2P、all-gather 或 ring attention 通信。Megatron 文档建议在 TP 场景启用 sequence parallel，并明确总 GPU 数按 TP×PP×CP×DP 等维度组合。\n\n工程上要固定 TP/SP/CP process group、通信顺序、sequence padding 和 mask。验证同时看每卡 activation peak、all-gather/reduce-scatter bytes、通信重叠、step time、长序列吞吐和数值一致性。序列长度不能整除并行度时需要 padding 或不均匀分片，动态长度则要在通信协议中交换真实 shape。",
+      "probes": [
+        {
+          "question": "sequence parallel 具体切了哪些张量？【题库索引:pc1298feb4ad5ce6098dc.json-0-0】",
+          "answer": "它主要沿 sequence 维切分 TP 下原本复制的 activation，例如 LayerNorm、Dropout 等非张量并行区域的 [B,S,H]。矩阵乘所需的局部/完整输入仍按 TP 语义进行 gather 或 scatter。不能把所有中间张量都默认理解成按 S 切开。【题库索引:pc1298feb4ad5ce6098dc.json-0-0】",
+          "interviewer_checks": "检查 SP 的 sequence shard、TP/PP/CP 边界、通信位置、显存和长序列验证。",
+          "answer_route": "先定义 SP 数据流，再对比其他并行并给出指标。",
+          "detail": "围绕 Megatron 序列并行展开。"
+        },
+        {
+          "question": "为什么 sequence parallel 通常要和 TP 一起用？【题库索引:pc1298feb4ad5ce6098dc.json-0-1】",
+          "answer": "它利用 TP rank 已经存在的通信组，把非张量并行区域的序列激活分片，减少复制。单独使用 SP 没有对应的 TP 切分和通信收益，往往不能保持同样的计算语义。【题库索引:pc1298feb4ad5ce6098dc.json-0-1】",
+          "interviewer_checks": "检查 SP 的 sequence shard、TP/PP/CP 边界、通信位置、显存和长序列验证。",
+          "answer_route": "先定义 SP 数据流，再对比其他并行并给出指标。",
+          "detail": "围绕 Megatron 序列并行展开。"
+        },
+        {
+          "question": "SP 的 all-gather 和 reduce-scatter 分别在什么位置？【题库索引:pc1298feb4ad5ce6098dc.json-0-2】",
+          "answer": "需要完整序列或完整输入的阶段先 all-gather 序列 shard。产生可按 sequence 分片的输出或梯度时用 reduce-scatter 把结果分回各 rank。具体位置取决于列并行/行并行线性层、LayerNorm/Dropout 和实现版本，必须按通信 trace 核对。【题库索引:pc1298feb4ad5ce6098dc.json-0-2】",
+          "interviewer_checks": "检查 SP 的 sequence shard、TP/PP/CP 边界、通信位置、显存和长序列验证。",
+          "answer_route": "先定义 SP 数据流，再对比其他并行并给出指标。",
+          "detail": "围绕 Megatron 序列并行展开。"
+        },
+        {
+          "question": "SP 和 context parallel 的边界是什么？【题库索引:pc1298feb4ad5ce6098dc.json-0-3】",
+          "answer": "SP 主要优化 TP 模型中非张量并行区域的 activation memory。CP 以长序列为切分对象，通常还要分布 attention 的上下文计算和 KV 访问。CP 能支持更长上下文，但通信和实现复杂度更高，不能用 SP 替代所有 CP 场景。【题库索引:pc1298feb4ad5ce6098dc.json-0-3】",
+          "interviewer_checks": "检查 SP 的 sequence shard、TP/PP/CP 边界、通信位置、显存和长序列验证。",
+          "answer_route": "先定义 SP 数据流，再对比其他并行并给出指标。",
+          "detail": "围绕 Megatron 序列并行展开。"
+        },
+        {
+          "question": "序列长度不能整除 SP degree 怎么办？【题库索引:pc1298feb4ad5ce6098dc.json-0-4】",
+          "answer": "可以 padding 到可整除长度，并在 attention mask 和 loss mask 中排除 padding，或实现不等长 shard 并在通信中交换真实 shape。padding 增加计算和显存，动态 shard 增加调度复杂度，需按真实长度分布测量。【题库索引:pc1298feb4ad5ce6098dc.json-0-4】",
+          "interviewer_checks": "检查 SP 的 sequence shard、TP/PP/CP 边界、通信位置、显存和长序列验证。",
+          "answer_route": "先定义 SP 数据流，再对比其他并行并给出指标。",
+          "detail": "围绕 Megatron 序列并行展开。"
+        },
+        {
+          "question": "SP 能否降低参数显存？【题库索引:pc1298feb4ad5ce6098dc.json-0-5】",
+          "answer": "主要降低序列相关 activation 的复制，不直接切分模型参数、梯度或 optimizer state。参数显存仍需要 TP、FSDP/ZeRO 或 PP 等策略处理。【题库索引:pc1298feb4ad5ce6098dc.json-0-5】",
+          "interviewer_checks": "检查 SP 的 sequence shard、TP/PP/CP 边界、通信位置、显存和长序列验证。",
+          "answer_route": "先定义 SP 数据流，再对比其他并行并给出指标。",
+          "detail": "围绕 Megatron 序列并行展开。"
+        },
+        {
+          "question": "SP 的通信会不会抵消显存收益？【题库索引:pc1298feb4ad5ce6098dc.json-0-6】",
+          "answer": "会。all-gather/reduce-scatter 的字节数、同步和链路带宽会增加 step time。需要用通信重叠、合理 bucket 和高带宽 TP 域隐藏成本，比较 activation peak、通信占比和端到端吞吐。【题库索引:pc1298feb4ad5ce6098dc.json-0-6】",
+          "interviewer_checks": "检查 SP 的 sequence shard、TP/PP/CP 边界、通信位置、显存和长序列验证。",
+          "answer_route": "先定义 SP 数据流，再对比其他并行并给出指标。",
+          "detail": "围绕 Megatron 序列并行展开。"
+        },
+        {
+          "question": "如何验证 SP 与非 SP 结果一致？【题库索引:pc1298feb4ad5ce6098dc.json-0-7】",
+          "answer": "固定随机种子、数据、mask、dtype 和 global batch，在单卡/TP baseline 与 SP 配置下比较 forward、loss、梯度范数和若干权重更新。浮点归约顺序可能带来小误差，要设合理容差并测试边界长度。【题库索引:pc1298feb4ad5ce6098dc.json-0-7】",
+          "interviewer_checks": "检查 SP 的 sequence shard、TP/PP/CP 边界、通信位置、显存和长序列验证。",
+          "answer_route": "先定义 SP 数据流，再对比其他并行并给出指标。",
+          "detail": "围绕 Megatron 序列并行展开。"
+        },
+        {
+          "question": "SP 与 PP 组合时有哪些额外约束？【题库索引:pc1298feb4ad5ce6098dc.json-0-8】",
+          "answer": "PP stage 之间传递的 activation 需要符合各 stage 的 sequence shard 和 micro-batch 约定，通信组顺序必须一致。检查 pipeline bubble、P2P shape、stage 负载和 checkpoint 恢复，不能只验证单个 stage。【题库索引:pc1298feb4ad5ce6098dc.json-0-8】",
+          "interviewer_checks": "检查 SP 的 sequence shard、TP/PP/CP 边界、通信位置、显存和长序列验证。",
+          "answer_route": "先定义 SP 数据流，再对比其他并行并给出指标。",
+          "detail": "围绕 Megatron 序列并行展开。"
+        },
+        {
+          "question": "长上下文场景如何选择 SP 还是 CP？【题库索引:pc1298feb4ad5ce6098dc.json-0-9】",
+          "answer": "若瓶颈是 TP rank 上 LayerNorm/Dropout 的激活复制，SP 足够直接。若 attention 的序列计算、KV 或 activation 本身随 S 爆炸，CP 更合适。先测各阶段显存和通信，再决定是否组合 TP+SP+CP。【题库索引:pc1298feb4ad5ce6098dc.json-0-9】",
+          "interviewer_checks": "检查 SP 的 sequence shard、TP/PP/CP 边界、通信位置、显存和长序列验证。",
+          "answer_route": "先定义 SP 数据流，再对比其他并行并给出指标。",
+          "detail": "围绕 Megatron 序列并行展开。"
+        }
+      ],
+      "origins": [
+        "infra:IG004-Q07",
+        "infra:IG071-Q12",
+        "infra:IG163-Q04"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "Megatron 的 sequence parallel 是在 tensor parallel 已经切分层内计算的前提下，再沿 sequence 维切分部分激活，主要覆盖 LayerNorm、Dropout 等原本会在 TP rank 上复制的非张量并行区域。这样每个 rank 只保存一段 token 的激活，降低 activation memory。进入需要完整序列或下一段 TP 计算时，用 all-gather 或 reduce-scatter 交换张量。TP 切 hidden/heads，PP 切层深度，CP 更广泛地把长序列的 attention/context 计算拆到多卡，三者通信模式和适用场景不同。"
+          },
+          {
+            "label": "原理链路",
+            "body": "设 hidden activation 形状为 [B,S,H]，sequence parallel degree 为 p 时，适合切分的激活可按 S/p 分给每个 TP rank。LayerNorm/Dropout 在本地 token shard 上计算，随后在需要跨 rank 的线性层或 attention 阶段进行 all-gather、reduce-scatter 或等价通信。它减少的是复制在每个 TP rank 上的序列维激活，不会自动切分所有中间张量，也不会消除 TP 的层内通信。\n\nTP 把单层矩阵按 hidden、head 或输出维切分，主要解决大层和单层显存。PP 按 layer depth 分 stage，靠 micro-batch 流水线传输 activation。CP/Context Parallel 以 sequence length 为主要切分对象，目标是长上下文 attention 和 activation，通常需要更复杂的 P2P、all-gather 或 ring attention 通信。Megatron 文档建议在 TP 场景启用 sequence parallel，并明确总 GPU 数按 TP×PP×CP×DP 等维度组合。\n\n工程上要固定 TP/SP/CP process group、通信顺序、sequence padding 和 mask。验证同时看每卡 activation peak、all-gather/reduce-scatter bytes、通信重叠、step time、长序列吞吐和数值一致性。序列长度不能整除并行度时需要 padding 或不均匀分片，动态长度则要在通信协议中交换真实 shape。"
+          },
+          {
+            "label": "工程落地",
+            "body": "固定 TP/SP/CP process group、通信顺序、padding/mask 和动态 shape 协议，按 stage 记录 activation 与通信。"
+          },
+          {
+            "label": "性能证据",
+            "body": "比较每卡 activation peak、all-gather/reduce-scatter bytes、通信重叠、step time、长序列吞吐和 P99。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖不可整除序列、动态长度、mask、PP 组合、通信 hang、浮点归约和 checkpoint 恢复。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "SP 主要换 activation 显存，CP 更适合长上下文计算，选择取决于显存曲线、链路带宽和端到端收益。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "distributed",
+      "probe_subtype": "distributed",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "Parallelism Strategies Guide — Megatron Core",
+          "url": "https://docs.nvidia.com/megatron/0.21.0/parallelism-guide",
+          "summary": "官方文档说明 TP、PP、CP、DP 的目标与适用场景，并指出 sequence parallel 可降低 LayerNorm/Dropout 的 activation memory。"
+        },
+        {
+          "title": "Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM",
+          "url": "https://arxiv.org/abs/2104.04473",
+          "summary": "讨论 TP、PP、DP 组合和通信/计算扩展权衡。"
+        }
+      ]
+    },
+    {
+      "title": "专家深挖 · 序列并行 · 显存与带宽",
+      "prompt": "面试官围绕 序列并行 的显存与带宽会怎么拷问？",
+      "spoken": "序列并行的主要收益是减少 TP rank 上序列维激活的复制，主要代价是围绕 LayerNorm、Dropout 和线性层增加 all-gather/reduce-scatter。显存收益近似随 sequence parallel degree 降低可分片激活，但不包括参数、optimizer state 和所有 attention 中间量。带宽账本要记录通信字节、链路、同步和重叠程度，结合 TP/CP/PP 的组合判断。长序列下若 attention 本身成为主项，CP 往往比单独 SP 更直接。",
+      "detail": "对 activation X∈R^{B×S×H}，SP rank 只保存 sequence shard，局部大小约为 B×S/p×H。被分片的 LayerNorm/Dropout 可以在本地处理，进入需要完整 token 维的计算时通信恢复。实际峰值还包括参数 all-gather、临时 buffer、梯度、PP P2P 和 allocator reserved，因此不能用 1/p 直接预测全卡显存。\n\n通信时间近似与传输元素数/链路带宽相关，还会受 collective 算法、TP 域拓扑、同步和是否与 GEMM 重叠影响。Megatron 提供 overlap-grad-reduce、overlap-param-gather 和 tp-comm-overlap 等开关，但打开后可能增加 buffer 和调度复杂度。CP 将 sequence length 分给多卡，通常要处理 attention 上下文和 KV 交互，通信模式比 SP 更重。\n\n压测至少覆盖短/长序列、不同 micro-batch、TP degree、SP degree、CP degree 和节点拓扑。记录每卡 activation peak、通信 bytes/time、SM/HBM、step time、tokens/s、P99、padding 比例和数值误差。若显存下降伴随通信等待上升，调整并行度、bucket、overlap 或改用 CP/checkpoint，而不是只追求更高 SP degree。",
+      "probes": [
+        {
+          "question": "SP 的显存收益能不能简单写成 activation/p？【题库索引:pc1298feb4ad5ce6098dc.json-1-0】",
+          "answer": "只能作为分片区域的理想估算。参数、optimizer、未分片 attention、中间 buffer、通信和 allocator 仍在卡上，all-gather 还会产生瞬时副本。应在真实时间线中测 peak activation 和 peak total memory。【题库索引:pc1298feb4ad5ce6098dc.json-1-0】",
+          "interviewer_checks": "检查 activation 分片、通信字节、overlap 显存、SP/CP 边界和长序列验收。",
+          "answer_route": "先写显存/通信账本，再按实测决定并行度。",
+          "detail": "围绕序列并行的显存与带宽展开。"
+        },
+        {
+          "question": "SP 增加了多少通信？【题库索引:pc1298feb4ad5ce6098dc.json-1-1】",
+          "answer": "取决于哪些算子被 sequence-shard、TP degree、micro-batch 和实现。典型是对需要完整序列的阶段 all-gather，以及对分片输出/梯度 reduce-scatter。用 profiler 统计实际 bytes 和 collective 时间，不能只按 S/p 推导总通信。【题库索引:pc1298feb4ad5ce6098dc.json-1-1】",
+          "interviewer_checks": "检查 activation 分片、通信字节、overlap 显存、SP/CP 边界和长序列验收。",
+          "answer_route": "先写显存/通信账本，再按实测决定并行度。",
+          "detail": "围绕序列并行的显存与带宽展开。"
+        },
+        {
+          "question": "为什么通信 overlap 可能抬高显存？【题库索引:pc1298feb4ad5ce6098dc.json-1-2】",
+          "answer": "异步 all-gather/reduce-scatter 需要额外 buffer 和更长的张量生命周期，预取也会让下一层参数/激活提前驻留。打开 overlap 后要重新测 peak reserved、通信 buffer 和 allocator fragmentation。【题库索引:pc1298feb4ad5ce6098dc.json-1-2】",
+          "interviewer_checks": "检查 activation 分片、通信字节、overlap 显存、SP/CP 边界和长序列验收。",
+          "answer_route": "先写显存/通信账本，再按实测决定并行度。",
+          "detail": "围绕序列并行的显存与带宽展开。"
+        },
+        {
+          "question": "长序列时什么时候从 SP 转向 CP？【题库索引:pc1298feb4ad5ce6098dc.json-1-3】",
+          "answer": "若主要问题是 LayerNorm/Dropout 的激活复制，SP 够用。若 attention 计算、KV 或序列相关激活随 S 爆炸，CP 能沿 sequence 维分布更大范围的计算和状态。用各阶段显存和通信占比判断。【题库索引:pc1298feb4ad5ce6098dc.json-1-3】",
+          "interviewer_checks": "检查 activation 分片、通信字节、overlap 显存、SP/CP 边界和长序列验收。",
+          "answer_route": "先写显存/通信账本，再按实测决定并行度。",
+          "detail": "围绕序列并行的显存与带宽展开。"
+        },
+        {
+          "question": "SP degree 是否越高越好？【题库索引:pc1298feb4ad5ce6098dc.json-1-4】",
+          "answer": "更高 degree 降低每卡 sequence shard，但通信域更大、每 rank 工作量更小，可能降低计算效率并增加同步。还受 TP degree、GPU 拓扑和序列整除约束。扫描 degree 与端到端 step time，而不是只看显存。【题库索引:pc1298feb4ad5ce6098dc.json-1-4】",
+          "interviewer_checks": "检查 activation 分片、通信字节、overlap 显存、SP/CP 边界和长序列验收。",
+          "answer_route": "先写显存/通信账本，再按实测决定并行度。",
+          "detail": "围绕序列并行的显存与带宽展开。"
+        },
+        {
+          "question": "padding 对 SP 的带宽和显存有什么影响？【题库索引:pc1298feb4ad5ce6098dc.json-1-5】",
+          "answer": "若 S 不能整除 degree，需要 padding 或不等长 shard。padding token 仍可能进入通信和 kernel，抬高 bytes 与计算，mask 只保证语义不参与输出。应记录 padding ratio 并按真实长度分布评估。【题库索引:pc1298feb4ad5ce6098dc.json-1-5】",
+          "interviewer_checks": "检查 activation 分片、通信字节、overlap 显存、SP/CP 边界和长序列验收。",
+          "answer_route": "先写显存/通信账本，再按实测决定并行度。",
+          "detail": "围绕序列并行的显存与带宽展开。"
+        },
+        {
+          "question": "SP 和 activation checkpoint 可以同时用吗？【题库索引:pc1298feb4ad5ce6098dc.json-1-6】",
+          "answer": "可以，SP 先减少分片区域的常驻激活，checkpoint 再减少保存的边界激活，二者可能叠加。代价是重算和通信调度更复杂，需检查反向时的 sequence shard 与随机算子一致性。【题库索引:pc1298feb4ad5ce6098dc.json-1-6】",
+          "interviewer_checks": "检查 activation 分片、通信字节、overlap 显存、SP/CP 边界和长序列验收。",
+          "answer_route": "先写显存/通信账本，再按实测决定并行度。",
+          "detail": "围绕序列并行的显存与带宽展开。"
+        },
+        {
+          "question": "如何判断 SP 的瓶颈在带宽还是同步？【题库索引:pc1298feb4ad5ce6098dc.json-1-7】",
+          "answer": "看 collective duration、链路带宽、GPU stream gap、kernel overlap 和等待时间。带宽未饱和但有长空洞，可能是同步或调度。带宽接近上限且计算被隐藏，说明通信本身主导。【题库索引:pc1298feb4ad5ce6098dc.json-1-7】",
+          "interviewer_checks": "检查 activation 分片、通信字节、overlap 显存、SP/CP 边界和长序列验收。",
+          "answer_route": "先写显存/通信账本，再按实测决定并行度。",
+          "detail": "围绕序列并行的显存与带宽展开。"
+        },
+        {
+          "question": "SP 与 PP/CP 组合时显存账本如何写？【题库索引:pc1298feb4ad5ce6098dc.json-1-8】",
+          "answer": "按 stage、TP rank、sequence shard 和 micro-batch 分别列 activation、P2P buffer、collective buffer 与参数峰值。组合并行的瞬时峰值可能出现在通信和 pipeline fill/drain，而非稳定计算阶段。【题库索引:pc1298feb4ad5ce6098dc.json-1-8】",
+          "interviewer_checks": "检查 activation 分片、通信字节、overlap 显存、SP/CP 边界和长序列验收。",
+          "answer_route": "先写显存/通信账本，再按实测决定并行度。",
+          "detail": "围绕序列并行的显存与带宽展开。"
+        },
+        {
+          "question": "序列并行优化怎样做最终验收？【题库索引:pc1298feb4ad5ce6098dc.json-1-9】",
+          "answer": "固定模型、数据、dtype、global batch 和随机种子，比较 non-SP/ SP/CP 方案的峰值显存、通信 bytes/time、step time、tokens/s、loss/梯度和长序列 P99。验证不可整除长度、故障恢复和 checkpoint 兼容后再定配置。【题库索引:pc1298feb4ad5ce6098dc.json-1-9】",
+          "interviewer_checks": "检查 activation 分片、通信字节、overlap 显存、SP/CP 边界和长序列验收。",
+          "answer_route": "先写显存/通信账本，再按实测决定并行度。",
+          "detail": "围绕序列并行的显存与带宽展开。"
+        }
+      ],
+      "origins": [
+        "web:expert-090-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "序列并行的主要收益是减少 TP rank 上序列维激活的复制，主要代价是围绕 LayerNorm、Dropout 和线性层增加 all-gather/reduce-scatter。显存收益近似随 sequence parallel degree 降低可分片激活，但不包括参数、optimizer state 和所有 attention 中间量。带宽账本要记录通信字节、链路、同步和重叠程度，结合 TP/CP/PP 的组合判断。长序列下若 attention 本身成为主项，CP 往往比单独 SP 更直接。"
+          },
+          {
+            "label": "原理链路",
+            "body": "对 activation X∈R^{B×S×H}，SP rank 只保存 sequence shard，局部大小约为 B×S/p×H。被分片的 LayerNorm/Dropout 可以在本地处理，进入需要完整 token 维的计算时通信恢复。实际峰值还包括参数 all-gather、临时 buffer、梯度、PP P2P 和 allocator reserved，因此不能用 1/p 直接预测全卡显存。\n\n通信时间近似与传输元素数/链路带宽相关，还会受 collective 算法、TP 域拓扑、同步和是否与 GEMM 重叠影响。Megatron 提供 overlap-grad-reduce、overlap-param-gather 和 tp-comm-overlap 等开关，但打开后可能增加 buffer 和调度复杂度。CP 将 sequence length 分给多卡，通常要处理 attention 上下文和 KV 交互，通信模式比 SP 更重。\n\n压测至少覆盖短/长序列、不同 micro-batch、TP degree、SP degree、CP degree 和节点拓扑。记录每卡 activation peak、通信 bytes/time、SM/HBM、step time、tokens/s、P99、padding 比例和数值误差。若显存下降伴随通信等待上升，调整并行度、bucket、overlap 或改用 CP/checkpoint，而不是只追求更高 SP degree。"
+          },
+          {
+            "label": "工程落地",
+            "body": "按 SP/TP/CP/PP rank 拆分 activation、collective、P2P 和 allocator 账本，设置 overlap、bucket、padding 与 checkpoint 配置。"
+          },
+          {
+            "label": "性能证据",
+            "body": "记录 activation/total peak、通信 bytes/time、带宽、同步等待、step time、tokens/s、P99 和 padding ratio。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖高 degree、不可整除长度、overlap buffer、长上下文、PP/CP 组合、通信 hang 和恢复。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "SP 用通信换 activation 显存，CP 处理更广泛的长序列计算，最终按拓扑和端到端数据选择。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "distributed",
+      "probe_subtype": "moe",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "Parallelism Strategies Guide — Megatron Core",
+          "url": "https://docs.nvidia.com/megatron/0.21.0/parallelism-guide",
+          "summary": "官方文档说明 sequence parallel 降低 LayerNorm/Dropout activation memory，及 TP/CP 的组合与通信优化。"
+        },
+        {
+          "title": "Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM",
+          "url": "https://arxiv.org/abs/2104.04473",
+          "summary": "讨论并行策略组合、通信/计算重叠和扩展效率。"
+        }
+      ]
+    }
+  ],
+  "references": [
+    [
+      "Megatron Core 并行指南",
+      "https://docs.nvidia.com/megatron/nightly/parallelism-guide.md"
+    ],
+    [
+      "Megatron Core 张量并行 API",
+      "https://docs.nvidia.com/megatron/nightly/api-guide/core/tensor-parallel.md"
+    ],
+    [
+      "Megatron Core 序列并行映射实现",
+      "https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/tensor_parallel/mappings.py"
+    ],
+    [
+      "Megatron Core 张量并行层实现",
+      "https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/tensor_parallel/layers.py"
+    ],
+    [
+      "Megatron Core 上下文并行指南",
+      "https://docs.nvidia.com/megatron/nightly/parallelism-guide/context-parallel.md"
+    ],
+    [
+      "Megatron-LM 官方仓库",
+      "https://github.com/NVIDIA/Megatron-LM"
+    ],
+    [
+      "vLLM · Automatic Prefix Caching",
+      "https://docs.vllm.ai/en/stable/features/automatic_prefix_caching/"
+    ]
+  ]
+}

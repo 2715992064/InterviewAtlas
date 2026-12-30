@@ -1,1 +1,665 @@
-@site/data/infra/p229c9cde1f5c3f8f3c09.json
+{
+  "id": "point:p229c9cde1f5c3f8f3c09",
+  "title": "LoRA 推理与多适配器",
+  "questions": [
+    {
+      "title": "多适配器加载路径",
+      "prompt": "LoRA 推理与多适配器：多适配器加载路径时，怎样把机制落到可验证的实现？",
+      "spoken": "多适配器 LoRA 推理通常把基础权重 W 保留在 GPU 上，把每个租户或任务的低秩参数 A、B 作为独立 adapter 管理。单个请求的线性层可写成 y=xW+xBA，实际执行时要根据请求绑定的 adapter id 选择对应的 A、B。若一个 batch 混有多个 adapter，不能简单把所有请求相加到同一组低秩参数，需要按 adapter 分组、分别计算增量，再按原请求顺序合并。",
+      "detail": "多适配器 LoRA 推理通常把基础权重 W 保留在 GPU 上，把每个租户或任务的低秩参数 A、B 作为独立 adapter 管理。单个请求的线性层可写成 y=xW+xBA，实际执行时要根据请求绑定的 adapter id 选择对应的 A、B。若一个 batch 混有多个 adapter，不能简单把所有请求相加到同一组低秩参数，需要按 adapter 分组、分别计算增量，再按原请求顺序合并。\n\n工程实现要权衡三种路径。把 adapter 合并进 W 能减少 kernel 数量，但切换 adapter 需要重算权重。保留独立 A/B 可以快速切换，但会增加小矩阵计算和显存访问。把多个 adapter 堆叠成 batch 可以提高吞吐，但要求请求调度、显存驻留和 kernel 支持分组。评估时要看 adapter 切换延迟、命中率、显存、P99 和不同 adapter 数量下的吞吐。",
+      "probes": [
+        {
+          "question": "多 adapter batch 怎么执行？【题库索引:p229c9cde1f5c3f8f3c09.json-0-0】",
+          "answer": "按 adapter id 分组后分别计算 xBA，再按原 request/token position scatter 回 batch。需要处理分组大小差异和小矩阵 kernel 开销。 先把这个追问落到具体执行链路：从输入开始，依次说明状态如何变化、哪一步产生输出，以及哪一步可能成为瓶颈。 对于 GPU 实现，要先确定线程或 warp 到输出元素的映射，再说明 global/shared/register 的数据流、同步点和边界分支。验证时同时看合并访问、occupancy、带宽、kernel 时间与数值误差。【题库索引:p229c9cde1f5c3f8f3c09.json-1-1】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "合并 LoRA 的代价是什么？【题库索引:p229c9cde1f5c3f8f3c09.json-0-1】",
+          "answer": "把 BA 加到基础权重可减少运行时计算，但切换或更新 adapter 要重新合并，可能增加显存写入和并发切换延迟。 回答时要把概念和实现分开，先给出定义，再解释关键数据结构、调用顺序和边界条件。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-1-2】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "LoRA 增量是否总是低成本？【题库索引:p229c9cde1f5c3f8f3c09.json-0-2】",
+          "answer": "低秩矩阵参数少，但每层仍有额外矩阵乘和访存。小 batch、adapter 很多时，kernel 启动和分组开销可能主导。 判断这个问题不能只看最终指标，还要说明中间观测点、对照基线和如何确认收益来自目标改动。 对于 GPU 实现，要先确定线程或 warp 到输出元素的映射，再说明 global/shared/register 的数据流、同步点和边界分支。验证时同时看合并访问、occupancy、带宽、kernel 时间与数值误差。【题库索引:p229c9cde1f5c3f8f3c09.json-1-3】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "如何测 adapter 切换？【题库索引:p229c9cde1f5c3f8f3c09.json-0-3】",
+          "answer": "分别测命中切换、冷加载、并发混合和淘汰重载，报告加载耗时、P50/P99、显存和吞吐。 工程实现中应明确资源由谁申请、谁释放、哪些操作需要同步，以及异常发生时采用哪条可恢复路径。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-1-4】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "不同 adapter 能否直接相加？【题库索引:p229c9cde1f5c3f8f3c09.json-0-4】",
+          "answer": "只有明确语义和权重组合策略时才可相加，默认不能把不同任务的 A/B 无条件合并。 如果输入规模或并发变化，需说明算法复杂度、内存峰值和调度行为如何变化，避免把单一 shape 的结论泛化。 对这个问题要把机制、输入输出、资源约束和失败边界串起来，给出一个可以复现的最小例子，并说明应观测哪些日志、trace 或计数器来验证结论。【题库索引:p229c9cde1f5c3f8f3c09.json-1-5】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "如何保证结果一致？【题库索引:p229c9cde1f5c3f8f3c09.json-0-5】",
+          "answer": "固定基础模型、tokenizer、dtype 和 adapter 版本，对比独立执行与分组执行的输出误差。 验证应覆盖正常输入、空输入、极端尺寸和并发场景，并把结果与高精度或参考实现逐项比较。 对这个问题要把机制、输入输出、资源约束和失败边界串起来，给出一个可以复现的最小例子，并说明应观测哪些日志、trace 或计数器来验证结论。【题库索引:p229c9cde1f5c3f8f3c09.json-1-6】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "多 adapter kernel 如何减少启动次数？【题库索引:p229c9cde1f5c3f8f3c09.json-0-6】",
+          "answer": "把相同 adapter 的 token 连续打包，并使用支持分组指针的 kernel。分组过多时仍会被小矩阵和启动开销拖慢。 性能分析要区分计算、带宽、通信、排队和启动开销，先根据时间线定位主因，再选择优化手段。 对于 GPU 实现，要先确定线程或 warp 到输出元素的映射，再说明 global/shared/register 的数据流、同步点和边界分支。验证时同时看合并访问、occupancy、带宽、kernel 时间与数值误差。【题库索引:p229c9cde1f5c3f8f3c09.json-1-7】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "adapter 合并适合什么场景？【题库索引:p229c9cde1f5c3f8f3c09.json-0-7】",
+          "answer": "adapter 集合稳定、切换少且追求单请求延迟时更适合。频繁切换或大量租户则独立存储更灵活。 发布前要固定版本、硬件、dtype、shape 和配置，保留灰度、回滚和失败原因，保证结论可以复现。 对于资源平台，要说明请求、调度、分配、运行和释放的状态转换，以及配额、拓扑、设备插件和权限边界。验证时保留事件、节点指标、业务 trace、回收时间和故障重试记录。【题库索引:p229c9cde1f5c3f8f3c09.json-1-8】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "如何处理 adapter 热点？【题库索引:p229c9cde1f5c3f8f3c09.json-0-8】",
+          "answer": "预热并常驻热点 adapter，冷门 adapter 采用限流或异步加载，同时按租户配额控制显存。 需要同时说明适用条件和失效条件，特别是动态 shape、低精度、资源不足或多租户场景下的行为。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-1-9】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "LoRA rank 增大有什么影响？【题库索引:p229c9cde1f5c3f8f3c09.json-0-9】",
+          "answer": "参数、低秩矩阵计算和显存线性增加，可能提高表达能力但降低吞吐，应按任务指标和延迟选取。 最后给出可验收的指标和停止条件，让结论能落到代码、配置或运行时策略，而不是停留在术语罗列。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-1-10】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        }
+      ],
+      "origins": [
+        "local:Q53551"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "LoRA 不复制底座权重，而是在目标线性层旁保存低秩矩阵 A、B，增量输出可以写成 xW + scale·xAB。多适配器 batch 要让同一底座权重只读一次，按 adapter id 分组或在 kernel 内按组选择 A/B，不能为了拼 batch 把每个 adapter 的完整权重复制到显存。加载路径应校验底座模型、rank、dtype 和目标层，缓存 adapter 时设置租户隔离、版本和淘汰策略。需要测单 adapter、多 adapter、切换频率下的显存、TPOT、尾延迟和回退到独立实例的成本。"
+          },
+          {
+            "label": "原理链路",
+            "body": "LoRA 不复制底座权重，而是在目标线性层旁保存低秩矩阵 A、B，增量输出可以写成 xW + scale·xAB。多适配器 batch 要让同一底座权重只读一次，按 adapter id 分组或在 kernel 内按组选择 A/B，不能为了拼 batch 把每个 adapter 的完整权重复制到显存。加载路径应校验底座模型、rank、dtype 和目标层，缓存 adapter 时设置租户隔离、版本和淘汰策略。需要测单 adapter、多 adapter、切换频率下的显存、TPOT、尾延迟和回退到独立实例的成本。"
+          },
+          {
+            "label": "工程落地",
+            "body": "部署上把 admission、queue、prefill、decode、cache 分配和客户端消费分段打点，按 prompt 长度、并发和租户分桶看 TTFT、TPOT、吞吐、P99 和显存水位。"
+          },
+          {
+            "label": "性能证据",
+            "body": "固定输入、版本、硬件和并发，用时间线、计数器和端到端指标验证关键路径。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖异常输入、资源不足、版本变化、取消请求、进程重启和回退路径。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "把收益、额外通信、精度误差、显存、编译成本和维护复杂度放在同一组指标里判断。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "inference",
+      "probe_subtype": "framework",
+      "review_status": "已逐题核对",
+      "references": [
+        {
+          "title": "Hugging Face PEFT documentation",
+          "url": "https://huggingface.co/docs/peft/index",
+          "note": "参数高效微调与 adapter 管理概念"
+        }
+      ]
+    },
+    {
+      "title": "Prefix/LoRA 复用与隔离",
+      "prompt": "LoRA 推理与多适配器：Prefix/LoRA 复用与隔离时，怎样把机制落到可验证的实现？",
+      "spoken": "Prefix Tuning 把可学习的 prefix 向量作为额外上下文注入注意力，通常表现为额外的 K/V 或虚拟 token。LoRA 则对线性层权重增加低秩增量 ΔW=BA，推理时可写为 y=x(W+BA)。前者会增加序列或 KV 的处理量，后者主要增加低秩矩阵乘法，二者的瓶颈不同。",
+      "detail": "Prefix Tuning 把可学习的 prefix 向量作为额外上下文注入注意力，通常表现为额外的 K/V 或虚拟 token。LoRA 则对线性层权重增加低秩增量 ΔW=BA，推理时可写为 y=x(W+BA)。前者会增加序列或 KV 的处理量，后者主要增加低秩矩阵乘法，二者的瓶颈不同。\n\n如果 prefix 需要随请求变化，它会占用 KV cache，并影响 prefill 和 decode。LoRA adapter 更适合参数高效微调和多任务切换，但多个 adapter 同时服务时要处理权重驻留和 batch 分组。选择时应基于上下文长度、adapter 数量、切换频率和目标延迟测量，而不是只比较参数量。",
+      "probes": [
+        {
+          "question": "Prefix 会影响 KV cache 吗？【题库索引:p229c9cde1f5c3f8f3c09.json-1-0】",
+          "answer": "会。prefix 作为额外 K/V 或虚拟 token 参与注意力，通常增加 prefill 计算和 cache 占用。 先把这个追问落到具体执行链路：从输入开始，依次说明状态如何变化、哪一步产生输出，以及哪一步可能成为瓶颈。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-2-1】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "LoRA 的增量公式是什么？【题库索引:p229c9cde1f5c3f8f3c09.json-1-1】",
+          "answer": "若基础权重为 W，低秩参数为 A、B，则 ΔW=BA，线性层输出可写成 xW+xBA，具体转置取决于实现约定。 回答时要把概念和实现分开，先给出定义，再解释关键数据结构、调用顺序和边界条件。 对这个问题要把机制、输入输出、资源约束和失败边界串起来，给出一个可以复现的最小例子，并说明应观测哪些日志、trace 或计数器来验证结论。【题库索引:p229c9cde1f5c3f8f3c09.json-2-2】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "两者延迟瓶颈为何不同？【题库索引:p229c9cde1f5c3f8f3c09.json-1-2】",
+          "answer": "Prefix 增加序列/KV 处理量，LoRA 增加低秩矩阵计算和访存，需按真实 batch 与长度测量。 判断这个问题不能只看最终指标，还要说明中间观测点、对照基线和如何确认收益来自目标改动。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-2-3】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "Prefix 能否跨请求共享？【题库索引:p229c9cde1f5c3f8f3c09.json-1-3】",
+          "answer": "只有 prefix 内容和版本完全相同且缓存键隔离正确时才可共享，否则会把一个任务的上下文带入另一个请求。 工程实现中应明确资源由谁申请、谁释放、哪些操作需要同步，以及异常发生时采用哪条可恢复路径。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-2-4】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "多 adapter 服务如何选型？【题库索引:p229c9cde1f5c3f8f3c09.json-1-4】",
+          "answer": "按上下文长度、adapter 数量、切换频率、显存和目标 P99 做基准测试，不要只看参数量。 如果输入规模或并发变化，需说明算法复杂度、内存峰值和调度行为如何变化，避免把单一 shape 的结论泛化。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-2-5】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "量化时要注意什么？【题库索引:p229c9cde1f5c3f8f3c09.json-1-5】",
+          "answer": "基础权重量化和 LoRA dtype 可不同，但要验证累加精度、kernel 支持和最终任务指标。 验证应覆盖正常输入、空输入、极端尺寸和并发场景，并把结果与高精度或参考实现逐项比较。 对于 GPU 实现，要先确定线程或 warp 到输出元素的映射，再说明 global/shared/register 的数据流、同步点和边界分支。验证时同时看合并访问、occupancy、带宽、kernel 时间与数值误差。【题库索引:p229c9cde1f5c3f8f3c09.json-2-6】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "Prefix 长度如何影响 decode？【题库索引:p229c9cde1f5c3f8f3c09.json-1-6】",
+          "answer": "prefix K/V 会增加每步注意力读取量，即使 prefix 只在 prefill 计算，也会提高 decode 的带宽压力。 性能分析要区分计算、带宽、通信、排队和启动开销，先根据时间线定位主因，再选择优化手段。 对于注意力问题，应写清 Q、K、V 的形状和因果约束。分数通常是 S=QKᵀ/√d，再经过 mask 与 softmax，prefill 处理整段输入，decode 只追加新 token 并读取历史 K/V。【题库索引:p229c9cde1f5c3f8f3c09.json-2-7】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "LoRA 是否改变序列长度？【题库索引:p229c9cde1f5c3f8f3c09.json-1-7】",
+          "answer": "LoRA 不增加 token 数，但改变线性层输出。它的成本主要在额外矩阵乘、访存和 kernel 调度。 发布前要固定版本、硬件、dtype、shape 和配置，保留灰度、回滚和失败原因，保证结论可以复现。 对于 GPU 实现，要先确定线程或 warp 到输出元素的映射，再说明 global/shared/register 的数据流、同步点和边界分支。验证时同时看合并访问、occupancy、带宽、kernel 时间与数值误差。【题库索引:p229c9cde1f5c3f8f3c09.json-2-8】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "如何比较 Prefix 与 LoRA？【题库索引:p229c9cde1f5c3f8f3c09.json-1-8】",
+          "answer": "固定模型、任务、上下文长度和质量目标，分别测 prefill、decode、KV 显存、adapter 切换和 P99。 需要同时说明适用条件和失效条件，特别是动态 shape、低精度、资源不足或多租户场景下的行为。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-2-9】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "Prefix 缓存能否跨租户？【题库索引:p229c9cde1f5c3f8f3c09.json-1-9】",
+          "answer": "只有内容、模型、版本和授权域完全一致才可共享，默认按租户隔离更安全。 最后给出可验收的指标和停止条件，让结论能落到代码、配置或运行时策略，而不是停留在术语罗列。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-2-10】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        }
+      ],
+      "origins": [
+        "local:Q54202"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "LoRA 不复制底座权重，而是在目标线性层旁保存低秩矩阵 A、B，增量输出可以写成 xW + scale·xAB。多适配器 batch 要让同一底座权重只读一次，按 adapter id 分组或在 kernel 内按组选择 A/B，不能为了拼 batch 把每个 adapter 的完整权重复制到显存。加载路径应校验底座模型、rank、dtype 和目标层，缓存 adapter 时设置租户隔离、版本和淘汰策略。需要测单 adapter、多 adapter、切换频率下的显存、TPOT、尾延迟和回退到独立实例的成本。"
+          },
+          {
+            "label": "原理链路",
+            "body": "LoRA 不复制底座权重，而是在目标线性层旁保存低秩矩阵 A、B，增量输出可以写成 xW + scale·xAB。多适配器 batch 要让同一底座权重只读一次，按 adapter id 分组或在 kernel 内按组选择 A/B，不能为了拼 batch 把每个 adapter 的完整权重复制到显存。加载路径应校验底座模型、rank、dtype 和目标层，缓存 adapter 时设置租户隔离、版本和淘汰策略。需要测单 adapter、多 adapter、切换频率下的显存、TPOT、尾延迟和回退到独立实例的成本。"
+          },
+          {
+            "label": "工程落地",
+            "body": "部署上把 admission、queue、prefill、decode、cache 分配和客户端消费分段打点，按 prompt 长度、并发和租户分桶看 TTFT、TPOT、吞吐、P99 和显存水位。"
+          },
+          {
+            "label": "性能证据",
+            "body": "固定输入、版本、硬件和并发，用时间线、计数器和端到端指标验证关键路径。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖异常输入、资源不足、版本变化、取消请求、进程重启和回退路径。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "把收益、额外通信、精度误差、显存、编译成本和维护复杂度放在同一组指标里判断。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "inference",
+      "probe_subtype": "framework",
+      "review_status": "已逐题核对",
+      "references": [
+        {
+          "title": "Hugging Face PEFT documentation",
+          "url": "https://huggingface.co/docs/peft/index",
+          "note": "参数高效微调与 adapter 管理概念"
+        }
+      ]
+    },
+    {
+      "title": "并发、显存与回退",
+      "prompt": "LoRA 推理与多适配器：并发、显存与回退时，怎样把机制落到可验证的实现？",
+      "spoken": "多租户 adapter 服务要同时隔离模型效果、资源和数据。请求必须携带可信的 tenant/adapter 标识，服务端只允许访问授权的 adapter，不能让客户端直接传任意权重路径。adapter 缓存要有配额、LRU 或成本感知淘汰，并限制单租户占用的显存、并发和队列长度。",
+      "detail": "多租户 adapter 服务要同时隔离模型效果、资源和数据。请求必须携带可信的 tenant/adapter 标识，服务端只允许访问授权的 adapter，不能让客户端直接传任意权重路径。adapter 缓存要有配额、LRU 或成本感知淘汰，并限制单租户占用的显存、并发和队列长度。\n\n缓存命中时可直接复用已加载的 A/B，未命中时要经历对象存储读取、校验、GPU 拷贝和版本登记。应记录命中率、加载耗时、显存占用、淘汰次数和每租户 P99。adapter 版本要和基础模型、tokenizer、量化配置绑定，避免同名 adapter 在不同基座上被错误复用。",
+      "probes": [
+        {
+          "question": "adapter cache 的键应包含什么？【题库索引:p229c9cde1f5c3f8f3c09.json-2-0】",
+          "answer": "至少包含基础模型版本、adapter 版本、量化/dtype、层结构和租户授权域，不能只用文件名。 先把这个追问落到具体执行链路：从输入开始，依次说明状态如何变化、哪一步产生输出，以及哪一步可能成为瓶颈。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-3-1】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "冷加载路径有哪些阶段？【题库索引:p229c9cde1f5c3f8f3c09.json-2-1】",
+          "answer": "对象读取、完整性校验、CPU 解码、GPU 分配与拷贝、rank 同步、版本登记和可服务切换。 回答时要把概念和实现分开，先给出定义，再解释关键数据结构、调用顺序和边界条件。 对于 GPU 实现，要先确定线程或 warp 到输出元素的映射，再说明 global/shared/register 的数据流、同步点和边界分支。验证时同时看合并访问、occupancy、带宽、kernel 时间与数值误差。【题库索引:p229c9cde1f5c3f8f3c09.json-3-2】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "如何防止跨租户访问？【题库索引:p229c9cde1f5c3f8f3c09.json-2-2】",
+          "answer": "服务端根据认证主体映射可用 adapter，校验路径和版本，禁止客户端传任意文件路径或缓存键。 判断这个问题不能只看最终指标，还要说明中间观测点、对照基线和如何确认收益来自目标改动。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-3-3】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "显存配额怎么设？【题库索引:p229c9cde1f5c3f8f3c09.json-2-3】",
+          "answer": "按租户和全局分别设硬上限，统计已驻留 adapter、加载中 buffer 和碎片，超限时排队或拒绝。 工程实现中应明确资源由谁申请、谁释放、哪些操作需要同步，以及异常发生时采用哪条可恢复路径。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-3-4】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "为什么要绑定基础模型版本？【题库索引:p229c9cde1f5c3f8f3c09.json-2-4】",
+          "answer": "同名 adapter 在不同基础权重上语义不同，错误复用会产生静默质量问题。 如果输入规模或并发变化，需说明算法复杂度、内存峰值和调度行为如何变化，避免把单一 shape 的结论泛化。 对这个问题要把机制、输入输出、资源约束和失败边界串起来，给出一个可以复现的最小例子，并说明应观测哪些日志、trace 或计数器来验证结论。【题库索引:p229c9cde1f5c3f8f3c09.json-3-5】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "哪些指标要分租户看？【题库索引:p229c9cde1f5c3f8f3c09.json-2-5】",
+          "answer": "命中率、冷加载时延、队列等待、P99、显存、淘汰次数、错误率和输出质量抽检。 验证应覆盖正常输入、空输入、极端尺寸和并发场景，并把结果与高精度或参考实现逐项比较。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-3-6】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "缓存命中率为何会误导？【题库索引:p229c9cde1f5c3f8f3c09.json-2-6】",
+          "answer": "高命中率可能集中在一个大租户，其他租户仍频繁冷加载。必须按租户和 adapter 热度分桶。 性能分析要区分计算、带宽、通信、排队和启动开销，先根据时间线定位主因，再选择优化手段。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-3-7】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "如何防止恶意缓存占满显存？【题库索引:p229c9cde1f5c3f8f3c09.json-2-7】",
+          "answer": "设置 namespace 配额、单请求上限、加载并发和最小保留时间，并对异常高基数 adapter 做限流。 发布前要固定版本、硬件、dtype、shape 和配置，保留灰度、回滚和失败原因，保证结论可以复现。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-3-8】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "adapter 文件如何校验？【题库索引:p229c9cde1f5c3f8f3c09.json-2-8】",
+          "answer": "校验签名或 hash、格式、shape、dtype 和目标基础模型版本，失败不得进入 GPU cache。 需要同时说明适用条件和失效条件，特别是动态 shape、低精度、资源不足或多租户场景下的行为。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-3-9】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "淘汰策略要考虑什么？【题库索引:p229c9cde1f5c3f8f3c09.json-2-9】",
+          "answer": "除了最近使用，还要考虑加载成本、租户优先级、请求排队和显存碎片。 最后给出可验收的指标和停止条件，让结论能落到代码、配置或运行时策略，而不是停留在术语罗列。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-3-10】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        }
+      ],
+      "origins": [
+        "local:Q56917"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "LoRA 不复制底座权重，而是在目标线性层旁保存低秩矩阵 A、B，增量输出可以写成 xW + scale·xAB。多适配器 batch 要让同一底座权重只读一次，按 adapter id 分组或在 kernel 内按组选择 A/B，不能为了拼 batch 把每个 adapter 的完整权重复制到显存。加载路径应校验底座模型、rank、dtype 和目标层，缓存 adapter 时设置租户隔离、版本和淘汰策略。需要测单 adapter、多 adapter、切换频率下的显存、TPOT、尾延迟和回退到独立实例的成本。"
+          },
+          {
+            "label": "原理链路",
+            "body": "LoRA 不复制底座权重，而是在目标线性层旁保存低秩矩阵 A、B，增量输出可以写成 xW + scale·xAB。多适配器 batch 要让同一底座权重只读一次，按 adapter id 分组或在 kernel 内按组选择 A/B，不能为了拼 batch 把每个 adapter 的完整权重复制到显存。加载路径应校验底座模型、rank、dtype 和目标层，缓存 adapter 时设置租户隔离、版本和淘汰策略。需要测单 adapter、多 adapter、切换频率下的显存、TPOT、尾延迟和回退到独立实例的成本。"
+          },
+          {
+            "label": "工程落地",
+            "body": "部署上把 admission、queue、prefill、decode、cache 分配和客户端消费分段打点，按 prompt 长度、并发和租户分桶看 TTFT、TPOT、吞吐、P99 和显存水位。"
+          },
+          {
+            "label": "性能证据",
+            "body": "固定输入、版本、硬件和并发，用时间线、计数器和端到端指标验证关键路径。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖异常输入、资源不足、版本变化、取消请求、进程重启和回退路径。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "把收益、额外通信、精度误差、显存、编译成本和维护复杂度放在同一组指标里判断。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "inference",
+      "probe_subtype": "capacity",
+      "review_status": "已逐题核对",
+      "references": [
+        {
+          "title": "Hugging Face PEFT documentation",
+          "url": "https://huggingface.co/docs/peft/index",
+          "note": "参数高效微调与 adapter 管理概念"
+        }
+      ]
+    },
+    {
+      "title": "LoRA Adapter 实现与批处理",
+      "prompt": "怎样实现 LoRA Adapter，并在多适配器 batch 中避免复制底座权重？",
+      "spoken": "LoRA Adapter 的实际加载链路包括元数据校验、权重读取、dtype/shape 检查、GPU 分配、版本登记和调度可见性切换。不能只把文件复制到显存就认为加载完成，因为 rank 间可能还没有一致，旧请求也可能仍在使用旧版本。",
+      "detail": "LoRA Adapter 的实际加载链路包括元数据校验、权重读取、dtype/shape 检查、GPU 分配、版本登记和调度可见性切换。不能只把文件复制到显存就认为加载完成，因为 rank 间可能还没有一致，旧请求也可能仍在使用旧版本。\n\n多 GPU 服务中要明确 adapter 是每卡独立加载、由 rank 0 广播，还是按 expert/层切分。切换时使用引用计数或 epoch，确保旧请求完成前不释放旧 buffer。加载失败要回滚到旧版本，并把错误归因到文件损坏、shape 不匹配、显存不足、通信失败或版本冲突。",
+      "probes": [
+        {
+          "question": "加载完成的判定是什么？【题库索引:p229c9cde1f5c3f8f3c09.json-3-0】",
+          "answer": "权重已通过 shape/dtype/完整性校验，在目标 GPU 上可访问，所有相关 rank 版本一致，且调度器已原子切换到新版本。 先把这个追问落到具体执行链路：从输入开始，依次说明状态如何变化、哪一步产生输出，以及哪一步可能成为瓶颈。 对于 GPU 实现，要先确定线程或 warp 到输出元素的映射，再说明 global/shared/register 的数据流、同步点和边界分支。验证时同时看合并访问、occupancy、带宽、kernel 时间与数值误差。【题库索引:p229c9cde1f5c3f8f3c09.json-4-1】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "旧请求如何安全完成？【题库索引:p229c9cde1f5c3f8f3c09.json-3-1】",
+          "answer": "使用引用计数或 epoch，旧请求持有旧 buffer，直到所有读者结束后再释放。 回答时要把概念和实现分开，先给出定义，再解释关键数据结构、调用顺序和边界条件。 对这个问题要把机制、输入输出、资源约束和失败边界串起来，给出一个可以复现的最小例子，并说明应观测哪些日志、trace 或计数器来验证结论。【题库索引:p229c9cde1f5c3f8f3c09.json-4-2】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "多 GPU 如何分发 adapter？【题库索引:p229c9cde1f5c3f8f3c09.json-3-2】",
+          "answer": "可每卡独立加载、由一个 rank 广播，或按模型并行切分。选择取决于权重大小、拓扑和一致性要求。 判断这个问题不能只看最终指标，还要说明中间观测点、对照基线和如何确认收益来自目标改动。 对于 GPU 实现，要先确定线程或 warp 到输出元素的映射，再说明 global/shared/register 的数据流、同步点和边界分支。验证时同时看合并访问、occupancy、带宽、kernel 时间与数值误差。【题库索引:p229c9cde1f5c3f8f3c09.json-4-3】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "加载失败如何回滚？【题库索引:p229c9cde1f5c3f8f3c09.json-3-3】",
+          "answer": "保留旧版本引用，只有新版本完整通过健康检查才切换。失败时释放临时 buffer并恢复旧路由。 工程实现中应明确资源由谁申请、谁释放、哪些操作需要同步，以及异常发生时采用哪条可恢复路径。 对这个问题要把机制、输入输出、资源约束和失败边界串起来，给出一个可以复现的最小例子，并说明应观测哪些日志、trace 或计数器来验证结论。【题库索引:p229c9cde1f5c3f8f3c09.json-4-4】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "如何定位 shape mismatch？【题库索引:p229c9cde1f5c3f8f3c09.json-3-4】",
+          "answer": "把 adapter 期望的层名、rank、in/out shape、dtype 和实际权重元数据一起记录。 如果输入规模或并发变化，需说明算法复杂度、内存峰值和调度行为如何变化，避免把单一 shape 的结论泛化。 对于分布式通信，要画出 rank、设备、链路和 stream 的依赖，区分 collective、P2P 与 host barrier。用时间线检查通信计算是否真实重叠，并记录超时 rank、消息大小、拓扑和恢复结果。【题库索引:p229c9cde1f5c3f8f3c09.json-4-5】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "为什么要做版本登记？【题库索引:p229c9cde1f5c3f8f3c09.json-3-5】",
+          "answer": "便于把请求结果、缓存、checkpoint 和故障日志关联到确定的 adapter 版本。 验证应覆盖正常输入、空输入、极端尺寸和并发场景，并把结果与高精度或参考实现逐项比较。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-4-6】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "rank 间加载如何确认一致？【题库索引:p229c9cde1f5c3f8f3c09.json-3-6】",
+          "answer": "广播版本和 hash，所有 rank 完成校验后才发布 ready 状态。 性能分析要区分计算、带宽、通信、排队和启动开销，先根据时间线定位主因，再选择优化手段。 对于分布式通信，要画出 rank、设备、链路和 stream 的依赖，区分 collective、P2P 与 host barrier。用时间线检查通信计算是否真实重叠，并记录超时 rank、消息大小、拓扑和恢复结果。【题库索引:p229c9cde1f5c3f8f3c09.json-4-7】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "为何不能直接覆盖旧 buffer？【题库索引:p229c9cde1f5c3f8f3c09.json-3-7】",
+          "answer": "旧请求可能仍在读，覆盖会造成随机输出。必须用新 buffer 加引用切换。 发布前要固定版本、硬件、dtype、shape 和配置，保留灰度、回滚和失败原因，保证结论可以复现。 对这个问题要把机制、输入输出、资源约束和失败边界串起来，给出一个可以复现的最小例子，并说明应观测哪些日志、trace 或计数器来验证结论。【题库索引:p229c9cde1f5c3f8f3c09.json-4-8】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "adapter 更新如何灰度？【题库索引:p229c9cde1f5c3f8f3c09.json-3-8】",
+          "answer": "先在少量请求绑定新版本，比较质量、P99 和错误率，确认后再扩大流量。 需要同时说明适用条件和失效条件，特别是动态 shape、低精度、资源不足或多租户场景下的行为。 对这个问题要把机制、输入输出、资源约束和失败边界串起来，给出一个可以复现的最小例子，并说明应观测哪些日志、trace 或计数器来验证结论。【题库索引:p229c9cde1f5c3f8f3c09.json-4-9】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "加载路径如何计时？【题库索引:p229c9cde1f5c3f8f3c09.json-3-9】",
+          "answer": "分开记录对象存储、CPU 解码、GPU copy、rank 同步和 ready 发布，才能定位冷启动瓶颈。 最后给出可验收的指标和停止条件，让结论能落到代码、配置或运行时策略，而不是停留在术语罗列。 对于 GPU 实现，要先确定线程或 warp 到输出元素的映射，再说明 global/shared/register 的数据流、同步点和边界分支。验证时同时看合并访问、occupancy、带宽、kernel 时间与数值误差。【题库索引:p229c9cde1f5c3f8f3c09.json-4-10】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        }
+      ],
+      "origins": [
+        "web:aiinfra-017"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "LoRA 不复制底座权重，而是在目标线性层旁保存低秩矩阵 A、B，增量输出可以写成 xW + scale·xAB。多适配器 batch 要让同一底座权重只读一次，按 adapter id 分组或在 kernel 内按组选择 A/B，不能为了拼 batch 把每个 adapter 的完整权重复制到显存。加载路径应校验底座模型、rank、dtype 和目标层，缓存 adapter 时设置租户隔离、版本和淘汰策略。需要测单 adapter、多 adapter、切换频率下的显存、TPOT、尾延迟和回退到独立实例的成本。"
+          },
+          {
+            "label": "原理链路",
+            "body": "LoRA 不复制底座权重，而是在目标线性层旁保存低秩矩阵 A、B，增量输出可以写成 xW + scale·xAB。多适配器 batch 要让同一底座权重只读一次，按 adapter id 分组或在 kernel 内按组选择 A/B，不能为了拼 batch 把每个 adapter 的完整权重复制到显存。加载路径应校验底座模型、rank、dtype 和目标层，缓存 adapter 时设置租户隔离、版本和淘汰策略。需要测单 adapter、多 adapter、切换频率下的显存、TPOT、尾延迟和回退到独立实例的成本。"
+          },
+          {
+            "label": "工程落地",
+            "body": "部署上把 admission、queue、prefill、decode、cache 分配和客户端消费分段打点，按 prompt 长度、并发和租户分桶看 TTFT、TPOT、吞吐、P99 和显存水位。"
+          },
+          {
+            "label": "性能证据",
+            "body": "固定输入、版本、硬件和并发，用时间线、计数器和端到端指标验证关键路径。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖异常输入、资源不足、版本变化、取消请求、进程重启和回退路径。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "把收益、额外通信、精度误差、显存、编译成本和维护复杂度放在同一组指标里判断。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "inference",
+      "probe_subtype": "framework",
+      "review_status": "已逐题核对",
+      "references": [
+        {
+          "title": "Hugging Face PEFT documentation",
+          "url": "https://huggingface.co/docs/peft/index",
+          "note": "参数高效微调与 adapter 管理概念"
+        }
+      ]
+    },
+    {
+      "title": "专家深挖 · LoRA 推理与多适配器 · 多租户治理",
+      "prompt": "面试官围绕 LoRA 推理与多适配器 的多租户治理会怎么拷问？",
+      "spoken": "多租户场景下最容易被忽略的是 adapter 与 KV cache、编译图和量化权重的耦合。不同 adapter 可能改变有效权重，不能把带有 adapter 的结果写入另一个 adapter 的前缀缓存。CUDA Graph 或编译缓存若把 adapter id 固化，也必须按 adapter 分桶或重新捕获。",
+      "detail": "多租户场景下最容易被忽略的是 adapter 与 KV cache、编译图和量化权重的耦合。不同 adapter 可能改变有效权重，不能把带有 adapter 的结果写入另一个 adapter 的前缀缓存。CUDA Graph 或编译缓存若把 adapter id 固化，也必须按 adapter 分桶或重新捕获。\n\n隔离测试要验证跨租户输出不会串扰，尤其是请求取消、超时、GPU buffer 复用和缓存淘汰路径。监控上至少按租户统计排队、加载、prefill、decode、adapter 命中、显存和错误率。资源治理要有硬上限和降级策略，例如拒绝冷门 adapter、转移到 CPU 或限制并发。",
+      "probes": [
+        {
+          "question": "adapter 与 KV cache 如何隔离？【题库索引:p229c9cde1f5c3f8f3c09.json-4-0】",
+          "answer": "缓存键必须包含基础模型和 adapter 版本。带 adapter 生成的 K/V 不能被另一 adapter 直接复用。 先把这个追问落到具体执行链路：从输入开始，依次说明状态如何变化、哪一步产生输出，以及哪一步可能成为瓶颈。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-5-1】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "CUDA Graph 对 adapter 有什么限制？【题库索引:p229c9cde1f5c3f8f3c09.json-4-1】",
+          "answer": "如果 graph 捕获了固定 adapter 指针或分组，切换时要重新捕获、使用间接指针或按 adapter 分桶。 回答时要把概念和实现分开，先给出定义，再解释关键数据结构、调用顺序和边界条件。 对于 GPU 实现，要先确定线程或 warp 到输出元素的映射，再说明 global/shared/register 的数据流、同步点和边界分支。验证时同时看合并访问、occupancy、带宽、kernel 时间与数值误差。【题库索引:p229c9cde1f5c3f8f3c09.json-5-2】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "怎样测试租户串扰？【题库索引:p229c9cde1f5c3f8f3c09.json-4-2】",
+          "answer": "交替发送不同 adapter 的相同 prompt，检查输出、cache 命中和 buffer 复用，加入取消与超时压力。 判断这个问题不能只看最终指标，还要说明中间观测点、对照基线和如何确认收益来自目标改动。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-5-3】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "淘汰时如何避免 use-after-free？【题库索引:p229c9cde1f5c3f8f3c09.json-4-3】",
+          "answer": "先从调度器摘除，等待引用归零，再释放 GPU buffer，不能只按 LRU 直接 free。 工程实现中应明确资源由谁申请、谁释放、哪些操作需要同步，以及异常发生时采用哪条可恢复路径。 对于 GPU 实现，要先确定线程或 warp 到输出元素的映射，再说明 global/shared/register 的数据流、同步点和边界分支。验证时同时看合并访问、occupancy、带宽、kernel 时间与数值误差。【题库索引:p229c9cde1f5c3f8f3c09.json-5-4】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "冷门 adapter 的降级策略有哪些？【题库索引:p229c9cde1f5c3f8f3c09.json-4-4】",
+          "answer": "排队等待、转 CPU、限制并发或要求预热。降级要明确超时和用户可见错误。 如果输入规模或并发变化，需说明算法复杂度、内存峰值和调度行为如何变化，避免把单一 shape 的结论泛化。 对这个问题要把机制、输入输出、资源约束和失败边界串起来，给出一个可以复现的最小例子，并说明应观测哪些日志、trace 或计数器来验证结论。【题库索引:p229c9cde1f5c3f8f3c09.json-5-5】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "如何做安全审计？【题库索引:p229c9cde1f5c3f8f3c09.json-4-5】",
+          "answer": "记录主体、adapter id/version、加载来源、授权结果和调用时间，禁止把权重内容写入普通日志。 验证应覆盖正常输入、空输入、极端尺寸和并发场景，并把结果与高精度或参考实现逐项比较。 对这个问题要把机制、输入输出、资源约束和失败边界串起来，给出一个可以复现的最小例子，并说明应观测哪些日志、trace 或计数器来验证结论。【题库索引:p229c9cde1f5c3f8f3c09.json-5-6】",
+          "interviewer_checks": "核对 adapter 数据流、缓存隔离、资源治理和验证指标。",
+          "answer_route": "原理→工程→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "编译缓存为什么也要按 adapter 隔离？【题库索引:p229c9cde1f5c3f8f3c09.json-4-6】",
+          "answer": "若 graph 或编译结果固化了 adapter 指针或权重，复用到另一 adapter 会产生错误。 性能分析要区分计算、带宽、通信、排队和启动开销，先根据时间线定位主因，再选择优化手段。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-5-7】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "如何验证取消路径？【题库索引:p229c9cde1f5c3f8f3c09.json-4-7】",
+          "answer": "在 adapter 加载、切换、prefill、decode 各阶段取消请求，检查引用、buffer 和队列是否最终归零。 发布前要固定版本、硬件、dtype、shape 和配置，保留灰度、回滚和失败原因，保证结论可以复现。 对于注意力问题，应写清 Q、K、V 的形状和因果约束。分数通常是 S=QKᵀ/√d，再经过 mask 与 softmax，prefill 处理整段输入，decode 只追加新 token 并读取历史 K/V。【题库索引:p229c9cde1f5c3f8f3c09.json-5-8】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "多租户指标为什么不能只看全局？【题库索引:p229c9cde1f5c3f8f3c09.json-4-8】",
+          "answer": "全局平均会掩盖某租户的冷加载、排队或显存占用异常。 需要同时说明适用条件和失效条件，特别是动态 shape、低精度、资源不足或多租户场景下的行为。 对于缓存或显存问题，要把容量公式、分配粒度、生命周期和回收策略写清楚。KV 场景可用 2×layers×tokens×kv_heads×head_dim×bytes_per_element 估算，并说明并发、碎片和临时 workspace 的余量。【题库索引:p229c9cde1f5c3f8f3c09.json-5-9】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        },
+        {
+          "question": "安全日志记录到什么粒度？【题库索引:p229c9cde1f5c3f8f3c09.json-4-9】",
+          "answer": "记录主体、adapter id/version、授权结果、来源和时间，不记录完整权重或敏感 prompt。 最后给出可验收的指标和停止条件，让结论能落到代码、配置或运行时策略，而不是停留在术语罗列。 对这个问题要把机制、输入输出、资源约束和失败边界串起来，给出一个可以复现的最小例子，并说明应观测哪些日志、trace 或计数器来验证结论。【题库索引:p229c9cde1f5c3f8f3c09.json-5-10】",
+          "interviewer_checks": "核对题目专属机制、边界条件和可验证指标。",
+          "answer_route": "细节→边界→验证",
+          "detail": "复核时需以题干中的对象、输入输出和边界条件为准，避免把相邻概念混为一谈。"
+        }
+      ],
+      "origins": [
+        "web:expert-082-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "LoRA 不复制底座权重，而是在目标线性层旁保存低秩矩阵 A、B，增量输出可以写成 xW + scale·xAB。多适配器 batch 要让同一底座权重只读一次，按 adapter id 分组或在 kernel 内按组选择 A/B，不能为了拼 batch 把每个 adapter 的完整权重复制到显存。加载路径应校验底座模型、rank、dtype 和目标层，缓存 adapter 时设置租户隔离、版本和淘汰策略。需要测单 adapter、多 adapter、切换频率下的显存、TPOT、尾延迟和回退到独立实例的成本。"
+          },
+          {
+            "label": "原理链路",
+            "body": "LoRA 不复制底座权重，而是在目标线性层旁保存低秩矩阵 A、B，增量输出可以写成 xW + scale·xAB。多适配器 batch 要让同一底座权重只读一次，按 adapter id 分组或在 kernel 内按组选择 A/B，不能为了拼 batch 把每个 adapter 的完整权重复制到显存。加载路径应校验底座模型、rank、dtype 和目标层，缓存 adapter 时设置租户隔离、版本和淘汰策略。需要测单 adapter、多 adapter、切换频率下的显存、TPOT、尾延迟和回退到独立实例的成本。"
+          },
+          {
+            "label": "工程落地",
+            "body": "部署上把 admission、queue、prefill、decode、cache 分配和客户端消费分段打点，按 prompt 长度、并发和租户分桶看 TTFT、TPOT、吞吐、P99 和显存水位。"
+          },
+          {
+            "label": "性能证据",
+            "body": "固定输入、版本、硬件和并发，用时间线、计数器和端到端指标验证关键路径。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖异常输入、资源不足、版本变化、取消请求、进程重启和回退路径。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "把收益、额外通信、精度误差、显存、编译成本和维护复杂度放在同一组指标里判断。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "inference",
+      "probe_subtype": "framework",
+      "review_status": "已逐题核对",
+      "references": [
+        {
+          "title": "Hugging Face PEFT documentation",
+          "url": "https://huggingface.co/docs/peft/index",
+          "note": "参数高效微调与 adapter 管理概念"
+        }
+      ]
+    }
+  ],
+  "references": [
+    [
+      "vLLM Documentation",
+      "https://docs.vllm.ai/en/stable/"
+    ],
+    [
+      "AIInfraGuide · 综合面经题库",
+      "https://caomaolufei.github.io/AIInfraGuide/interview/ai-infra-%E7%BB%BC%E5%90%88%E9%9D%A2%E7%BB%8F%E9%A2%98%E5%BA%93-1/"
+    ],
+    [
+      "Kubernetes · Schedule GPUs",
+      "https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/"
+    ]
+  ]
+}

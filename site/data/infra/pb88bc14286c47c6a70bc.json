@@ -1,1 +1,886 @@
-@site/data/infra/pb88bc14286c47c6a70bc.json
+{
+  "id": "point:pb88bc14286c47c6a70bc",
+  "title": "投机解码",
+  "questions": [
+    {
+      "title": "验收与拒绝重采样",
+      "prompt": "草稿模型先猜一串 token，目标模型怎样验收，才能保持自己的采样分布？",
+      "spoken": "设 draft 在位置 i 给出 token x 的概率 q_i(x)，target 的概率是 p_i(x)。先从 draft 采样 k 个候选，target 一次前向得到这些位置的 logits。按顺序用接受概率 a_i=min(1,p_i(x_i)/q_i(x_i)) 接受候选，随机数超过 a_i 时在第一个拒绝位置停止，后面的 draft token 丢弃。此时不能重新从完整 target 分布直接抽一个 token，否则会改变分布。应从正残差 r_i(x)=max(p_i(x)−q_i(x),0) 归一化后重采样，得到 r_i/Σ_x r_i(x)。如果 k 个候选都接受，还可以用 target 对下一个位置的分布再采样一个 token。这个 rejection sampling 保证最终输出服从 target 分布，贪心接受率只能作为性能指标，不能替代概率规则。",
+      "detail": "实现要保存每个位置的 draft logits 或概率、target logits、temperature/top-p 处理后的同一采样分布和随机状态。对每个候选按 token id 取 p/q，q=0 时不能直接相除，应保证候选支持或走残差路径。拒绝后只保留共同前缀的 KV，释放后缀 draft KV，并把重采样 token 写入 target KV。采样器要处理 EOS、stop token、min tokens、logit bias 和 batch 内不同 k。验证用固定 seed 统计大量样本的 token 频率、KL/TV 距离和拒绝位置分布，与 target-only 采样比较，同时记录 accepted tokens/step、draft cost、verify cost、TPOT 和显存。",
+      "probes": [
+        {
+          "question": "为什么接受概率是 min(1,p/q)？【题库索引:pb88bc14286c47c6a70bc.json-0-0】",
+          "answer": "候选来自 q，要把它校正到 p。若 p 大于 q，候选全部接受；若 p 小于 q，只以 p/q 的概率接受，保证被接受的质量与 p 匹配。【题库索引:pb88bc14286c47c6a70bc.json-0-0】",
+          "interviewer_checks": "接受概率、残差重采样、KV 回收与分布",
+          "answer_route": "先写 p/q 公式，再讲拒绝、重采样和验证",
+          "detail": "追问围绕投机解码的精确采样机制。"
+        },
+        {
+          "question": "拒绝后为什么不能直接按 p 重采样？【题库索引:pb88bc14286c47c6a70bc.json-0-1】",
+          "answer": "直接按 p 会把拒绝事件的概率重复计算。正确的补偿分布是 max(p−q,0) 归一化，它和被拒绝概率互补，合起来才恢复 p。【题库索引:pb88bc14286c47c6a70bc.json-0-1】",
+          "interviewer_checks": "接受概率、残差重采样、KV 回收与分布",
+          "answer_route": "先写 p/q 公式，再讲拒绝、重采样和验证",
+          "detail": "追问围绕投机解码的精确采样机制。"
+        },
+        {
+          "question": "q=0 时如何处理？【题库索引:pb88bc14286c47c6a70bc.json-0-2】",
+          "answer": "不能对 p/q 做除法。若 q=0，draft 不会提出该 token，但它可能在残差中出现。实现应把候选概率和支持集分开处理，并保证归一化稳定。【题库索引:pb88bc14286c47c6a70bc.json-0-2】",
+          "interviewer_checks": "接受概率、残差重采样、KV 回收与分布",
+          "answer_route": "先写 p/q 公式，再讲拒绝、重采样和验证",
+          "detail": "追问围绕投机解码的精确采样机制。"
+        },
+        {
+          "question": "top-p 应在什么时候应用？【题库索引:pb88bc14286c47c6a70bc.json-0-3】",
+          "answer": "draft 和 target 都要按相同采样语义先得到用于比较的分布。若一边截断一边不截断，p/q 不再对应同一目标分布。【题库索引:pb88bc14286c47c6a70bc.json-0-3】",
+          "interviewer_checks": "接受概率、残差重采样、KV 回收与分布",
+          "answer_route": "先写 p/q 公式，再讲拒绝、重采样和验证",
+          "detail": "追问围绕投机解码的精确采样机制。"
+        },
+        {
+          "question": "拒绝后哪些 KV 可以保留？【题库索引:pb88bc14286c47c6a70bc.json-0-4】",
+          "answer": "只保留已经接受的共同前缀。拒绝位置及之后的 draft KV 必须释放或标记无效，重采样 token 用 target 重新计算并写入。【题库索引:pb88bc14286c47c6a70bc.json-0-4】",
+          "interviewer_checks": "接受概率、残差重采样、KV 回收与分布",
+          "answer_route": "先写 p/q 公式，再讲拒绝、重采样和验证",
+          "detail": "追问围绕投机解码的精确采样机制。"
+        },
+        {
+          "question": "全接受时为什么还能多生成一个 token？【题库索引:pb88bc14286c47c6a70bc.json-0-5】",
+          "answer": "target 前向已经计算了候选之后的下一个位置 logits，可以直接从该 target 分布采样，避免再发起一次 target 调用。【题库索引:pb88bc14286c47c6a70bc.json-0-5】",
+          "interviewer_checks": "接受概率、残差重采样、KV 回收与分布",
+          "answer_route": "先写 p/q 公式，再讲拒绝、重采样和验证",
+          "detail": "追问围绕投机解码的精确采样机制。"
+        },
+        {
+          "question": "如何处理 EOS？【题库索引:pb88bc14286c47c6a70bc.json-0-6】",
+          "answer": "EOS 是候选或重采样得到的合法 token，接受后结束请求。后续位置不应继续生成或写入 KV。【题库索引:pb88bc14286c47c6a70bc.json-0-6】",
+          "interviewer_checks": "接受概率、残差重采样、KV 回收与分布",
+          "answer_route": "先写 p/q 公式，再讲拒绝、重采样和验证",
+          "detail": "追问围绕投机解码的精确采样机制。"
+        },
+        {
+          "question": "如何验证“精确分布”？【题库索引:pb88bc14286c47c6a70bc.json-0-7】",
+          "answer": "固定 prompt 和采样参数跑大量独立样本，比较 target-only 与 speculative 的 token 频率、KL/TV 距离、EOS 率和序列质量。【题库索引:pb88bc14286c47c6a70bc.json-0-7】",
+          "interviewer_checks": "接受概率、残差重采样、KV 回收与分布",
+          "answer_route": "先写 p/q 公式，再讲拒绝、重采样和验证",
+          "detail": "追问围绕投机解码的精确采样机制。"
+        },
+        {
+          "question": "为什么贪心接受率不能证明正确？【题库索引:pb88bc14286c47c6a70bc.json-0-8】",
+          "answer": "贪心只比较 argmax token 是否相同，忽略非最大 token 的概率。它能反映候选相似度，却不能证明随机采样分布一致。【题库索引:pb88bc14286c47c6a70bc.json-0-8】",
+          "interviewer_checks": "接受概率、残差重采样、KV 回收与分布",
+          "answer_route": "先写 p/q 公式，再讲拒绝、重采样和验证",
+          "detail": "追问围绕投机解码的精确采样机制。"
+        },
+        {
+          "question": "拒绝率高时性能怎么分析？【题库索引:pb88bc14286c47c6a70bc.json-0-9】",
+          "answer": "记录每步 accepted tokens、draft 时间、target verify 时间、resample 时间和后缀回收。高拒绝可能让 draft 开销抵消验证收益，应调小 k 或换 draft。【题库索引:pb88bc14286c47c6a70bc.json-0-9】",
+          "interviewer_checks": "接受概率、残差重采样、KV 回收与分布",
+          "answer_route": "先写 p/q 公式，再讲拒绝、重采样和验证",
+          "detail": "追问围绕投机解码的精确采样机制。"
+        }
+      ],
+      "origins": [
+        "local:GQ0840",
+        "infra:IG066-Q03",
+        "infra:IG106-Q01"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "设 draft 在位置 i 给出 token x 的概率 q_i(x)，target 的概率是 p_i(x)。先从 draft 采样 k 个候选，target 一次前向得到这些位置的 logits。按顺序用接受概率 a_i=min(1,p_i(x_i)/q_i(x_i)) 接受候选，随机数超过 a_i 时在第一个拒绝位置停止，后面的 draft token 丢弃。此时不能重新从完整 target 分布直接抽一个 token，否则会改变分布。应从正残差 r_i(x)=max(p_i(x)−q_i(x),0) 归一化后重采样，得到 r_i/Σ_x r_i(x)。如果 k 个候选都接受，还可以用 target 对下一个位置的分布再采样一个 token。这个 rejection sampling 保证最终输出服从 target 分布，贪心接受率只能作为性能指标，不能替代概率规则。"
+          },
+          {
+            "label": "原理链路",
+            "body": "实现要保存每个位置的 draft logits 或概率、target logits、temperature/top-p 处理后的同一采样分布和随机状态。对每个候选按 token id 取 p/q，q=0 时不能直接相除，应保证候选支持或走残差路径。拒绝后只保留共同前缀的 KV，释放后缀 draft KV，并把重采样 token 写入 target KV。采样器要处理 EOS、stop token、min tokens、logit bias 和 batch 内不同 k。验证用固定 seed 统计大量样本的 token 频率、KL/TV 距离和拒绝位置分布，与 target-only 采样比较，同时记录 accepted tokens/step、draft cost、verify cost、TPOT 和显存。"
+          },
+          {
+            "label": "工程落地",
+            "body": "用 p、q、acceptance ratio 和 residual distribution 解释。"
+          },
+          {
+            "label": "性能证据",
+            "body": "用 target-only 样本、KL/TV、accepted tokens 和 KV trace 验证。"
+          },
+          {
+            "label": "故障边界",
+            "body": "概率支持、EOS、KV 回收或数值异常时回退 target-only。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "性能优化不能改变 target 的采样分布。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "inference",
+      "probe_subtype": "framework",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "vLLM speculative decoding config",
+          "url": "https://docs.vllm.ai/en/latest/api/vllm/config/speculative/",
+          "summary": "说明 standard rejection sampling、draft sample method 和 block verification 的实现选项。"
+        },
+        {
+          "title": "vLLM speculative decoding guide",
+          "url": "https://docs.vllm.ai/en/latest/features/speculative_decoding/",
+          "summary": "说明 greedy 与 probabilistic draft sampling 的差异和 speculative token 配置。"
+        },
+        {
+          "title": "Accelerating LLM Decoding with Speculative Sampling",
+          "url": "https://arxiv.org/abs/2302.01318",
+          "summary": "提出 modified rejection sampling，用残差分布恢复 target 的精确采样分布。"
+        }
+      ]
+    },
+    {
+      "title": "草稿选型与盈亏点",
+      "prompt": "怎样选择 Draft 模型和草稿长度？接受率很高时为什么仍可能更慢？",
+      "spoken": "草稿模型的选择要看每步“少花的 target decode 时间”能否覆盖 draft 生成、验证、KV 和调度开销。它必须使用相同 tokenizer、特殊 token、位置编码和停止语义，且在当前 prompt/输出分布上与 target 有较高的条件分布相似度。k 个 speculative token 增大时，一次 target 验证覆盖更多候选，但后续位置接受概率通常下降，draft 计算、KV 占用和拒绝后浪费增加。应在真实 temperature、top-p、prompt 长度、输出长度、batch 和并发下测 accepted tokens/step、mean acceptance length、draft/verify 时间、TPOT、吞吐、显存和 P99。接受率高只是必要条件，端到端每秒接受 token 才是收益。",
+      "detail": "先做 target-only 基线，再扫描 draft 类型、draft tensor parallel、k 和采样方法。使用 probabilistic draft 才能按 p/q 做精确接受；greedy draft 可用于 target-only acceptance 的特定路径，但不能把两个指标混成一个。收益可以粗略写为 speedup≈T_target_decode/(T_draft+T_verify+T_overhead)，更直接的目标是 accepted_tokens/(step_time)。在 batch 大时 draft token 会和真实 token 竞争算力，静态 k 可能失效，应按负载或在线接受估计自适应。",
+      "probes": [
+        {
+          "question": "为什么 tokenizer 必须一致？【题库索引:pb88bc14286c47c6a70bc.json-1-0】",
+          "answer": "候选 token id 和 target 的词表语义必须相同。tokenizer 不一致会让 draft 的 token 在 target 中代表另一段文本，接受概率和输出语义都失效。【题库索引:pb88bc14286c47c6a70bc.json-1-0】",
+          "interviewer_checks": "草稿选型、k、接受率与真实收益",
+          "answer_route": "先做成本模型，再用真实 workload 扫描",
+          "detail": "追问围绕 draft/target 的端到端盈亏。"
+        },
+        {
+          "question": "k 增大为什么接受率会下降？【题库索引:pb88bc14286c47c6a70bc.json-1-1】",
+          "answer": "越靠后的候选依赖前面 draft token，任一早期偏差都会改变后续条件分布。每个位置的联合接受概率通常随深度衰减。【题库索引:pb88bc14286c47c6a70bc.json-1-1】",
+          "interviewer_checks": "草稿选型、k、接受率与真实收益",
+          "answer_route": "先做成本模型，再用真实 workload 扫描",
+          "detail": "追问围绕 draft/target 的端到端盈亏。"
+        },
+        {
+          "question": "接受率高为什么仍可能变慢？【题库索引:pb88bc14286c47c6a70bc.json-1-2】",
+          "answer": "draft 可能很慢、verify batch 不够快、KV/调度开销大或拒绝后回收成本高。应看 accepted tokens per second 和端到端 TPOT。【题库索引:pb88bc14286c47c6a70bc.json-1-2】",
+          "interviewer_checks": "草稿选型、k、接受率与真实收益",
+          "answer_route": "先做成本模型，再用真实 workload 扫描",
+          "detail": "追问围绕 draft/target 的端到端盈亏。"
+        },
+        {
+          "question": "batch 大时为什么要减少 k？【题库索引:pb88bc14286c47c6a70bc.json-1-3】",
+          "answer": "高并发下 GPU 计算不再空闲，draft token 会与真实 decode 争用算力和显存。静态大 k 可能让吞吐下降。【题库索引:pb88bc14286c47c6a70bc.json-1-3】",
+          "interviewer_checks": "草稿选型、k、接受率与真实收益",
+          "answer_route": "先做成本模型，再用真实 workload 扫描",
+          "detail": "追问围绕 draft/target 的端到端盈亏。"
+        },
+        {
+          "question": "greedy draft 和 probabilistic draft 怎么选？【题库索引:pb88bc14286c47c6a70bc.json-1-4】",
+          "answer": "需要精确随机采样时保留 draft 分布并用概率比接受。只做贪心或特定 target-only acceptance 时可以 greedy，但指标和正确性声明要分开。【题库索引:pb88bc14286c47c6a70bc.json-1-4】",
+          "interviewer_checks": "草稿选型、k、接受率与真实收益",
+          "answer_route": "先做成本模型，再用真实 workload 扫描",
+          "detail": "追问围绕 draft/target 的端到端盈亏。"
+        },
+        {
+          "question": "如何扫描 k？【题库索引:pb88bc14286c47c6a70bc.json-1-5】",
+          "answer": "固定 workload 逐个测试 1、2、4、8 等 k，记录 accepted length、draft/verify 时间、TPOT、吞吐、显存和 P99，选择每秒接受 token 最大的点。【题库索引:pb88bc14286c47c6a70bc.json-1-5】",
+          "interviewer_checks": "草稿选型、k、接受率与真实收益",
+          "answer_route": "先做成本模型，再用真实 workload 扫描",
+          "detail": "追问围绕 draft/target 的端到端盈亏。"
+        },
+        {
+          "question": "草稿模型要多小才划算？【题库索引:pb88bc14286c47c6a70bc.json-1-6】",
+          "answer": "没有固定比例。测 draft 单步耗时、KV 占用和接受率，确保额外成本被减少的 target steps 覆盖。【题库索引:pb88bc14286c47c6a70bc.json-1-6】",
+          "interviewer_checks": "草稿选型、k、接受率与真实收益",
+          "answer_route": "先做成本模型，再用真实 workload 扫描",
+          "detail": "追问围绕 draft/target 的端到端盈亏。"
+        },
+        {
+          "question": "位置编码和 max length 为什么也要匹配？【题库索引:pb88bc14286c47c6a70bc.json-1-7】",
+          "answer": "draft 生成的 position ids、RoPE scaling 和上下文限制必须与 target 的前缀一致，否则候选在同一位置上含义不同。【题库索引:pb88bc14286c47c6a70bc.json-1-7】",
+          "interviewer_checks": "草稿选型、k、接受率与真实收益",
+          "answer_route": "先做成本模型，再用真实 workload 扫描",
+          "detail": "追问围绕 draft/target 的端到端盈亏。"
+        },
+        {
+          "question": "如何处理 draft 先遇到 EOS？【题库索引:pb88bc14286c47c6a70bc.json-1-8】",
+          "answer": "将 EOS 作为候选结束标志，target 只验证到该位置并按 stop 语义结束，不能继续补齐无效候选。【题库索引:pb88bc14286c47c6a70bc.json-1-8】",
+          "interviewer_checks": "草稿选型、k、接受率与真实收益",
+          "answer_route": "先做成本模型，再用真实 workload 扫描",
+          "detail": "追问围绕 draft/target 的端到端盈亏。"
+        },
+        {
+          "question": "自适应 k 依据什么？【题库索引:pb88bc14286c47c6a70bc.json-1-9】",
+          "answer": "按近期每位置接受概率、当前 batch、KV 读取成本和目标吞吐估计预算。负载高或接受率低时缩短，空闲且接受率高时延长。【题库索引:pb88bc14286c47c6a70bc.json-1-9】",
+          "interviewer_checks": "草稿选型、k、接受率与真实收益",
+          "answer_route": "先做成本模型，再用真实 workload 扫描",
+          "detail": "追问围绕 draft/target 的端到端盈亏。"
+        }
+      ],
+      "origins": [
+        "local:GQ0840",
+        "infra:IG106-Q01"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "草稿模型的选择要看每步“少花的 target decode 时间”能否覆盖 draft 生成、验证、KV 和调度开销。它必须使用相同 tokenizer、特殊 token、位置编码和停止语义，且在当前 prompt/输出分布上与 target 有较高的条件分布相似度。k 个 speculative token 增大时，一次 target 验证覆盖更多候选，但后续位置接受概率通常下降，draft 计算、KV 占用和拒绝后浪费增加。应在真实 temperature、top-p、prompt 长度、输出长度、batch 和并发下测 accepted tokens/step、mean acceptance length、draft/verify 时间、TPOT、吞吐、显存和 P99。接受率高只是必要条件，端到端每秒接受 token 才是收益。"
+          },
+          {
+            "label": "原理链路",
+            "body": "先做 target-only 基线，再扫描 draft 类型、draft tensor parallel、k 和采样方法。使用 probabilistic draft 才能按 p/q 做精确接受；greedy draft 可用于 target-only acceptance 的特定路径，但不能把两个指标混成一个。收益可以粗略写为 speedup≈T_target_decode/(T_draft+T_verify+T_overhead)，更直接的目标是 accepted_tokens/(step_time)。在 batch 大时 draft token 会和真实 token 竞争算力，静态 k 可能失效，应按负载或在线接受估计自适应。"
+          },
+          {
+            "label": "工程落地",
+            "body": "用 accepted tokens/second 而不是单独接受率判断收益。"
+          },
+          {
+            "label": "性能证据",
+            "body": "扫描 draft、k、batch 和采样，记录 acceptance、TPOT、吞吐、P99 与显存。"
+          },
+          {
+            "label": "故障边界",
+            "body": "高负载或低接受率时缩短 k 或关闭 speculation，回退 target-only。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "草稿兼容性和实际端到端收益优先于理论加速。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "inference",
+      "probe_subtype": "framework",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "vLLM speculative decoding guide",
+          "url": "https://docs.vllm.ai/en/latest/features/speculative_decoding/",
+          "summary": "列出 draft model、num_speculative_tokens、draft sample method 和并行配置。"
+        },
+        {
+          "title": "vLLM per-request acceptance metrics",
+          "url": "https://docs.vllm.ai/en/v0.35.0/features/speculative_decoding/acceptance_metrics/",
+          "summary": "提供 mean acceptance length、acceptance histogram、draft tokens 和 verified tokens 指标。"
+        },
+        {
+          "title": "vLLM adaptive verification",
+          "url": "https://docs.vllm.ai/en/latest/features/speculative_decoding/adaptive_verification/",
+          "summary": "说明接受率随位置衰减、并发增大后 draft 竞争算力，以及按成本模型自适应验证预算。"
+        },
+        {
+          "title": "Hugging Face assisted decoding",
+          "url": "https://huggingface.co/docs/transformers/assisted_decoding",
+          "summary": "强调 assistant 与 target 共享 tokenizer，草稿模型应显著更小。"
+        }
+      ]
+    },
+    {
+      "title": "候选树与树形掩码",
+      "prompt": "同一前缀下如何展开多条候选路径，又怎样让目标模型一次验证而不串分支？",
+      "spoken": "树形 speculation 把同一前缀后的多个候选序列组织成一棵 token tree。每个节点保存 token、父节点、position id 和对应的 draft KV，target 一次前向验证多个节点。树形 causal mask 的规则是节点只能 attend 到共享前缀和自己的祖先，不能看到兄弟或后代，因此每一行的可见集合由 parent pointer 决定。验证后沿着被 target 接受的路径保留最长合法前缀，其他分支的候选和 KV block 释放。随机采样还要对每个分支使用与单链相同的接受/残差重采样，不能把树 mask 当普通下三角 mask。树越宽，接受机会和并行度可能增加，但 mask、KV、调度和回收成本也上升。",
+      "detail": "实现可把树节点 flatten 成 batch，维护 parent_index、depth、position_ids、attn_mask 或 compressed tree metadata。验证前将共享 prompt KV 与各节点 KV 按 layout 组织，kernel 读取祖先链对应的 K/V。接受后更新主序列的 token、KV block 引用计数和随机状态，分支节点归还 allocator。测试要覆盖单链退化、兄弟分支、深度不齐、EOS、部分拒绝、重复 token、不同 batch 和跨 block 边界。用 target-only 结果验证 logits/采样分布，用 memory sanitizer、越界检查和 block 计数验证回收。",
+      "probes": [
+        {
+          "question": "树形 mask 和普通 causal mask 差在哪？【题库索引:pb88bc14286c47c6a70bc.json-2-0】",
+          "answer": "普通 mask 允许位置 j 看到所有更早位置，树形 mask 只允许共享前缀和当前节点祖先。兄弟分支之间必须互不可见。【题库索引:pb88bc14286c47c6a70bc.json-2-0】",
+          "interviewer_checks": "树结构、祖先 mask、KV 回收与采样",
+          "answer_route": "先定义 parent/祖先关系，再讲验证与回收",
+          "detail": "追问围绕树形 speculation 的实现细节。"
+        },
+        {
+          "question": "为什么要保存 parent_index？【题库索引:pb88bc14286c47c6a70bc.json-2-1】",
+          "answer": "parent_index 直接描述每个节点的祖先链，kernel 可以据此构造可见 K/V，避免为每条路径复制整段 prefix。【题库索引:pb88bc14286c47c6a70bc.json-2-1】",
+          "interviewer_checks": "树结构、祖先 mask、KV 回收与采样",
+          "answer_route": "先定义 parent/祖先关系，再讲验证与回收",
+          "detail": "追问围绕树形 speculation 的实现细节。"
+        },
+        {
+          "question": "树越宽一定更快吗？【题库索引:pb88bc14286c47c6a70bc.json-2-2】",
+          "answer": "不一定。宽树增加 target 验证 token、mask 元数据、KV 和回收工作。只有额外接受 token 带来的 step 减少覆盖这些成本才划算。【题库索引:pb88bc14286c47c6a70bc.json-2-2】",
+          "interviewer_checks": "树结构、祖先 mask、KV 回收与采样",
+          "answer_route": "先定义 parent/祖先关系，再讲验证与回收",
+          "detail": "追问围绕树形 speculation 的实现细节。"
+        },
+        {
+          "question": "部分拒绝时保留哪些节点？【题库索引:pb88bc14286c47c6a70bc.json-2-3】",
+          "answer": "从根沿 target 采样结果走到第一个拒绝，保留之前的接受路径和在拒绝处重采样的 token。其余兄弟和后代全部释放。【题库索引:pb88bc14286c47c6a70bc.json-2-3】",
+          "interviewer_checks": "树结构、祖先 mask、KV 回收与采样",
+          "answer_route": "先定义 parent/祖先关系，再讲验证与回收",
+          "detail": "追问围绕树形 speculation 的实现细节。"
+        },
+        {
+          "question": "如何计算树节点的 position id？【题库索引:pb88bc14286c47c6a70bc.json-2-4】",
+          "answer": "共享前缀位置固定，子节点位置等于父节点位置加一。不同分支可以有相同深度但不能共享错误的 KV。【题库索引:pb88bc14286c47c6a70bc.json-2-4】",
+          "interviewer_checks": "树结构、祖先 mask、KV 回收与采样",
+          "answer_route": "先定义 parent/祖先关系，再讲验证与回收",
+          "detail": "追问围绕树形 speculation 的实现细节。"
+        },
+        {
+          "question": "树形随机采样怎样保持分布？【题库索引:pb88bc14286c47c6a70bc.json-2-5】",
+          "answer": "每个节点按其条件 target/draft 分布做 acceptance ratio 和 residual sampling，沿最终路径更新状态。只挑最大概率路径会改变随机分布。【题库索引:pb88bc14286c47c6a70bc.json-2-5】",
+          "interviewer_checks": "树结构、祖先 mask、KV 回收与采样",
+          "answer_route": "先定义 parent/祖先关系，再讲验证与回收",
+          "detail": "追问围绕树形 speculation 的实现细节。"
+        },
+        {
+          "question": "EOS 出现在分支中怎么办？【题库索引:pb88bc14286c47c6a70bc.json-2-6】",
+          "answer": "该节点可以作为终止叶子参与验证，接受后停止该路径扩展。其他分支仍可继续，但最终只保留被选中的合法路径。【题库索引:pb88bc14286c47c6a70bc.json-2-6】",
+          "interviewer_checks": "树结构、祖先 mask、KV 回收与采样",
+          "answer_route": "先定义 parent/祖先关系，再讲验证与回收",
+          "detail": "追问围绕树形 speculation 的实现细节。"
+        },
+        {
+          "question": "如何避免分支 KV 泄漏？【题库索引:pb88bc14286c47c6a70bc.json-2-7】",
+          "answer": "每个 block 有引用计数或所有者列表，接受路径增加引用，丢弃分支归还引用。请求结束还要清理整棵树的残留节点。【题库索引:pb88bc14286c47c6a70bc.json-2-7】",
+          "interviewer_checks": "树结构、祖先 mask、KV 回收与采样",
+          "answer_route": "先定义 parent/祖先关系，再讲验证与回收",
+          "detail": "追问围绕树形 speculation 的实现细节。"
+        },
+        {
+          "question": "为什么树 mask 容易出错？【题库索引:pb88bc14286c47c6a70bc.json-2-8】",
+          "answer": "flatten 后节点顺序、parent index、position id 和 mask row 可能错位，导致节点看到兄弟 token。要逐节点检查可见集合并与单链 attention 对比。【题库索引:pb88bc14286c47c6a70bc.json-2-8】",
+          "interviewer_checks": "树结构、祖先 mask、KV 回收与采样",
+          "answer_route": "先定义 parent/祖先关系，再讲验证与回收",
+          "detail": "追问围绕树形 speculation 的实现细节。"
+        },
+        {
+          "question": "性能如何定位？【题库索引:pb88bc14286c47c6a70bc.json-2-9】",
+          "answer": "分别测 draft tree 构造、mask/metadata、target verify kernel、KV 读写、接受决策和回收时间，报告 accepted tokens/step、显存峰值和 TPOT。【题库索引:pb88bc14286c47c6a70bc.json-2-9】",
+          "interviewer_checks": "树结构、祖先 mask、KV 回收与采样",
+          "answer_route": "先定义 parent/祖先关系，再讲验证与回收",
+          "detail": "追问围绕树形 speculation 的实现细节。"
+        }
+      ],
+      "origins": [
+        "local:GQ0859"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "树形 speculation 把同一前缀后的多个候选序列组织成一棵 token tree。每个节点保存 token、父节点、position id 和对应的 draft KV，target 一次前向验证多个节点。树形 causal mask 的规则是节点只能 attend 到共享前缀和自己的祖先，不能看到兄弟或后代，因此每一行的可见集合由 parent pointer 决定。验证后沿着被 target 接受的路径保留最长合法前缀，其他分支的候选和 KV block 释放。随机采样还要对每个分支使用与单链相同的接受/残差重采样，不能把树 mask 当普通下三角 mask。树越宽，接受机会和并行度可能增加，但 mask、KV、调度和回收成本也上升。"
+          },
+          {
+            "label": "原理链路",
+            "body": "实现可把树节点 flatten 成 batch，维护 parent_index、depth、position_ids、attn_mask 或 compressed tree metadata。验证前将共享 prompt KV 与各节点 KV 按 layout 组织，kernel 读取祖先链对应的 K/V。接受后更新主序列的 token、KV block 引用计数和随机状态，分支节点归还 allocator。测试要覆盖单链退化、兄弟分支、深度不齐、EOS、部分拒绝、重复 token、不同 batch 和跨 block 边界。用 target-only 结果验证 logits/采样分布，用 memory sanitizer、越界检查和 block 计数验证回收。"
+          },
+          {
+            "label": "工程落地",
+            "body": "以 node、parent、祖先 mask、接受路径和 block 引用解释。"
+          },
+          {
+            "label": "性能证据",
+            "body": "用单链基线、分支覆盖、分布检验和内存检查验证。"
+          },
+          {
+            "label": "故障边界",
+            "body": "mask、position、KV 引用或随机状态异常时退回单链 speculative/target-only。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "树宽和深度按 accepted tokens/step 与显存/回收成本共同选择。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "inference",
+      "probe_subtype": "framework",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "SpecInfer paper",
+          "url": "https://arxiv.org/abs/2305.09781",
+          "summary": "提出 token tree 与 tree-based parallel verification，并强调保持生成质量。"
+        },
+        {
+          "title": "SpecInfer tree attention details",
+          "url": "https://openreview.net/pdf/70a5314a7cafef983655e10723381820dea0c382.pdf",
+          "summary": "定义树形 attention 的祖先依赖、因果 mask 和随机采样验证。"
+        },
+        {
+          "title": "vLLM speculative decoding",
+          "url": "https://docs.vllm.ai/en/latest/features/speculative_decoding/",
+          "summary": "列出 speculative token、rejection sampling 和不同 speculator 配置。"
+        }
+      ]
+    },
+    {
+      "title": "vLLM 与 SGLang 对照",
+      "prompt": "在 vLLM 和 SGLang 中部署投机解码，怎样把配置和运行时行为对齐后再比较？",
+      "spoken": "对比 vLLM 与 SGLang 的投机解码，先把比较对象锁死。target/draft 权重与 tokenizer、k、temperature/top-p、停止条件、prompt/output 分布、batch、TP/DP、dtype、KV cache 和硬件都要一致。然后分别测 draft 生成时间、target 验证时间、每步 accepted tokens、mean acceptance length、TTFT、TPOT/ITL、吞吐、P99、显存、错误和回退次数。框架差异要具体拆成候选组织、chain/tree mask、KV block 复用、scheduler、streaming chunk、量化和缓存，而不是只比较启动命令。正确性用 target-only 采样或 greedy 基线验证，性能用同一客户端、同一稳定窗口和同一计时点验证。",
+      "detail": "vLLM 暴露 per-request speculative metrics 和 Prometheus 聚合指标，可拿到 mean_acceptance_length、draft/accepted tokens、spec steps。另一框架要用等价的 trace 或自行计数，不能把一个框架的 accepted length 和另一个框架的请求吞吐直接拼在一起。比较时先做单请求低 QPS，再做中高 QPS，覆盖 streaming 和非 streaming。若结果差异只在 TTFT，查 prefill/queue；只在 TPOT，查 verify、KV 和 flush；只在 P99，查调度、显存和回退。保留每个框架的原始 JSON 和版本 commit，避免指标名称相同但定义不同。",
+      "probes": [
+        {
+          "question": "为什么不能只比启动参数？【题库索引:pb88bc14286c47c6a70bc.json-3-0】",
+          "answer": "参数背后可能对应不同的 mask、KV layout、scheduler 和 streaming 行为。必须对齐执行路径和测量点，启动命令相似不代表实现相同。【题库索引:pb88bc14286c47c6a70bc.json-3-0】",
+          "interviewer_checks": "框架对齐、指标定义、正确性与性能",
+          "answer_route": "先锁 workload，再拆框架差异和证据",
+          "detail": "追问围绕 vLLM/SGLang 对比的真实方法。"
+        },
+        {
+          "question": "两个框架 accepted length 定义可能不同吗？【题库索引:pb88bc14286c47c6a70bc.json-3-1】",
+          "answer": "可能。一个包含 bonus token，另一个只统计 accepted draft token。要查看公式和原始计数，再统一成每步发出的 token 数。【题库索引:pb88bc14286c47c6a70bc.json-3-1】",
+          "interviewer_checks": "框架对齐、指标定义、正确性与性能",
+          "answer_route": "先锁 workload，再拆框架差异和证据",
+          "detail": "追问围绕 vLLM/SGLang 对比的真实方法。"
+        },
+        {
+          "question": "如何公平对齐 k？【题库索引:pb88bc14286c47c6a70bc.json-3-2】",
+          "answer": "确认两边的 num_speculative_tokens、树宽/深度、最大验证节点和自适应策略一致。动态策略要记录每步实际 proposal length。【题库索引:pb88bc14286c47c6a70bc.json-3-2】",
+          "interviewer_checks": "框架对齐、指标定义、正确性与性能",
+          "answer_route": "先锁 workload，再拆框架差异和证据",
+          "detail": "追问围绕 vLLM/SGLang 对比的真实方法。"
+        },
+        {
+          "question": "为什么只在高 QPS 出现回归？【题库索引:pb88bc14286c47c6a70bc.json-3-3】",
+          "answer": "高 batch 时 draft token 竞争算力，scheduler 和 KV 压力变大。低 QPS 的 latency 结论不能外推到吞吐场景。【题库索引:pb88bc14286c47c6a70bc.json-3-3】",
+          "interviewer_checks": "框架对齐、指标定义、正确性与性能",
+          "answer_route": "先锁 workload，再拆框架差异和证据",
+          "detail": "追问围绕 vLLM/SGLang 对比的真实方法。"
+        },
+        {
+          "question": "框架 A 的 TTFT 快但 TPOT 慢怎么解释？【题库索引:pb88bc14286c47c6a70bc.json-3-4】",
+          "answer": "可能 A 的 prefill/queue 更轻，但 target verify 或 streaming flush 更慢。分段记录 queue、prefill、verify、decode 和发送时间。【题库索引:pb88bc14286c47c6a70bc.json-3-4】",
+          "interviewer_checks": "框架对齐、指标定义、正确性与性能",
+          "answer_route": "先锁 workload，再拆框架差异和证据",
+          "detail": "追问围绕 vLLM/SGLang 对比的真实方法。"
+        },
+        {
+          "question": "如何验证输出分布一致？【题库索引:pb88bc14286c47c6a70bc.json-3-5】",
+          "answer": "相同 prompt、seed 和采样参数跑大量样本，比较 token 频率、KL/TV、EOS、长度和工具调用。贪心场景比较 token 序列和 logits 容差。【题库索引:pb88bc14286c47c6a70bc.json-3-5】",
+          "interviewer_checks": "框架对齐、指标定义、正确性与性能",
+          "answer_route": "先锁 workload，再拆框架差异和证据",
+          "detail": "追问围绕 vLLM/SGLang 对比的真实方法。"
+        },
+        {
+          "question": "KV cache 复用差异会怎样表现？【题库索引:pb88bc14286c47c6a70bc.json-3-6】",
+          "answer": "prefix hit、block layout 或回收不同会改变 prefill、显存和 P99。记录 cached tokens、KV 水位、eviction 和 restore，而不是只看 TPOT。【题库索引:pb88bc14286c47c6a70bc.json-3-6】",
+          "interviewer_checks": "框架对齐、指标定义、正确性与性能",
+          "answer_route": "先锁 workload，再拆框架差异和证据",
+          "detail": "追问围绕 vLLM/SGLang 对比的真实方法。"
+        },
+        {
+          "question": "量化对两边比较有什么影响？【题库索引:pb88bc14286c47c6a70bc.json-3-7】",
+          "answer": "draft 和 target 的量化误差会改变接受率与验证成本。必须固定量化方案、校准和 dtype，并分别做质量回归。【题库索引:pb88bc14286c47c6a70bc.json-3-7】",
+          "interviewer_checks": "框架对齐、指标定义、正确性与性能",
+          "answer_route": "先锁 workload，再拆框架差异和证据",
+          "detail": "追问围绕 vLLM/SGLang 对比的真实方法。"
+        },
+        {
+          "question": "Streaming chunk 不同会影响哪些数字？【题库索引:pb88bc14286c47c6a70bc.json-3-8】",
+          "answer": "chunk 大小影响客户端 ITL、首字体验和 host 开销。比较时统一事件粒度或同时报告 server token time。【题库索引:pb88bc14286c47c6a70bc.json-3-8】",
+          "interviewer_checks": "框架对齐、指标定义、正确性与性能",
+          "answer_route": "先锁 workload，再拆框架差异和证据",
+          "detail": "追问围绕 vLLM/SGLang 对比的真实方法。"
+        },
+        {
+          "question": "如何写最终结论？【题库索引:pb88bc14286c47c6a70bc.json-3-9】",
+          "answer": "按 workload 给出每框架的正确性、accepted tokens/s、TTFT/TPOT/P99、吞吐、显存和回退率，说明适用负载与限制，不给单一赢家。【题库索引:pb88bc14286c47c6a70bc.json-3-9】",
+          "interviewer_checks": "框架对齐、指标定义、正确性与性能",
+          "answer_route": "先锁 workload，再拆框架差异和证据",
+          "detail": "追问围绕 vLLM/SGLang 对比的真实方法。"
+        }
+      ],
+      "origins": [
+        "infra:IG066-Q03"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "对比 vLLM 与 SGLang 的投机解码，先把比较对象锁死。target/draft 权重与 tokenizer、k、temperature/top-p、停止条件、prompt/output 分布、batch、TP/DP、dtype、KV cache 和硬件都要一致。然后分别测 draft 生成时间、target 验证时间、每步 accepted tokens、mean acceptance length、TTFT、TPOT/ITL、吞吐、P99、显存、错误和回退次数。框架差异要具体拆成候选组织、chain/tree mask、KV block 复用、scheduler、streaming chunk、量化和缓存，而不是只比较启动命令。正确性用 target-only 采样或 greedy 基线验证，性能用同一客户端、同一稳定窗口和同一计时点验证。"
+          },
+          {
+            "label": "原理链路",
+            "body": "vLLM 暴露 per-request speculative metrics 和 Prometheus 聚合指标，可拿到 mean_acceptance_length、draft/accepted tokens、spec steps。另一框架要用等价的 trace 或自行计数，不能把一个框架的 accepted length 和另一个框架的请求吞吐直接拼在一起。比较时先做单请求低 QPS，再做中高 QPS，覆盖 streaming 和非 streaming。若结果差异只在 TTFT，查 prefill/queue；只在 TPOT，查 verify、KV 和 flush；只在 P99，查调度、显存和回退。保留每个框架的原始 JSON 和版本 commit，避免指标名称相同但定义不同。"
+          },
+          {
+            "label": "工程落地",
+            "body": "把实现差异映射到 draft、verify、KV、scheduler 和 streaming。"
+          },
+          {
+            "label": "性能证据",
+            "body": "统一 workload 与公式，保留 per-request 和聚合原始数据。"
+          },
+          {
+            "label": "故障边界",
+            "body": "发现分布、指标或版本不一致时停止横向结论，回到等价基线。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "比较结果按 workload 分层，不用单一平均值下结论。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "inference",
+      "probe_subtype": "framework",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "vLLM speculative decoding methods",
+          "url": "https://docs.vllm.ai/en/stable/features/spec_decode/",
+          "summary": "列出 EAGLE、MTP、draft model、n-gram 等方法，并强调收益依赖模型、流量、硬件和采样。"
+        },
+        {
+          "title": "vLLM per-request acceptance metrics",
+          "url": "https://docs.vllm.ai/en/latest/features/speculative_decoding/acceptance_metrics/",
+          "summary": "定义 per-request mean acceptance length、histogram、draft/accepted tokens 与聚合指标关系。"
+        },
+        {
+          "title": "vLLM speculative decoding guide",
+          "url": "https://docs.vllm.ai/en/latest/features/speculative_decoding/",
+          "summary": "说明常见配置、draft sample method、rejection method 和 k。"
+        }
+      ]
+    },
+    {
+      "title": "vLLM 与 SGLang 投机解码",
+      "prompt": "草稿模型和主模型如何交互，vLLM 与 SGLang 的实现比较应看哪些边界？",
+      "spoken": "框架接入投机解码时，draft 和 target 不是简单地把两段 token 拼进同一个 batch。服务要为同一请求维护共享的已确认前缀、draft lookahead、target 验证状态、随机数和 KV block。draft 按当前位置生成候选，target 以链或树形 mask 一次验证，采样器决定接受路径并把未确认后缀回收。vLLM 的配置会分别管理 draft parallel、draft KV dtype、speculative token 数和 rejection method，某些 P/D 部署还只传 drafter context KV。不同框架的差异通常在候选组织、KV block table、调度 token budget、量化、streaming 事件和回退条件。对比必须同时验证 target 分布、KV 生命周期和端到端收益。",
+      "detail": "适配时先做接口契约：tokenizer/vocab、position ids、attention mask、dtype、KV layout、block size、EOS/stop、logits processor、sampling RNG、stream schema。调度器为 draft 和 verify 预留额外 token/显存槽，拒绝后按引用计数释放未采用 block，接受路径更新主序列。量化 draft 可以降低成本，但要确认 target logits 仍以一致的采样语义校正。遇到 draft 超过 context、KV 不够、mask 不支持或采样器不兼容时，将该 step 的 k 设为 0 做 target-only，而不是返回错误 token。",
+      "probes": [
+        {
+          "question": "为什么不能直接把 draft token 拼到普通 batch？【题库索引:pb88bc14286c47c6a70bc.json-4-0】",
+          "answer": "普通 batch 的 causal mask、KV block 和采样状态假设每个 token 已确认。draft token 尚未确认，必须用验证 mask 和可回收的 lookahead 状态。【题库索引:pb88bc14286c47c6a70bc.json-4-0】",
+          "interviewer_checks": "框架适配、KV、采样、回退与 streaming",
+          "answer_route": "先列接口契约，再讲状态更新和降级",
+          "detail": "追问聚焦投机解码的工程接入。"
+        },
+        {
+          "question": "拒绝后 KV 怎么回收？【题库索引:pb88bc14286c47c6a70bc.json-4-1】",
+          "answer": "保留已接受路径的 block，减少被拒绝分支的引用并归还空闲 block。主序列长度和 block table 只能在接受决策后更新。【题库索引:pb88bc14286c47c6a70bc.json-4-1】",
+          "interviewer_checks": "框架适配、KV、采样、回退与 streaming",
+          "answer_route": "先列接口契约，再讲状态更新和降级",
+          "detail": "追问聚焦投机解码的工程接入。"
+        },
+        {
+          "question": "draft 和 target 的 KV layout 必须一样吗？【题库索引:pb88bc14286c47c6a70bc.json-4-2】",
+          "answer": "不一定完全相同，但传输或共享时必须有明确转换和 block 对齐。共享 page 的 head 数、dtype、block size 不兼容应在启动时拒绝。【题库索引:pb88bc14286c47c6a70bc.json-4-2】",
+          "interviewer_checks": "框架适配、KV、采样、回退与 streaming",
+          "answer_route": "先列接口契约，再讲状态更新和降级",
+          "detail": "追问聚焦投机解码的工程接入。"
+        },
+        {
+          "question": "为什么要保存 RNG 状态？【题库索引:pb88bc14286c47c6a70bc.json-4-3】",
+          "answer": "接受/拒绝和 residual sampling 都消耗随机数。若回退、重试或 streaming 后状态错位，输出分布和可复现性都会改变。【题库索引:pb88bc14286c47c6a70bc.json-4-3】",
+          "interviewer_checks": "框架适配、KV、采样、回退与 streaming",
+          "answer_route": "先列接口契约，再讲状态更新和降级",
+          "detail": "追问聚焦投机解码的工程接入。"
+        },
+        {
+          "question": "量化 draft 会不会改变 target 输出？【题库索引:pb88bc14286c47c6a70bc.json-4-4】",
+          "answer": "正确的 target 验证仍能保持 target 分布，但量化会改变 draft 候选和接受率。要测接受率、速度、显存和质量，不能假设零影响。【题库索引:pb88bc14286c47c6a70bc.json-4-4】",
+          "interviewer_checks": "框架适配、KV、采样、回退与 streaming",
+          "answer_route": "先列接口契约，再讲状态更新和降级",
+          "detail": "追问聚焦投机解码的工程接入。"
+        },
+        {
+          "question": "P/D 分离时传什么 KV？【题库索引:pb88bc14286c47c6a70bc.json-4-5】",
+          "answer": "有些配置只在 prefill 侧保存 drafter context KV，由 decode 侧读取，避免传输未确认 draft。两侧必须共享兼容的 block layout 和版本。【题库索引:pb88bc14286c47c6a70bc.json-4-5】",
+          "interviewer_checks": "框架适配、KV、采样、回退与 streaming",
+          "answer_route": "先列接口契约，再讲状态更新和降级",
+          "detail": "追问聚焦投机解码的工程接入。"
+        },
+        {
+          "question": "何时把 k 设为 0？【题库索引:pb88bc14286c47c6a70bc.json-4-6】",
+          "answer": "KV 不够、context 超限、mask/采样器不兼容、draft 过慢或高负载收益为负时，当前 step 退回 target-only。【题库索引:pb88bc14286c47c6a70bc.json-4-6】",
+          "interviewer_checks": "框架适配、KV、采样、回退与 streaming",
+          "answer_route": "先列接口契约，再讲状态更新和降级",
+          "detail": "追问聚焦投机解码的工程接入。"
+        },
+        {
+          "question": "如何验证 streaming 语义？【题库索引:pb88bc14286c47c6a70bc.json-4-7】",
+          "answer": "比较每个事件的 token 顺序、usage、finish_reason、取消和重连行为。speculation 不能让客户端看到后来被拒绝的 token。【题库索引:pb88bc14286c47c6a70bc.json-4-7】",
+          "interviewer_checks": "框架适配、KV、采样、回退与 streaming",
+          "answer_route": "先列接口契约，再讲状态更新和降级",
+          "detail": "追问聚焦投机解码的工程接入。"
+        },
+        {
+          "question": "框架适配最容易漏什么？【题库索引:pb88bc14286c47c6a70bc.json-4-8】",
+          "answer": "EOS、stop strings、logit bias、grammar/structured output、tool call 和多序列 n>1 常被漏掉。要用这些约束做回归。【题库索引:pb88bc14286c47c6a70bc.json-4-8】",
+          "interviewer_checks": "框架适配、KV、采样、回退与 streaming",
+          "answer_route": "先列接口契约，再讲状态更新和降级",
+          "detail": "追问聚焦投机解码的工程接入。"
+        },
+        {
+          "question": "如何排查显存突然增加？【题库索引:pb88bc14286c47c6a70bc.json-4-9】",
+          "answer": "分开统计 draft weights、draft KV、lookahead slots、tree metadata 和 target KV。确认拒绝分支引用是否归零，检查 allocator 是否长期保留。【题库索引:pb88bc14286c47c6a70bc.json-4-9】",
+          "interviewer_checks": "框架适配、KV、采样、回退与 streaming",
+          "answer_route": "先列接口契约，再讲状态更新和降级",
+          "detail": "追问聚焦投机解码的工程接入。"
+        }
+      ],
+      "origins": [
+        "web:aiinfra-009"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "框架接入投机解码时，draft 和 target 不是简单地把两段 token 拼进同一个 batch。服务要为同一请求维护共享的已确认前缀、draft lookahead、target 验证状态、随机数和 KV block。draft 按当前位置生成候选，target 以链或树形 mask 一次验证，采样器决定接受路径并把未确认后缀回收。vLLM 的配置会分别管理 draft parallel、draft KV dtype、speculative token 数和 rejection method，某些 P/D 部署还只传 drafter context KV。不同框架的差异通常在候选组织、KV block table、调度 token budget、量化、streaming 事件和回退条件。对比必须同时验证 target 分布、KV 生命周期和端到端收益。"
+          },
+          {
+            "label": "原理链路",
+            "body": "适配时先做接口契约：tokenizer/vocab、position ids、attention mask、dtype、KV layout、block size、EOS/stop、logits processor、sampling RNG、stream schema。调度器为 draft 和 verify 预留额外 token/显存槽，拒绝后按引用计数释放未采用 block，接受路径更新主序列。量化 draft 可以降低成本，但要确认 target logits 仍以一致的采样语义校正。遇到 draft 超过 context、KV 不够、mask 不支持或采样器不兼容时，将该 step 的 k 设为 0 做 target-only，而不是返回错误 token。"
+          },
+          {
+            "label": "工程落地",
+            "body": "用已确认前缀、draft lookahead、verify、accept/reclaim 状态解释。"
+          },
+          {
+            "label": "性能证据",
+            "body": "验证 tokenizer、mask、KV、RNG、streaming、约束和显存 trace。"
+          },
+          {
+            "label": "故障边界",
+            "body": "任何兼容性或资源问题都能按 step 退回 target-only。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "接入质量以分布正确、状态可回收和端到端收益为准。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "inference",
+      "probe_subtype": "framework",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "vLLM speculative config",
+          "url": "https://docs.vllm.ai/en/stable/api/vllm/config/speculative/",
+          "summary": "说明 draft parallel、KV dtype、额外 drafting slots、P/D prefill KV-only 和 rejection method。"
+        },
+        {
+          "title": "vLLM speculative decoding methods",
+          "url": "https://docs.vllm.ai/en/stable/features/spec_decode/",
+          "summary": "说明不同 speculator 方法、适用 QPS 和低负载/高负载的收益差异。"
+        },
+        {
+          "title": "vLLM speculative decoding guide",
+          "url": "https://docs.vllm.ai/en/latest/features/speculative_decoding/",
+          "summary": "列出 draft model、k、采样和回退相关配置。"
+        }
+      ]
+    },
+    {
+      "title": "专家深挖 · 投机解码 · 框架适配",
+      "prompt": "面试官围绕 投机解码 的框架适配会怎么拷问？",
+      "spoken": "接入投机解码前先定义一份兼容契约。draft 和 target 的 tokenizer/vocabulary、special token、position id/RoPE、dtype、KV layout、block size、采样参数、logits processor、EOS/stop、grammar/tool-call 约束和 streaming 事件必须有明确关系。运行时，scheduler 为 draft lookahead 和 target verify 预留 token/KV，mask 让 target 只能看合法前缀，采样器在拒绝点做 residual sampling，allocator 释放未采用分支。自定义 kernel 还要处理 tree/chain mask、不同 batch 的 k、跨 block 的引用计数和随机状态。先用 target-only 做分布与质量基线，再测 acceptance、accepted tokens/s、TTFT、TPOT、P99、显存和 target-only 回退率。",
+      "detail": "结构化输出和 tool call 是最容易暴露适配漏洞的场景。grammar 约束必须作用于 token id 而不是仅比较解码文本，parser 需要识别专用边界 token。streaming 的 spec metrics 可能只出现在最终 usage chunk，n>1 时 per-request timing 可能不可归因。测试矩阵覆盖 greedy/probabilistic、temperature/top-p、JSON/grammar、reasoning、tool call、EOS、取消、重连、n>1、长上下文和 cache eviction。任何不兼容都应把当前 step 的 speculative width 设为 0，保持 target-only 输出。",
+      "probes": [
+        {
+          "question": "为什么 grammar 约束要看 token ID？【题库索引:pb88bc14286c47c6a70bc.json-5-0】",
+          "answer": "多个 token 序列可能解码成相同文本，parser 依赖专用边界 token 时只比较字符串会漏掉真实边界。draft 和 target 必须使用同一 tokenizer 约束。【题库索引:pb88bc14286c47c6a70bc.json-5-0】",
+          "interviewer_checks": "兼容契约、结构化输出、状态与回退",
+          "answer_route": "先列接口契约，再给测试矩阵和降级",
+          "detail": "追问覆盖框架接入的边界条件。"
+        },
+        {
+          "question": "n>1 为什么不返回可靠 per-request timing？【题库索引:pb88bc14286c47c6a70bc.json-5-1】",
+          "answer": "一个请求包含多条 generation stream，单个 timing 不能准确归因到整体。要用 server 聚合指标或逐序列 trace。【题库索引:pb88bc14286c47c6a70bc.json-5-1】",
+          "interviewer_checks": "兼容契约、结构化输出、状态与回退",
+          "answer_route": "先列接口契约，再给测试矩阵和降级",
+          "detail": "追问覆盖框架接入的边界条件。"
+        },
+        {
+          "question": "tool call 被拒绝后如何回收？【题库索引:pb88bc14286c47c6a70bc.json-5-2】",
+          "answer": "只保留符合 target 采样和 grammar 的前缀，释放被拒绝的 tool-call 分支，重新从 target 生成合法参数，不能把 draft 的 JSON 直接拼回去。【题库索引:pb88bc14286c47c6a70bc.json-5-2】",
+          "interviewer_checks": "兼容契约、结构化输出、状态与回退",
+          "answer_route": "先列接口契约，再给测试矩阵和降级",
+          "detail": "追问覆盖框架接入的边界条件。"
+        },
+        {
+          "question": "取消请求时 KV 怎么清理？【题库索引:pb88bc14286c47c6a70bc.json-5-3】",
+          "answer": "取消信号要传到 draft、verify、stream 和 allocator，释放 lookahead、分支和主序列引用，避免后续请求看到残留状态。【题库索引:pb88bc14286c47c6a70bc.json-5-3】",
+          "interviewer_checks": "兼容契约、结构化输出、状态与回退",
+          "answer_route": "先列接口契约，再给测试矩阵和降级",
+          "detail": "追问覆盖框架接入的边界条件。"
+        },
+        {
+          "question": "为什么要测试 reasoning 边界？【题库索引:pb88bc14286c47c6a70bc.json-5-4】",
+          "answer": "首个 token 可能是 reasoning 内容而非文本，grammar 约束和 TTFT/content TTFT 的测量点不同。speculation 不能提前发出错误的边界。【题库索引:pb88bc14286c47c6a70bc.json-5-4】",
+          "interviewer_checks": "兼容契约、结构化输出、状态与回退",
+          "answer_route": "先列接口契约，再给测试矩阵和降级",
+          "detail": "追问覆盖框架接入的边界条件。"
+        },
+        {
+          "question": "如何验证随机状态？【题库索引:pb88bc14286c47c6a70bc.json-5-5】",
+          "answer": "固定 seed 比较 target-only 与 speculative 的分布，检查每次接受/拒绝和 residual sample 消耗的随机数顺序，重试后不能重复或跳过状态。【题库索引:pb88bc14286c47c6a70bc.json-5-5】",
+          "interviewer_checks": "兼容契约、结构化输出、状态与回退",
+          "answer_route": "先列接口契约，再给测试矩阵和降级",
+          "detail": "追问覆盖框架接入的边界条件。"
+        },
+        {
+          "question": "长上下文下最容易 OOM 的地方？【题库索引:pb88bc14286c47c6a70bc.json-5-6】",
+          "answer": "draft KV、lookahead slots、tree metadata 和 target KV 同时增长。按上下文长度测峰值，并在容量不足时动态降 k。【题库索引:pb88bc14286c47c6a70bc.json-5-6】",
+          "interviewer_checks": "兼容契约、结构化输出、状态与回退",
+          "answer_route": "先列接口契约，再给测试矩阵和降级",
+          "detail": "追问覆盖框架接入的边界条件。"
+        },
+        {
+          "question": "cache eviction 会不会破坏 spec？【题库索引:pb88bc14286c47c6a70bc.json-5-7】",
+          "answer": "正在验证或接受路径引用的 block 不能被驱逐。只允许空闲、引用为零的分支进入淘汰。【题库索引:pb88bc14286c47c6a70bc.json-5-7】",
+          "interviewer_checks": "兼容契约、结构化输出、状态与回退",
+          "answer_route": "先列接口契约，再给测试矩阵和降级",
+          "detail": "追问覆盖框架接入的边界条件。"
+        },
+        {
+          "question": "stream metrics 为什么可能缺失？【题库索引:pb88bc14286c47c6a70bc.json-5-8】",
+          "answer": "vLLM 的 metrics 可能附在最终 usage chunk，需要 include_usage。客户端提前断流会拿不到最终字段，必须用服务端 counters 补充。【题库索引:pb88bc14286c47c6a70bc.json-5-8】",
+          "interviewer_checks": "兼容契约、结构化输出、状态与回退",
+          "answer_route": "先列接口契约，再给测试矩阵和降级",
+          "detail": "追问覆盖框架接入的边界条件。"
+        },
+        {
+          "question": "如何做最终回归矩阵？【题库索引:pb88bc14286c47c6a70bc.json-5-9】",
+          "answer": "按采样、约束、输出长度、并发、cache 状态和失败注入组合，比较文本/结构化输出、分布、accepted tokens/s、P99、显存和回退。【题库索引:pb88bc14286c47c6a70bc.json-5-9】",
+          "interviewer_checks": "兼容契约、结构化输出、状态与回退",
+          "answer_route": "先列接口契约，再给测试矩阵和降级",
+          "detail": "追问覆盖框架接入的边界条件。"
+        }
+      ],
+      "origins": [
+        "web:expert-074-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "接入投机解码前先定义一份兼容契约。draft 和 target 的 tokenizer/vocabulary、special token、position id/RoPE、dtype、KV layout、block size、采样参数、logits processor、EOS/stop、grammar/tool-call 约束和 streaming 事件必须有明确关系。运行时，scheduler 为 draft lookahead 和 target verify 预留 token/KV，mask 让 target 只能看合法前缀，采样器在拒绝点做 residual sampling，allocator 释放未采用分支。自定义 kernel 还要处理 tree/chain mask、不同 batch 的 k、跨 block 的引用计数和随机状态。先用 target-only 做分布与质量基线，再测 acceptance、accepted tokens/s、TTFT、TPOT、P99、显存和 target-only 回退率。"
+          },
+          {
+            "label": "原理链路",
+            "body": "结构化输出和 tool call 是最容易暴露适配漏洞的场景。grammar 约束必须作用于 token id 而不是仅比较解码文本，parser 需要识别专用边界 token。streaming 的 spec metrics 可能只出现在最终 usage chunk，n>1 时 per-request timing 可能不可归因。测试矩阵覆盖 greedy/probabilistic、temperature/top-p、JSON/grammar、reasoning、tool call、EOS、取消、重连、n>1、长上下文和 cache eviction。任何不兼容都应把当前 step 的 speculative width 设为 0，保持 target-only 输出。"
+          },
+          {
+            "label": "工程落地",
+            "body": "以 tokenizer、mask、KV、sampling、grammar、streaming 契约为主线。"
+          },
+          {
+            "label": "性能证据",
+            "body": "用 target-only、结构化输出、失败注入和 per-request/server metrics 验证。"
+          },
+          {
+            "label": "故障边界",
+            "body": "任何约束或资源不兼容都把当前 step 降为 target-only，并清理状态。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "先保证输出分布和协议正确，再追求 accepted tokens/s。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "inference",
+      "probe_subtype": "framework",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "vLLM per-request metrics",
+          "url": "https://docs.vllm.ai/en/latest/features/per_request_metrics/",
+          "summary": "说明 streaming metrics 的 final usage chunk、n>1 归因限制和 token throughput 字段。"
+        },
+        {
+          "title": "vLLM structured outputs",
+          "url": "https://docs.vllm.ai/en/stable/features/structured_outputs/",
+          "summary": "强调 grammar 边界应使用正确 token ID，不能只按相同文本推断工具/思考边界。"
+        },
+        {
+          "title": "vLLM speculative decoding",
+          "url": "https://docs.vllm.ai/en/stable/features/spec_decode/",
+          "summary": "说明方法选择、适用负载和基准方法。"
+        }
+      ]
+    }
+  ],
+  "references": [
+    [
+      "Leviathan 等 · 投机采样算法",
+      "https://proceedings.mlr.press/v202/leviathan23a.html"
+    ],
+    [
+      "EAGLE-2 · 动态草稿树",
+      "https://arxiv.org/abs/2406.16858"
+    ],
+    [
+      "vLLM · 投机解码配置",
+      "https://docs.vllm.ai/en/stable/features/speculative_decoding/"
+    ],
+    [
+      "SGLang · 草稿树参数",
+      "https://docs.sglang.ai/advanced_features/speculative_decoding.html"
+    ],
+    [
+      "面栈 · AI Infra vLLM 面经",
+      "https://mianstack.com/interview/mj-nc-2026-1345/?view=questions"
+    ],
+    [
+      "AI Infra Handbook · SGLang 面试题",
+      "https://ai-infra.cypggs.com/04-llmops/sglang/10-interview-questions"
+    ],
+    [
+      "vLLM Documentation",
+      "https://docs.vllm.ai/en/stable/"
+    ],
+    [
+      "SGLang Documentation",
+      "https://docs.sglang.ai/"
+    ],
+    [
+      "PyTorch · DTensor",
+      "https://docs.pytorch.org/docs/main/distributed/tensor.html"
+    ]
+  ]
+}

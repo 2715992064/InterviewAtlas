@@ -1,1 +1,1712 @@
-@site/data/infra/pdce3131a08d215be35d0.json
+{
+  "id": "point:pdce3131a08d215be35d0",
+  "title": "推理瓶颈与优化",
+  "questions": [
+    {
+      "prompt": "一个大模型服务准备上线，你怎样建立性能基线、定位瓶颈，再判断一次优化究竟值不值得上线？",
+      "title": "推理服务的瓶颈定位",
+      "probes": [
+        {
+          "question": "A 版本每秒完成 100 条，B 版本只能完成 90 条。什么情况下你反而会选 B？",
+          "answer": "如果 A 只有 70% 的请求同时满足首字和后续输出间隔的要求，有效吞吐就是每秒 70 条。B 虽然只完成 90 条，但有 95% 同时达标，有效吞吐是每秒 85.5 条。同样的机器和流量下，B 能给更多请求提供约定的体验。\n\n计算时要逐条判断成功和各项时延条件，再用达标数除以测试时长。不能把两个指标各自的达标率直接相乘，因为超时的可能是同一批请求。还要把被拒绝、超时退出和答非所问的请求单独列出来，防止某个版本只挑简单请求完成。",
+          "research_query": "site:docs.vllm.ai bench serve goodput service level objectives ttft tpot requests successful goodput requests per second",
+          "references": [
+            {
+              "title": "serve - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.32.0/cli/bench/serve/"
+            }
+          ]
+        },
+        {
+          "question": "固定 32 个并发压测一直正常，为什么真实流量每秒来 32 条时却排起了长队？",
+          "answer": "32 个并发表示任一时刻最多有 32 条在途请求。每完成一条再补一条，假设平均要 2 秒完成，稳定时实际只会发出约 16 条每秒。服务变慢时，压测端也自动放慢了发送。每秒到达 32 条则是另一种负载，前面的还没结束，新的照样会来。\n\n如果测的是业务能否承受每秒 32 条，就按到达时刻独立发请求，给客户端留够在途容量。对照计划发出数、实际发出数和每秒完成数。若到达持续高于完成，队列即使在短测试内尚未超时，也已经说明这档负载不可持续。",
+          "research_query": "site:docs.nvidia.com genai perf request rate concurrency load generator closed loop benchmark LLM request intervals | site:docs.nvidia.com AIPerf \"concurrency\" \"request rate\" closed-loop open-loop sending request",
+          "references": [
+            {
+              "title": "Command Line Options | NVIDIA AIPerf Documentation",
+              "url": "https://docs.nvidia.com/aiperf/reference/command-line-options"
+            }
+          ]
+        },
+        {
+          "question": "到达率从每秒 100 条提高到 200 条，GPU 利用率没动，吞吐也没动。先怀疑服务端还是压测机？",
+          "answer": "先检查设定的压力有没有真正到达服务端。对齐四个时间点，计划发出、客户端实际发出、网关收到、推理服务接收。如果请求在客户端已经越发越晚，就看连接池上限、流式响应解析、分词和写日志是否挤占了发请求的线程。若网关收到 200 条，服务只收到 100 条，则应查网关的排队或限速。\n\n我会用两台独立压测机各发一半流量，保持总到达过程和输入一致。若实际到达数和服务吞吐一起上升，原来测到的是单台压测机的上限。只有负载确实送到引擎又积压，才值得继续向下分析 GPU。",
+          "research_query": "site:docs.nvidia.com aiperf benchmarking client CPU bottleneck request scheduling delay client saturation metrics",
+          "references": [
+            {
+              "title": "AIPerf Metrics Reference | NVIDIA AIPerf Documentation",
+              "url": "https://docs.nvidia.com/aiperf/dev/reference/ai-perf-metrics-reference"
+            }
+          ]
+        },
+        {
+          "question": "拿同一段 8K 输入连跑十次，第二次开始快了十倍。怎么分清是编译预热，还是前缀缓存？",
+          "answer": "我会先用一批形状相同、开头内容不同的输入把模型和执行路径预热好。然后让两组请求交替进入，一组重复完全相同的前缀，另一组从第一个块开始就不同。两组的实际输入长度、输出长度和并发保持一致，同时记录命中的前缀长度和本轮真正计算的位置数。\n\n如果预热后两组都比首次快，但只有重复组的预填充量大幅下降，额外差距就来自前缀复用。再关掉前缀缓存或清空相关块复测一次。部署报告里应分开列冷启动、预热后的新请求和已有前缀的请求，否则十倍这个数字无法外推。",
+          "research_query": "site:docs.vllm.ai bench serve random prefix length cache warmup disable prefix caching repeated prompts input benchmarks | site:docs.vllm.ai automatic prefix caching APC reuse same prompt prefill decode time limitations",
+          "references": [
+            {
+              "title": "Automatic Prefix Caching - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/"
+            }
+          ]
+        },
+        {
+          "question": "性能报告说矩阵乘占 GPU 时间的 80%，同事建议直接换更快的 GEMM。你还想看什么？",
+          "answer": "先看分母。假设一次解码墙钟时间是 10 毫秒，GPU 真正在执行内核的时间合计只有 2 毫秒，矩阵乘占其中 80%，也就是 1.6 毫秒。即使矩阵乘快一倍，在没有重叠的理想条件下也只省 0.8 毫秒。剩下的大段空白可能更值得追。\n\n我会在时间线上把请求调度、输入准备、内核提交和 GPU 执行对起来。如果矩阵乘已经在等 CPU 提交下一批任务，可以先试复用缓冲或图重放。若 GPU 几乎一直忙、矩阵乘也确实位于关键路径，再拿实际矩阵形状逐项比较实现。",
+          "research_query": "site:docs.nvidia.com nsight systems CUDA timeline CPU gaps NVTX kernel profiling CUDA graphs inference",
+          "references": [
+            {
+              "title": "Best Practices for PyTorch CUDA Graphs — CUDA Graph Best Practices for PyTorch",
+              "url": "https://docs.nvidia.com/dl-cuda-graph/latest/torch-cuda-graph/best-practices.html"
+            }
+          ]
+        },
+        {
+          "question": "如果只有一张 Roofline 图，你怎样判断接下来该减少访存，还是换计算更快的内核？",
+          "answer": "先用该内核完成的浮点运算量除以穿过所选存储层的字节数，得到算术强度 I。简化上界为 `min(峰值算力, 带宽×I)`。例如可持续带宽是 2 TB/s，算术强度为 10 FLOP/字节，即便峰值算力有 300 TFLOP/s，带宽也只能支撑约 20 TFLOP/s。\n\n如果实测已经接近这条斜线，就优先通过复用、融合或更紧凑的布局减少字节。接近水平算力线时再考虑更合适的矩阵指令和分块。若实测远低于两条线，图本身无法解释原因，还要查并行度、指令依赖和同步等待。",
+          "research_query": "site:docs.nvidia.com nsight compute roofline memory throughput compute bound operational intensity attainable performance",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "在线短对话本来很流畅，一进来一篇 32K 的文档，所有人都停了一下。怎么验证是长预填充挡了路？",
+          "answer": "把正在生成的短请求逐次输出时间与那篇长文档的预填充区间放到同一条时间线上。若多个互不相关的短请求同时出现长间隔，且间隔覆盖大块预填充执行时间，就值得怀疑是这一轮计算占用过久。再把同样的长短请求按原时刻回放，只把长输入的单轮处理量限制得更小。\n\n这样调度器可以在处理长文档的过程中穿插已经开始的解码。如果短请求最长停顿下降而长文档首字等待上升，说明两者正在争用同一段计算时间。接着找一个两边都达标的块大小，同时确认没有因为分得太碎导致完成量下降。",
+          "research_query": "site:docs.vllm.ai chunked prefill max_num_batched_tokens scheduling prefill improves ITL TTFT tradeoff",
+          "references": [
+            {
+              "title": "Performance and Tuning — vLLM",
+              "url": "https://docs.vllm.ai/en/v0.4.2/models/performance.html"
+            }
+          ]
+        },
+        {
+          "question": "低精度版本更快，但两个版本生成的第一句话就不一样。怎么判断是正常分歧还是算错了？",
+          "answer": "我会先停掉自由采样，给两版同样的 token 序列，逐位置比较词表分数和排名。若两个最高分原本只差万分之一，很小的舍入变化就可能交换顺序。自由生成从这一词起收到的输入已经不同，拿整段文本逐字比较很难定位最早的数值差异。\n\n若在相同输入下差距突然变大，就从第一处偏离的层查起，看看归一化、指数运算或量化缩放是否出现溢出或严重截断。把怀疑的一段恢复高精度复测，确认错误是否随之消失。上线判断还应看真实任务，例如代码能否通过测试、抽取结果是否准确。",
+          "research_query": "site:docs.nvidia.com TensorRT accuracy considerations FP16 precision sensitive softmax validation accuracy quantization inference",
+          "references": [
+            {
+              "title": "Optimizing TensorRT Performance — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/11.5.1/performance/optimization.html"
+            }
+          ]
+        },
+        {
+          "question": "新内核只快了 3%，你会拿什么证据说服我这个改动真的有效？",
+          "answer": "先估计没改代码时的自然波动。用同一份请求记录在同一台机器反复跑旧版，完成预热后记录每轮耗时。如果旧版自己就能上下浮动 5%，仅凭一轮快了 3% 很难判断。接下来把两版按 A、B、B、A 的顺序交替跑，尽量抵消温度变化和后台负载随时间造成的偏差。\n\n我会按相同输入和相近时间配对比较，报告多轮差值的分布和置信区间。再核对新内核省掉的时间是否传到了用户请求上。如果只有特定的大矩阵形状能收益，就按线上这些形状的占比计算整体价值，避免把局部的 3% 宣传成全服务的提升。",
+          "research_query": "site:docs.nvidia.com benchmarking LLM inference measurement stable results performance variance warm up repeats percentile samples",
+          "references": [
+            {
+              "title": "perf_client — Triton Inference Server 2.3.0 documentation",
+              "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/archives/triton_inference_server_230/user-guide/docs/perf_client.html"
+            }
+          ]
+        },
+        {
+          "question": "新版本只接 5% 的流量，大盘几乎没动。现在能直接全量切过去吗？",
+          "answer": "先单独看新版本。假设旧版没有错误，新版出错率为 10%，它只接 5% 的请求，合并后大盘只上升 0.5 个百分点。长文本占比如果又很低，一个只在超长输入上触发的问题就更容易被平均值盖住。\n\n我会把同一时段、同样硬件和相近输入长度的旧版请求作为对照，分别看超时、错误、首字等待和回答质量。还要让两组实例承受相近的单机负载，否则新版本因为接得少，看起来总是更快。等重要的长短输入都积累了足够样本，确认差异符合上线目标，再逐步增加流量。",
+          "research_query": "site:sre.google/workbook canarying releases baseline control error rate representative users latency slow burn",
+          "references": [
+            {
+              "title": "Google SRE - Canary Release: Deployment Safety and Efficiency",
+              "url": "https://sre.google/workbook/canarying-releases/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com LLM inference benchmarking latency throughput time to first token profiler requests concurrency load performance OR site:docs.vllm.ai benchmark serve goodput | site:docs.vllm.ai bench serve goodput SLO TTFT TPOT e2el profile torch profiler inference",
+      "references": [
+        {
+          "title": "Parameters and Best Practices | NVIDIA NIM Benchmarking Documentation",
+          "url": "https://docs.nvidia.com/nim/benchmarking/llm/parameters"
+        },
+        {
+          "title": "Benchmarking LLM Inference at Scale with AIPerf | NVIDIA Dynamo Documentation",
+          "url": "https://docs.nvidia.com/dynamo/latest/digest/aiperf-benchmarking"
+        },
+        {
+          "title": "serve - vLLM",
+          "url": "https://docs.vllm.ai/en/v0.32.0/cli/bench/serve/"
+        }
+      ],
+      "spoken": "我会把上线目标说成一个能测的问题。例如用户希望半秒内看到第一个词，之后平均每个词不超过 40 毫秒。一台机器在满足这两个条件、回答质量不变的前提下，每秒能完成多少请求？这能避免把队列越积越长时的吞吐峰值当成可用容量。",
+      "detail": "基线要能复现真实流量。我会保留输入和输出长度的联合分布、到达间隔和重复前缀，先跑单请求，再逐步增加到达率。假设单请求首字 200 毫秒，高负载变成 900 毫秒，其中 650 毫秒在排队，那就先查调度和容量。若单条长输入本来就要 900 毫秒，则沿预填充时间线找耗时最长的计算或搬运。\n\n有了判断就选一项能验证它的改动。比如怀疑长输入挡住了在途短请求，就固定同一份到达记录，只改变预填充的分块预算。检查短请求的停顿是否缩短，长请求的首字有没有超标，再统计两类达标的完成数。最后用小比例真实流量复核，保留旧配置作对照。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q41020"
+      ]
+    },
+    {
+      "prompt": "同一套推理服务昨天还很快，今天用户说慢了一倍。怎么定位变化发生在哪一段？优化后仍比基准慢，该如何解释？",
+      "title": "线上推理变慢的排查",
+      "probes": [
+        {
+          "question": "网关记录的首包只要 80 毫秒，用户却等了一秒才看到字。这两个时间里到底少了哪一段？",
+          "answer": "先看首包里是什么。流式接口可能先返回 HTTP 响应头、角色标记或空事件，模型生成的第一个非空文本片段稍后才到。用户还要等客户端解析和渲染。把这几个时刻都叫“首字”会让看板和实际感受相差很大。\n\n我会选一条请求，记录网关第一次收到有效内容、第一次向下游写出有效内容、客户端解析出文本和界面绘制的时刻。若网关很早就发了空事件，一秒后才收到文本，应该继续向上游查。如果文本早就到达客户端，却到下一次界面刷新才显示，就应该查客户端的刷新策略。",
+          "research_query": "site:docs.nvidia.com AIPerf TTFT first non-empty content streaming response time latency output tokens measurement",
+          "references": [
+            {
+              "title": "AIPerf Metrics Reference | NVIDIA AIPerf Documentation",
+              "url": "https://docs.nvidia.com/aiperf/dev/reference/ai-perf-metrics-reference"
+            }
+          ]
+        },
+        {
+          "question": "直连模型时每 30 毫秒出几个字，走 Nginx 后每隔两秒一起出来一大段。怎么做一个最小验证？",
+          "answer": "我会发两条内容相同的流式请求，一条直连上游，另一条走代理。客户端使用不自行攒包的读取方式，按接收时间打印每个完整事件。先确认上游确实在持续写出，排除只是终端或客户端批量显示。\n\n接着只对测试的流式路径临时关闭 `proxy_buffering`，或者由上游返回 `X-Accel-Buffering: no`，并确认代理没有忽略这个头。若首包后的间隔恢复而引擎时间没变，问题就落在响应缓冲。还应检查前置网关和压缩中间件是否继续聚合小块，避免误把一次代理配置变化归为模型提速。",
+          "research_query": "site:nginx.org proxy_buffering off X-Accel-Buffering streaming proxied server response data immediately",
+          "references": [
+            {
+              "title": "Module ngx_http_proxy_module",
+              "url": "https://nginx.org/en/docs/http/ngx_http_proxy_module.html"
+            }
+          ]
+        },
+        {
+          "question": "昨天和今天的平均输入都是 2K，为什么还要按长度重新分组？",
+          "answer": "平均长度相同，长尾可以差很多。昨天每条都是 2,048 个位置，今天 90% 是 1,024，另外 10% 是 11,264，平均仍然是 2,048。对于稠密注意力，预填充的有效配对数接近长度平方的一半。今天这部分平均工作量大约是昨天的 3.25 倍，长请求还可能让同批短请求一起等。\n\n我会把输入长度和实际输出长度交叉分组，比较每组的首字时间和生成间隔。再用昨天各组的流量比例加权今天的组内平均耗时。如果按旧比例算出来接近昨天，首先要解释流量结构变化。如果相同组也慢，再找实现或资源变化。",
+          "research_query": "site:docs.nvidia.com LLM benchmarking ISL OSL sequence length latency TTFT decode input output workload distribution",
+          "references": [
+            {
+              "title": "Parameters and Best Practices | NVIDIA NIM Benchmarking Documentation",
+              "url": "https://docs.nvidia.com/nim/benchmarking/llm/parameters"
+            }
+          ]
+        },
+        {
+          "question": "只改了聊天模板，为什么模型权重和硬件都没动，首字就慢了一截？",
+          "answer": "我会取同一段原始消息，在两个版本里分别跑到送进模型的 token 编号为止。先比较总长度，再找第一个不相同的位置。新版可能重复附加整段工具说明，或先渲染出带特殊标记的文本，分词时又额外加了一遍起始标记。人眼看到的最后一句相同，模型实际处理的序列可能长了很多。\n\n如果长度只差几个词，也可能是原来固定的开头被插入了动态日期，导致跨请求前缀复用减少。把旧版生成的 token 直接送到新版引擎，若首字恢复，再分别测模板渲染时间和未命中位置数，就能区分 CPU 开销与额外的预填充。",
+          "research_query": "site:huggingface.co/docs/transformers chat templating add_generation_prompt duplicated special tokens tokenizer formatting latency",
+          "references": [
+            {
+              "title": "Chat templates · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/chat_templating"
+            }
+          ]
+        },
+        {
+          "question": "慢请求只发生在扩容后的新实例，几分钟后自己好了。除了权重加载，你还会查什么？",
+          "answer": "先把实例生命周期和流量接入时间对齐。权重到位后，运行时还可能初始化通信组、申请缓存、编译图或为不同批量准备 CUDA Graph。若第一次遇到某种形状才慢，重复同样形状很快，而内容换掉以后依旧快，就更像一次性的执行路径准备。若只对重复内容快，再查前缀缓存。\n\n我会在隔离实例上用几种真实形状预热，记录各阶段的结束时间，再让相同流量进入。必要时可用 vLLM 的 `--enforce-eager` 做诊断对照，随后分开关掉编译或图执行来定位。这个开关本身也会改变稳态性能，所以不能直接把排查结果当作长期配置。",
+          "research_query": "site:docs.vllm.ai torch compile troubleshooting cuda graphs batch sizes eager warmup compilation time vllm performance",
+          "references": [
+            {
+              "title": "How to debug the vLLM-torch.compile integration - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/design/debug_vllm_compile/"
+            }
+          ]
+        },
+        {
+          "question": "同型号的八张卡里只有一张跑得慢，利用率还一直是 99%。这能排除硬件问题吗？",
+          "answer": "利用率高只能说明采样窗口里很长时间有任务在执行。假设某张卡因为功耗或温度限制降频，同样的内核需要更久才做完，它完全可以一直处于忙碌状态。我会在同一时段对齐各卡的实际核心频率、显存频率、功耗、温度和时钟限制原因，并比较相同形状内核的耗时。\n\n再用相同输入在两张卡上分别跑单卡基准，确认差异是否跟着设备走。如果单卡耗时接近，组起来才有慢卡，就要查它承担的分片、邻接链路或共享资源。仅凭利用率无法区分低频执行、额外工作和通信等待。",
+          "research_query": "site:docs.nvidia.com nvidia-smi clocks event reasons power thermal slowdown GPU utilization temperature profiling",
+          "references": [
+            {
+              "title": "NVIDIA SMI · 时钟、温度与功耗限制原因",
+              "url": "https://docs.nvidia.com/deploy/nvidia-smi/index.html"
+            }
+          ]
+        },
+        {
+          "question": "四卡推理里有三张卡的 AllReduce 都变长了，唯独第四张很短。是不是那三张卡的网络都慢了？",
+          "answer": "也可能第四张卡最晚到。假设前三张在第 2 毫秒进入集合通信，第四张到第 7 毫秒才到，四张都在第 8 毫秒附近完成。前三张看起来各花了 6 毫秒，第四张只花了 1 毫秒，差出来的 5 毫秒很可能来自等待慢进程。\n\n要把同一轮、同一通信组、相同消息大小的操作对齐，看各卡进入前最后一个计算内核和主机提交时刻。若大家到达时间接近，完成时间仍普遍增加，再去测这些卡之间的链路带宽。把所有通信内核时长相加，会把同一段等待重复算很多次。",
+          "research_query": "site:docs.nvidia.com nsight systems NCCL collective late arrival rank straggler timeline waiting compute",
+          "references": [
+            {
+              "title": "Nsight Systems analysis pitfalls — Megatron Bridge",
+              "url": "https://docs.nvidia.com/nemo/megatron-bridge/nightly/skills/nemo-mbridge-perf-nsys-analysis/references/pitfalls.html"
+            }
+          ]
+        },
+        {
+          "question": "Triton 面板的 `nv_inference_queue_duration_us` 从 200 万涨到 300 万，能说每条请求多等了一秒吗？",
+          "answer": "这个值是累计排队微秒数，两个采样点相差 100 万微秒，表示这段时间里相关请求累计多记了 1 秒的排队时间。假设同一口径下有 200 个请求完成，每个请求平均排队是 5 毫秒。要说比之前多等了多久，还得拿上一窗口的平均值来比较。\n\n计算时我会用相同模型、版本和实例范围内的队列耗时增量除以匹配的请求数增量，注意批次执行次数和请求数可能不同。如果有响应缓存或失败请求，还要先核实分子分母覆盖的是哪些请求。累计量能算整体均值，要找尾部则需要分布或单条跟踪。",
+          "research_query": "site:docs.nvidia.com triton inference server metrics queue duration compute input infer output request latency pending request count dynamic batching",
+          "references": [
+            {
+              "title": "Metrics — NVIDIA Triton Inference Server",
+              "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/user_guide/metrics.html"
+            }
+          ]
+        },
+        {
+          "question": "`trtexec` 报的 GPU Compute Time 是 4 毫秒，线上一次调用却要 11 毫秒。你怎样解释多出的 7 毫秒？",
+          "answer": "先限定为同一个引擎的一次执行，匹配输入形状、精度、批量和优化配置。GPU Compute Time 计的是设备计算，线上调用还可能包括等待可用执行上下文、准备输入、主机与设备之间的传输、同步以及后处理。若线上一次请求触发多次引擎执行，就得先数清次数。\n\n我会把相同输入直接交给在线进程里的引擎，分别测设备事件时间和主机端总时间。若设备仍是 4 毫秒，逐段找新增等待。若设备本身已经变成 8 毫秒，就先查实际选中的形状配置、并发干扰与时钟。异步传输和计算会重叠，解释差距时只计真正延后完成的部分。",
+          "research_query": "site:docs.nvidia.com TensorRT benchmarking trtexec enqueue time throughput H2D D2H gpu compute time noDataTransfers comparison",
+          "references": [
+            {
+              "title": "Hardware/Software Environment for Performance Measurements — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/10.x.x/performance/hw-sw-environment.html"
+            }
+          ]
+        },
+        {
+          "question": "一开 profiler，原来偶发的停顿就消失了。没有那条慢请求的完整时间线，还能怎么查？",
+          "answer": "采集本身会改变线程调度和并发关系，记录调用栈、张量形状和内存还可能延长对象寿命。一次带分析器的运行没有复现，只能说明在这组条件下没看到停顿。先保留轻量时间戳，持续记录入队、出队、每轮输出和相关资源事件，给慢请求留下前后几秒的上下文。\n\n根据这些记录缩小复现条件，比如只在某个批量跨过边界、刚好发生回迁时出现。再用短时间采样，先看 CPU 和设备活动，需要时才加调用栈或形状。找到改动后，回到未开启重型采集的版本，重复原来的请求到达过程，观察异常间隔是否真的减少。",
+          "research_query": "site:docs.pytorch.org profiler schedule wait warmup active record_shapes overhead with_stack profiling memory performance",
+          "references": [
+            {
+              "title": "torch.profiler — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/profiler"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com Triton trace request queue compute input output timestamp trace summary latency server | site:docs.vllm.ai metrics end to end latency request queue prefill decode time TTFT timestamps streaming",
+      "references": [
+        {
+          "title": "Triton Server Trace — NVIDIA Triton Inference Server",
+          "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/archives/triton-inference-server-2750/user-guide/docs/user_guide/trace.html"
+        },
+        {
+          "title": "Metrics - vLLM",
+          "url": "https://docs.vllm.ai/en/latest/design/metrics/"
+        }
+      ],
+      "spoken": "我先问清“慢一倍”指的是等第一个字的时间、生成过程中两次输出的间隔，还是整条回答结束的时间。比如生成速度没变，但回答从 200 个词变成 400 个，用户等到结束的时间就接近翻倍。先按输入长度、输出长度和并发找出昨天与今天可比的请求。",
+      "detail": "再沿同一条请求对齐客户端发出、网关收到、引擎入队、首次调度、首个输出和最后一个输出。假如首字从 300 毫秒增至 600 毫秒，排队只多了 20 毫秒，模型执行也差不多，剩下 280 毫秒就应去查进入引擎以前的分词、检索，或者首包发出以后的代理缓冲。挑一条慢请求绕过网关重放，可以直接验证这项判断。\n\n和公开基准仍有差距时，我会把比较范围对齐，从同一模型、同一输入的设备执行开始，逐步加回在线调度、协议和流量分布。每多加一段就量一次差值。能稳定复现的部分给出证据，其余差值继续定位，避免把所有损耗都归给硬件。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q54634",
+        "local:GQ0535"
+      ]
+    },
+    {
+      "prompt": "给你一份 Transformer 配置，怎样估算参数量、FLOPs、训练显存、推理访存和模型 FLOPs 利用率（MFU）？",
+      "title": "从模型配置估算计算、显存与 MFU",
+      "probes": [
+        {
+          "question": "换成 32 个查询头、8 个 KV 头和 SwiGLU，为什么每层 `12d²` 这条经验公式就不能照用了？",
+          "answer": "假设查询总宽度仍为 d，每个 KV 头和查询头等宽，那么 K 和 V 的输出宽度各为 d/4。Q 与输出投影各 d²，K、V 各 d²/4，合起来是 2.5d²。SwiGLU 有两套从 d 到 f 的投影，一路提供门控，一路提供内容，逐元素相乘后再从 f 降回 d，总共 3df。\n\n所以每层应算 `2.5d²+3df`。例如 d=4096、f=11008，注意力是 41,943,040 个参数，前馈是 135,266,304 个。碰到并行实现时还要确认配置里的 f 是全层宽度还是本卡宽度，否则会把分片数量再乘一遍。",
+          "research_query": "site:jax-ml.github.io scaling book transformer grouped query attention Q K V weights MLP gated SwiGLU parameter count",
+          "references": [
+            {
+              "title": "Training LLaMA 3 on TPUs | How To Scale Your Model",
+              "url": "https://jax-ml.github.io/scaling-book/applied-training/"
+            }
+          ]
+        },
+        {
+          "question": "输入词嵌入和输出词表共享权重，参数量少了一份，输出 logits 的计算也能省一半吗？",
+          "answer": "共享的是一块 `[V,d]` 的存储。输入时，每个 token 用编号查出一行向量。输出时，最后的隐藏向量要和整张词表的各行做点积，得到每个候选词的分数。两处虽然读同一张表，计算方式完全不同，不能把查表得到的一行拿来代替对全部候选打分。\n\n在 V=32000、d=4096 的例子里，绑定权重少存 131,072,000 个参数，BF16 约省 250 MiB。每个需要完整词表分数的位置仍要约 `2×32000×4096` 次浮点运算。估参数时去重，估计算时则按执行的操作和位置个数分别计数。",
+          "research_query": "site:arxiv.org tying word vectors word embeddings output weights using output embedding improve language models Press Wolf",
+          "references": [
+            {
+              "title": "Using the Output Embedding to Improve Language Models",
+              "url": "https://arxiv.org/abs/1608.05859"
+            }
+          ]
+        },
+        {
+          "question": "训练一个 token 为什么常按 `6P` 估？反向的四倍参数量是怎么来的？",
+          "answer": "看一个线性层 `Y=XW`。如果 X 有 N 行、输入宽度 d、输出宽度 f，W 就有 `P=df` 个参数。前向有 Nf 个输出元素，每个做 d 次乘加，总计约 `2Ndf` 次运算。给定输出梯度 G，反向要算 `dX=GWᵀ` 和 `dW=XᵀG`，这两次矩阵乘各自又是 `2Ndf`。\n\n三项加起来是 `6NP`，除以位置数 N 就是 `6P`。这个近似针对每个位置都使用、且两条梯度路径都需要的稠密矩阵。若冻结某层权重，它可能仍需把梯度传给前层，却不再计算 dW。注意力内部的位置配对和重算也要另外说明。",
+          "research_query": "site:jax-ml.github.io transformers backward FLOPs multiply 6ND training forward gradient 2 matrix multiplication",
+          "references": [
+            {
+              "title": "All the Transformer Math You Need to Know | How To Scale Your Model",
+              "url": "https://jax-ml.github.io/scaling-book/transformers/"
+            }
+          ]
+        },
+        {
+          "question": "上下文从 2K 拉到 32K，仍按每个 token 做 `6P` 次计算来报 MFU，会漏掉多少？",
+          "answer": "长度为 T 的因果序列有 `T(T+1)/2` 个有效位置对。每对把所有头加起来，QK 点积和按权重累加 V 各需约 2d 次运算。前向乘三估训练，再除以 T 得到每个 token 额外的 `6Ld(T+1)` 次运算，L 是层数。这里按跳过被遮挡区域的算法口径估算。\n\n取 32 层、d=4096，T=2048 时增加约 16.1 亿次，只相当于前面 394.4 亿的 4%。T=32768 时增加约 257.7 亿次，已达基础项的约 65%。所以比较不同长度的 MFU，要写清是否计入因果注意力，不能只报参数规模和吞吐。",
+          "research_query": "site:jax-ml.github.io causal attention flops length T 6 batch heads quadratic training causal mask",
+          "references": [
+            {
+              "title": "All the Transformer Math You Need to Know | How To Scale Your Model",
+              "url": "https://jax-ml.github.io/scaling-book/transformers/"
+            }
+          ]
+        },
+        {
+          "question": "都说是 BF16 加 Adam，为什么有人报 16 字节一个参数，有人报 18 字节？",
+          "answer": "先问主梯度按什么精度累积。若模型参数和梯度都是 BF16，各 2 字节，再加一份 FP32 主权重 4 字节、两个 FP32 动量共 8 字节，总共 16。若把主梯度换成 FP32，梯度项变成 4，合计就是 18。仅这两字节差异，对 65.74 亿参数就相差约 12.24 GiB。\n\n还得看低精度梯度与主梯度是分阶段复用，还是在某段时间同时驻留。若优化器直接用高精度分片更新，单卡也未必常驻完整主权重。最有说服力的是按训练步骤列出实际存活的张量、数据类型和分片份额，再求峰值。",
+          "research_query": "site:docs.nvidia.com megatron distributed optimizer theoretical memory costs bytes per parameter fp16 bf16 gradients 18 16",
+          "references": [
+            {
+              "title": "Distributed Optimizer | Megatron Core",
+              "url": "https://docs.nvidia.com/megatron/dist-optimizer"
+            }
+          ]
+        },
+        {
+          "question": "模型状态已经分到 8 张卡上了，为什么把序列长度翻倍后还是在反向开始前爆显存？",
+          "answer": "切分参数和优化器并不会自动按同样比例切分激活。举例说，本卡微批 2 条、长度 8,192、隐藏宽度 4,096，一个 BF16 的 `[B,T,d]` 张量就有 128 MiB。如果 32 层各留一份，单这一类就有 4 GiB，长度翻倍后变成 8 GiB。前馈中间结果通常更宽，逐层累积到前向末尾就可能超过预算。\n\n我会看峰值时仍被反向引用的张量。若主要来自几个前馈块，可以在这些块上使用激活检查点，保留必要输入，反向再重算内部结果。若峰值来自突然展开的注意力方阵或分片参数聚合，就要换相应的处理办法。",
+          "research_query": "site:docs.pytorch.org checkpoint recompute training memory activations tradeoff time non reentrant early stopping tensors",
+          "references": [
+            {
+              "title": "torch.utils.checkpoint — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/utils/checkpoint.html"
+            }
+          ]
+        },
+        {
+          "question": "开启重算以后，GPU 执行的浮点运算更多，为什么 MFU 反而可能下降？",
+          "answer": "MFU 的分子是单位时间内完成有效训练所需的模型运算量。假设每个训练步的必要计算是 100 个单位，原来用 1 秒。开启检查点以后多做 30 个单位，整步变成 1.2 秒。模型有效运算速率从 100 降到约 83.3，实际硬件运算速率却可能从 100 升到约 108.3。\n\nPaLM 报告里把包含重算的硬件 FLOPs 利用率与 MFU 分开，就是为了让不同显存策略可以比较。重算仍有可能让 MFU 提升，例如它释放显存后允许更大的微批，矩阵效率和通信重叠改善，最后有效 token 吞吐反而更高。",
+          "research_query": "site:arxiv.org PaLM MFU HFU rematerialization hardware FLOPs utilization recomputation 2204.02311",
+          "references": [
+            {
+              "title": "PaLM 附录 · MFU、HFU 和激活重算",
+              "url": "https://arxiv.org/pdf/2204.02311"
+            }
+          ]
+        },
+        {
+          "question": "如果这张卡持续读带宽是 2 TiB/s，刚才那个 8K 上下文的模型，单请求每秒最多能出多少个词？",
+          "answer": "沿用每步读 12.24 GiB 权重、4 GiB 历史的假设，一步主要读取量约 16.24 GiB。`2 TiB/s=2048 GiB/s`，除一下得到每步至少约 7.93 毫秒。普通自回归每步产一个 token，对应大约 126 token/s 的带宽上界。\n\n这个估计假设每份数据只从显存读一次，且带宽始终可用。实际可能还有写回、反量化、通信和采样开销。若实测明显高于 126，我会先核对是不是把整个批次的输出算到了单条请求上，再看有没有使用更低位的权重、滑动窗口或一次接受多个词的投机解码。",
+          "research_query": "site:jax-ml.github.io scaling book inference weight kv cache bandwidth decode steps lower bound throughput",
+          "references": [
+            {
+              "title": "Serving LLaMA 3-70B on TPUs | How To Scale Your Model",
+              "url": "https://jax-ml.github.io/scaling-book/applied-inference/"
+            }
+          ]
+        },
+        {
+          "question": "换成 MoE，标称总参数 671B、每个 token 激活 37B，估显存和 FLOPs 分别用哪个？",
+          "answer": "这是 DeepSeek-V3 报告中的两个不同统计量。若全体权重常驻，整个集群要按 671B 乘实际存储位宽，再考虑量化系数和副本。单个 token 只经过共享部分和路由选中的少数专家，估算该词的主要矩阵计算量时，应从 37B 这个激活规模出发，再补注意力与路由等开销。\n\n批量解码的访存还得单算。不同 token 可能选到相同专家，权重可以复用，也可能把大量不同专家都叫起来。此时要看一轮实际访问了哪些专家、它们分布在哪些卡上，尤其是负载最重的那张卡。不能只拿 37B 乘一次就代表全批读取。",
+          "research_query": "site:arxiv.org DeepSeek V3 activated parameters total parameters MoE 37B 671B per token",
+          "references": [
+            {
+              "title": "DeepSeek-V3 Technical Report",
+              "url": "https://arxiv.org/abs/2412.19437"
+            }
+          ]
+        },
+        {
+          "question": "同事算出 MFU 超过 100%，他用的是 64 张卡，TP=4、PP=2。你先查哪个乘数？",
+          "answer": "先看有效 token 是否把参与同一份样本计算的设备重复算进去了。假设只有数据、张量和流水线三种并行，数据并行度为 `64/(4×2)=8`。每个数据副本一次处理 2 条序列，累积 4 次再更新，全局批量是 `2×4×8=64` 条。若直接乘 64 张卡，就会把分子放大 8 倍。\n\n再把实际非填充位置数除以完整训练步耗时，确认没有拿单个微批的时间去除整步工作量。分母用 64 张卡对应计算精度下的总峰值，核对有没有混用稀疏峰值、单卡峰值和整机峰值。最后统一乘加算一次还是两次的口径。",
+          "research_query": "site:docs.nvidia.com megatron global batch size data parallel gradient accumulation micro batch size pipeline tensor parallel training tokens",
+          "references": [
+            {
+              "title": "Batching — NVIDIA NeMo Framework User Guide",
+              "url": "https://docs.nvidia.com/nemo-framework/user-guide/24.12/nemotoolkit/nlp/nemo_megatron/batching.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:jax-ml.github.io scaling book transformer training parameter count attention FLOPs 6 P MFU inference HBM | site:arxiv.org \"model FLOPs utilization\" PaLM 6N training MFU denominator peak | site:docs.nvidia.com Megatron mixed precision training 16 bytes per parameter optimizer gradients master weights",
+      "references": [
+        {
+          "title": "All the Transformer Math You Need to Know | How To Scale Your Model",
+          "url": "https://jax-ml.github.io/scaling-book/transformers/"
+        },
+        {
+          "title": "How to Parallelize a Transformer for Training | How To Scale Your Model",
+          "url": "https://jax-ml.github.io/scaling-book/training/"
+        },
+        {
+          "title": "PaLM 论文 · 模型 FLOPs 利用率的定义",
+          "url": "https://arxiv.org/pdf/2204.02311"
+        },
+        {
+          "title": "Distributed Optimizer | Megatron Core",
+          "url": "https://docs.nvidia.com/megatron/dist-optimizer"
+        },
+        {
+          "title": "Efficiently Scaling Transformer Inference",
+          "url": "https://arxiv.org/abs/2211.05102"
+        }
+      ],
+      "spoken": "以 32 层、隐藏宽度 d=4096、词表 V=32000 的稠密解码器为例。假设标准多头注意力、两层前馈中间宽度 4d、输入输出词表共享权重。每层 Q、K、V、输出四个投影合计 4d²，前馈升维和降维再加 8d²。忽略偏置与归一化，`P = 32×12d² + Vd ≈ 65.74 亿`。",
+      "detail": "按一次乘加计 2 次浮点运算，密集权重每个 token 前向约 `2P`，训练再算输入梯度和权重梯度，约 `6P = 394.4 亿` 次。这里略去了与序列长度相关的注意力配对计算。若实测全机每秒处理 2 万个有效 token，对应精度的整机峰值为 2 PFLOP/s，按这个简化口径 `MFU = 6P×20000/(2×10¹⁵) ≈ 39.4%`。\n\n假设训练同时保存两字节参数、两字节梯度、四字节主权重和两个四字节 Adam 状态，合计 16 字节/参数，未分片约 98 GiB，还要加激活和临时空间。单条 BF16 解码如果每步把所有权重读一遍，约读 12.24 GiB。每个历史位置的 K/V 另占 `2×32×4096×2=512 KiB`，8,192 个历史位置要再读约 4 GiB。两项相加才是这一假设下单步主要的读取量。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0828"
+      ]
+    },
+    {
+      "prompt": "同一模型做预填充和逐词解码时，瓶颈为什么常常不同？两个阶段各该怎么优化？",
+      "title": "预填充与解码的优化选择",
+      "probes": [
+        {
+          "question": "如果这批请求每条都只有十几个输入词，预填充还一定受算力限制吗？",
+          "answer": "未必。设一个 BF16 线性层包含 P 个权重，处理 M 行输入约做 `2MP` 次运算，若权重读一遍就是 `2P` 字节。先忽略激活读写，算术强度近似 M。一个 16 词的请求单独运行，只有约 16 FLOP/字节。如果设备的算力与带宽之比远高于这个数，就很难把计算单元喂饱。\n\n如果等待时间允许，可以把多条短提示拼成一个批次，增加同一层实际处理的有效行数。要观察的是拼批后节省的执行时间能否覆盖额外等待。在线请求到达很稀疏时，单纯为了追求大矩阵等太久，用户看到的首字反而更晚。",
+          "research_query": "site:jax-ml.github.io scaling book inference prefill small prompts bandwidth bound batch FLOP byte weight reuse",
+          "references": [
+            {
+              "title": "All About Transformer Inference | How To Scale Your Model",
+              "url": "https://jax-ml.github.io/scaling-book/inference/"
+            }
+          ]
+        },
+        {
+          "question": "预填充已经算了所有位置，生成第一个词时还需要把每个位置都投影到十几万维的词表上吗？",
+          "answer": "普通续写只需要最后一个有效位置的下一词分布。前面的输入仍然要穿过注意力层，为后续位置提供 K/V，但最终的词表投影可以先选出要采样的隐藏向量再做。若长度 8,192、词表 131,072，仅保存完整 BF16 logits 就要 2 GiB，只算一行则是 256 KiB。\n\n部分 Transformers 模型提供 `logits_to_keep` 控制这一点。若服务还要返回提示词逐位置的对数概率，或者要一次给多个候选位置打分，就得保留相应的行。批量右填充时也要按真实末尾取隐藏向量，否则节省了计算却在错误位置采样。",
+          "research_query": "site:docs.vllm.ai logits processor selected_token_indices only last prompt token compute logits prompt_logprobs prefill | site:huggingface.co/docs/transformers llama logits_to_keep last token long sequences memory",
+          "references": [
+            {
+              "title": "Llama · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/v5.23.0/en/model_doc/llama"
+            }
+          ]
+        },
+        {
+          "question": "把正在解码的请求塞进同一轮预填充，两个阶段的张量长度不一样，怎么一起算？",
+          "answer": "线性层只关心输入最后一维的宽度，来自不同请求的有效行可以拼到一起。例如一个 512 词的预填充块，加 32 个正在解码的请求，每个再贡献一行，投影层就能处理一个 544 行的矩阵。这样已载入的权重可以给更多行使用，解码请求也不用一直等到整篇长文算完。\n\n注意力层必须保留序列边界。预填充部分用各自的因果范围，解码部分按各请求的块表读取自己的历史。算完再按原来的位置映射取回需要的输出。SARATHI 利用的就是这种组合机会，实际还要限制预填充块大小，免得单轮时间过长。",
+          "research_query": "site:arxiv.org Sarathi Serve chunked prefill stall free scheduling piggyback decodes compute saturation chunk size",
+          "references": [
+            {
+              "title": "SARATHI: Efficient LLM Inference by Piggybacking Decodes with Chunked Prefills",
+              "url": "https://arxiv.org/abs/2308.16369"
+            }
+          ]
+        },
+        {
+          "question": "一个批里四条请求分别还剩 1、2、3、100 个词。连续批处理比等整批结束再换人好在哪里？",
+          "answer": "如果始终维持四条固定槽位，等最慢那条生成完才接新请求，100 轮共有 400 个槽位机会，原四条只产生 106 个词。即使实现能跳过已结束序列的计算，后面大部分时间也只剩一条在使用权重，矩阵乘很小。\n\n按迭代调度时，第一轮结束就能释放第一条的位置，再把已就绪的请求放进来。随后两轮继续补人。这样不需要预知每条请求最终会生成多少词。能否填满还取决于有没有等待请求、它们是否完成预填充，以及剩余 KV 页是否足够，所以不能把 `400/106` 直接说成实测加速比。",
+          "research_query": "site:usenix.org Orca iteration level scheduling selective batching attention non attention autoregressive serving",
+          "references": [
+            {
+              "title": "Orca · 逐迭代调度与选择性批处理",
+              "url": "https://www.usenix.org/system/files/osdi22-yu.pdf#page=3"
+            }
+          ]
+        },
+        {
+          "question": "每步都有请求结束或加入，张量形状一直在变，CUDA Graph 怎么还能用于解码？",
+          "answer": "可以提前为几种常用规模准备固定形状和地址的输入缓冲，分别捕获执行图。比如本轮 27 条序列，拿能容纳 32 条的图，把有效 token、位置和页表写到相应缓冲，另外 5 个槽正确屏蔽。下一步用户换了，只要形状和执行路径仍满足条件，就能更新内容后继续重放。\n\n这样省掉的是 CPU 逐个提交小内核的开销。若真实请求常落在两个档位之间，补齐产生的无效计算也会增多。遇到不能捕获的注意力实现或输入跨度大的混合批次，还可以只捕获稳定片段，把动态部分留给普通执行。",
+          "research_query": "site:docs.vllm.ai CUDA graphs decode only capture padding sizes mixed batch full piecewise graph replay",
+          "references": [
+            {
+              "title": "CUDA Graphs - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/design/cuda_graphs/"
+            }
+          ]
+        },
+        {
+          "question": "解码每轮都得读大模型权重，能不能让读一次权重多产几个词？草稿模型要多快才赚？",
+          "answer": "可以让便宜的草稿模型连续提出几个候选，再由目标模型在一次前向中验证多个位置。标准投机采样按目标与草稿的概率关系决定接受到哪里，遇到拒绝还需要按校正分布补一个词。这样有机会在保持目标分布的同时减少昂贵的串行前向次数。\n\n例如普通解码每词 10 毫秒，一轮草稿用 4 毫秒、验证和修正用 14 毫秒，那么平均每轮要确认超过 `18/10=1.8` 个输出词才有收益。如果经常第一个词就被拒绝，或者大批量下验证更多位置已经很贵，增加草稿长度反倒会拖慢。",
+          "research_query": "site:arxiv.org speculative decoding expected number tokens speedup draft model acceptance sampling Leviathan exact distribution",
+          "references": [
+            {
+              "title": "Fast Inference from Transformers via Speculative Decoding",
+              "url": "https://arxiv.org/abs/2211.17192"
+            }
+          ]
+        },
+        {
+          "question": "预填充和解码可以混在一起算，那什么时候值得把它们拆到两组机器？",
+          "answer": "混合部署在负载较低时很方便，两种工作可以共享一份权重和一批设备。若长文档持续涌入，即使切小预填充块，短请求仍频繁错过输出间隔目标，或者两阶段需要的并行方案差异很大，分离才开始有吸引力。预填充组可以专门追求大批计算效率，解码组则围绕稳定的单步时间配置资源。\n\n代价是多一份权重、两段排队和一次 K/V 交接。如果单条要搬 4 GiB，链路实际能传 40 GiB/s，单向就要约 100 毫秒。我会比较这段暴露出来的时间与原本消除的互相阻塞，再看相同设备总数下能多服务几条达标请求。",
+          "research_query": "site:arxiv.org DistServe disaggregating prefill decoding interference KV transfer latency goodput",
+          "references": [
+            {
+              "title": "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving",
+              "url": "https://arxiv.org/abs/2401.09670"
+            }
+          ]
+        },
+        {
+          "question": "假设每秒来 20 个请求，每条平均要新算 2,000 个输入词、再生成 200 个词。预填充和解码分别要多少实例？",
+          "answer": "每秒需要处理约 4 万个新增输入 token 和 4,000 个输出 token。假设按目标延迟压测，单个预填充实例稳定处理 1.6 万个输入 token/s，单个解码实例稳定输出 1,000 token/s。把需求分别除以单实例能力并向上取整，初始估算是 3 个预填充实例、4 个解码实例。\n\n这个结果还没有给突发和故障留余地，尤其解码侧正好顶到上限。要用实际长短分布继续回放，检查解码侧的在途序列和显存能不能容纳。如果模型实行首词在预填充端产生，精算时还要从解码工作量中扣去这一词。",
+          "research_query": "site:docs.nvidia.com Dynamo planner prefill workers decode workers throughput input tokens per second output tokens ratio scaling",
+          "references": [
+            {
+              "title": "Troubleshoot the Planner | NVIDIA Dynamo Documentation",
+              "url": "https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/planner/troubleshoot-the-planner"
+            }
+          ]
+        },
+        {
+          "question": "单条超长文档首字就很慢，增加服务副本没用。把同一段输入分给多张卡算，能解决吗？",
+          "answer": "普通副本是把不同请求分到不同机器，一条文档仍由一个副本处理。上下文并行则让多个设备各负责这条序列的一部分查询，再交换需要的 K/V 或局部结果。这样每张卡只承担部分位置的工作，单次长预填充也能动用多台设备。\n\n因果注意力还有一个负载差异，开头的查询只能看很短的前缀，末尾能看整段。简单按连续区间等分，后面的卡会明显更忙。可以把靠前和靠后的块配对分给各卡，让有效配对数量更接近。只有省下的计算时间超过通信和同步成本，单条文档的首字才会真正变快。",
+          "research_query": "site:arxiv.org context parallelism prefill long sequence GPUs ring attention long context inference time to first token",
+          "references": [
+            {
+              "title": "Context Parallelism for Scalable Million-Token Inference",
+              "url": "https://arxiv.org/abs/2411.01783"
+            }
+          ]
+        },
+        {
+          "question": "产品说只能先把一个阶段的耗时减半。短答检索和长篇写作应该选同一个阶段吗？",
+          "answer": "可以用 `总时长≈首字时间+(输出词数−1)×平均后续间隔` 拆开估。假设首字 800 毫秒，其中 600 毫秒是预填充，后续每个词 20 毫秒。若只答 11 个词，预填充减半能省 300 毫秒，后续间隔减半只能省 100 毫秒，短答更值得优先处理预填充。\n\n若要写 1,001 个词，后续有 1,000 段间隔，把每段从 20 毫秒缩到 10 毫秒就能省 10 秒。相同改动在不同输出长度下的价值相差很大。若产品还有严格的首字上限，长回答也得先跨过这个约束，再优化完整生成时间。",
+          "research_query": "site:huggingface.co/docs/transformers llm inference cache prefilling full prompt forward generation next token decode timing tokens per second first | site:docs.nvidia.com time to first token output sequence length minus 1 ITL decode latency TTFT tokens throughput",
+          "references": [
+            {
+              "title": "Metrics | NVIDIA NIM Benchmarking Documentation",
+              "url": "https://docs.nvidia.com/nim/benchmarking/llm/metrics"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:developer.nvidia.com prefill decode compute bound bandwidth bound phase optimization disaggregated LLM inference OR site:docs.vllm.ai",
+      "references": [
+        {
+          "title": "Co-Designing AI Model Attention for Fast, Interactive Long-Context Inference | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/co-designing-ai-model-attention-for-fast-interactive-long-context-inference"
+        },
+        {
+          "title": "NVIDIA Dynamo, A Low-Latency Distributed Inference Framework for Scaling Reasoning AI Models | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/introducing-nvidia-dynamo-a-low-latency-distributed-inference-framework-for-scaling-reasoning-ai-models"
+        }
+      ],
+      "spoken": "看一次线性层就能解释。权重矩阵固定，一段 2,048 个词的提示可以把 2,048 行输入一起乘进去，一块权重载入后供很多行使用。到单请求普通解码时，这次只有刚生成的那一行，下一行还要等本轮选词。相近的权重读取量能支撑的计算少了很多，还得逐层读历史 K/V。",
+      "detail": "长输入的首字慢，我会先查能不能直接复用已算过的前缀。剩下必须算的部分，若大矩阵乘占主导，就改善分块、精度和并行方式。若显存被注意力中间量占满，则换用分块融合注意力。若长预填充拖住了其他请求，可以限制一次处理的输入规模。\n\n解码则看每轮花在读权重、读历史和启动算子上的时间。读权重占大头，可以通过连续批处理让多个请求分享一次读取。长历史占大头，则减少 KV 流量或沿序列维并行。小内核之间空闲多时再考虑用 CUDA Graph 重放整段操作。判断是否有效，要分别看首字和首字以后的输出间隔，两者可能向相反方向变化。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG005-Q03"
+      ]
+    },
+    {
+      "prompt": "以一台配有 RTX 4090 的本地机器为例，部署 Qwen2.5-7B 时显存够不够？怎样估算并发，再决定是否需要多卡加速？",
+      "title": "本地单卡容量与多卡选择",
+      "probes": [
+        {
+          "question": "4090 有 16,384 个 CUDA 核心，能直接用这个数去估同时服务多少个用户吗？",
+          "answer": "这些核心分布在 128 个 SM 中，每个 SM 有 128 个 CUDA 核心。CUDA 执行时，线程组成线程块，线程块被调度到 SM，实际以 32 个线程一组的 warp 发射指令。一次矩阵乘就能把一条请求的工作拆给许多线程块，一个线程块也可能处理多个请求拼成的矩阵。\n\n推理里的矩阵运算还可能使用 Tensor Core，逐词解码又经常受显存读取影响。用户数和核心数之间没有一对一映射。我会用可用显存估上限，再按模型实际的矩阵形状、上下文长度和到达率测吞吐，最后看每条请求等待的时间。",
+          "research_query": "site:nvidia.com Ada Lovelace architecture whitepaper AD102 128 SM CUDA cores warp tensor cores RTX4090",
+          "references": [
+            {
+              "title": "Appendix A - GeForce RTX 4090 GPU Full Specifications",
+              "url": "https://images.nvidia.com/aem-dam/Solutions/geforce/ada/nvidia-ada-gpu-architecture.pdf"
+            }
+          ]
+        },
+        {
+          "question": "模型权重算下来只有 14 GiB，为什么刚启动服务，nvidia-smi 就显示用了二十几 GiB？剩下的显存该怎么算？",
+          "answer": "先看推理引擎启动时有没有提前建好 KV 池。预先申请 6 GiB 缓存，即使还没进请求，驱动也会把这部分算作已使用。池子里还能放多少 token，要看空闲块数，不能只看系统显示还剩多少显存。\n\n在 PyTorch 里，`memory_allocated()` 统计活跃张量占用，`memory_reserved()` 还包括分配器留作复用的空间，后者已经包含前者。驱动看到的数字还可能包括 CUDA 上下文和其他库的直接分配。我会依次记录加载权重、预热、建池和最长输入运行时的峰值。`empty_cache()` 能归还闲置的缓存块，放不掉仍有引用的张量，更不能靠它把正在用的 KV 池腾出来。",
+          "research_query": "site:docs.pytorch.org cuda memory allocated reserved nvidia-smi empty_cache caching allocator difference | site:docs.pytorch.org \"memory_reserved\" \"nvidia-smi\" memory management PyTorch allocator caching",
+          "references": [
+            {
+              "title": "CUDA semantics — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/notes/cuda.html"
+            }
+          ]
+        },
+        {
+          "question": "如果换成 4 bit 的 AWQ 权重，能把刚才算出的 27 路并发直接乘四吗？",
+          "answer": "按参数数目乘 4 bit 得到约 3.54 GiB，这只是假定每个参数都紧密存成 4 bit 时的权重大小。以每 128 个数一组为例，打包后的权重占 64 字节，若每组另存一个 FP16 缩放系数，就再占 2 字节，还可能有零点、对齐开销和保留高精度的层。\n\n只做权重量化时，BF16 的 KV 仍占每条 224 MiB。假如加载量化模型后缓存池能从 6 GiB 增到 15 GiB，按同样的 4,096 个位置算，上限变成 `floor(15360/224)=68` 条。要兑现这些并发，还得让量化内核在这个批量下及时算完每一步，否则可能同时放得下 68 条，却没法让它们都流畅输出。",
+          "research_query": "site:huggingface.co/docs/transformers AWQ 4 bit group_size 128 zero_point weights activations dtype",
+          "references": [
+            {
+              "title": "AWQ · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/main/quantization/awq"
+            },
+            {
+              "title": "Quantization · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/en/main_classes/quantization"
+            }
+          ]
+        },
+        {
+          "question": "我再插一张 4090，能把它当作一张 48 GB 的卡用吗？两张卡之间的数据怎么走？",
+          "answer": "每张卡都有独立的显存。即使一共还有 30 GiB 空闲，某一张卡只剩 15 GiB 时，在这张卡上直接申请一个 20 GiB 的普通张量仍会失败。要让一个模型跨卡运行，程序需要明确把哪些层或哪些矩阵切片放到哪张卡上，保留每张卡各自的临时空间。\n\n4090 没有 NVLink。装在同一台机器上也不能假设支持直接互访，我会用 `cudaDeviceCanAccessPeer` 分别查两个方向，再跑与真实消息尺寸相符的传输测试。不能直连时，数据可能要经主机内存中转。解码每生成一个词都可能多次跨卡同步，这种情况下即使两卡总算力更大，首选方案也可能是每卡独立跑一份。",
+          "research_query": "site:nvidia.com RTX 4090 NVLink no NVIDIA GPU peer to peer cudaDeviceCanAccessPeer PCIe topology | site:docs.nvidia.com cudaDeviceCanAccessPeer peer-to-peer access device memory PCIe host staging | site:nvidia.com/en-us/geforce/graphics-cards/40-series/rtx-4090 \"NVLink\" \"No\"",
+          "references": [
+            {
+              "title": "GeForce RTX 4090 Graphics Cards for Gaming | NVIDIA",
+              "url": "https://www.nvidia.com/en-us/geforce/graphics-cards/40-series/rtx-4090/"
+            },
+            {
+              "title": "6.30. Peer Device Memory Access — CUDA Runtime API Reference Manual 13.4 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__PEER.html"
+            },
+            {
+              "title": "3.4. Programming Systems with Multiple GPUs — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/13.4.3/cuda-programming-guide/03-advanced/multi-gpu-systems.html"
+            }
+          ]
+        },
+        {
+          "question": "两张卡跑两个副本，和把同一个 7B 模型用两路张量并行切开，具体差在哪儿？",
+          "answer": "两个副本各自保存整套权重，收到请求后选一张卡，从头到尾在这张卡上生成。多来的请求可以分流，已经在跑的一条请求却用不上另一张卡的空闲显存。长短请求混在一起时，我会按未完成的工作量分流，免得一侧都是长任务。\n\n用两路张量并行，Qwen2.5-7B 的 28 个查询头可以每卡放 14 个，4 个 KV 头每卡放 2 个。同一条序列的缓存随之分成两份。注意力输出投影、前馈层的下投影会产生局部结果，需要在卡间合并。取舍在于每卡少读一部分权重、少算一部分矩阵所省下的时间，是否超过这些同步的代价。测试时同时比较单条输出间隔和两卡总吞吐，两个指标的赢家可能不同。",
+          "research_query": "site:docs.vllm.ai tensor parallelism single GPU replica serving inference tensor parallel size split attention heads | site:github.com/vllm-project/vllm qwen2.py num_kv_heads tensor parallel total_num_heads RowParallelLinear",
+          "references": [
+            {
+              "title": "Parallelism and Scaling - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/serving/parallelism_scaling/?h=multi+node"
+            },
+            {
+              "title": "vllm/vllm/model_executor/models/qwen2.py at main · vllm-project/vllm · GitHub",
+              "url": "https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/qwen2.py"
+            }
+          ]
+        },
+        {
+          "question": "刚才说 7B 能在单卡上推理。要拿自己的问答数据微调，为什么把 batch 降到 1 还会爆显存？",
+          "answer": "全量训练时有一笔开销跟 batch 大小无关。假设每个参数都保留 2 字节的低精度权重、2 字节梯度、4 字节主权重和 Adam 的两个 4 字节状态，就要 16 字节。76.1 亿参数约需 113.4 GiB，还没算激活。实现若使用 FP32 梯度，账单会再增加。有的任务能跑完反向却在第一次更新时报错，就是因为那时才创建优化器状态。\n\n单卡上可以试 QLoRA，冻结 4 bit 底座，让梯度穿过底座，只更新低秩矩阵。需要梯度和优化器状态的参数大幅减少。长序列保存的中间激活仍可能很大，这时减小微批量、缩短序列或用激活重计算才真正对症。",
+          "research_query": "site:huggingface.co/docs/transformers training GPU memory optimizer states 18 bytes mixed precision gradients parameters | site:arxiv.org QLoRA 4bit frozen quantized pretrained model low rank adapters gradients",
+          "references": [
+            {
+              "title": "GPU memory usage · Hugging Face",
+              "url": "https://huggingface.co/docs/transformers/main/model_memory_anatomy"
+            },
+            {
+              "title": "QLoRA: Efficient Finetuning of Quantized LLMs",
+              "url": "https://arxiv.org/abs/2305.14314"
+            }
+          ]
+        },
+        {
+          "question": "一台机器已经能做监督微调，改成用 GRPO 训练时，为什么还得重新规划推理资源？",
+          "answer": "监督微调拿到的样本自带答案。训练时整段输入和目标位置都已知，可以在一次前向里得到各位置的预测，优化目标是让给定答案的 token 有更高的条件概率。GRPO 要先让当前策略对同一个问题生成一组候选，再给每个候选打分，用它相对同组其他回答的表现指导参数更新。\n\n假设一轮抽 8 道题，每题采样 4 次，每次生成 512 个 token，更新前就要自回归生成 16,384 个 token。并行生成得留出 KV 空间，串行生成又会拉长等待时间。共用一张卡时要规划生成和反向各自的显存峰值。拆到另一张卡上则需要把更新后的权重及时交给生成端，否则它会继续按旧策略采样。",
+          "research_query": "site:huggingface.co/docs/trl grpo trainer num_generations rewards advantages generation vllm sft | site:huggingface.co/docs/trl/sft_trainer token negative log likelihood supervised fine tuning",
+          "references": [
+            {
+              "title": "GRPO Trainer · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/main/en/grpo_trainer"
+            },
+            {
+              "title": "SFT Trainer · Hugging Face",
+              "url": "https://huggingface.co/docs/trl/sft_trainer"
+            }
+          ]
+        },
+        {
+          "question": "如果两张卡各读不同的训练样本，DDP 怎么保证更新完以后两份模型的参数还是一样的？",
+          "answer": "建好 DDP 时先让副本从相同的参数出发。每个进程用自己的样本前向、反向，反向中注册的钩子会通知梯度归约器哪些参数的梯度已经就绪。一个桶的梯度齐了，就按共同约定的顺序发起 AllReduce，这样最后几层的通信可以和前面几层的反向计算重叠。\n\n在默认梯度平均、每卡样本数相同的例子里，如果某个参数两边的梯度是 2 和 6，归约后双方都拿到 4。两边的优化器状态、学习率和更新步骤也相同，就会算出相同的新参数。每一步都在本地更新，省掉了再广播一遍整套权重的开销。若一边跳过更新，光靠下一次梯度同步就无法修复已有的参数差异。",
+          "research_query": "site:docs.pytorch.org DistributedDataParallel internal design gradient bucket allreduce overlap backward parameter optimizer",
+          "references": [
+            {
+              "title": "Distributed Data Parallel — PyTorch 2.15 documentation",
+              "url": "https://docs.pytorch.org/docs/stable/notes/ddp.html"
+            }
+          ]
+        },
+        {
+          "question": "如果每张卡有 1 GiB 的梯度要同步，用四卡 Ring AllReduce 时每张卡实际要发多少数据？",
+          "answer": "把 1 GiB 切成四块，每块 256 MiB。第一阶段做 ReduceScatter，每张卡把一块发给下家，同时把收到的部分和本地数据归约。转三轮后，每张卡负责的一块已经汇集了四张卡的贡献。第二阶段做 AllGather，再转三轮，让每张卡拿到其余三块完整结果。\n\n单卡一共发出 `2×3×256=1536 MiB`，也接收同样多。推广到 N 张卡、每卡 S 字节，单卡发送量为 `2(N−1)S/N`。假如每个方向都能持续跑到 25 GiB/s，收发可重叠，光传数据约要 60 毫秒。小桶还要付启动延迟，实际训练多出来的时间则要扣掉已被反向计算覆盖的部分。",
+          "research_query": "site:github.com/NVIDIA/nccl-tests performance allreduce 2(n-1)/n bus bandwidth reduce scatter all gather",
+          "references": [
+            {
+              "title": "nccl-tests/doc/PERFORMANCE.md at master · NVIDIA/nccl-tests · GitHub",
+              "url": "https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md"
+            }
+          ]
+        },
+        {
+          "question": "如果攒四个微批次才更新一次参数，能不能少做三次梯度同步？这么改会影响训练结果吗？",
+          "answer": "可以让前三个微批次在 `ddp.no_sync()` 里走完前向和反向，梯度先加在本地。第四次退出这个上下文，正常前向和反向，把累计梯度一起同步，然后再裁剪梯度、更新权重、清空梯度。只把 `backward()` 包在里面，前向已经按需要同步的路径执行，通信可能照常发生。\n\n关键是分母。若每卡每批有效 token 数相同，四次都用批内平均损失除以 4，默认 DDP 再对进程取平均，就得到大批次的平均梯度。若四批的有效长度差很多，平均四个均值会让短批权重过大。可先汇总全局有效 token 数 T，每个进程用本地损失之和乘 `进程数/T` 再反向，抵消默认的进程平均。",
+          "research_query": "site:docs.pytorch.org DistributedDataParallel no_sync forward pass gradient accumulation synchronized first backward | site:docs.pytorch.org \"The forward pass should be included\" \"no_sync\" ddp",
+          "references": [
+            {
+              "title": "DistributedDataParallel — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/generated/torch.nn.parallel.DistributedDataParallel.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:huggingface.co/Qwen/Qwen2.5-7B-Instruct config head num_key_value_heads 7.61B 28 layers 3584 | site:nvidia.com RTX 4090 24 GB GDDR6X 16384 CUDA cores NVLink No official specifications | site:huggingface.co/Qwen/Qwen2.5-7B-Instruct \"7.61B\" \"28\" GQA tensor parallel",
+      "references": [
+        {
+          "title": "GeForce RTX 4090 Graphics Cards for Gaming | NVIDIA",
+          "url": "https://www.nvidia.com/en-us/geforce/graphics-cards/40-series/rtx-4090/"
+        },
+        {
+          "title": "Qwen/Qwen2.5-7B-Instruct · Hugging Face",
+          "url": "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct"
+        },
+        {
+          "title": "config.json · Qwen/Qwen2.5-7B-Instruct at main",
+          "url": "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/blob/main/config.json"
+        }
+      ],
+      "spoken": "RTX 4090 的官方规格是 24 GB GDDR6X。以 Qwen2.5-7B-Instruct 为例，模型约有 76.1 亿参数，按 BF16 加载，纯权重约 15.22 GB，也就是 14.17 GiB。单卡有放下权重的空间，服务能同时跑多少条，要用实机扣掉运行时、图和临时缓冲以后剩给 KV 的容量来算。",
+      "detail": "配置是 28 层，28 个查询头、4 个 KV 头，每头 128 维。BF16 缓存每个位置占 `2×28×4×128×2=57344` 字节，即 56 KiB。假设实测可给缓存 6 GiB，每条请求连输入和预计输出一共占 4,096 个位置，约 224 MiB。无共享时纯容量上限为 `floor(6144/224)=27` 条，尚未考虑临时预留。这是预算示例，不是这张卡的实测并发。\n\n我会从单请求开始增加负载，找到首字等待和后续输出间隔都达标的并发量。若单卡速度够、只是到达量大，第二张卡可以独立跑副本。如果单条长请求放不下，先比较量化与跨卡切分，再根据实际卡间传输开销选择。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q00230",
+        "local:Q05740"
+      ]
+    },
+    {
+      "prompt": "线上高峰时，你们的推理服务每秒能处理多少请求、生成多少 token？怎么判断 vLLM 的连续批处理和 KV Cache 各自帮了多少？",
+      "title": "如何复盘高峰吞吐和优化收益",
+      "probes": [
+        {
+          "question": "高峰中间有一个推理副本重启，计数器归零了。那 5 分钟的 token 吞吐还能怎么算？",
+          "answer": "用每个副本自己的累计生成计数，先对每条时间序列求速率，再按目标服务求和。例如只看当前服务时，可以写 `sum(rate(vllm:generation_tokens_total[5m]))`，实际查询还要加上服务和模型的标签过滤。`rate` 会识别同一条序列中可见的计数器重置，并对窗口边缘做外推。\n\n如果先把副本 A 和 B 的计数相加，A 的归零可能被 B 的上涨掩盖，也可能被误当成整个服务重启。保留每个副本的曲线就能看出差别。刚启动的实例只有一个采样点、实例退出前有输出没被抓到时，监控无法还原精确总量。要核对实际交付数，我会再对照网关按请求记录的输出。",
+          "research_query": "site:prometheus.io rate increase counter reset aggregate sum before rate histogram time series | site:prometheus.io/docs/prometheus/latest/querying/functions rate first then aggregate counter resets extrapolates increase",
+          "references": [
+            {
+              "title": "Query functions | Prometheus",
+              "url": "https://next.prometheus.io/docs/prometheus/latest/querying/functions/"
+            }
+          ]
+        },
+        {
+          "question": "按你给的数字，2,048 除以 8 正好是 256。能说这批成功请求平均每条都输出了 256 个 token 吗？",
+          "answer": "只有分子和分母对应同一组请求时才能这样说。服务端每生成一个 token 就可以增加生成计数，成功完成数只在请求结束时增加。窗口最后一秒开始的一条长回答可能贡献了几十个 token，完成事件却落在下一个窗口。反过来，窗口开始前已经生成的大半段也可能对应本窗口的一次完成。\n\n再考虑用户点了停止，已经生成的部分仍消耗了计算，却未必符合业务定义的成功。算成功请求的平均长度时，我会选取结束时间落在窗口内、结束原因满足业务规则的请求，按请求 ID 去重，累加它们各自完整的输出长度再除以条数。两种统计各有用处，排查卡的负载用前者，分析用户实际拿到多长的回答用后者。",
+          "research_query": "site:docs.vllm.ai metrics generation_tokens_total request_generation_tokens request_success_total aborted requests finish reason",
+          "references": [
+            {
+              "title": "Metrics - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/design/metrics/"
+            }
+          ]
+        },
+        {
+          "question": "首字延迟达标率 95%，后续输出速度达标率也有 95%，是不是就有 95% 的用户体验达标？",
+          "answer": "要看慢的是不是同一批请求。假设 100 条成功请求里有 5 条首字慢，另有 5 条后续输出慢。若两组完全重叠，有 95 条同时通过。如果两组互不重叠，就只剩 90 条。即使拿到两张很精确的延迟分布图，也还缺少请求之间的对应关系。\n\n我会在每条请求上同时判断首字等待和每个输出 token 的平均耗时，再计算 `达标吞吐 = 成功且两项都通过的请求数 / 测量秒数`。例如 300 秒内 2,400 条完成，其中 2,160 条都通过，用户真正拿到的达标吞吐是 7.2 条每秒。失败和超时没有贡献，单 token 回答也要提前约定怎样处理没有后续间隔的情形。",
+          "research_query": "site:docs.vllm.ai bench serve goodput slo ttft tpot e2el request goodput requirements seconds",
+          "references": [
+            {
+              "title": "serve - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.34.0/cli/bench/serve/"
+            }
+          ]
+        },
+        {
+          "question": "两次回放每分钟都恰好进 480 条请求，为什么一次几乎不用等，另一次首字能慢好几秒？",
+          "answer": "平均到达率都是每秒 8 条，瞬间有多少人一起到却完全不同。假设服务每秒能稳定完成 10 条，且每条工作量相同。每 125 毫秒进一条，前一条可能已经处理完。若每 10 秒同时进 80 条，在简单串行等效模型下，最后一条要等前面 79 条，用掉约 7.9 秒，之后服务还有约 2 秒空闲。\n\n复盘高峰时，我会保留原始到达时间戳，比较 100 毫秒和 1 秒窗口内的请求数以及积压的消退过程。若只有合成流量，可以在 vLLM 压测中固定平均到达率，改变到达间隔的分布，逐步提高突发程度。这样才能看出容量是平均不够，还是短时集中到达造成了尾部等待。",
+          "research_query": "site:docs.vllm.ai bench serve burstiness gamma parameter request rate poisson load",
+          "references": [
+            {
+              "title": "serve - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/cli/bench/serve/"
+            }
+          ]
+        },
+        {
+          "question": "换了连续批处理策略以后，平均每步处理的 token 数翻倍了。怎样用逐步记录判断它到底多交付了多少输出？",
+          "answer": "要把每步处理的所有位置和真正交付给用户的新 token 分开。预填充一次就可能吃进几千个位置，却只给一条请求产生第一个输出。假设原来每轮交付 16 个 token、耗时 10 毫秒，改后每轮交付 32 个、耗时 18 毫秒，稳定输出从每秒 1,600 个提高到约 1,778 个，增幅只有 11.1%。\n\n回放时我会记录每轮新处理的输入位置、有效输出数和相邻轮次的时间。用整段有效输出之和除以真实经过的时间，保留中间空闲的部分。若直接平均每轮的瞬时速率，持续 2 毫秒的短轮和持续 50 毫秒的长轮会获得一样的权重，容易把高峰吞吐报高。",
+          "research_query": "site:docs.vllm.ai metrics iteration_tokens_total num prefill decode tokens per iteration requests running histograms",
+          "references": [
+            {
+              "title": "Production Metrics - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/usage/metrics/"
+            }
+          ]
+        },
+        {
+          "question": "两个引擎都缓存历史 K/V，也都能随时补入请求。为什么改成分页管理以后，高峰吞吐还有可能提高？",
+          "answer": "连续调度有空位时，调度器还得给新请求找得到显存。假设每条请求最多到 4,096 个位置，当前只用到 513 个位置。若预留整段连续空间，就有 3,583 个位置暂时不能给别人用。按 16 个位置一块动态分配，只需 33 块，共 528 个位置，末块暂时空 15 个。不同请求的块还能交错放置。\n\n这样相同的缓存池可以同时容纳更多处在生成早期的请求。我要验证这部分收益，会固定模型、到达序列和可用缓存字节数，比较每步活跃序列数、等待显存的时间和抢占次数。如果原来就是队列经常为空，或者所有请求都很快占满预留长度，少浪费的显存未必能带来额外吞吐。",
+          "research_query": "site:arxiv.org PagedAttention vLLM memory waste fragmentation throughput same latency KV blocks sharing serving LLM",
+          "references": [
+            {
+              "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+              "url": "https://arxiv.org/abs/2309.06180"
+            }
+          ]
+        },
+        {
+          "question": "高峰期间从四张卡扩到八张，整站输出吞吐提高了 70%。怎么判断多买的算力值不值？",
+          "answer": "先算扩容效率。若四卡每秒输出 2,000 个 token，八卡变成 3,400 个，平均每卡从 500 降至 425 个，按卡数线性放大的效率是 `3400/(2×2000)=85%`。边际上新增四卡一共贡献 1,400 个，每增加一张卡换来每秒 350 个输出。\n\n再看这些输出有多少在延迟目标内交付。假如四卡时大量请求超时，八卡后多出的余量可以让原来失败的请求成功，业务收益可能超过总吞吐的增幅。若窗口内卡数有变化，我会按每段持续秒数乘以占用卡数，累加为总卡秒，再用达标输出量除以总卡秒，避免拿窗口末尾的八张卡代表整个高峰。",
+          "research_query": "LLM inference serving cost per token GPU hours goodput tokens per second per GPU site:developer.nvidia.com",
+          "references": [
+            {
+              "title": "LLM Inference Benchmarking: How Much Does Your LLM Inference Cost? | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/llm-inference-benchmarking-how-much-does-your-llm-inference-cost"
+            }
+          ]
+        },
+        {
+          "question": "报表说平均每 40 毫秒一个 token，为什么用户说答案经常停半秒才蹦出一大段？",
+          "answer": "按请求计算的 TPOT 是 `(总耗时−首字等待)/(输出 token 数−1)`。比如一共生成 101 个 token，首字之后用了 4 秒，平均就是 40 毫秒。这里完全可以包含一次 600 毫秒的停顿，只要其余 99 个间隔合计 3.4 秒。用户很容易注意到那一次停顿。\n\n我会同时保留客户端收到各块的时间戳和块内的 token 数，计算每条回答的最大间隔，再看多少条超过了半秒。服务端逐步生成、代理批量转发和推测解码一次接受多个 token 都会让到达节奏变化。如果服务端持续有输出而客户端成团收到，就沿同一请求比较服务端写出与客户端读到的时刻，先查中间的缓冲。",
+          "research_query": "site:docs.vllm.ai benchmark serve time per output token inter token latency streaming chunks speculative decoding TTFT",
+          "references": [
+            {
+              "title": "Benchmark CLI - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/benchmarking/cli/"
+            }
+          ]
+        },
+        {
+          "question": "优化后每秒完成的请求多了三成，可是输出变短了。怎么判断引擎本身有没有变快？",
+          "answer": "先把速率拆开。假设两轮都没有失败，边界影响可忽略，原先每秒 10 条、每条平均生成 260 个 token，约为每秒 2,600 个。现在每秒 13 条、平均 180 个，约为每秒 2,340 个。完成数上涨可能只是因为少做了生成，两个数字还不能说明同样的工作做得更快。\n\n我会先固定同一批输入、分词器和逐条目标长度，做一次可重复的定长生成对照。需要时忽略提前出现的 EOS，核实实际生成长度完全一致。接着恢复自然停止和真实采样，逐条检查结束原因，区分更简洁的回答、输出被截断和提前结束。前一轮测执行速度，后一轮才能回答用户有没有更快拿到完整答案。",
+          "research_query": "site:docs.vllm.ai bench serve dataset random input len output len ignore eos seed tokenizer benchmark throughput output lengths | site:docs.vllm.ai/ \"ignore-eos\" \"random-output-len\" \"bench serve\"",
+          "references": [
+            {
+              "title": "datasets - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.17.0/api/vllm/benchmarks/datasets/"
+            },
+            {
+              "title": "vLLM-Omni Benchmark CLI Guide - vLLM-Omni",
+              "url": "https://docs.vllm.ai/projects/vllm-omni/en/latest/cli/bench/serve/"
+            }
+          ]
+        },
+        {
+          "question": "四个副本各报了一个首字延迟 P99，直接取平均能代表整套服务的高峰 P99 吗？",
+          "answer": "分位数取决于所有请求合在一起后的排序。举个极端例子，A 接了 9,950 条，每条首字都等 100 毫秒，B 接了 50 条，每条都等 5 秒。按最近秩定义，第 9,900 条仍是 100 毫秒。把两台的 P99 平均会得到 2.55 秒，即使按请求量加权得到 124.5 毫秒，也没有还原这个分位点。\n\n有逐请求记录就合并后排序。只有 Prometheus 经典直方图时，先确认各副本使用相同的桶边界，对每个桶取窗口内的速率，按 `le` 聚合后再用 `histogram_quantile(0.99, …)` 估算。桶太宽会影响插值精度。全局 P99 之外仍要单看慢副本，否则这个例子里 B 的严重问题会被大流量掩盖。",
+          "research_query": "site:prometheus.io histograms quantiles multiple replicas histogram_quantile sum le 99th percentile aggregation",
+          "references": [
+            {
+              "title": "Query functions | Prometheus",
+              "url": "https://prometheus.io/docs/prometheus/latest/querying/functions/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.vllm.ai benchmarks serve output token throughput request throughput goodput TTFT TPOT metrics | site:docs.vllm.ai production_metrics generation_tokens_total request_success_total vllm prometheus",
+      "references": [
+        {
+          "title": "Metrics - vLLM",
+          "url": "https://docs.vllm.ai/en/stable/design/metrics/"
+        },
+        {
+          "title": "Benchmark CLI - vLLM",
+          "url": "https://docs.vllm.ai/en/latest/benchmarking/cli/"
+        }
+      ],
+      "spoken": "我会把同一个高峰窗口里成功交付的请求数和服务实际生成的 token 数分别报出来。比如一套服务在连续 5 分钟内成功完成 2,400 条请求，生成计数增加 614,400，换算下来是每秒完成 8 条、生成 2,048 个 token。这个算例给的是整套服务的速率，不能直接当成某张卡的成绩。",
+      "detail": "复盘时要能拿出对应的模型版本、卡数、输入输出长度分布、请求到达记录和延迟约束。先把高峰流量按原时间间隔回放到预热过的服务上，观察队列有没有持续增长。再逐渐加压，找出首字等待和后续输出都能达标的最高持续负载。\n\n连续批处理的贡献可以从短请求结束后空位多久才能补上、每步有多少条序列参与生成来解释。KV Cache 的基础收益来自单条生成时复用历史计算，可单独在支持开关的参考实现中测。vLLM 的分页管理还会改变相同显存下能同时驻留的序列数。只比较两个框架的总吞吐，无法把这三部分收益各自分出来。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q01775",
+        "local:Q17137"
+      ]
+    },
+    {
+      "prompt": "从模型、算子到服务调度，大模型推理有哪些加速手段？如果允许同时做几项优化，你会怎么决定先做哪两项？",
+      "title": "怎样组合多种推理加速技术",
+      "probes": [
+        {
+          "question": "有个注意力内核在单独测试里快了四倍。产品要求端到端延迟减半，光换这个内核有没有可能做到？",
+          "answer": "先在原来的请求路径上测这个内核占了多少不可重叠的时间。设占比为 p，其余耗时全部不动，新旧耗时之比是 `1−p+p/4`。要降到一半，必须有 `p≥2/3`。如果它只占 20%，替换后还需要原来 85% 的时间，总加速约为 1.18 倍，离目标很远。\n\n这笔账有两个前提。微基准里的四倍得能在真实的序列长度、头维度和批量上复现。其次，被加速的部分得确实挡住了后面的计算。若原来有一次跨卡通信与这段计算同时进行，计算提前结束后仍要等通信，省下的墙钟时间还会更少。",
+          "research_query": "site:docs.nvidia.com cuda best practices guide Amdahl law parallel speedup limit fraction P",
+          "references": [
+            {
+              "title": "CUDA Best Practices Guide — CUDA C++ Best Practices Guide 13.5 documentation",
+              "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html?highlight=bank+conflict"
+            }
+          ]
+        },
+        {
+          "question": "FlashAttention 把注意力分块算，可每个位置的 softmax 分母要看整行。前面的块算完就丢掉，还怎么保证答案对？",
+          "answer": "按一行查询来看，遍历键和值时保留三个量，见过的最高分 m、以 m 为基准的指数和 l，以及还没除以 l 的加权向量 u。下一块最高分若更大，就把基准改成新最大值 M。旧的 l 和 u 同时乘 `exp(m−M)`，新块再分别累加 `exp(sᵢ−M)` 和 `exp(sᵢ−M)·vᵢ`。\n\n这样新旧两部分都换到了同一基准，最后 `u/l` 就是整行归一化后的结果。屏蔽位置不参与求和。它仍然要算所有可见的查询和键之间的分数，节省的是把整张分数矩阵和概率矩阵写回显存又读出的过程。浮点计算顺序变了，末位数值允许有舍入差异。",
+          "research_query": "site:arxiv.org FlashAttention Exact attention IO aware tiling online softmax quadratic memory",
+          "references": [
+            {
+              "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+              "url": "https://arxiv.org/abs/2205.14135"
+            }
+          ]
+        },
+        {
+          "question": "看时间线时发现每个 GPU 算子都很短，中间却有很多小空隙。把它们录成 CUDA Graph 和做算子融合，解决的是同一个问题吗？",
+          "answer": "CUDA Graph 把反复执行的内核、拷贝及依赖关系先记录下来，之后一次提交整段工作。原来 CPU 逐个发起内核，GPU 可能已经做完上一项还在等下一项。重放能缩短这种空隙，但原来两个内核之间写出的中间张量通常还在。\n\n融合改变计算本身的组织方式。比如先做残差相加再做归一化，融合实现可以让一部分中间值留在片上，省掉单独读写，也少发一次内核。区分两者可以看时间线和显存流量。如果主要时间都在内核之间，优先试重放。如果内核首尾紧接却反复搬同一个大张量，更值得试融合。融合以后还要留意寄存器用量增加对并发执行的影响。",
+          "research_query": "site:developer.nvidia.com CUDA Graphs llama.cpp inference remove CPU kernel launch overhead token decoding small batches",
+          "references": [
+            {
+              "title": "Optimizing llama.cpp AI Inference with CUDA Graphs | NVIDIA Technical Blog",
+              "url": "https://developer.nvidia.com/blog/optimizing-llama-cpp-ai-inference-with-cuda-graphs"
+            }
+          ]
+        },
+        {
+          "question": "草稿模型的候选接受率有 80%，为什么把一次猜的长度从 4 个词增加到 8 个词，反而可能变慢？",
+          "answer": "普通链式推测解码只能连续接收从开头就正确的那一段。第一个候选被拒绝，后面猜得再好也失去了原来的上下文。假设每步独立、条件接受率都是 0.8，且一轮还能输出一个由目标模型给出的修正词或额外词，猜 k 个时，平均推进量为 `1+0.8+…+0.8ᵏ`。\n\n代入 4 和 8，分别约为 3.36 和 4.33 个 token。草稿工作量翻了一倍，平均有效输出只多约 29%。若整轮草拟和验证时间从 10 毫秒升至 14 毫秒，每个有效 token 就从约 2.97 毫秒变成 3.23 毫秒。实际选择时要从请求记录中统计连续接受长度，不能把所有位置的命中率简单乘以候选数。",
+          "research_query": "site:arxiv.org speculative decoding fast inference Leviathan acceptance rate expected tokens draft model cost gamma",
+          "references": [
+            {
+              "title": "Fast Inference from Transformers via Speculative Decoding",
+              "url": "https://arxiv.org/abs/2211.17192"
+            }
+          ]
+        },
+        {
+          "question": "同一个 4 bit 模型在一个人用的时候更快，很多人一起用时却输给了 BF16。该怎么解释？",
+          "answer": "小批量逐词生成时，每次把一块权重读进来，只给少数几行输入做乘法。若花费主要在读权重，压缩成 4 bit 后即使要解包、乘缩放系数，也可能省下不少时间。批量增大时，同一块权重可以给更多行复用，原来最贵的读取成本被摊薄了。\n\n以只量化权重、激活保留 16 bit 的实现为例，如果乘法前还得把低位权重还原，解包和转换就可能抵消节省下来的读写。对照时我会固定上下文长度，逐步增大一次参与解码的序列数，查看两种精度下实际选中的矩阵乘内核。若显存读取量下降，内核耗时却在大批量时交叉，就能定位哪个并发区间适合用它。",
+          "research_query": "site:arxiv.org AWQ activation aware quantization memory bandwidth low batch LLM GEMV dequantization kernel speedup",
+          "references": [
+            {
+              "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration",
+              "url": "https://arxiv.org/abs/2306.00978"
+            }
+          ]
+        },
+        {
+          "question": "既然 GQA 能省 KV 显存，我能不能把现成模型配置里的 32 个 KV 头改成 8 个就上线？",
+          "answer": "要先看已有权重。原来 32 个查询头各有一套键和值投影，改成 8 个 KV 头后，每 4 个查询头共享一套投影。投影矩阵的列数或行数随存储约定发生变化，原有参数形状就对不上了。直接丢掉四分之三的头，还会丢失模型学到的特征。\n\nGQA 论文给过一条迁移路径，把同组的 K 投影和 V 投影分别取均值作为初始权重，再继续训练，让查询和共享后的键值重新适配。头维度、层数和精度不变时，缓存容量降为原来的四分之一，查询头数和每头的注意力计算仍在。若手上只有部署权限，实际可选的是使用已训练好的 GQA 权重，再验证目标任务和长文本表现。",
+          "research_query": "site:arxiv.org GQA training generalized multi query transformer models uptraining mean pooling key value heads MHA",
+          "references": [
+            {
+              "title": "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints",
+              "url": "https://arxiv.org/abs/2305.13245"
+            }
+          ]
+        },
+        {
+          "question": "已经用了 FlashAttention，再把 KV Cache 改成 FP8，是在重复节省同一块显存吗？",
+          "answer": "两项优化盯着不同的数据。FlashAttention 分块处理分数和归一化，避免把一整张注意力分数矩阵长期留在显存里。为了下一个 token 继续生成，每层历史位置的 K 和 V 仍得保留。将它们从 BF16 改成 FP8，改变的是这份跨步骤保存的数据，每个元素从 2 字节变成 1 字节，另外要存少量缩放信息。\n\n假设原本权重和其他常驻对象占 20 GiB，历史缓存占 8 GiB，量化后总占用约从 28 降到 24 GiB。能多放多少请求主要取决于缓存预算。每步是否更快还取决于内核如何处理 FP8，有的路径要先做转换，有的可以直接在低精度下计算注意力。因此我会把容量、速度和长文本输出误差分别比较。",
+          "research_query": "site:docs.vllm.ai quantized KV cache FP8 scales attention backend memory latency throughput speed",
+          "references": [
+            {
+              "title": "Quantized KV Cache - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/features/quantization/quantized_kvcache/"
+            }
+          ]
+        },
+        {
+          "question": "副本 A 已经缓存过这份文档，副本 B 没有但现在空着。下一条问题发给谁更快？",
+          "answer": "我会把两台机器各自还要等多久、剩余输入要处理多久换算到同一个单位。假设 A 命中大部分文档，预填充只需 20 毫秒，但队头还有 300 毫秒的工作。B 没有命中，完整处理需要 180 毫秒，且能马上开始。其他条件相当时，选 B 的首字预计早 140 毫秒。若 A 的等待降到 30 毫秒，就该选 A。\n\n这个选择里的难点是估计队列时间。两条很长的输入可能比十条短问题更费时，还要考虑当前解码占掉的计算预算。我会按最近同类请求的实测耗时估计未命中部分的代价，同时更新副本的在途工作量，避免一阵请求都看见同一个空闲副本，一起涌过去。",
+          "research_query": "site:docs.vllm.ai routing prefix aware cache aware load balancing queue length cache hit replica prefix latency router",
+          "references": [
+            {
+              "title": "Load Aware Routing — production-stack",
+              "url": "https://docs.vllm.ai/projects/production-stack/en/latest/use_cases/loadaware-routing.html"
+            }
+          ]
+        },
+        {
+          "question": "同样是让小模型参与生成，直接把大模型蒸馏成小模型，和用小模型做推测解码，什么情况下选哪一个？",
+          "answer": "蒸馏在训练阶段让学生学习教师的输出或概率分布。上线之后可以只跑学生，一次前向就更轻，显存也能少占一大块。但在学生生成的某个上下文上，它给出的下一个词分布可能与教师不同。像字段抽取这样的窄任务，若长尾样本和异常格式都通过业务验收，独立部署学生很有吸引力。\n\n推测解码保留大模型，让小模型先猜一段，再由大模型验证。使用正确的接受与修正采样规则时，可以保留目标分布。它需要容纳目标模型，还要承担草拟成本。若已有系统要求保持目标模型的采样行为，能再放下一个小模型，且回答经常包含容易预测的连续片段，我会优先测这种方案。",
+          "research_query": "site:arxiv.org knowledge distillation smaller language models inference latency instruction following MiniLLM reverse KL student teacher",
+          "references": [
+            {
+              "title": "MiniLLM: Knowledge Distillation of Large Language Models",
+              "url": "https://arxiv.org/abs/2306.08543"
+            }
+          ]
+        },
+        {
+          "question": "量化和增大批量各自都能把吞吐提高约一倍。为什么一起开时很难得到四倍？",
+          "answer": "两项优化可能都在利用同一件事，减少平均每个输出 token 要从显存读取的权重字节。可以用一个简化模型估算，单步耗时至少为 `max(运算量/可达算力, 读写字节/可达带宽)`。量化减少字节，增大批量则让更多 token 复用同一组权重。两者都能提高每搬一个字节所做的有效计算。\n\n假定按每个输出 token 分摊，初始数据搬运需要 8 毫秒，计算需要 4 毫秒，二者能充分重叠。单独做任何一项都把搬运降到 4 毫秒，合用降到 2 毫秒，但计算仍要 4 毫秒。此时理想收益就停在两倍。继续追求速度，应检查矩阵乘是否能用上更高效的计算路径，以及量化额外引入了多少转换工作。",
+          "research_query": "site:docs.nvidia.com Nsight compute roofline arithmetic intensity speed of light memory bandwidth optimization shifting bottleneck compute",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com LLM inference optimization techniques latency throughput batching quantization KV cache speculative decoding | site:docs.vllm.ai optimization tuning performance chunked prefill batch scheduling memory parallelism",
+      "references": [
+        {
+          "title": "Inference User Guide | Megatron Core",
+          "url": "https://docs.nvidia.com/megatron/mcore-inference-user-guide"
+        },
+        {
+          "title": "Optimization and Tuning - vLLM",
+          "url": "https://docs.vllm.ai/en/stable/configuration/optimization/"
+        },
+        {
+          "title": "NVIDIA Inference Reference Architecture | NVIDIA DSX Documentation",
+          "url": "https://docs.nvidia.com/dsx/ncp/inference-ra/home"
+        }
+      ],
+      "spoken": "我会先看用户在等哪一步。排队、读输入和逐词生成各占多久，决定加速能省下多少时间。模型层可以用更小的蒸馏模型或量化权重，算子层可以减少中间结果读写和启动开销，生成算法可以一次验证多个候选词，服务层则可以让不同请求共享前缀、动态组批，或把工作分到多张卡上。",
+      "detail": "举个长文档问答的例子。假设一次请求耗时 5 秒，排队占 0.5 秒，处理文档占 3.5 秒，生成占 1 秒。即便把生成提速一倍，总共也只省 0.5 秒。同一份文档反复被问时，我会优先复用公共前缀，再针对仍须处理的新内容测试分块注意力，减少长序列中间结果的显存读写。若文档几乎不重复，第二项就提前做。\n\n反过来，短提示写长代码时，时间大多花在反复跑模型。小批量下可以先降低每轮读权重的字节数，再看推测解码能否减少目标模型的串行轮数。做完第一项要重测耗时分布，第二项可能已经不值原来的投入了。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q45963",
+        "local:GQ0513",
+        "infra:IG024-Q07",
+        "infra:IG028-Q01",
+        "infra:IG035-Q12",
+        "infra:IG050-Q05",
+        "infra:IG051-Q05",
+        "infra:IG057-Q01",
+        "infra:IG059-Q02",
+        "infra:IG078-Q02",
+        "infra:IG102-Q04",
+        "infra:IG110-Q04",
+        "infra:IG122-Q04"
+      ]
+    },
+    {
+      "prompt": "如果团队在 vLLM、TGI 和自研推理服务之间选型，你会怎么选？上线前怎么把延迟和吞吐调到业务需要的水平？",
+      "title": "vLLM、TGI 和自研服务的取舍",
+      "probes": [
+        {
+          "question": "如果现在接手的是一个 TGI 服务，用户发出请求以后，哪一层在等着组批，哪一层真的在跑模型？",
+          "answer": "TGI 的 launcher 主要负责把相关进程按配置拉起来。请求先到 router，由它处理 HTTP、校验输入、暂存请求并组织批次，再通过 gRPC 调用承载模型的进程。模型服务负责实际的预填充和逐步生成，router 收到结果后再按请求把相应内容发回客户端。模型分片时一次计算还要协调多个分片进程。\n\n这个划分能直接指导排查。假如 HTTP 已经接收，直到第一次模型调用前都耗时很长，要看输入校验、队列和组批限制。若调用很快发出，返回却很慢，才进一步分解模型执行、分片同步和进程通信。直接增加 Web 进程数，解决不了模型端已经饱和的问题。",
+          "research_query": "site:huggingface.co/docs/text-generation-inference architecture router launcher model server gRPC batching validation",
+          "references": [
+            {
+              "title": "Text Generation Inference Architecture · Hugging Face",
+              "url": "https://huggingface.co/docs/text-generation-inference/architecture"
+            }
+          ]
+        },
+        {
+          "question": "两个服务都兼容同一套聊天 API，用的也是同一份权重。把地址一换，模型为什么就更啰嗦了？",
+          "answer": "相同的消息数组未必会变成相同的模型输入。先让两边输出分词前的完整文本和最终 token ID，检查系统消息、轮次分隔符、助手起始标记和特殊 token 有没有重复。一个额外的结束标记就可能改变模型理解的对话位置。\n\n然后看服务最终采用的生成配置。vLLM 可以读取模型仓库里的 `generation_config.json`，请求没传的参数可能因此与旧服务不同。核对温度、采样截断、最大输出长度、EOS 和额外停止串，先用相同的贪心解码比较第一个分歧位置。如果生成的 token 相同，只是用户看到的内容不同，就检查流式拼接、特殊标记过滤和停止串裁剪。",
+          "research_query": "site:docs.vllm.ai OpenAI compatible server generation_config auto generation-config vllm model sampling defaults chat template",
+          "references": [
+            {
+              "title": "Quickstart - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/getting_started/quickstart/"
+            }
+          ]
+        },
+        {
+          "question": "TGI 的单条请求上限设为 8,192 个 token，能据此断定八条各有 1,024 个输入 token 的请求可以同时跑吗？",
+          "answer": "单条的 `max-total-tokens` 限制一条请求可以使用的输入加生成预算。例如输入 6,000，最多再申请 2,192 个输出位置。`max-batch-total-tokens` 管的是整个批次可承载的 token 预算，`max-batch-prefill-tokens` 则限制一批新输入同时进入预填充的规模。三个数约束的对象不同。\n\n假设八条请求各有 1,024 个输入，还要各生成 512 个 token，按完整预算合计是 12,288 个位置。即便整批有这么大空间，若一次预填充只准处理 4,096 个输入位置，八条也不能在同一次完整预填充里全部进入。还要看当前已有请求占了多少空间、所用版本怎样分配缓存。",
+          "research_query": "site:huggingface.co/docs/text-generation-inference reference launcher max-batch-total-tokens max-total-tokens max-batch-prefill-tokens",
+          "references": [
+            {
+              "title": "Text-generation-launcher arguments · Hugging Face",
+              "url": "https://huggingface.co/docs/text-generation-inference/basic_tutorials/launcher"
+            }
+          ]
+        },
+        {
+          "question": "在 vLLM 里把 max_num_seqs 从 64 调成 128，排队的长输入还是进不来。它还在等什么？",
+          "answer": "序列数只是一个限制，调度器每轮还只能处理一定数量的 token。假设启用了分块预填充，单步预算是 512，有 64 条普通解码请求各需推进一个位置。即便还有 64 个空的序列名额，这轮也只剩 448 个位置给新输入，长度 4,096 的新请求最快也得跨多轮处理。\n\n如果原来卡在序列数上，放宽名额会立刻看到活跃请求数增加。若每步已经把 token 预算用完，应该试着提高这项预算，同时看旧请求的输出是否变慢。还有一种情况是两项都没用满，KV 块却分不出来了。这时再增加名额，可能只是让更多请求轮流被抢占和重算。",
+          "research_query": "site:docs.vllm.ai/en/stable max_num_seqs max_num_batched_tokens scheduling iteration tokens sequences chunked prefill long",
+          "references": [
+            {
+              "title": "preload - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/cli/preload/"
+            },
+            {
+              "title": "Optimization and Tuning - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/configuration/optimization/"
+            }
+          ]
+        },
+        {
+          "question": "普通聊天迁移到 vLLM 后没问题，一调用工具却把函数名和参数当普通文本吐了出来。你会怎么分辨是模型问题还是接口问题？",
+          "answer": "我会用只提供一个简单函数的请求复现，先看聊天模板有没有把函数说明、参数类型和调用格式放进模型输入。若模型原始输出已经包含约定的调用标记，但接口只返回普通文本，就核对服务是否启用了自动工具选择，以及工具解析器是否和该模型训练时使用的格式匹配。\n\n接下来用同一输入分别做非流式和流式测试。若非流式能拿到结构化调用，流式结果却缺参数，就检查网关是否按调用索引累积参数片段，等一个调用完整后再解析 JSON。最后把工具结果作为下一轮输入送回模型，验证调用标识与返回值能正确对应。只检查首轮输出长得像 JSON，很容易漏掉第二轮才暴露的兼容问题。",
+          "research_query": "site:docs.vllm.ai tool calling parser chat template streaming arguments deltas enable auto tool choice",
+          "references": [
+            {
+              "title": "Tool Calling - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/features/tool_calling/?h=llama3_json"
+            }
+          ]
+        },
+        {
+          "question": "用户已经点了停止，显卡还在替他生成。自己写网关时怎么把这件事处理干净？",
+          "answer": "接收请求时就要把客户端这一轮生成和引擎里的请求 ID 对应起来。用户主动取消、连接断开或网关超时时，先判断请求还在本地排队，还是已交给推理引擎。前者从队列移走，后者要把取消传下去。比如直接使用带 `abort(request_id)` 接口的异步引擎时，应调用它并结束本地流的消费。\n\n取消和自然结束可能恰好同时发生，完成通知、计费和释放本地名额都要保证只做一次。测试时发一条很长的生成，在前几个 token 后主动断开，检查它是否退出运行列表、已占用的 KV 块是否重新可分配。缓存池还留在显存里很正常，光看系统显存数字很难证明取消失败。",
+          "research_query": "site:docs.vllm.ai AsyncLLMEngine abort request_id client disconnect generator stop streaming request cancel engine",
+          "references": [
+            {
+              "title": "vllm.engine.async_llm_engine — vLLM",
+              "url": "https://docs.vllm.ai/en/v0.5.2/_modules/vllm/engine/async_llm_engine.html"
+            }
+          ]
+        },
+        {
+          "question": "团队改过注意力层，模型能在 Transformers 跑，但不在 vLLM 的原生支持名单里。你会直接开始写自研引擎吗？",
+          "answer": "先定位改动碰到了哪条接口。如果只改了外围投影，注意力仍能接到引擎提供的实现，先检查模型是否满足 vLLM 的 Transformers 后端要求。若改动需要新的位置状态、缓存写入规则或特殊掩码，就要确认这些信息能不能随着请求在预填充和解码间传递，必要时给现有引擎扩展模型实现。\n\n我会拿原实现做参照，先比相同输入下最后一个位置的 logits，再让两条不同长度的请求交错生成，中途结束一条并补入第三条。逐步检查结果，特别是缓存块重新使用以后。只测单条能说出一句通顺的话，很容易漏掉多请求共享批次时才出现的位置或状态串扰。",
+          "research_query": "site:docs.vllm.ai supported models custom model transformers backend compatibility model_impl unsupported architecture register",
+          "references": [
+            {
+              "title": "Supported Models - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/models/supported_models/"
+            }
+          ]
+        },
+        {
+          "question": "十个业务共用一个基座，各有一套 LoRA。每个业务单独部署，和放进一个 vLLM 服务里混跑，你会怎样选？",
+          "answer": "同一个基座只加载一份，各请求再选择自己的适配器，可以省掉重复权重，低流量业务也有机会凑到同一批里。代价是每个请求除了基座乘法，还要执行自己那组低秩矩阵的运算。适配器种类越多，批内分组越碎，冷门适配器临时载入也可能让首字变慢。\n\n要区分系统登记了多少个适配器和一次批处理里允许出现多少种。`max_loras` 影响后者，`max_lora_rank` 只要覆盖实际最大秩，设得过大会额外占用资源。我会用真实业务比例混跑，再故意让冷门适配器集中到达。若一个高流量业务的尾延迟受影响很大，可以让它独占副本，其余低流量业务继续共享。",
+          "research_query": "site:docs.vllm.ai/en/stable/features/lora adapters serving max_loras max_lora_rank batching multiple adapters",
+          "references": [
+            {
+              "title": "LoRA Adapters - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/features/lora/"
+            }
+          ]
+        },
+        {
+          "question": "TGI 高峰时经常返回 overloaded，直接把允许的并发数调大，能让更多用户拿到答案吗？",
+          "answer": "得看这道限制拦住请求时，模型端还有没有余力。假设服务稳定每秒完成 10 条，高峰每秒来 15 条，持续 60 秒。如果都放进来，会多积压 300 条。按原速度，排在最后的请求光等前面的工作就要约 30 秒。若客户端 10 秒就超时，放宽上限反倒可能让更多算力消耗在已经没人等的请求上。\n\n我会把拒绝率和已接收请求的排队时间对齐看。若触发限制时 GPU 常在等输入、批次也很小，可以逐步提高允许并发。若队列一直在涨，就限制等待时间，让客户端按剩余时间预算退避重试。持续的缺口还得靠扩容、减少每次请求的工作量或调整业务优先级解决。",
+          "research_query": "site:huggingface.co/docs/text-generation-inference max-concurrent-requests overloaded 429 queue backpressure server overload",
+          "references": [
+            {
+              "title": "Streaming · Hugging Face",
+              "url": "https://huggingface.co/docs/text-generation-inference/conceptual/streaming"
+            }
+          ]
+        },
+        {
+          "question": "迁移验收时把温度设成了零，同一条用例单跑一致，混进大批次偶尔差一个词。该不该判失败？",
+          "answer": "温度为零通常意味着每步取分数最高的词。批量改变后，矩阵乘的分块和归约顺序可能改变，浮点舍入差异就有机会让两个几乎并列的词交换名次。第一个词选得不同，后续上下文已经变了，所以不能根据整段文本差得多远判断最初的误差有多大。\n\n我会把两边都固定到第一个分歧前的相同 token 前缀，查看前几名的分数和名次差，再改变同批邻居和顺序复现。若明显领先的候选也被改掉，或输出带上了邻居内容，就要排查位置索引和缓存隔离。若只是近似并列，按业务验收规则判断。要求逐字复现时仍算失败，需要固定运行条件并验证批次不变性。",
+          "research_query": "site:docs.vllm.ai reproducibility offline online batching invariance scheduling deterministic vllm outputs comparison",
+          "references": [
+            {
+              "title": "Reproducibility - vLLM",
+              "url": "https://docs.vllm.ai/en/v0.23.0/usage/reproducibility/"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:huggingface.co/docs/text-generation-inference maintenance mode vLLM continuous batching streaming quantization | site:docs.vllm.ai optimization vLLM max_num_batched_tokens chunked prefill throughput ITL TTFT tuning | site:docs.vllm.ai/en/stable/configuration/optimization max_num_batched_tokens ITL TTFT",
+      "references": [
+        {
+          "title": "Text Generation Inference · Hugging Face",
+          "url": "https://huggingface.co/docs/text-generation-inference/en/index"
+        },
+        {
+          "title": "Optimization and Tuning - vLLM",
+          "url": "https://docs.vllm.ai/en/stable/configuration/optimization/"
+        }
+      ],
+      "spoken": "如果是新上的通用对话模型，目标显卡和模型结构都能得到支持，我会先用 vLLM 建一套可比较的基线。TGI 已进入维护模式，已有服务若运行稳定，可以在验证替代方案后再迁移。需要自定义鉴权、流式协议或业务排队时，我倾向于自己写网关，底下先沿用成熟的批处理和缓存管理。",
+      "detail": "选型第一轮先拿业务请求核对输入模板、停止条件、工具调用和输出内容，再在同一组卡上回放短对话、长文档和高峰混合流量。把首字等待、生成间隔和每秒同时满足这两个要求的请求数放在一起看。\n\n如果长输入一进来，其他人的回答就卡住，先在 vLLM 试分块预填充并调小单步 token 预算。如果输出已经很顺，但新请求迟迟开始不了，就检查是否给预填充留得太少。只有发现现有引擎无法表达关键的调度规则，或特殊模型需要新的计算路径时，才值得把自研范围深入引擎。",
+      "format": "independent-v2",
+      "origins": [
+        "local:Q55693"
+      ]
+    },
+    {
+      "prompt": "推理服务的 GPU 利用率只有 20%，用户却要等很久才看到答案。怎样查出 GPU 空着的时候到底在等谁？",
+      "title": "GPU 利用率低、用户等待长的定位方法",
+      "probes": [
+        {
+          "question": "监控上 GPU 利用率有 90%，另一张图的 SM Active 却只有 10%。两个数字有可能都对吗？",
+          "answer": "可以。前一个数字只问这段时间里有没有内核在执行，后一个要看每个 SM 有多少时间至少驻留了一个活跃的 warp，再对所有 SM 求平均。假设一张卡有 100 个 SM，一个小内核持续占用其中 10 个，整个采样窗口里有 90% 的时间它在运行。忽略其他工作，两个读数就可能分别接近 90% 和 9%。\n\n这能解释小任务为什么看上去一直忙却没用上整张卡。我会继续看网格有多少线程块、每块资源占用和实际活跃的 warp 数。即便 SM Active 很高，warp 也可能大多在等待访存，还要结合指令发射和内存活动判断。",
+          "research_query": "site:docs.nvidia.com DCGM profiling metrics SM active SM occupancy DRAM active difference tensor active",
+          "references": [
+            {
+              "title": "Profiling — NVIDIA DCGM Documentation",
+              "url": "https://docs.nvidia.com/datacenter/dcgm/latest/learn/modules/profiling.html"
+            }
+          ]
+        },
+        {
+          "question": "Python 里在 model() 前后打时间戳只有 2 毫秒，为什么紧接着把结果拷回 CPU 要 50 毫秒？",
+          "answer": "CUDA 调用通常是异步的。`model()` 返回时，CPU 可能只完成了工作提交，GPU 还在算。后面要把结果作为普通 CPU 数据读取，必须等生产这份数据的计算结束，所以测到的 50 毫秒里可能包含前面几十毫秒的模型执行。不能就此判断传输慢。\n\n可以在同一条 CUDA 流上用两个启用计时的事件夹住模型执行，等结束事件完成后读 `elapsed_time`，再单独测结果拷贝。如果模型使用多条流，需要让结束事件所在的流先等相关分支完成。端到端耗时仍从请求发出算到结果可读，避免为了分段测量给线上每一步强行加同步。",
+          "research_query": "site:pytorch.org tutorial torch cuda events synchronize time asynchronous execution timing measurement benchmark | site:docs.pytorch.org \"elapsed_time\" \"Asynchronous execution\" cuda event timing synchronize",
+          "references": [
+            {
+              "title": "CUDA semantics — PyTorch main documentation",
+              "url": "https://docs.pytorch.org/docs/main/notes/cuda.html"
+            }
+          ]
+        },
+        {
+          "question": "我们只是在每个解码步骤里多记了一次最大概率，为什么时间线上开始周期性地出现空隙？",
+          "answer": "如果最大概率还在 GPU 上，对它调用 `.item()` 转成 Python 数字，主机线程就要等结果就绪。只取一个浮点数，传输量确实很小，但依赖它的日志语句会让提交后续任务的线程停下来。GPU 完成本轮后，可能还要等 CPU 格式化日志、做采样后的处理，再发下一轮工作。\n\n验证时可以保留计算最大概率的操作，先只关掉把数值取回主机的代码。若空隙缩短，说明问题在读取时机。如果只是为了汇总分布，可以先在设备上聚合，每隔一段时间再取回一批。若这个数决定下一步是否继续生成，就要把停止判断和其他必需的采样结果合并返回，不能随意延后。",
+          "research_query": "site:docs.pytorch.org performance tuning guide avoid unnecessary cpu gpu synchronization cuda_tensor.item printing GPU",
+          "references": [
+            {
+              "title": "Performance Tuning Guide — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/recipes/recipes/tuning_guide"
+            }
+          ]
+        },
+        {
+          "question": "调试多模态推理时发现每批图片都要先拷到显卡，改成异步拷贝后为什么计算还是得等？",
+          "answer": "异步接口首先影响的是主机线程能否提前返回。下一步计算如果马上要用这批图片，就必须等拷贝完成。即使两个操作处理不同批次，放在同一条流里也会按提交顺序执行。主机缓冲区若是可分页内存，驱动还可能先做临时搬运。\n\n常见做法是用可复用的锁页内存准备两套输入缓冲。计算流处理第 n 批时，拷贝流把第 n+1 批送到另一块显存。拷完记录事件，计算流只在切换到下一批时等它。还要等上一轮消费完才能覆盖对应缓冲。设备支持并发传输与计算时，时间线上才有机会看到拷贝条带和内核真正重叠。",
+          "research_query": "site:docs.nvidia.com cuda pinned page locked host memory cudaMemcpyAsync copy compute overlap different nondefault streams",
+          "references": [
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/13.3.1/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            }
+          ]
+        },
+        {
+          "question": "明明给两条独立请求各建了一条 CUDA 流，加上一个第三方算子以后，它们怎么又串起来了？",
+          "answer": "我会检查第三方算子有没有把工作提交到传统的默认流。使用这种默认流语义时，普通阻塞流 A 上先提交的工作会挡住随后提交到默认流的内核，接着提交到阻塞流 B 的工作又要等默认流上的操作。即使 A 和 B 完全不读写彼此的数据，中间也可能形成一道隐式屏障。\n\n在时间线上找出三次提交的流 ID 和顺序，再让扩展显式使用调用方的当前流做对照。还要核对默认流是传统模式还是每线程模式、其他流创建时是否指定了非阻塞标志。若改用非阻塞流，原本依赖隐式顺序的真实数据依赖要用事件补上，否则并发提高了，结果却可能偶尔出错。",
+          "research_query": "site:docs.nvidia.com cuda default stream legacy blocking synchronization non blocking streams per thread stream semantics",
+          "references": [
+            {
+              "title": "2.5. Asynchronous Execution — CUDA Programming Guide",
+              "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html"
+            }
+          ]
+        },
+        {
+          "question": "机器还有很多空闲 CPU，推理容器却差不多每 100 毫秒就停一下。你会去看什么？",
+          "answer": "主机有空闲核，容器仍可能用完自己的 CPU 时间配额。在 Linux cgroup v2 里，假设 `cpu.max` 是 `200000 100000`，表示每 100 毫秒周期可用 200 毫秒的总 CPU 时间。四个线程并行满载，理想情况下约 50 毫秒就能用完。之后提交 GPU 工作的线程也可能被限流，直到下一周期。\n\n我会采样容器及其上级 cgroup 的 `cpu.stat`，看慢请求附近 `nr_throttled` 和 `throttled_usec` 是否增长，再跟 GPU 空闲的时段对齐。缩减分词线程数或临时提高测试容器配额，保持请求不变复测。若周期性空隙一起缩短，就有证据把问题定位到主机调度。",
+          "research_query": "site:docs.kernel.org cgroup v2 cpu.stat nr_throttled throttled_usec cpu.max quota period",
+          "references": [
+            {
+              "title": "Control Group v2 — The Linux Kernel documentation",
+              "url": "https://docs.kernel.org/admin-guide/cgroup-v2.html"
+            }
+          ]
+        },
+        {
+          "question": "流量越低，单条请求反而越慢。你怎么确认 GPU 是被策略故意空着等批次的？",
+          "answer": "以 Triton 给无状态编码模型做动态组批为例，如果配置允许为凑批等 10 毫秒，低峰每 30 毫秒才来一条，第一条很可能等到期限也只能单独跑。高峰若 2 毫秒就凑到了目标大小，队列反而更早放行。表现就是低峰 GPU 经常空闲，模型实际执行时间没有变，排队时间却增加了。\n\n我会把请求到达、批次发出和批内样本数放在一起，找排队时间是否集中在配置的等待上限附近。只在一组副本上把等待调短，比较同样到达间隔下批量和首字时间的变化。这个上限管的是主动等新样本的时间，繁忙时等待模型实例可用仍可能远超过它。",
+          "research_query": "site:docs.nvidia.com triton dynamic batcher max_queue_delay_microseconds preferred batch size low throughput latency queue wait",
+          "references": [
+            {
+              "title": "Batchers — NVIDIA Triton Inference Server",
+              "url": "https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/user_guide/batcher.html"
+            }
+          ]
+        },
+        {
+          "question": "接口已经写成 async，一条超长输入进来，健康检查和其他请求却一起变慢了。问题可能出在哪里？",
+          "answer": "一个事件循环通常在同一个线程上轮流推进多个协程。如果请求处理函数在真正让出执行权之前，连续花 200 毫秒做聊天模板拼接、纯 Python 文本清洗或同步分词，其他就绪的协程也得等。此时请求甚至还没送到推理进程，GPU 队列可能是空的。\n\n我会给事件循环加一个定时回调，记录计划和实际执行时刻的偏差，结合慢回调日志看它是否与长输入重合。再用预先完成文本处理的请求复测。阻塞式 I/O 可以交给线程，耗费大量 Python 计算的部分可以交给进程池。工作池还要限制排队长度，否则只是把停顿挪到另一个队列。",
+          "research_query": "site:docs.python.org asyncio event loop blocking CPU bound code run_in_executor tasks slow callbacks debug latency",
+          "references": [
+            {
+              "title": "Developing with asyncio — Python 3.14.10 documentation",
+              "url": "https://docs.python.org/3.14/library/asyncio-dev.html"
+            }
+          ]
+        },
+        {
+          "question": "看服务自己的 trace，有一段 80 毫秒的空白。凭这个能断定那段时间整张卡都闲着吗？",
+          "answer": "这条时间线只覆盖了采集到的进程、上下文和流。只展开一条计算流，可能漏掉另一条流的工作，或者漏掉拷贝引擎正在搬的数据。多进程共卡时，自己的内核已经提交，也可能还要等别的上下文让出执行机会。单看一条空白轨道就把时间算给 CPU 很容易误判。\n\n我会先核对物理卡编号和进程映射，在相同时间范围展开所有相关 CUDA 流、内存操作和设备活动。在平台与采集权限允许时，再对照 GPU 上下文切换记录。若空隙里有别的进程在跑，就用独占卡复现同样的到达流量，看提交到执行之间的等待有没有随之消失。",
+          "research_query": "site:docs.nvidia.com Nsight systems GPU context switch trace time slicing other process GPU kernel queued not running cuda",
+          "references": [
+            {
+              "title": "Post-Collection Analysis Guide — Nsight Systems",
+              "url": "https://docs.nvidia.com/nsight-systems/AnalysisGuide/"
+            }
+          ]
+        },
+        {
+          "question": "每次空闲一阵再发第一条请求都比较慢，紧接着发第二条就正常了。怎么区分显卡升频和应用预热？",
+          "answer": "先让同一个实例把固定形状的请求完整跑过几次，保留进程、权重和已编译的内核，避免重复前缀命中，再改变两次请求之间的空闲间隔。分别记录请求到第一次 CUDA 提交的时间、相同内核的实际执行时间，以及这段时间里的 SM 时钟和时钟事件原因。\n\n如果第一条慢在提交之前，还能看到文件读取、图捕获或编译活动，优先查应用准备过程。如果执行的内核和形状相同，差异集中在开始几轮的设备执行，且频率从空闲状态逐渐恢复，才有理由怀疑升频过程。一次请求前读到低频很正常，必须和运行时的耗时变化对齐，短内核还可能被低频采样漏掉。",
+          "research_query": "site:docs.nvidia.com nvidia-smi clocks event reasons idle power thermal throttling gpu clocks latency low utilization idle boost inference",
+          "references": [
+            {
+              "title": "NVIDIA System Management Interface · 时钟频率与事件原因",
+              "url": "https://docs.nvidia.com/deploy/nvidia-smi/index.html"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com nvidia-smi utilization gpu percent time kernels sampling period memory utilization | site:docs.nvidia.com nsight systems NVTX CUDA tracing API correlation CPU GPU kernel gaps timeline",
+      "references": [
+        {
+          "title": "nvmlUtilization_t — NVML API Reference Guide",
+          "url": "https://docs.nvidia.com/deploy/nvml-api/620/api/structnvmlUtilization__t.html"
+        },
+        {
+          "title": "User Guide — Nsight Systems",
+          "url": "https://docs.nvidia.com/nsight-systems/UserGuide/index.html"
+        }
+      ],
+      "spoken": "我先确认 20% 是哪台机器、哪张卡、哪段时间的数字。如果看的是 NVML 的 GPU 利用率，它反映采样期内至少有一个内核在执行的时间占比。用户可能刚好在一小段繁忙时间里排了很久，也可能整条请求大部分时间都没给 GPU 提交工作。这两种情况处理起来完全不同。",
+      "detail": "我会挑一条慢请求，按同一个请求 ID 对齐到达、完成分词、入队、被选进批次、提交 CUDA 工作和首个输出的时间。再用 Nsight Systems 把 CPU 线程、CUDA API、拷贝和各条流的内核排到同一张时间线上。\n\n例如首字耗时 500 毫秒，前 360 毫秒里 GPU 空闲，CPU 到第 360 毫秒才完成分词，就用预先分好词的同一份输入复测。如果任务早就提交了，GPU 迟迟没开始，沿着流上的前序拷贝和事件依赖往前找。只有知道哪一段空隙确实挡住了这条请求，才能解释为什么利用率低而等待时间长。",
+      "format": "independent-v2",
+      "origins": [
+        "local:GQ0857"
+      ]
+    },
+    {
+      "prompt": "权重、精度和算子实现都不变，同一套模型为什么有时跑得快、有时跑得慢？你会怎样把影响速度的运行条件分开验证？",
+      "title": "模型与算子固定后，速度还受什么影响",
+      "probes": [
+        {
+          "question": "同一个矩阵乘内核，输入从 128 行增加到 129 行，工作量只多不到 1%，为什么耗时有时会跳一截？",
+          "answer": "假设这个内核把输出矩阵按 128 行、128 列切成小块，每个线程块负责其中一块，输出宽度正好是 1,024 列。128 行时只要 `1×8=8` 个线程块，129 行时要 `2×8=16` 个。第二排输出块只有一行有效，越界部分可以屏蔽掉，但线程调度和块内的部分计算仍有开销。\n\n实际时间不一定翻倍。若原来的 8 个线程块没占满 GPU，新块可能同时执行。若新增的块必须再等一轮，耗时才会明显上一个台阶。我会核对两次的内核名称、块大小、网格维度和执行波次数，把边界浪费与运行库偷偷换了算法区分开。",
+          "research_query": "site:docs.nvidia.com matrix multiplication tile quantization 128 129 output matrix tile wave size efficiency performance",
+          "references": [
+            {
+              "title": "Matrix Multiplication Background User's Guide",
+              "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html"
+            }
+          ]
+        },
+        {
+          "question": "一批里有一条 4,096 长度的输入，另外七条都只有 128。已经传了 attention mask，为什么我还要关心补齐开销？",
+          "answer": "掩码告诉模型哪些位置不能影响有效结果，底层有没有跳过这些位置要看实现。如果八条都补到 4,096 再做稠密投影，共处理 32,768 个位置，真正有内容的只有 `4096+7×128=4992` 个。即使注意力能识别掩码，前后的线性层也可能仍按补齐后的形状运行。\n\n若现有实现支持变长布局，可以把有效 token 紧密排在一起，另外提供各序列的边界和长度，保证一条请求不会读到下一条。若实现已经固定为稠密批次，就把长度相近的请求排到同一批，观察实际处理的位置数是否下降。分桶也可能延长等批时间，低流量下要给等待设上限。",
+          "research_query": "site:docs.nvidia.com triton ragged batching variable lengths padding batch total tokens sequence lengths indices",
+          "references": [
+            {
+              "title": "Attention | NVIDIA cuDNN",
+              "url": "https://docs.nvidia.com/cudnn/latest/operations/Attention/"
+            }
+          ]
+        },
+        {
+          "question": "假定完全没有 padding，一条 4,096 个 token 的输入和四条各 1,024 个 token 的输入，预填充算量一样吗？",
+          "answer": "按 token 独立做的投影和前馈网络，两种情况下都处理 4,096 个位置，主要乘加次数相近。稠密因果注意力不同。长度为 L 的一条序列，第一行看一个位置，最后一行看 L 个，可见的查询与键一共有 `L(L+1)/2` 对。\n\n一条 4,096 的序列每头有 8,390,656 对，四条独立的 1,024 序列合计只有 2,099,200 对。后一种情况下各段互相看不到，少了跨段的计算。注意力部分接近四倍差异，整次预填充却还包含线性层、访存和调度开销。若把一篇长文强行切成四条独立输入，模型可利用的信息也变了，不能拿这种做法当作等价加速。",
+          "research_query": "site:arxiv.org flashattention variable sequence lengths sum squares quadratic attention causal long sequences compute",
+          "references": [
+            {
+              "title": "Faster Causal Attention Over Large Sequences Through Sparse Flash Attention",
+              "url": "https://arxiv.org/abs/2306.01160"
+            }
+          ]
+        },
+        {
+          "question": "两次都只生成一句话，为什么额外要求返回输入里每个词的概率，首字时间会长不少？",
+          "answer": "普通生成在处理完输入后，通常只需要最后一个有效位置的词表分数来采样下一个词。若要给输入中的每个 token 打分，模型还要用各位置的隐藏状态预测其后一个真实 token，得到它在对应词表分布下的对数概率。第一项没有前文时还要按接口约定处理。\n\n例如 4,096 个位置、十万词表，如果一次把所有位置的分数都存为 4 字节浮点数，中间结果就约 1.53 GiB。实现可以分块计算，最终每个位置只返回几个候选，但仍可能多做词表投影、归一化、筛选和结果序列化。对比性能时应把只生成文本和给整段输入打分分成两组。",
+          "research_query": "site:docs.vllm.ai sampling_params prompt_logprobs logprobs all vocabulary memory overhead engine output tokens",
+          "references": [
+            {
+              "title": "sampling_params - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/api/vllm/sampling_params/"
+            }
+          ]
+        },
+        {
+          "question": "同一个模型加了 JSON Schema 输出约束，每换一种新表单就慢一次，重复填同一张表却很快。这是模型又编译了吗？",
+          "answer": "还可能是约束解码器在准备语法。以 XGrammar 为例，编译器会结合分词器信息把结构约束变成可用于匹配的表示，并支持缓存编译结果。生成时根据已输出的前缀维护当前语法状态，排除不允许的下一步候选。首次准备规则和每步应用规则是两笔不同的开销。\n\n我会固定输入和输出长度，先重复使用同一份 Schema，再保持复杂度相近但每次换一份规则，记录语法准备结束时间和首轮 GPU 工作开始时间。若只有首次准备慢，可以预先编译常用表单并复用。若每个 token 都慢，就要看匹配和掩码生成能否与模型前向重叠。",
+          "research_query": "site:docs.vllm.ai structured outputs grammar compilation first request cache masks xgrammar token sampling latency | site:xgrammar.mlc.ai grammar compiler cache token bitmask structured generation",
+          "references": [
+            {
+              "title": "Structured Outputs - vLLM",
+              "url": "https://docs.vllm.ai/en/stable/features/structured_outputs/"
+            },
+            {
+              "title": "xgr.GrammarCompiler - XGrammar 0.2.9",
+              "url": "https://xgrammar.mlc.ai/docs/latest/api/python/grammar_compiler.html"
+            }
+          ]
+        },
+        {
+          "question": "同一台双路服务器换了一张同型号显卡，模型的纯计算时间没变，可输入搬运慢了。CPU 绑核能影响显卡吗？",
+          "answer": "显卡接在某一侧处理器的 PCIe 根节点上，负责准备输入的 CPU 线程和主机缓冲区却可能在另一侧。双路机器上跨 NUMA 节点读数据要经过处理器之间的互连。即便 GPU 上的矩阵乘完全没变，准备和传输大批图像、音频特征时也可能多走一段路。\n\n我会先查 GPU 对应的 CPU 亲和范围，分别测本地节点和远端节点分配的同尺寸缓冲区到这张卡的拷贝时间。只绑线程还不够，已经分配并使用过的内存页未必跟着线程迁移，因此要在目标节点重新分配并初始化缓冲。若服务每次只传几个 token ID，这个因素通常就没有传大特征时突出。",
+          "research_query": "site:docs.pytorch.org tuning guide NUMA memory locality CPU affinity inference performance pinning OMP threads",
+          "references": [
+            {
+              "title": "Performance Tuning Guide — PyTorch Tutorials 2.16.0+cu132 documentation",
+              "url": "https://docs.pytorch.org/tutorials/recipes/recipes/tuning_guide"
+            }
+          ]
+        },
+        {
+          "question": "为了复现固定形状的性能，我把所有输入都填成零。稠密矩阵乘的次数没变，为什么跑出来还是可能偏快？",
+          "answer": "即使没有跳过任何乘加，输入数值也会影响硬件数据通路的翻转次数。大量相同的零值可能让显存和缓存传输时的位翻转变少，整卡功耗下降。如果真实输入下本来会触及功率限制，而全零输入没有触及，后者就可能保持较高的运行频率。只有形状相同还不够。\n\n我会比较全零、符合实际分布的合成浮点张量和业务样本，固定批量与迭代次数，同时记录功耗、时钟和执行时间。文本模型又有一层区别，token ID 全填 0 只是反复查词表的第 0 行，得到的嵌入向量未必为零，还可能造成异常的前缀复用。因此要明确零填充发生在哪一层。",
+          "research_query": "site:docs.nvidia.com TensorRT performance best practices GPU clocks power throttling data values zeros random input benchmarking | site:docs.nvidia.com tensorrt \"zeros\" \"bit\" power consumption inputs clock random values",
+          "references": [
+            {
+              "title": "NVIDIA TensorRT Developer Guide · 输入数据与功耗限制",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/archives/tensorrt-1010/pdf/TensorRT-Developer-Guide.pdf#page=171"
+            }
+          ]
+        },
+        {
+          "question": "两台机器都标着 A100，为什么一台的模型能跑满，另一台同样的批量慢得多？容器里能看到一块设备还不够吗？",
+          "answer": "一块可见的 CUDA 设备可能对应整张物理卡，也可能只是 MIG 划出的一个实例。GPU 实例只分到部分 SM、显存和相应的内存资源。它能独立执行同样的程序，能够并行驻留的线程块数和可用的带宽却可能小很多。相同的矩阵网格放在较小实例上，就可能要分更多轮才能跑完。\n\n我会对照设备 UUID、MIG 配置、可见 SM 数和显存容量，确认两边给进程的资源规格一致。还要区分独立 GPU 实例和同一实例下进一步划分的计算实例，后者仍会共享所在 GPU 实例的内存资源。部署报告里只写卡的产品名，复现这类结果时就缺了关键信息。",
+          "research_query": "site:docs.nvidia.com nvidia MIG instance dedicated memory compute L2 SM bandwidth shares inference performance profile GPU | site:docs.nvidia.com/datacenter/tesla/mig-user-guide GPU instance compute instance memory bandwidth cache dedicated partition",
+          "references": [
+            {
+              "title": "Introduction — NVIDIA Multi-Instance GPU User Guide",
+              "url": "https://docs.nvidia.com/datacenter/tesla/mig-user-guide/latest/introduction.html"
+            },
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/"
+            }
+          ]
+        },
+        {
+          "question": "同一批短输入和长输入，在 TensorRT 里先跑完短的再跑长的，比长短交替更快。总工作量没变，差别从哪里来？",
+          "answer": "如果复用同一个执行上下文，输入形状变化或者切换优化配置后，TensorRT 需要重新推导中间张量形状，并为部分执行策略重新计算所需资源。因此切换后的第一次提交可能比连续使用同一形状慢。长短交替时，几乎每个请求都碰上这笔额外开销。\n\n我会让两种形状分别充分预热，比较连续的 A、连续的 B 和反复切换 A、B 三种记录，单独量切换后的首次提交。若差异确实在这里，可以按常用形状准备独立的执行上下文，或者在有限的等待窗口里把相近长度排在一起。前一种会增加常驻资源，后一种则可能让少数长请求等得更久。",
+          "research_query": "site:docs.nvidia.com/deeplearning/tensorrt dynamic shapes optimization profile switching overhead first enqueue shape changes inference",
+          "references": [
+            {
+              "title": "Optimizing TensorRT Performance — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/latest/performance/optimization.html"
+            }
+          ]
+        },
+        {
+          "question": "两组请求连每条输入输出的长度都对齐了，做代码题的那组跑 MoE 还是慢。输入内容本身会改变执行时间吗？",
+          "answer": "MoE 每个 token 选择的专家数量可以固定，选中的专家却取决于隐藏状态。假设一轮有 1,024 个 token、每个选两个专家，一共是 2,048 次专家分派。四张卡理想情况下各接 512 次，若其中一张接到 1,100 次，其他卡即使提前算完，汇合结果时也得等它。跨卡传输量还会随路由目的地变化。\n\n我会分别统计两批数据逐层的专家命中次数、各卡实际收到的 token 数和最慢一张卡的完成时间。若差异集中在个别层，换一种等价的专家放置方式再测，观察慢点是否随热点专家移动。不能仅凭“代码”这个类别断言一定存在倾斜。",
+          "research_query": "site:arxiv.org MoE inference load imbalance expert routing tokens different inputs expert parallel straggler latency GPU",
+          "references": [
+            {
+              "title": "Capacity-Aware Inference: Mitigating the Straggler Effect in Mixture of Experts",
+              "url": "https://arxiv.org/abs/2503.05066"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.nvidia.com deep learning performance matrix multiplication batch size wave quantization shape GPUs inference performance | site:developer.nvidia.com LLM inference performance benchmarking input sequence length output length concurrency KV cache batch size",
+      "references": [
+        {
+          "title": "LLM Inference Benchmarking: Fundamental Concepts | NVIDIA Technical Blog",
+          "url": "https://developer.nvidia.com/blog/?p=98215"
+        },
+        {
+          "title": "Matrix Multiplication Background User's Guide",
+          "url": "https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html"
+        }
+      ],
+      "spoken": "固定了权重和算子，只是固定了算法。一次请求各个矩阵有多大、相同的算子要调用多少次、每次能分到多少计算和带宽，仍然会变。输入长度决定要处理多少位置，输出长度决定需要多少轮生成，批内其他请求还会改变矩阵形状、缓存占用和等待时间。",
+      "detail": "比如两次都输出 100 个 token，一次前面只有 200 个词元，另一次有 2 万个。即使两边都用 KV Cache，在稠密注意力下，后者每个新查询仍要看远多于前者的历史。又比如相同的 16 条请求，一起跑和拆成四批跑，每轮读取权重能服务的序列数就不同。\n\n为了分清原因，我会先在同一张独占卡上固定输入 ID、输出步数和批次，预热后重复测每步设备时间。然后单独改变上下文长度、批量和请求排列。若固定形状时设备时间仍有波动，再比较实际频率、同机负载和数据传输路径。设备时间稳定、用户等待变化，则要把组批和输出处理计入。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG035-Q06"
+      ]
+    },
+    {
+      "prompt": "大模型推理主要受什么限制？给你一张卡的算力、带宽和显存容量，怎样判断一个模型的速度上限卡在哪里？",
+      "title": "用硬件上限分析大模型推理瓶颈",
+      "probes": [
+        {
+          "question": "你说小批量时读权重最贵。要多少条请求一起生成，才有可能把这张卡的算力用起来？",
+          "answer": "先只看一个大线性层。输入为 `B×D`，权重为 `D×F`，一次乘加算两个浮点操作，工作量约 `2BDF`。若权重是 BF16、每步只从显存读一次，且输入输出远小于权重，读写量近似 `2DF` 字节。相除得到每字节大约做 B 次运算。\n\n这张卡的峰值算力除以带宽是 `200 TFLOP/s ÷ 2 TB/s = 100 FLOP/字节`。所以每条请求贡献一个位置时，约在 B 为 100 的量级，计算下界才追上权重读取下界。这只是这个线性层的估算。激活读写、权重重复读取和不同请求的 KV 都会改变实际交点，无法保证整套模型跑到 100 路就一定吃满算力。",
+          "research_query": "site:jax-ml.github.io/scaling-book inference critical batch size bfloat16 arithmetic intensity FLOPs bytes weights",
+          "references": [
+            {
+              "title": "All About Transformer Inference | How To Scale Your Model",
+              "url": "https://jax-ml.github.io/scaling-book/inference/"
+            }
+          ]
+        },
+        {
+          "question": "读历史 KV 的流量什么时候会超过读一遍模型权重的流量？能用一个数字估出来吗？",
+          "answer": "设每个历史位置在所有层合计占 k 字节，B 条请求的历史平均长度为 L。对每条序列做一步全注意力，假设同一组查询头能复用读进来的 K/V、请求之间没有共享，历史数据约需读取 `B×L×k` 字节。拿它和一轮读取的权重字节数 W 比较，分界长度约为 `W/(B×k)`。\n\n例如权重为 16 GiB，每个历史位置的 K/V 是 128 KiB，同时生成 16 条，分界就是 8,192 个位置。若并发翻倍，平均长度约 4,096 就到这个量级。缓存驻留、重复加载和滑动窗口会改变真正穿过显存接口的字节数，所以最后要把注意力内核的实测读取量和这个估算对照。",
+          "research_query": "site:jax-ml.github.io/scaling-book/inference KV cache reads exceed parameters attention bandwidth GQA context length bytes",
+          "references": [
+            {
+              "title": "All About Transformer Inference | How To Scale Your Model",
+              "url": "https://jax-ml.github.io/scaling-book/inference/"
+            }
+          ]
+        },
+        {
+          "question": "性能工具显示显存带宽已经很高，为什么拿模型真正需要的字节数除以耗时，算出来的有效带宽却很低？",
+          "answer": "硬件统计的是实际发生的数据传输，算法只把用得上的内容算进去。以按 32 字节扇区访问的设备为例，一个 warp 有 32 个线程，每个读一个 4 字节数。地址连续且对齐时，4 个扇区就能满足 128 字节的需求。若每个线程都落在不同扇区，就可能请求 32 个扇区，搬来 1,024 字节才用上 128 字节。\n\n这时硬件确实很忙，低的是有效数据比例。我会在同一内核里核对每次请求涉及多少扇区、缓存命中和真正到达显存的流量。缓存可能吸收一部分重复访问，不能直接说显存流量一定增加八倍。调整张量布局或线程到元素的映射后，应比较实际字节数和内核耗时。",
+          "research_query": "site:docs.nvidia.com nsight compute memory workload analysis sectors uncoalesced effective bandwidth requested bytes throughput coalescing | site:docs.nvidia.com best practices guide CUDA 32-byte segments coalesced 32 threads float 128",
+          "references": [
+            {
+              "title": "CUDA C++ Best Practices Guide",
+              "url": "https://docs.nvidia.com/cuda/archive/11.4.3/pdf/CUDA_C_Best_Practices_Guide.pdf#page=38"
+            },
+            {
+              "title": "3. Compute Triage Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ComputeTriage/"
+            }
+          ]
+        },
+        {
+          "question": "算力只用了两成，显存带宽也只有两成，可是这个内核已经占了大部分时间。两个上限都没碰到，为什么还跑不快？",
+          "answer": "带宽高需要足够多的独立读写同时在路上。假设第一次读取拿到一个索引，第二次才能根据索引去取数据，这条依赖链每一步都要等上一笔返回。若可切换的 warp 很少，计算单元手里没有别的指令能做，显存接口又一直拿不到足够多的请求，两边就会同时偏低。\n\n我会先确认时间确实花在内核内部，再看每个调度器可发射的 warp 数和等待长延迟数据依赖的停顿。若寄存器占用使每个 SM 只能放很少的线程块，可以试减小块或中间状态。若问题是串行索引，就要考虑提前发出独立读取、调整数据排列，单纯升级峰值带宽帮助有限。",
+          "research_query": "site:docs.nvidia.com Nsight Compute low throughput latency long scoreboard stalls insufficient parallelism memory latency hiding",
+          "references": [
+            {
+              "title": "2. Profiling Guide — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html"
+            }
+          ]
+        },
+        {
+          "question": "服务从来没有报过显存不足，能就此排除显存容量是吞吐瓶颈吗？",
+          "answer": "推理引擎可以在真正申请失败之前就限制新请求进入，或者把一部分已经开始的请求抢占出去。以采用重算方式的 vLLM 为例，释放旧请求的 KV 后，其他请求可以继续生成，原来的请求恢复时却需要重建部分状态。整个过程可能没有一次显存异常，卡也一直在忙，用户拿到的有效输出却越来越少。\n\n我会比较同一段负载下等待队列、可用 KV 块、抢占次数和重复计算的输入量。再略微降低同时在跑的序列数。若抢占明显减少，完成的请求反而更多，说明之前花了不少时间反复处理相同的历史。仅仅看到显存常年接近占满也不够，预分配的空缓存池同样会有这种外观。",
+          "research_query": "site:docs.vllm.ai preemption kv cache insufficient recomputation number preemptions memory capacity v1 metrics",
+          "references": [
+            {
+              "title": "Optimization and Tuning - vLLM",
+              "url": "https://docs.vllm.ai/en/latest/configuration/optimization/"
+            }
+          ]
+        },
+        {
+          "question": "张量并行的跨卡带宽实测很高，为什么加到八张卡后，单用户的生成速度反而降了？",
+          "answer": "大消息测出的是链路能持续搬多少数据，而小批量解码常常每层都要合并很小的结果。可以把一次集合通信近似成 `固定启动与同步时间 + 有效传输字节数/带宽`。消息越小，第一项越重要。卡数增加后，每卡分到的矩阵变小，计算节省的时间也可能逐渐少于同步新增的时间。\n\n假设一个模型 40 层，每层有两次必须串行等待的归约。若换拓扑后每次增加 10 微秒，一步就多出 0.8 毫秒。只有切分计算带来的节省超过这笔开销，单条生成才会变快。我会按真实消息大小和卡组跑集合通信测试，再核对时间线上有哪些等待确实没有被覆盖。",
+          "research_query": "site:jax-ml.github.io/scaling-book sharding communication latency alpha beta allreduce small messages tensor parallel bandwidth",
+          "references": [
+            {
+              "title": "Sharded Matrices and How to Multiply Them | How To Scale Your Model",
+              "url": "https://jax-ml.github.io/scaling-book/sharding/"
+            }
+          ]
+        },
+        {
+          "question": "CPU 每次提交推理要 3 毫秒，GPU 跑一批只要 2 毫秒。理想情况下每秒能跑 200 批还是 500 批？",
+          "answer": "如果 CPU 提交完一批必须等 GPU 完成才能做下一批，两段完全串行，每批就是 5 毫秒，约 200 批每秒。若有足够多的独立请求和缓冲，CPU 可以在 GPU 处理上一批时准备下一批，稳定阶段由更慢的 3 毫秒决定，理想上限约 333 批每秒。500 批只考虑了 GPU 自己的处理能力。\n\n这个估算把两段当作独立的流水阶段。实际的提交调用内部可能已经启动了前几个内核，也可能包含同步等待。要先在时间线上确认重叠关系，尤其是单条自回归生成要等采样结果才能准备下一步，单个用户未必能享受到多请求流水的吞吐收益。",
+          "research_query": "site:docs.nvidia.com TensorRT inference bottleneck host overhead enqueue time CUDA Graph transfer compute timing CPU bound",
+          "references": [
+            {
+              "title": "Performance Benchmarking — NVIDIA TensorRT",
+              "url": "https://docs.nvidia.com/deeplearning/tensorrt/latest/performance/benchmarking.html"
+            }
+          ]
+        },
+        {
+          "question": "把模型平均分成四段，每段放一张卡。明明每张卡的层数一样，为什么总有卡在等？",
+          "answer": "同一条输入先经过第一段，再经过第二段。假设每段都花 t，忽略传输，只有一个微批次时共花 4t，每张卡只工作 t。若有 m 个相互独立、耗时相同的微批次连续进入，完成时间变成 `(m+3)t`，平均利用比例是 `m/(m+3)`。当 m 为 4 时，也只有约 57%。\n\n实际还会有额外空隙。词嵌入和输出投影可能集中在首尾，长预填充混在短解码之间也会改变一段的耗时。单条请求下一步又得等最后一段采样结束。分段时我会用各段的实测时间找最慢一段，配合更多独立请求和大小更均匀的微批次，观察后续各卡等待输入的时间是否缩短。",
+          "research_query": "site:docs.nvidia.com GPU inference pipeline parallel stages bubbles microbatches latency balance layers pipeline utilization inference | site:arxiv.org large language model serving pipeline parallelism bubbles autoregressive microbatch inference Sarathi",
+          "references": [
+            {
+              "title": "SARATHI: Efficient LLM Inference by Piggybacking Decodes with Chunked Prefills",
+              "url": "https://arxiv.org/abs/2308.16369"
+            }
+          ]
+        },
+        {
+          "question": "有人拿读写量除以耗时，算出的带宽竟然超过显卡标称值。是测量一定错了吗？",
+          "answer": "先确认分子算的是哪一层的流量。假设内核在 1 毫秒里逻辑上要读取 3 GB，其中反复访问的 2 GB 由缓存提供，真正从显存读取的只有 1 GB。按逻辑读取量算是 3 TB/s，按显存接口算只有 1 TB/s。前一个数可以超过 2 TB/s 的显存规格，设备没有突破物理限制。\n\n我会把同一段内核的 L1、L2 和显存各层实际流量分开，对照各层自己的峰值。若排除了缓存复用，显存计数仍远超标称值，再查时间单位、是否把多卡字节数除以单卡时间，以及异步计时有没有提前结束。缓存命中率高时，改进方向有可能转向片上数据的重复读取。",
+          "research_query": "site:docs.nvidia.com roofline chart hierarchical L1 L2 DRAM bandwidth arithmetic intensity cache Nsight compute",
+          "references": [
+            {
+              "title": "4. Nsight Compute — NsightCompute",
+              "url": "https://docs.nvidia.com/nsight-compute/NsightCompute/"
+            }
+          ]
+        },
+        {
+          "question": "给一个请求开推测解码后，它每轮能多出几个词，怎么反倒让同批其他用户等得更久？",
+          "answer": "同一个同步批次往往要等这一轮的验证都做完，才能推进下一轮。假设普通解码每轮 20 毫秒，每人拿到一个 token。加入一条要验证多个候选的请求后，每轮变成 28 毫秒。它平均能前进 3 个 token，摊到每个约 9.3 毫秒，其他每轮只前进一步的请求却从 20 毫秒慢到了 28 毫秒。\n\n所以要分别计算参与推测和未参与推测的用户各自的输出间隔，并比较同一批次整体的有效产出。若长候选明显拖慢其他人，可以在高负载时缩短候选、限制单轮验证位置，或把适合推测的请求单独调度。只有受益者的速度变快，无法证明整批用户都能更快看到答案。",
+          "research_query": "site:arxiv.org llm inference output length sequential decoding latency speed of light tokens per second latency autoregressive speculative serving",
+          "references": [
+            {
+              "title": "Cadence: Regulating the Speculation Externality in LLM Serving",
+              "url": "https://arxiv.org/abs/2612.04294"
+            }
+          ]
+        }
+      ],
+      "research_query": "LLM inference bottlenecks roofline weight KV arithmetic intensity communication site:jax-ml.github.io/scaling-book inference",
+      "references": [
+        {
+          "title": "All About Transformer Inference | How To Scale Your Model",
+          "url": "https://jax-ml.github.io/scaling-book/inference/"
+        },
+        {
+          "title": "All About Rooflines | How To Scale Your Model",
+          "url": "https://jax-ml.github.io/scaling-book/roofline/"
+        }
+      ],
+      "spoken": "我会先看模型和运行时数据能不能装下，再估算一次生成要做多少运算、从显存读多少字节。预填充通常能让许多输入位置共用权重，容易受算力限制。小批量逐词生成要反复读权重，经常卡在带宽。上下文很长时，读取历史 K/V 也能超过读权重的开销。",
+      "detail": "比如某步计算必须从显存读取 14 GB 数据，做 14 GFLOP 运算。假设硬件峰值是 2 TB/s 和 200 TFLOP/s，光搬数据至少要 7 毫秒，纯计算只需 0.07 毫秒。即使两者能充分重叠，这一步也不可能快过 7 毫秒。把算力再翻一倍，对这个下界几乎没影响。\n\n这是单卡设备端的乐观估计。多卡还要加上无法和计算重叠的通信，线上还会有组批和等待。若实测每步 30 毫秒，我会按内核看真实传输字节和有效带宽，再检查空隙是在等主机还是等其他卡。仅凭这道估算只能判断哪条硬件上限更紧，不能把多出来的 23 毫秒全归给显存。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG059-Q01",
+        "infra:IG175-Q01"
+      ]
+    },
+    {
+      "prompt": "一次推理优化把首字延迟的 P99 从 1.5 秒降到了 1.2 秒，目标是 800 毫秒。剩下的差距怎么拆，下一步做什么最有效？",
+      "title": "优化后距首字延迟目标还差 400 毫秒",
+      "probes": [
+        {
+          "question": "各阶段都有 P99，为什么不把它们相加？它们明明是按顺序执行的。",
+          "answer": "每条请求的串行时间可以相加，但每一列排到第 99 百分位的未必是同一条请求。举例说，100 条请求分成两个串行阶段，其中两条在第一段花 500 毫秒，另两条在第二段花 500 毫秒，其余阶段都只花 10 毫秒。按最近秩取第 99 项，两列的 P99 都是 500 毫秒。\n\n把两列加起来会得到 1 秒，可实际上最慢的四条也都只有 510 毫秒。如果两段慢的恰好是同两条请求，总 P99 才会达到 1 秒。诊断时应先按完整耗时排序，取出靠近目标分位点和超过阈值的请求，再回到这些请求各自的时间线做加法。",
+          "research_query": "site:prometheus.io histogram aggregating quantiles percentiles summaries cannot aggregate histogram latency quantile",
+          "references": [
+            {
+              "title": "OpenMetrics 1.0 | Prometheus",
+              "url": "https://prometheus.io/docs/specs/om/open_metrics_spec/"
+            }
+          ]
+        },
+        {
+          "question": "如果一万个请求里有 260 条超过 800 毫秒，先把最慢的 50 条全部修好，P99 能过线吗？",
+          "answer": "按至少 99% 的请求在 800 毫秒内返回首个有效内容来验收，一万个请求最多允许 100 条超标。现在有 260 条，所以至少需要让其中 160 条回到阈值以内，同时不能引入新的超标。即便把最慢的 50 条都修到 100 毫秒，剩下还有 210 条超标，达标率只有 97.9%。\n\n我会同时看超标条数和超出的幅度。若 180 条在 820 到 880 毫秒，其余 80 条超过 2 秒，解决前一组共同的 100 毫秒等待可能更快达成这个目标。极慢的那一组仍值得处理，只是它们对“最差体验”和对“达标比例”的影响不同。",
+          "research_query": "site:sre.google SLO latency fraction requests under threshold good events total events ratio percentile",
+          "references": [
+            {
+              "title": "SLO Adoption and Usage in",
+              "url": "https://sre.google/static/pdf/SloAdoptionAndUsageInSre.pdf#page=17"
+            }
+          ]
+        },
+        {
+          "question": "监控估出来的 P99 是 810 毫秒，离目标只差 10 毫秒。凭这个数字能决定继续改模型吗？",
+          "answer": "先查这个数字是原始请求排序得到的，还是直方图内插出来的。若阈值附近只有 500 毫秒和 1 秒两条桶边界，落在这半秒里的请求到底集中在 780 毫秒还是 900 毫秒，累计桶并没有记录。按桶内均匀分布估出的 810 毫秒，精度未必足够判断这 10 毫秒的差距。\n\n针对明确的 800 毫秒目标，可以在经典直方图里设置 0.8 秒的桶边界。用相同时间窗内落在该边界及以下的累计样本增量，除以全部有效样本增量，就能直接检查达标比例。再用一段完整请求日志核对超时和缺失样本，避免为测量误差去改推理内核。",
+          "research_query": "site:prometheus.io histogram bucket interpolation SLO precision latency 0.3 threshold error quantiles best practices",
+          "references": [
+            {
+              "title": "Histograms and summaries | Prometheus",
+              "url": "https://next.prometheus.io/docs/practices/histograms/"
+            }
+          ]
+        },
+        {
+          "question": "线上只留千分之一的链路追踪，昨晚的慢请求一条也没采到。还能怎样找到那 400 毫秒？",
+          "answer": "千分之一的独立随机采样下，即使真有 260 条慢请求，一条也没留下的概率约为 `0.999²⁶⁰≈77%`。我会先用未采样的请求计数和延迟直方图定位异常时间段、实例和输入长度范围，再从网关、调度器的普通日志里找可以用请求 ID 对齐的阶段时间。没有记录的阶段不能事后凭总耗时硬拆。\n\n复现时可以让采集端等一条链路的信息到齐，再优先保留首字超时或发生错误的记录，并随机保留一小部分正常请求作对照。这样能看清慢请求里面发生了什么。总体达标率要继续用全量计数计算，否则刻意多留的慢样本会夸大故障比例。",
+          "research_query": "site:opentelemetry.io tail sampling latency policy trace duration probability head sampling traces errors",
+          "references": [
+            {
+              "title": "Sampling | OpenTelemetry",
+              "url": "https://opentelemetry.io/docs/concepts/sampling/"
+            }
+          ]
+        },
+        {
+          "question": "把网关超时从两秒改成 750 毫秒以后，成功请求的 P99 一下就达标了。这算优化成功吗？",
+          "answer": "这相当于让等不到首字的请求提前退出统计。假设原来 1,000 条请求里有 30 条要等 1 秒，其余都在 700 毫秒内完成首字。超时改短以后，只看 970 条成功请求，尾部当然比原来好看，但还有 3% 的用户根本没有收到答案。\n\n我会从有效的用户请求开始计数，把首字及时且成功交付的请求放进分子，拒绝、超时和重试分别记录。第一次等了 750 毫秒，第二次又等 300 毫秒才拿到字，用户经历的至少是 1,050 毫秒。缩短超时可能有保护容量的价值，但是否改善体验要看同一用户请求从开始到最终结果的完整记录。",
+          "research_query": "site:sre.google monitoring distributed systems errors latency failed requests fast fail retries user perceived latency",
+          "references": [
+            {
+              "title": "Google SRE: SRE Responsibilities and Management Frameworks",
+              "url": "https://sre.google/sre-book/monitoring-distributed-systems/"
+            }
+          ]
+        },
+        {
+          "question": "一条请求有 300 毫秒花在检索，另有 250 毫秒花在读取用户资料。检索提速一倍，首字能提前 150 毫秒吗？",
+          "answer": "如果两项工作同时开始，组装提示词必须等二者都结束，那么这一段耗时是 `max(300,250)=300` 毫秒。检索缩到 150 毫秒以后，先前被检索遮住的资料读取变成了最后完成的一项，总耗时是 250 毫秒，首字只提前了 50 毫秒。若二者有真实的前后依赖，才有机会省下全部 150 毫秒。\n\n我会从首字返回的位置沿依赖关系往回追，找到每个汇合点之前最后完成的工作，再把父操作和嵌套子操作的重叠时间去掉。优化之后重新找一次关键路径，原来最慢的分支一旦提前完成，继续加速它可能已经不会影响用户等待。",
+          "research_query": "site:opentelemetry.io trace time spans overlapping critical path latency async parallel operations | site:research.google pubs distributed tracing critical path analysis latency parallel RPC CRISP | site:usenix.org CRISP critical path analysis microservices latency traces",
+          "references": [
+            {
+              "title": "CRISP · 大规模微服务架构的关键路径分析",
+              "url": "https://www.usenix.org/conference/atc22/presentation/zhang-zhizhou"
+            }
+          ]
+        },
+        {
+          "question": "单次执行只快了 10 毫秒，线上有些用户却少等了 400 毫秒。是计时有问题吗？",
+          "answer": "排队会让前面的每笔节省累积到后面的请求上。假设一条串行执行路径前面恰好有 40 批工作，每批从 50 毫秒缩短到 40 毫秒，队尾这一批开始执行的时间就提前了 `40×10=400` 毫秒。即使自己的计算耗时几乎不变，它也能更早拿到结果。\n\n线上连续批处理会改变每轮的成员，不能把等待请求数直接当成串行批次数。我会固定到达时刻和请求内容，对比优化前后每轮实际处理量、到达时已有的积压以及真正被调度的时刻。若单请求测试只快一点，高负载下积压消退得明显更快，这两组结果是相容的。",
+          "research_query": "site:sre.google queue latency overload request arrival utilization service time queuing nonlinear Google SRE",
+          "references": [
+            {
+              "title": "Google SRE - Cascading Failures: Reducing System Outage",
+              "url": "https://sre.google/sre-book/addressing-cascading-failures/"
+            }
+          ]
+        },
+        {
+          "question": "前置检索要同时查 20 个分片，每个分片超时概率才 1%。为什么用户经常卡在这一步？",
+          "answer": "如果必须等全部分片返回，只要有一个分片超时，这轮检索就会遇到超时。先假设各分片独立，每个在期限内返回的概率是 0.99，全部按时返回的概率只有 `0.99²⁰≈81.8%`，所以至少一个超时的概率约 18.2%。单个依赖看起来表现不错，汇合点却经常在等最后一个结果。\n\n要验证这个解释，可以按每个请求记录最晚返回的分片和其他分片的完成时间，看慢的是固定热点，还是轮流出现。真实系统也可能共享网络或存储，独立性未必成立。若业务允许先用部分结果，需要同时评估检索召回损失。若必须齐全，就要优先减少尾部分片的耗时。",
+          "research_query": "site:research.google tail at scale latency fan out probability 99th percentile response times servers",
+          "references": [
+            {
+              "title": "The Tail at Scale",
+              "url": "https://research.google/pubs/the-tail-at-scale/"
+            }
+          ]
+        },
+        {
+          "question": "我们压了 100 条请求，没有一条超过 800 毫秒。这样能证明超标率已经低于 1% 吗？",
+          "answer": "还不够。假设请求独立且来自相同的负载分布，即使真实超标率正好是 1%，连续 100 条都通过的概率仍有 `0.99¹⁰⁰≈36.6%`。零失败并不罕见。按二项分布做单侧 95% 置信上界，令 `(1−p)ⁿ=0.05`，得到 `p=1−0.05^(1/n)`。100 条零失败时上界约为 2.95%。\n\n在这些假设下，至少需要 299 条零失败样本，才能把这个上界压到 1% 以下。线上高峰往往成批拥塞，连续请求并不独立。验收时还要覆盖不同高峰窗口、不同输入长度和不同副本，不能把重复发送同一条缓存命中的请求当成充分证据。",
+          "research_query": "site:docs.scipy.org binomtest proportion_ci exact confidence interval 99 percent latency failure rate binomial",
+          "references": [
+            {
+              "title": "proportion_ci — SciPy v1.18.0 Manual",
+              "url": "https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats._result_classes.BinomTestResult.proportion_ci.html"
+            }
+          ]
+        },
+        {
+          "question": "短对话和长文档各自的首字达标率都提高了，整站达标率却下降了。这两份报告能同时成立吗？",
+          "answer": "能。假设原来九成流量是短对话，达标率 99%，一成是长文档，达标率 80%，整站是 `0.9×99%+0.1×80%=97.1%`。优化后短对话升到 99.5%，长文档升到 85%，但两类流量占比变成各一半，整站就只有 92.25%。更难处理的请求占比上升，掩盖了组内改善。\n\n要回答这次优化本身有没有用，我会按原来的九比一重新加权，得到 98.05%，再用同一份流量回放核对。要判断现在用户能不能得到承诺的体验，仍得用真实流量算出的 92.25%。后一项提醒我们，新负载下长文档的处理能力还不够。",
+          "research_query": "site:sre.google service level objectives monitoring latency user journeys percentiles buckets different workloads request classes",
+          "references": [
+            {
+              "title": "Google SRE · 用请求比例定义服务目标",
+              "url": "https://sre.google/static/pdf/SloAdoptionAndUsageInSre.pdf#page=60"
+            }
+          ]
+        }
+      ],
+      "research_query": "site:docs.vllm.ai metrics time to first token request_queue_time_seconds request_prefill_time_seconds inference latency trace | site:opentelemetry.io traces spans parent context distributed trace timing request",
+      "references": [
+        {
+          "title": "Metrics - vLLM",
+          "url": "https://docs.vllm.ai/en/latest/design/metrics/"
+        },
+        {
+          "title": "Context propagation | OpenTelemetry",
+          "url": "https://opentelemetry.io/docs/concepts/context-propagation/"
+        }
+      ],
+      "spoken": "差的 400 毫秒是两个分位点之间的距离，不能把它直接分给网关、队列和模型。我会先在相同流量和输出要求下复现 1.2 秒，再找出所有超过 800 毫秒的请求，沿着每条记录看哪段等待最常出现，以及去掉它以后有多少请求能回到目标以内。",
+      "detail": "假设其中一条请求花了 80 毫秒接入和分词、650 毫秒排队、400 毫秒预填充、70 毫秒把第一个有效内容发回来。即使预填充加速一倍，这条请求仍要 1 秒。若排队能压到 200 毫秒，它就能在 750 毫秒返回。对这一类请求，我会先看繁忙副本旁边是否有空闲副本，再决定调整分流还是增加供给。\n\n另外一些请求可能单是读入长文就超过 800 毫秒，空队列下也不达标，需要单独测公共前缀复用或多卡处理长输入的收益。最后重放原来的到达流量，重新计算整组 P99 和超时比例，确认先解决的那类慢请求确实足以改变总体结果。",
+      "format": "independent-v2",
+      "origins": [
+        "infra:IG156-Q03"
+      ]
+    }
+  ],
+  "references": [
+    [
+      "生产指标章节",
+      "https://docs.vllm.ai/en/latest/usage/metrics.html"
+    ],
+    [
+      "自动前缀缓存",
+      "https://docs.vllm.ai/en/latest/features/automatic_prefix_caching.html"
+    ],
+    [
+      "vLLM架构概览",
+      "https://docs.vllm.ai/en/latest/design/arch_overview.html"
+    ],
+    [
+      "TensorRT-LLM性能基准方法",
+      "https://nvidia.github.io/TensorRT-LLM/developer-guide/perf-benchmarking.html"
+    ],
+    [
+      "vLLM · Metrics",
+      "https://docs.vllm.ai/en/latest/design/metrics/"
+    ],
+    [
+      "NVIDIA NCCL Developer Guide",
+      "https://docs.nvidia.com/deeplearning/nccl/"
+    ]
+  ]
+}

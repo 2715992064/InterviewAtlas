@@ -1,1 +1,299 @@
-@site/data/infra/pc09dc107e8e2b727030d.json
+{
+  "id": "point:pc09dc107e8e2b727030d",
+  "title": "布局与 Stride",
+  "questions": [
+    {
+      "title": "布局与 Stride",
+      "prompt": "布局与 Stride：Stride、View/Contiguous 与 NHWC/NCHW 如何影响张量算子的正确性和性能？",
+      "spoken": "张量的 layout 由 shape、stride 和 storage offset 共同决定。对索引 (i0,…,ik)，底层地址是 storage_offset+Σ i_d×stride_d。view/transpose/slice 常常只改元数据，不复制数据，因此可能产生非 contiguous tensor。NCHW 与 NHWC 表示同样的逻辑维度但 stride 顺序不同，算子若按错误 layout 解释会读错，按不连续 stride 访问还会破坏合并访存。工程上要明确算子接受的 layout，必要时在边界做 contiguous copy，并把 copy 成本计入端到端性能。",
+      "detail": "以 NCHW=(N,C,H,W) 的 contiguous tensor 为例，row-major stride 通常是 (C×H×W,H×W,W,1)。NHWC=(N,H,W,C) 的 contiguous stride 则是 (H×W×C,W×C,C,1)。transpose/permute 可能只交换 shape 与 stride，数据仍放在原 storage 中。view 只有在 stride 关系满足时才能无拷贝重解释，`.contiguous()` 会在必要时分配新 storage 并复制。\n\nkernel 读取时应使用 offset=base+storage_offset+Σ index_d×stride_d，而不是假设最后一维永远连续。连续 layout 能让相邻线程访问连续地址，提高 coalescing、cache 命中和向量化机会。不连续 stride、转置或大步长会导致跨 cache line 访问、更多事务和更低带宽。某些高性能库只支持特定 layout，框架会隐式插入 transpose/contiguous copy，这类 copy 可能比算子本身更贵。\n\n验证分三层。先比较逻辑结果，覆盖 NCHW/NHWC、transpose、slice、expand、非零 storage offset 和非连续输入。再检查 kernel 是否真正支持 stride 或明确触发 copy。最后用 profiler 记录 copy 时间、global memory 事务、带宽、L2 命中、kernel 时间和端到端延迟，决定保留原布局、改变模型布局还是在边界统一 contiguous。",
+      "probes": [
+        {
+          "question": "stride 的数学含义是什么？【题库索引:pc09dc107e8e2b727030d.json-0-0】",
+          "answer": "stride[d] 是索引在第 d 维增加 1 时，底层 storage offset 增加的元素数。地址通常是 storage_offset+Σ index[d]×stride[d]。它与 shape 一起决定如何解释同一段 storage，不能只看 shape。【题库索引:pc09dc107e8e2b727030d.json-0-0】",
+          "interviewer_checks": "检查 stride/offset、view 语义、NCHW/NHWC、contiguous copy 和访存证据。",
+          "answer_route": "先写地址公式，再解释 layout 选择和性能验证。",
+          "detail": "围绕布局与 Stride 的正确性和性能展开。"
+        },
+        {
+          "question": "view 为什么通常不复制数据？【题库索引:pc09dc107e8e2b727030d.json-0-1】",
+          "answer": "view 只改变 shape、stride 和可能的 storage offset，多个 tensor 共享同一底层 storage。只要新 shape 能由原 stride 合法重解释，就不会发生数据移动。view 产生的结果可能非 contiguous，后续算子要正确处理 stride。【题库索引:pc09dc107e8e2b727030d.json-0-1】",
+          "interviewer_checks": "检查 stride/offset、view 语义、NCHW/NHWC、contiguous copy 和访存证据。",
+          "answer_route": "先写地址公式，再解释 layout 选择和性能验证。",
+          "detail": "围绕布局与 Stride 的正确性和性能展开。"
+        },
+        {
+          "question": "transpose 后为什么常常需要 contiguous？【题库索引:pc09dc107e8e2b727030d.json-0-2】",
+          "answer": "transpose 交换维度和 stride，不会重排 storage，因此结果通常非 contiguous。若下游 kernel 只接受连续内存，调用 contiguous 会分配并复制一份数据。这个 copy 可以换取后续合并访问，但必须测量总成本。【题库索引:pc09dc107e8e2b727030d.json-0-2】",
+          "interviewer_checks": "检查 stride/offset、view 语义、NCHW/NHWC、contiguous copy 和访存证据。",
+          "answer_route": "先写地址公式，再解释 layout 选择和性能验证。",
+          "detail": "围绕布局与 Stride 的正确性和性能展开。"
+        },
+        {
+          "question": "NCHW 与 NHWC 的性能差异来自哪里？【题库索引:pc09dc107e8e2b727030d.json-0-3】",
+          "answer": "两者的逻辑元素相同，差异在连续维度和 stride。若 kernel 沿 C 维向量化，NHWC 可能让线程连续访问；若沿 W 维访问，NCHW 可能更合适。硬件库、融合模式和 batch/feature 形状共同决定哪种布局更快。【题库索引:pc09dc107e8e2b727030d.json-0-3】",
+          "interviewer_checks": "检查 stride/offset、view 语义、NCHW/NHWC、contiguous copy 和访存证据。",
+          "answer_route": "先写地址公式，再解释 layout 选择和性能验证。",
+          "detail": "围绕布局与 Stride 的正确性和性能展开。"
+        },
+        {
+          "question": "为什么只按 shape 写 kernel 会读错非连续 tensor？【题库索引:pc09dc107e8e2b727030d.json-0-4】",
+          "answer": "同一 shape 可以对应不同 stride、offset 和底层排列。若 kernel 使用线性 index 假设 contiguous，transpose/slice 输入会映射到错误元素。接口要么声明只接受 contiguous 并在入口检查，要么把 stride/offset 作为参数。【题库索引:pc09dc107e8e2b727030d.json-0-4】",
+          "interviewer_checks": "检查 stride/offset、view 语义、NCHW/NHWC、contiguous copy 和访存证据。",
+          "answer_route": "先写地址公式，再解释 layout 选择和性能验证。",
+          "detail": "围绕布局与 Stride 的正确性和性能展开。"
+        },
+        {
+          "question": "expand 出来的维度有什么 stride 风险？【题库索引:pc09dc107e8e2b727030d.json-0-5】",
+          "answer": "expand 常通过 stride=0 让多个逻辑位置共享同一元素，不复制数据。写操作可能不合法或产生重复写，读取 kernel 也不能把它当作普通连续维度。验证时要检查 stride=0、alias 和只读约束。【题库索引:pc09dc107e8e2b727030d.json-0-5】",
+          "interviewer_checks": "检查 stride/offset、view 语义、NCHW/NHWC、contiguous copy 和访存证据。",
+          "answer_route": "先写地址公式，再解释 layout 选择和性能验证。",
+          "detail": "围绕布局与 Stride 的正确性和性能展开。"
+        },
+        {
+          "question": "何时应该主动调用 contiguous？【题库索引:pc09dc107e8e2b727030d.json-0-6】",
+          "answer": "当下游算子不支持任意 stride、访问模式极差或需要向量化/硬件库时，边界处主动 contiguous 可能更可控。若 tensor 很大且只被使用一次，copy 可能抵消收益。用 profiler 判断 copy 与后续加速的总和。【题库索引:pc09dc107e8e2b727030d.json-0-6】",
+          "interviewer_checks": "检查 stride/offset、view 语义、NCHW/NHWC、contiguous copy 和访存证据。",
+          "answer_route": "先写地址公式，再解释 layout 选择和性能验证。",
+          "detail": "围绕布局与 Stride 的正确性和性能展开。"
+        },
+        {
+          "question": "怎样判断隐式 layout copy 是性能瓶颈？【题库索引:pc09dc107e8e2b727030d.json-0-7】",
+          "answer": "在 profiler 中找 contiguous、copy、transpose、reformat 或 layout transform kernel，记录其时间和内存流量。比较禁用 copy、改变输入 layout、融合 copy 与计算三种方案，按端到端而非单个卷积/GEMM 时间判断。【题库索引:pc09dc107e8e2b727030d.json-0-7】",
+          "interviewer_checks": "检查 stride/offset、view 语义、NCHW/NHWC、contiguous copy 和访存证据。",
+          "answer_route": "先写地址公式，再解释 layout 选择和性能验证。",
+          "detail": "围绕布局与 Stride 的正确性和性能展开。"
+        },
+        {
+          "question": "非零 storage offset 怎样进入地址计算？【题库索引:pc09dc107e8e2b727030d.json-0-8】",
+          "answer": "切片可能保留原 storage 并把起点移到非零 offset。地址需要加上 storage_offset，再按 stride 计算各维偏移。忽略它会在边界样例上读到前一行或前一个 tensor 的数据。【题库索引:pc09dc107e8e2b727030d.json-0-8】",
+          "interviewer_checks": "检查 stride/offset、view 语义、NCHW/NHWC、contiguous copy 和访存证据。",
+          "answer_route": "先写地址公式，再解释 layout 选择和性能验证。",
+          "detail": "围绕布局与 Stride 的正确性和性能展开。"
+        },
+        {
+          "question": "布局优化怎样做正确性和性能回归？【题库索引:pc09dc107e8e2b727030d.json-0-9】",
+          "answer": "对同一逻辑 tensor 生成 contiguous、transpose、slice、expand 和不同 offset 的输入，与高层参考逐元素比较。记录 copy 次数、kernel 时间、global memory 事务、带宽、L2 和端到端延迟，确认布局优化没有只改善单一 shape。【题库索引:pc09dc107e8e2b727030d.json-0-9】",
+          "interviewer_checks": "检查 stride/offset、view 语义、NCHW/NHWC、contiguous copy 和访存证据。",
+          "answer_route": "先写地址公式，再解释 layout 选择和性能验证。",
+          "detail": "围绕布局与 Stride 的正确性和性能展开。"
+        }
+      ],
+      "origins": [
+        "local:GQ0843"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "张量的 layout 由 shape、stride 和 storage offset 共同决定。对索引 (i0,…,ik)，底层地址是 storage_offset+Σ i_d×stride_d。view/transpose/slice 常常只改元数据，不复制数据，因此可能产生非 contiguous tensor。NCHW 与 NHWC 表示同样的逻辑维度但 stride 顺序不同，算子若按错误 layout 解释会读错，按不连续 stride 访问还会破坏合并访存。工程上要明确算子接受的 layout，必要时在边界做 contiguous copy，并把 copy 成本计入端到端性能。"
+          },
+          {
+            "label": "原理链路",
+            "body": "以 NCHW=(N,C,H,W) 的 contiguous tensor 为例，row-major stride 通常是 (C×H×W,H×W,W,1)。NHWC=(N,H,W,C) 的 contiguous stride 则是 (H×W×C,W×C,C,1)。transpose/permute 可能只交换 shape 与 stride，数据仍放在原 storage 中。view 只有在 stride 关系满足时才能无拷贝重解释，`.contiguous()` 会在必要时分配新 storage 并复制。\n\nkernel 读取时应使用 offset=base+storage_offset+Σ index_d×stride_d，而不是假设最后一维永远连续。连续 layout 能让相邻线程访问连续地址，提高 coalescing、cache 命中和向量化机会。不连续 stride、转置或大步长会导致跨 cache line 访问、更多事务和更低带宽。某些高性能库只支持特定 layout，框架会隐式插入 transpose/contiguous copy，这类 copy 可能比算子本身更贵。\n\n验证分三层。先比较逻辑结果，覆盖 NCHW/NHWC、transpose、slice、expand、非零 storage offset 和非连续输入。再检查 kernel 是否真正支持 stride 或明确触发 copy。最后用 profiler 记录 copy 时间、global memory 事务、带宽、L2 命中、kernel 时间和端到端延迟，决定保留原布局、改变模型布局还是在边界统一 contiguous。"
+          },
+          {
+            "label": "工程落地",
+            "body": "接口显式传 shape/stride/offset 或检查 contiguous，布局转换放在可控边界，并记录 copy 的生命周期和成本。"
+          },
+          {
+            "label": "性能证据",
+            "body": "比较 copy 次数、global memory 事务、带宽、L2、向量化、kernel 时间和端到端延迟。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖 transpose、slice、expand、stride=0、非零 offset、NCHW/NHWC 和库不支持布局。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "连续布局提升访问效率，主动 copy 只有在后续收益超过复制成本时才值得。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "kernel",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "torch.Tensor.stride — PyTorch",
+          "url": "https://docs.pytorch.org/docs/stable/generated/torch.Tensor.stride.html",
+          "summary": "定义 stride 及其表示索引到下一元素的跳步。"
+        },
+        {
+          "title": "Tensor Views — PyTorch",
+          "url": "https://docs.pytorch.org/docs/stable/tensor_view.html",
+          "summary": "说明 view 共享 storage、transpose 产生非连续 tensor 和 contiguous copy。"
+        },
+        {
+          "title": "torch.Storage — PyTorch",
+          "url": "https://docs.pytorch.org/docs/stable/storage",
+          "summary": "说明 tensor 由 storage、dtype、shape、stride 和 offset 共同定义。"
+        }
+      ]
+    },
+    {
+      "title": "专家深挖 · 布局与 Stride · 多租户治理",
+      "prompt": "面试官围绕 布局与 Stride 的多租户治理会怎么拷问？",
+      "spoken": "多租户下的布局与 Stride 治理要把逻辑 shape、stride/offset、dtype、设备和编译缓存隔离清楚。租户请求可能带来不同 batch、layout、非连续 view 和动态长度，不能让一个租户的假设污染另一个租户的 kernel 或 cache。入口要校验合法 stride、只读/写 alias 和最大内存范围，调度器按兼容键分组，必要时统一到 contiguous layout。监控按租户拆分 layout copy、cache miss、kernel/P99、显存和错误率。",
+      "detail": "每个请求的张量描述至少包含 shape、stride、storage_offset、dtype、device、layout tag、内存所有权和可写性。地址范围要校验，尤其是 stride=0、负 stride（若后端不支持）、非零 offset 和 alias view，防止越界或跨租户读取。kernel 缓存键应包含 layout/stride 类别、shape 约束、dtype、设备架构、编译版本和特性开关，不能只用算子名。\n\n调度层可以按兼容键把 NCHW、NHWC、连续和非连续请求分组，降低频繁 layout transform 和 recompilation。高频布局做专用 kernel，长尾布局走通用 stride kernel 或入口 contiguous copy。copy 产生的临时 buffer 要计入租户显存配额和请求生命周期，完成后清理，不能跨请求复用带敏感数据的 storage。\n\n使用 torch.compile 等动态 shape 编译时，要控制 shape/stride guards 和缓存高基数，标记合理动态维度并设置 min/max，监控每租户重新编译、guard miss、copy 时间、cache hit、P99、显存峰值和 fallback。压测跨租户混合布局、恶意 stride、动态 shape、取消和设备故障，验证隔离、回收和公平性。",
+      "probes": [
+        {
+          "question": "租户请求的 stride 进入准入检查时要验证什么？【题库索引:pc09dc107e8e2b727030d.json-1-0】",
+          "answer": "验证 shape/stride/offset 计算的地址范围、dtype 对齐、是否允许 stride=0/负 stride、读写 alias 和最大 tensor bytes。超出后端支持或配额的请求走 contiguous copy、通用 kernel 或拒绝，不能让 kernel 自己猜测布局。【题库索引:pc09dc107e8e2b727030d.json-1-0】",
+          "interviewer_checks": "检查 stride 校验、cache key、copy 预算、动态 shape guards、隔离和回收。",
+          "answer_route": "先定义布局描述和边界，再给准入、缓存、调度与监控。",
+          "detail": "围绕布局与 Stride 的多租户治理展开。"
+        },
+        {
+          "question": "为什么 layout 要进入编译缓存键？【题库索引:pc09dc107e8e2b727030d.json-1-1】",
+          "answer": "同一算子和 shape 在 NCHW/NHWC、连续/非连续 stride 下可能需要不同线程映射和地址计算。缓存键缺 layout 会复用错误代码或触发隐式转换，造成结果错误或性能抖动。应至少记录 layout 类别、stride 约束和设备/版本。【题库索引:pc09dc107e8e2b727030d.json-1-1】",
+          "interviewer_checks": "检查 stride 校验、cache key、copy 预算、动态 shape guards、隔离和回收。",
+          "answer_route": "先定义布局描述和边界，再给准入、缓存、调度与监控。",
+          "detail": "围绕布局与 Stride 的多租户治理展开。"
+        },
+        {
+          "question": "不同租户能否共享同一份 contiguous buffer？【题库索引:pc09dc107e8e2b727030d.json-1-2】",
+          "answer": "只有在生命周期、访问权限、dtype/shape 和安全域都明确且不会残留数据时才可共享。默认应在请求完成后归还或清零敏感 buffer，避免 alias 或缓存引用跨租户。共享池还要把租户配额和回收时间纳入监控。【题库索引:pc09dc107e8e2b727030d.json-1-2】",
+          "interviewer_checks": "检查 stride 校验、cache key、copy 预算、动态 shape guards、隔离和回收。",
+          "answer_route": "先定义布局描述和边界，再给准入、缓存、调度与监控。",
+          "detail": "围绕布局与 Stride 的多租户治理展开。"
+        },
+        {
+          "question": "如何控制非连续布局导致的 copy 风暴？【题库索引:pc09dc107e8e2b727030d.json-1-3】",
+          "answer": "统计各布局的频率和 copy 成本，高频布局预先统一或提供专用 kernel，长尾布局使用通用 stride path。对动态 batch/sequence 做 bucket，减少每个 shape 都触发新 copy 或编译。设置单租户 copy 时间/字节预算，超过就降级或拒绝。【题库索引:pc09dc107e8e2b727030d.json-1-3】",
+          "interviewer_checks": "检查 stride 校验、cache key、copy 预算、动态 shape guards、隔离和回收。",
+          "answer_route": "先定义布局描述和边界，再给准入、缓存、调度与监控。",
+          "detail": "围绕布局与 Stride 的多租户治理展开。"
+        },
+        {
+          "question": "torch.compile 的 shape/stride guard 如何影响多租户？【题库索引:pc09dc107e8e2b727030d.json-1-4】",
+          "answer": "编译图会安装 shape 和条件 guard，新的 shape 或 stride 可能触发重新编译。租户的高基数输入会造成编译队列、缓存增长和冷启动抖动。用 dynamic shape、mark_dynamic、区域编译和兼容 bucket 控制 guard 数，同时按租户记录 recompilation。【题库索引:pc09dc107e8e2b727030d.json-1-4】",
+          "interviewer_checks": "检查 stride 校验、cache key、copy 预算、动态 shape guards、隔离和回收。",
+          "answer_route": "先定义布局描述和边界，再给准入、缓存、调度与监控。",
+          "detail": "围绕布局与 Stride 的多租户治理展开。"
+        },
+        {
+          "question": "恶意 stride 请求可能造成什么风险？【题库索引:pc09dc107e8e2b727030d.json-1-5】",
+          "answer": "极大 stride、非零 offset 或错误 alias 可能导致越界访问、超大地址计算、编译器无法优化或显存配额绕过。入口应做整数溢出和最大地址范围检查，kernel 只接收已验证的描述，失败请求走安全错误路径。【题库索引:pc09dc107e8e2b727030d.json-1-5】",
+          "interviewer_checks": "检查 stride 校验、cache key、copy 预算、动态 shape guards、隔离和回收。",
+          "answer_route": "先定义布局描述和边界，再给准入、缓存、调度与监控。",
+          "detail": "围绕布局与 Stride 的多租户治理展开。"
+        },
+        {
+          "question": "怎样按租户判断布局优化是否公平？【题库索引:pc09dc107e8e2b727030d.json-1-6】",
+          "answer": "分别记录 layout copy bytes/time、kernel time、cache hit/miss、P95/P99、显存峰值和拒绝/回退率。比较相同逻辑 workload 在不同租户背景负载下的变化，避免某租户因长尾布局长期占用编译或 copy 资源。【题库索引:pc09dc107e8e2b727030d.json-1-6】",
+          "interviewer_checks": "检查 stride 校验、cache key、copy 预算、动态 shape guards、隔离和回收。",
+          "answer_route": "先定义布局描述和边界，再给准入、缓存、调度与监控。",
+          "detail": "围绕布局与 Stride 的多租户治理展开。"
+        },
+        {
+          "question": "跨设备迁移时 stride 和 layout 怎样处理？【题库索引:pc09dc107e8e2b727030d.json-1-7】",
+          "answer": "设备、编译后端和库支持的 layout 可能不同，迁移时要重新验证 dtype、alignment、stride 约束和 kernel capability。缓存键带上设备架构与编译版本，不能直接复用只在另一设备通过的模块。【题库索引:pc09dc107e8e2b727030d.json-1-7】",
+          "interviewer_checks": "检查 stride 校验、cache key、copy 预算、动态 shape guards、隔离和回收。",
+          "answer_route": "先定义布局描述和边界，再给准入、缓存、调度与监控。",
+          "detail": "围绕布局与 Stride 的多租户治理展开。"
+        },
+        {
+          "question": "取消请求后如何回收 layout transform 的临时内存？【题库索引:pc09dc107e8e2b727030d.json-1-8】",
+          "answer": "取消信号要传给 transform kernel、copy stream、workspace pool 和缓存引用，等待相关 event 完成后再归还 buffer。记录取消到回收的时间和残留 bytes，避免只释放主 tensor 却留下异步 copy。【题库索引:pc09dc107e8e2b727030d.json-1-8】",
+          "interviewer_checks": "检查 stride 校验、cache key、copy 预算、动态 shape guards、隔离和回收。",
+          "answer_route": "先定义布局描述和边界，再给准入、缓存、调度与监控。",
+          "detail": "围绕布局与 Stride 的多租户治理展开。"
+        },
+        {
+          "question": "布局治理的上线验收怎样设计？【题库索引:pc09dc107e8e2b727030d.json-1-9】",
+          "answer": "构造连续、transpose、slice、expand、不同 offset、动态 shape、混合租户和取消场景。逐租户比较输出正确性、copy 次数/字节、cache hit、recompile、显存、P99、fallback 和回收时间，确认错误隔离和性能门槛都通过。【题库索引:pc09dc107e8e2b727030d.json-1-9】",
+          "interviewer_checks": "检查 stride 校验、cache key、copy 预算、动态 shape guards、隔离和回收。",
+          "answer_route": "先定义布局描述和边界，再给准入、缓存、调度与监控。",
+          "detail": "围绕布局与 Stride 的多租户治理展开。"
+        }
+      ],
+      "origins": [
+        "web:expert-178-00"
+      ],
+      "standard": {
+        "version": 1,
+        "order": [
+          "结论先说",
+          "原理链路",
+          "工程落地",
+          "性能证据",
+          "故障边界",
+          "取舍判断"
+        ],
+        "sections": [
+          {
+            "label": "结论先说",
+            "body": "多租户下的布局与 Stride 治理要把逻辑 shape、stride/offset、dtype、设备和编译缓存隔离清楚。租户请求可能带来不同 batch、layout、非连续 view 和动态长度，不能让一个租户的假设污染另一个租户的 kernel 或 cache。入口要校验合法 stride、只读/写 alias 和最大内存范围，调度器按兼容键分组，必要时统一到 contiguous layout。监控按租户拆分 layout copy、cache miss、kernel/P99、显存和错误率。"
+          },
+          {
+            "label": "原理链路",
+            "body": "每个请求的张量描述至少包含 shape、stride、storage_offset、dtype、device、layout tag、内存所有权和可写性。地址范围要校验，尤其是 stride=0、负 stride（若后端不支持）、非零 offset 和 alias view，防止越界或跨租户读取。kernel 缓存键应包含 layout/stride 类别、shape 约束、dtype、设备架构、编译版本和特性开关，不能只用算子名。\n\n调度层可以按兼容键把 NCHW、NHWC、连续和非连续请求分组，降低频繁 layout transform 和 recompilation。高频布局做专用 kernel，长尾布局走通用 stride kernel 或入口 contiguous copy。copy 产生的临时 buffer 要计入租户显存配额和请求生命周期，完成后清理，不能跨请求复用带敏感数据的 storage。\n\n使用 torch.compile 等动态 shape 编译时，要控制 shape/stride guards 和缓存高基数，标记合理动态维度并设置 min/max，监控每租户重新编译、guard miss、copy 时间、cache hit、P99、显存峰值和 fallback。压测跨租户混合布局、恶意 stride、动态 shape、取消和设备故障，验证隔离、回收和公平性。"
+          },
+          {
+            "label": "工程落地",
+            "body": "入口校验 shape/stride/offset/alias，按兼容键分组，设置 layout copy 与编译预算，取消时回收异步 transform。"
+          },
+          {
+            "label": "性能证据",
+            "body": "按租户记录 copy bytes/time、cache hit/miss、recompile、kernel、P99、显存和 fallback。"
+          },
+          {
+            "label": "故障边界",
+            "body": "覆盖 stride=0/负 stride、非零 offset、动态 shape guard、恶意大 stride、设备迁移和取消。"
+          },
+          {
+            "label": "取舍判断",
+            "body": "高频布局专用 kernel，长尾布局通用 stride 或 contiguous，最终以隔离、正确性和端到端成本选择。"
+          }
+        ]
+      },
+      "format": "ai-infra-standard-v2-concise",
+      "probe_domain": "gpu",
+      "probe_subtype": "kernel",
+      "review_status": "已联网逐题核对",
+      "references": [
+        {
+          "title": "torch.Tensor.stride — PyTorch",
+          "url": "https://docs.pytorch.org/docs/stable/generated/torch.Tensor.stride.html",
+          "summary": "定义 stride 作为维度索引跳步。"
+        },
+        {
+          "title": "Tensor Views — PyTorch",
+          "url": "https://docs.pytorch.org/docs/stable/tensor_view.html",
+          "summary": "说明 view 共享 storage、非连续 tensor 和 contiguous copy。"
+        },
+        {
+          "title": "Dynamic Shapes Core Concepts — PyTorch",
+          "url": "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/dynamic_shapes_core_concepts.html",
+          "summary": "说明动态 shape guard、重新编译和 mark_dynamic。"
+        },
+        {
+          "title": "Reducing Compile Time — PyTorch",
+          "url": "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.reducing_compile_time.html",
+          "summary": "说明 shape-driven recompilation、dynamic shapes 和 regional compilation。"
+        }
+      ]
+    }
+  ],
+  "references": [
+    [
+      "CUDA C Programming Guide",
+      "https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html"
+    ],
+    [
+      "Kubernetes · Schedule GPUs",
+      "https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/"
+    ]
+  ]
+}
